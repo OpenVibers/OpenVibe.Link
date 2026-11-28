@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -266,6 +267,31 @@ func TestIsolationUnavailableRefused(t *testing.T) {
 	}
 	if n := s.count(protocol.TypeJobStarted, j.ID); n != 0 {
 		t.Fatalf("job_started sent %d times for a job that could not be isolated", n)
+	}
+	// It says why (v0.84): the person whose job it was is told, not only this machine's log.
+	if !strings.Contains(ex.Detail, "no user namespaces") {
+		t.Fatalf("detail %q does not say why", ex.Detail)
+	}
+	b, err := json.Marshal(ex)
+	if err != nil || !strings.Contains(string(b), `"detail":`) {
+		t.Fatalf("job_exit JSON %s (%v) carries no detail", b, err)
+	}
+}
+
+// TestExitDetail: a failed job_exit's detail is plain words: the home directory as ~, one space between words, at
+// most 500 characters (the contract's cap).
+func TestExitDetail(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil || len(home) < 2 {
+		t.Skip("no home directory")
+	}
+	got := exitDetail(fmt.Errorf("open %s/.config/x:\n\tpermission   denied", home))
+	if got != "open ~/.config/x: permission denied" {
+		t.Fatalf("%q", got)
+	}
+	long := exitDetail(errors.New(strings.Repeat("é", 800)))
+	if n := len([]rune(long)); n != 500 || !strings.HasSuffix(long, "…") {
+		t.Fatalf("%d runes", n)
 	}
 }
 

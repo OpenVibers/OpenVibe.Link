@@ -323,7 +323,7 @@ Otherwise it advertises no class and refuses every well-formed job with `class n
 | device → server  | `job_started`  | `id`, `started_ms`                                                                        |
 | device → server  | `job_stdout`   | `id`, `chunk_seq` (the job's own counter from 1; the envelope owns `seq`), `chunk`        |
 | device → server  | `job_usage`    | `id`, `started_ms`, `second`, `cpu_ms`                                                    |
-| device → server  | `job_exit`     | `id`, `reason` (`exited`, `cancelled`, `ttl`, `limit`, `stopped`, `failed`), `code`, `result` (a result over 256 KiB uploaded to Media is `{"media_id": …}`), `usage` {`started_ms`, `wall_ms`, `cpu_ms`, `mem_peak_bytes`} |
+| device → server  | `job_exit`     | `id`, `reason` (`exited`, `cancelled`, `ttl`, `limit`, `stopped`, `failed`), `code`, `result`, `detail` (why a `failed` job never ran, in plain words; v0.84) (a result over 256 KiB uploaded to Media is `{"media_id": …}`), `usage` {`started_ms`, `wall_ms`, `cpu_ms`, `mem_peak_bytes`} |
 
 A `job` is answered `ack` (accepted) or `nack` keyed by the job id. A nack's `message` names the first problem found,
 checked in this order:

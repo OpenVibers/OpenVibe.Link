@@ -36,6 +36,10 @@ openvibe.bot shows this command with the robot's id and a fresh code. `--driver`
 OpenVibe.Network gets `--network <URL> --pairing pair_… --code ABCD-1234` instead of `--robot`. Details, manual
 install, Windows and configuration: [docs/install.md](docs/install.md).
 
+**A failed job says why (v0.84).** A job the Link could not run (no runtime, a sandbox that would not start, an input
+that would not fetch) ends `failed` with `detail`: the reason in plain words, so the person who asked is told (Bot
+keeps it, Run passes it on as the job's error, Codes shows it) instead of seeing their task move on silently.
+
 **Inputs without a Media key (v0.83).** A job's inputs that are public or unlisted OpenVibe.Media objects (a
 `script_run` package bundle: public npm code) are fetched from `https://openvibe.media/o/<id>` with no credential and
 checked against their pinned sha256, so any Link runs them; with `worker.media` on, the Link's own app is tried first.

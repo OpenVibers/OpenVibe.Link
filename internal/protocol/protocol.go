@@ -658,7 +658,10 @@ type JobExit struct {
 	Reason string          `json:"reason"`
 	Code   *int            `json:"code"`
 	Result json.RawMessage `json:"result"`
-	Usage  JobExitUsage    `json:"usage"`
+	// Detail says why a job the worker could not run failed, in plain words (platform.job-frame@1 since Contracts
+	// 0.457.0): Bot keeps it as fault_detail and Run passes it on as the job's error.detail, so the person is told.
+	Detail string       `json:"detail,omitempty"`
+	Usage  JobExitUsage `json:"usage"`
 }
 
 // WorkerCapabilities is status.capabilities[CapWorker]: the runtime classes this Link runs and its local job caps.

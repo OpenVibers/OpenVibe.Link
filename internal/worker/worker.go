@@ -536,6 +536,21 @@ func (w *Worker) endLocked(jb *job, ex protocol.JobExit) {
 	}
 }
 
+// exitDetail is a failed job_exit's detail: the error in plain words for the person whose job it was (11-28: a job
+// that never ran ended "failed" with nothing else, so Codes moved the person's task to another model without a
+// reason). The home directory reads as ~, whitespace is one space, and it stops at 500 characters (the contract's cap).
+func exitDetail(err error) string {
+	s := err.Error()
+	if home, e := os.UserHomeDir(); e == nil && len(home) > 1 {
+		s = strings.ReplaceAll(s, home, "~")
+	}
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > 500 {
+		s = string(r[:499]) + "…"
+	}
+	return s
+}
+
 // notRun is the job_exit of a job whose process never ran: no code, no result, no usage.
 func notRun(id, reason string) protocol.JobExit {
 	return protocol.JobExit{ID: id, Reason: reason, Result: json.RawMessage("null")}
@@ -545,10 +560,14 @@ func notRun(id, reason string) protocol.JobExit {
 func (w *Worker) execute(jb *job) protocol.JobExit {
 	id := jb.req.ID
 	never := func(reason string, err error) protocol.JobExit {
+		ex := notRun(id, reason)
 		if err != nil {
 			w.log.Error("job not run", "id", id, "err", err)
+			if reason == protocol.ExitFailed {
+				ex.Detail = exitDetail(err)
+			}
 		}
-		return notRun(id, reason)
+		return ex
 	}
 	w.mu.Lock()
 	reason := jb.reason
