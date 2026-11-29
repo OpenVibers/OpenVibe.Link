@@ -36,6 +36,11 @@ openvibe.bot shows this command with the robot's id and a fresh code. `--driver`
 OpenVibe.Network gets `--network <URL> --pairing pair_… --code ABCD-1234` instead of `--robot`. Details, manual
 install, Windows and configuration: [docs/install.md](docs/install.md).
 
+**A Raspberry Pi's buzzer and distance sensor work (v0.85).** lgpio (under gpiozero on a Pi 5 and Raspberry Pi OS
+trixie) makes its notification pipes in its working folder, and a plugin ran where nothing is writable, so gpiozero fell
+back to a pin factory with no hardware PWM and no edge timing: the Adeept robot came up `faults: buzzer, ultrasonic`.
+Each plugin now gets its own writable folder as `LG_WD` (unless its environment sets one).
+
 **A failed job says why (v0.84).** A job the Link could not run (no runtime, a sandbox that would not start, an input
 that would not fetch) ends `failed` with `detail`: the reason in plain words, so the person who asked is told (Bot
 keeps it, Run passes it on as the job's error, Codes shows it) instead of seeing their task move on silently.
