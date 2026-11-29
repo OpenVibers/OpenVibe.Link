@@ -668,7 +668,7 @@ func (p *Plugin) runOnce(ctx context.Context) error {
 	p.setState(StateStarting)
 	cmd := exec.Command(p.spec.Argv[0], p.spec.Argv[1:]...)
 	cmd.Dir = p.spec.Dir
-	cmd.Env = append(os.Environ(), p.spec.Env...)
+	cmd.Env = withLgpioDir(append(os.Environ(), p.spec.Env...), p.spec.Name)
 	cmd.Env = append(cmd.Env, "PYTHONUNBUFFERED=1")
 	setProcAttr(cmd)
 	stdin, err := cmd.StdinPipe()
@@ -946,7 +946,7 @@ func Probe(ctx context.Context, spec Spec) (*Describe, error) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, spec.Argv[0], spec.Argv[1:]...)
 	cmd.Dir = spec.Dir
-	cmd.Env = append(append(os.Environ(), spec.Env...), "PYTHONUNBUFFERED=1")
+	cmd.Env = append(withLgpioDir(append(os.Environ(), spec.Env...), spec.Name), "PYTHONUNBUFFERED=1")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
