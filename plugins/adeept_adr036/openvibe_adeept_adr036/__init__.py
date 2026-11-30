@@ -23,7 +23,7 @@ from openvibe_plugin import Fault, Plugin, clamp
 
 from . import hardware
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 MOTOR_NAMES = ("front_left", "rear_left", "rear_right", "front_right")
 
@@ -47,6 +47,12 @@ DEFAULT_CONFIG = {
         "tilt": {"channel": 1, "min_deg": 30, "max_deg": 150, "center_deg": 90, "invert": False},
     },
     "ultrasonic": {"echo": 24, "trigger": 23, "max_distance_m": 2.0},
+    # The front guard (the owner, 2026-11-30: drivers should not be able to "mash into the wall over and over", but "don't
+    # make it too overzealous"): while the head looks ahead, the ultrasonic distance slows forward motion from slow_cm
+    # (down to min_scale) and stops it at stop_cm. Back, turning and sliding are never limited. The sensor is on the head,
+    # so a head turned past head_pan_deg or tilted past head_tilt_deg from its centre, or a reading that fails, leaves
+    # the drive alone.
+    "front_guard": {"enabled": True, "stop_cm": 12, "slow_cm": 30, "min_scale": 0.3, "head_pan_deg": 25, "head_tilt_deg": 12},
     "line": {"left": 22, "middle": 27, "right": 17, "invert": False},
     "battery": {"i2c_bus": 1, "address": 0x48, "channel": 0, "adc_vref": 5.2, "r_top": 3000, "r_bottom": 1000,
                 "full_volts": 8.4, "warning_volts": 6.0, "median_window": 5},
@@ -161,6 +167,8 @@ class ADR036(Plugin):
         self.hw = None
         self.motors = {}  # name -> (motor, direction)
         self.servos = {}  # name -> (servo, spec)
+        self.head_deg = {}  # name -> the angle last set (the front guard reads where the head looks)
+        self.guard_state = "clear"
         self.distance = None
         self.line = {}
         self.adc = None
@@ -230,6 +238,7 @@ class ADR036(Plugin):
                 self.servos[name] = (self.hw.servo(name, int(s["channel"]), int(sp["min_pulse"]),
                                                    int(sp["max_pulse"]), int(sp["actuation_range"])), s)
                 self.servos[name][0].angle = float(s["center_deg"])
+                self.head_deg[name] = float(s["center_deg"])
         except Exception as e:
             self.motors, self.servos = {}, {}
             self._release()
@@ -298,12 +307,16 @@ class ADR036(Plugin):
                 x, y, r = (clamp(v.get(k, 0), -1, 1) for k in ("x", "y", "rotation"))
             else:  # throttle/steer: steer + is a right (clockwise) turn, rotation + is counter-clockwise
                 x, y, r = clamp(v.get("throttle", 0), -1, 1), 0.0, -clamp(v.get("steer", 0), -1, 1)
+            if x > 0:
+                x *= self._front_scale()
             speeds = mix_mecanum(x, y, r)
         else:
             if "throttle" in v or "steer" in v:
                 t, s = clamp(v.get("throttle", 0), -1, 1), clamp(v.get("steer", 0), -1, 1)
             else:  # x/rotation on a differential base; y (strafe) cannot be done and is ignored
                 t, s = clamp(v.get("x", 0), -1, 1), -clamp(v.get("rotation", 0), -1, 1)
+            if t > 0:
+                t *= self._front_scale()
             speeds = mix_differential(t, s)
         if self.cfg["reassert_frequency"]:
             self.hw.set_pwm_frequency(int(self.cfg["pwm_frequency"]))
@@ -312,7 +325,36 @@ class ADR036(Plugin):
 
     def _servo(self, name, value):
         servo, spec = self.servos[name]
-        servo.angle = servo_angle(value, spec)
+        angle = servo_angle(value, spec)
+        servo.angle = angle
+        self.head_deg[name] = angle
+
+    def _front_scale(self):
+        """1.0, or less while the head looks ahead at something close: the front guard (DEFAULT_CONFIG)."""
+        g = self.cfg.get("front_guard") or {}
+        if not g.get("enabled") or self.distance is None:
+            return 1.0
+        for name, key in (("pan", "head_pan_deg"), ("tilt", "head_tilt_deg")):
+            if name in self.servos:
+                centre = float(self.servos[name][1]["center_deg"])
+                if abs(self.head_deg.get(name, centre) - centre) > float(g.get(key, 0)):
+                    return 1.0
+        try:
+            cm = float(self.distance.distance) * 100.0
+        except Exception:
+            return 1.0
+        stop, slow = float(g.get("stop_cm", 12)), float(g.get("slow_cm", 30))
+        if cm <= stop:
+            scale, state = 0.0, "stop"
+        elif cm >= slow:
+            scale, state = 1.0, "clear"
+        else:
+            lo = clamp(float(g.get("min_scale", 0.3)), 0.0, 1.0)
+            scale, state = lo + (1.0 - lo) * (cm - stop) / (slow - stop), "slow"
+        if state != self.guard_state:
+            self.guard_state = state
+            self.log("adeept_adr036: front guard %s at %.0f cm", state, cm)
+        return scale
 
     def _buzz(self, value):
         if self.buzzer is None:

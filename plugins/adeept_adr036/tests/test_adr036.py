@@ -186,6 +186,53 @@ class MecanumTest(Base):
         self.assertEqual(self.speeds(), {"front_left": -1, "rear_left": -1, "rear_right": 1, "front_right": 1})
 
 
+class FrontGuardTest(Base):
+    """The front guard (the owner, 2026-11-30): a wall ahead slows, then stops, forward motion; nothing else."""
+    config = {"backend": "fake", "wheels": "mecanum"}
+
+    def fwd(self):
+        return self.speeds()["front_left"]
+
+    def test_far_wall_full_speed(self):
+        self.hw.distance_m = 2.0
+        self.cmd("drive", {"x": 1})
+        self.assertEqual(self.speeds(), FORWARD)
+
+    def test_close_wall_stops_forward_only(self):
+        self.hw.distance_m = 0.10
+        self.cmd("drive", {"x": 1})
+        self.assertStopped()
+        self.cmd("drive", {"x": -1})
+        self.assertEqual(self.fwd(), -1, "backing away is never limited")
+        self.cmd("drive", {"rotation": 1})
+        self.assertEqual(self.speeds(), {"front_left": -1, "rear_left": -1, "rear_right": 1, "front_right": 1}, "turning is not")
+        self.cmd("drive", {"y": -1})
+        self.assertEqual(self.speeds(), {"front_left": 1, "rear_left": -1, "rear_right": 1, "front_right": -1}, "sliding is not")
+
+    def test_slows_between(self):
+        self.hw.distance_m = 0.21  # half way from 12 to 30 cm: 0.3 + 0.7 * 0.5
+        self.cmd("drive", {"x": 1})
+        self.assertAlmostEqual(self.fwd(), 0.65, places=2)
+
+    def test_head_turned_away_leaves_it_alone(self):
+        self.hw.distance_m = 0.10
+        self.cmd("actuator", {"name": "pan", "value": 1})
+        self.cmd("drive", {"x": 1})
+        self.assertEqual(self.speeds(), FORWARD)
+        self.cmd("actuator", {"name": "pan", "value": 0})
+        self.cmd("drive", {"x": 1})
+        self.assertStopped()
+
+
+class FrontGuardOffTest(Base):
+    config = {"backend": "fake", "wheels": "mecanum", "front_guard": {"enabled": False}}
+
+    def test_off(self):
+        self.hw.distance_m = 0.05
+        self.cmd("drive", {"x": 1})
+        self.assertEqual(self.speeds(), FORWARD)
+
+
 class SafetyTest(Base):
     def test_deadline_stop(self):
         self.cmd("drive", {"throttle": 1}, deadline_ms=300)
