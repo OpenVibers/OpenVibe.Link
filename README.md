@@ -36,6 +36,11 @@ openvibe.bot shows this command with the robot's id and a fresh code. `--driver`
 OpenVibe.Network gets `--network <URL> --pairing pair_… --code ABCD-1234` instead of `--robot`. Details, manual
 install, Windows and configuration: [docs/install.md](docs/install.md).
 
+**The Adeept robot will not ram a wall (v0.86).** Its plugin (0.2.0) reads the ultrasonic distance on every drive
+command while the head looks ahead: forward motion slows from 30 cm and stops at 12 cm; backing away, turning and sliding
+are never limited, and a head turned or tilted away from its centre (the sensor is on it) leaves the drive alone. Set
+`front_guard` in the plugin's config to tune or switch it off.
+
 **A Raspberry Pi's buzzer and distance sensor work (v0.85).** lgpio (under gpiozero on a Pi 5 and Raspberry Pi OS
 trixie) makes its notification pipes in its working folder, and a plugin ran where nothing is writable, so gpiozero fell
 back to a pin factory with no hardware PWM and no edge timing: the Adeept robot came up `faults: buzzer, ultrasonic`.
