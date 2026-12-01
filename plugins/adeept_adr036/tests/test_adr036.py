@@ -188,6 +188,19 @@ class MecanumTest(Base):
         self.assertEqual(self.speeds(), {"front_left": -1, "rear_left": -1, "rear_right": 1, "front_right": 1})
 
 
+class StrafeReversedTest(Base):
+    """Wheels on the wrong corners: strafe_reversed flips sliding only; forward and turning are as before."""
+    config = {"backend": "fake", "wheels": "mecanum", "strafe_reversed": True}
+
+    def test_slide_flips_only(self):
+        self.cmd("drive", {"y": 1})
+        self.assertEqual(self.speeds(), {"front_left": 1, "rear_left": -1, "rear_right": 1, "front_right": -1})  # was the kit's strafe right
+        self.cmd("drive", {"x": 1})
+        self.assertEqual(self.speeds(), FORWARD)
+        self.cmd("drive", {"rotation": 1})
+        self.assertEqual(self.speeds(), {"front_left": -1, "rear_left": -1, "rear_right": 1, "front_right": 1})
+
+
 class GlideTest(Base):
     """The head glides to a far target at servo_speed_dps (60 by default), never jumps (the owner, 2026-12-01)."""
 
