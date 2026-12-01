@@ -15,6 +15,7 @@ All hardware access goes through ``hardware.py`` so the driver runs against a fa
 """
 
 import copy
+import math
 import collections
 import statistics
 import time
@@ -23,7 +24,7 @@ from openvibe_plugin import Fault, Plugin, clamp
 
 from . import hardware
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 MOTOR_NAMES = ("front_left", "rear_left", "rear_right", "front_right")
 
@@ -43,6 +44,19 @@ DEFAULT_CONFIG = {
     # Mecanum wheels on the wrong corners (the kit's A and B swapped) slide the wrong way while forward and turning are
     # right (2026-12-01: a driver said strafing felt reversed). true flips the sideways axis only.
     "strafe_reversed": False,
+    # How driving feels (2026-12-01, the owner: "improve the driving … nicer and smoother … make the rotation better").
+    # Each is off at its default; a robot's config turns them on.
+    # accel_per_s / decel_per_s: how fast a wheel's speed may rise / fall (full speed is 1.0 a second), so starts, stops
+    # and reversals ramp instead of jerking. 0 changes at once. A stop (the owner's, a deadline, a lost link) is always
+    # at once.
+    "accel_per_s": 0.0,
+    "decel_per_s": 0.0,
+    # motor_min: the least power that turns a wheel under the robot's weight; any non-zero speed starts there, so a
+    # gentle push moves slowly instead of humming in place. 0 leaves speeds as they are.
+    "motor_min": 0.0,
+    # turn_curve: turning is |r| ** turn_curve, so a small push turns gently (aiming the camera) and a full one is
+    # still full speed. 1 is straight.
+    "turn_curve": 1.0,
     "max_throttle": 1.0,
     # Kit M1..M4. direction -1: the kit drives forward with throttle = -speed on every motor.
     "motors": {
@@ -187,6 +201,9 @@ class ADR036(Plugin):
         self.cfg = copy.deepcopy(DEFAULT_CONFIG)
         self.hw = None
         self.motors = {}  # name -> (motor, direction)
+        self.wheel_at = {}  # name -> the speed (-1..1, + forward) a wheel runs at now
+        self.wheel_to = {}  # name -> the speed it is ramping to
+        self.wheel_step_at = None
         self.servos = {}  # name -> (servo, spec)
         self.head_deg = {}  # name -> the angle last set (the front guard reads where the head looks)
         self.servo_target = {}  # name -> the angle the head is gliding to
@@ -333,6 +350,7 @@ class ADR036(Plugin):
                 x, y, r = clamp(v.get("throttle", 0), -1, 1), 0.0, -clamp(v.get("steer", 0), -1, 1)
             if self.cfg.get("strafe_reversed"):
                 y = -y
+            r = self._curve(r)
             if x > 0:
                 x *= self._front_scale()
             speeds = mix_mecanum(x, y, r)
@@ -341,13 +359,52 @@ class ADR036(Plugin):
                 t, s = clamp(v.get("throttle", 0), -1, 1), clamp(v.get("steer", 0), -1, 1)
             else:  # x/rotation on a differential base; y (strafe) cannot be done and is ignored
                 t, s = clamp(v.get("x", 0), -1, 1), -clamp(v.get("rotation", 0), -1, 1)
+            s = self._curve(s)
             if t > 0:
                 t *= self._front_scale()
             speeds = mix_differential(t, s)
         if self.cfg["reassert_frequency"]:
             self.hw.set_pwm_frequency(int(self.cfg["pwm_frequency"]))
+        for name in self.motors:
+            self.wheel_to[name] = max(-1.0, min(1.0, speeds[name] * mt))
+        self._ramp(self.now(), first=True)
+
+    def _curve(self, r):
+        k = float(self.cfg.get("turn_curve") or 1.0)
+        return r if k == 1.0 or r == 0 else math.copysign(abs(r) ** k, r)
+
+    def _power(self, s):
+        """The power a wheel gets for speed s: a non-zero speed starts at motor_min."""
+        lo = clamp(float(self.cfg.get("motor_min") or 0.0), 0.0, 0.9)
+        if abs(s) < 1e-3:
+            return 0.0
+        return math.copysign(lo + (1.0 - lo) * abs(s), s)
+
+    def _ramping(self):
+        return any(abs(self.wheel_to.get(n, 0.0) - self.wheel_at.get(n, 0.0)) > 1e-6 for n in self.motors)
+
+    def _ramp(self, now, first=False):
+        """Each wheel one step nearer its target speed (accel_per_s up, decel_per_s down or across zero)."""
+        up, down = float(self.cfg.get("accel_per_s") or 0), float(self.cfg.get("decel_per_s") or 0)
+        last = self.wheel_step_at
+        dt = 0.02 if first or last is None else clamp(now - last, 0.0, 0.1)
+        if first and last is not None and now - last < 0.02:
+            dt = max(0.0, now - last)
+        self.wheel_step_at = now
         for name, (m, direction) in self.motors.items():
-            m.throttle = max(-1.0, min(1.0, direction * speeds[name] * mt))
+            at, to = self.wheel_at.get(name, 0.0), self.wheel_to.get(name, 0.0)
+            if abs(to - at) > 1e-6:
+                slowing = abs(to) < abs(at) or (to * at < 0)
+                rate = down if slowing else up
+                if rate <= 0:
+                    at = to
+                else:
+                    step = rate * dt
+                    # Across zero: slow to a stop first, then speed up the other way.
+                    goal = 0.0 if to * at < 0 else to
+                    at = goal if abs(goal - at) <= step + 1e-9 else at + math.copysign(step, goal - at)
+                self.wheel_at[name] = at
+            m.throttle = max(-1.0, min(1.0, direction * self._power(self.wheel_at.get(name, 0.0))))
 
     def _servo(self, name, value):
         _, spec = self.servos[name]
@@ -465,7 +522,8 @@ class ADR036(Plugin):
 
     # Stopping.
     def stop_motion(self):
-        """Wheels to throttle 0 (brake). Every motor is tried even if one write fails."""
+        """Wheels to throttle 0 (brake), at once: a stop never ramps. Every motor is tried even if one write fails."""
+        self.wheel_at, self.wheel_to = {}, {}
         errors = []
         for name, (m, _) in self.motors.items():
             try:
@@ -493,6 +551,11 @@ class ADR036(Plugin):
     # Telemetry.
     def poll(self):
         now = self.now()
+        if self.motors and self._ramping():
+            try:
+                self._ramp(now)
+            except Exception as e:
+                self.log("adeept_adr036: wheel step failed: %r", e)
         if self._gliding():
             try:
                 self._glide(now)

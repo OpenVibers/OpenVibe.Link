@@ -188,6 +188,60 @@ class MecanumTest(Base):
         self.assertEqual(self.speeds(), {"front_left": -1, "rear_left": -1, "rear_right": 1, "front_right": 1})
 
 
+class SmoothDriveTest(Base):
+    """accel/decel ramps, motor_min and turn_curve (2026-12-01: driving should feel smoother)."""
+    config = {"backend": "fake", "wheels": "mecanum", "accel_per_s": 4.0, "decel_per_s": 8.0, "motor_min": 0.25, "turn_curve": 2.0,
+              "front_guard": {"enabled": False}}
+
+    def test_start_ramps_up(self):
+        self.cmd("drive", {"x": 1}, deadline_ms=2000)
+        first = self.speeds()["front_left"]
+        self.assertGreater(first, 0)
+        self.assertLess(first, 0.4)  # one 20 ms step: 0.08 of speed, starting at motor_min
+        for _ in range(15):
+            self.advance(0.02)
+        self.assertEqual(self.speeds(), FORWARD)  # full in a quarter second
+
+    def test_motor_min_moves_a_gentle_push(self):
+        p = self.p
+        self.assertAlmostEqual(p._power(0.1), 0.25 + 0.75 * 0.1)
+        self.assertEqual(p._power(0.0), 0.0)
+        self.assertAlmostEqual(p._power(-1.0), -1.0)
+
+    def test_turn_curve(self):
+        self.assertAlmostEqual(self.p._curve(0.5), 0.25)
+        self.assertAlmostEqual(self.p._curve(-1.0), -1.0)
+
+    def test_reversal_slows_through_zero(self):
+        self.cmd("drive", {"x": 1}, deadline_ms=2000)
+        for _ in range(20):
+            self.advance(0.02)
+        self.cmd("drive", {"x": -1}, deadline_ms=2000)
+        seen = []
+        for _ in range(30):
+            self.advance(0.02)
+            seen.append(self.p.wheel_at["front_left"])
+        self.assertTrue(any(abs(s) < 0.2 for s in seen), "passes near zero")
+        self.assertAlmostEqual(seen[-1], -1.0)
+
+    def test_stop_is_at_once(self):
+        self.cmd("drive", {"x": 1}, deadline_ms=2000)
+        for _ in range(20):
+            self.advance(0.02)
+        self.send({"op": "stop"})
+        self.assertStopped()
+        for _ in range(5):
+            self.advance(0.02)
+        self.assertStopped()
+
+    def test_deadline_stop_is_at_once(self):
+        self.cmd("drive", {"x": 1}, deadline_ms=100)
+        for _ in range(4):
+            self.advance(0.02)
+        self.advance(0.2)
+        self.assertStopped()
+
+
 class StrafeReversedTest(Base):
     """Wheels on the wrong corners: strafe_reversed flips sliding only; forward and turning are as before."""
     config = {"backend": "fake", "wheels": "mecanum", "strafe_reversed": True}
