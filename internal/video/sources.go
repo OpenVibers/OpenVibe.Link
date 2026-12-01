@@ -208,7 +208,12 @@ type CommandSource struct {
 	// stream takes SIGUSR1 as "the next frame is an IDR". Nil for a child that knows no such signal (rpicam-vid,
 	// ffmpeg), which is started with a short keyframe interval instead.
 	KeyframeSignal os.Signal
-	Log            *slog.Logger
+	// StallAfter, when set, kills a child that has written no access unit for that long (its first gets twice as
+	// long, a camera takes a moment to start) and starts it again: a hung camera (rpicam-vid stuck on the sensor)
+	// keeps its process alive and the stream frozen, and OpenRestream ends a session whose media stops (12-01: the
+	// owner's robot froze, the stream ended media_stalled). Zero leaves it off: a desk stream may be quiet on purpose.
+	StallAfter time.Duration
+	Log        *slog.Logger
 
 	mu  sync.Mutex
 	cur *os.Process // the child running now, for KeyframeSignal
@@ -279,13 +284,45 @@ func (c *CommandSource) runOnce(ctx context.Context, sink func(Sample)) error {
 		c.mu.Unlock()
 	}()
 	last := time.Now()
+	var lastAU atomic.Int64
+	stalled := make(chan struct{})
+	if c.StallAfter > 0 {
+		lastAU.Store(time.Now().Add(c.StallAfter).UnixNano()) // the first access unit gets twice as long
+		done := make(chan struct{})
+		defer close(done)
+		go func() {
+			tick := time.NewTicker(c.StallAfter / 4)
+			defer tick.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-ctx.Done():
+					return
+				case <-tick.C:
+					if time.Since(time.Unix(0, lastAU.Load())) > c.StallAfter {
+						close(stalled)
+						_ = cmd.Process.Kill()
+						_ = out.Close() // a grandchild may still hold the pipe: the read ends now either way
+						return
+					}
+				}
+			}
+		}()
+	}
 	perr := AccessUnits(out, func(au []byte, key bool) {
 		now := time.Now()
+		lastAU.Store(now.UnixNano())
 		d := now.Sub(last)
 		last = now
 		sink(Sample{Data: au, Key: key, Duration: clampDur(d)})
 	})
 	werr := cmd.Wait()
+	select {
+	case <-stalled:
+		return fmt.Errorf("stalled: no video for %s", c.StallAfter)
+	default:
+	}
 	if perr != nil {
 		return perr
 	}
