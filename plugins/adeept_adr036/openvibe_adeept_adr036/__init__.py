@@ -23,7 +23,7 @@ from openvibe_plugin import Fault, Plugin, clamp
 
 from . import hardware
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 MOTOR_NAMES = ("front_left", "rear_left", "rear_right", "front_right")
 
@@ -31,7 +31,14 @@ DEFAULT_CONFIG = {
     "backend": "auto",  # auto (real on a Raspberry Pi, fault elsewhere) | real | fake
     "i2c_address": 0x5F,  # PCA9685
     "pwm_frequency": 50,
-    "reassert_frequency": True,  # the kit re-sets the PCA9685 frequency before each motor update
+    # Adeept's own code re-sets the PCA9685 frequency before each motor update. Setting it puts the chip to sleep for a
+    # moment, and the pan/tilt servos on the same chip lose their pulse: the camera twitched whenever someone steered,
+    # even with the wheels locked (the owner, 2026-12-01). The frequency never drifts, so it is set once at setup.
+    "reassert_frequency": False,
+    # The most a servo turns in a second. A command for a far position (a viewer whose pad still showed the centre, an
+    # agent, the crowd) swung the camera across at the servo's full speed (the owner, 2026-12-01: "can make the motor
+    # move extremely fast"); the head now glides there at this rate. 0 moves at once.
+    "servo_speed_dps": 60,
     "wheels": "ordinary",  # ordinary (differential) | mecanum
     "max_throttle": 1.0,
     # Kit M1..M4. direction -1: the kit drives forward with throttle = -speed on every motor.
@@ -102,6 +109,16 @@ def servo_angle(v, spec):
     return c + v * (hi - c) if v >= 0 else c + v * (c - lo)
 
 
+def servo_value(angle, spec):
+    """The normalised position -1..1 an angle stands for (servo_angle's inverse), rounded to 0.001."""
+    lo, c, hi = float(spec["min_deg"]), float(spec["center_deg"]), float(spec["max_deg"])
+    a = float(angle)
+    v = ((a - c) / (hi - c) if hi != c else 0.0) if a >= c else ((a - c) / (c - lo) if c != lo else 0.0)
+    if spec.get("invert"):
+        v = -v
+    return round(clamp(v, -1.0, 1.0), 3)
+
+
 def ads7830_command(chn):
     """ADS7830 single-ended command byte for a channel (as in the kit's ADS7830 code)."""
     return 0x84 | (((chn << 2 | chn >> 1) & 0x07) << 4)
@@ -157,8 +174,9 @@ class ADR036(Plugin):
     driver = "adeept_adr036"
     version = __version__
     motion_kinds = frozenset({"drive"})
-    # The loop polls often so the buzzer's max duration is enforced within ~0.1 s; telemetry itself goes out at 2 Hz.
-    telemetry_interval_s = 0.1
+    # The loop polls often: a gliding servo steps every 20 ms, and the buzzer's max duration is enforced within that;
+    # telemetry itself goes out at 2 Hz.
+    telemetry_interval_s = 0.02
     telemetry_period_s = 0.5
 
     def __init__(self):
@@ -168,6 +186,8 @@ class ADR036(Plugin):
         self.motors = {}  # name -> (motor, direction)
         self.servos = {}  # name -> (servo, spec)
         self.head_deg = {}  # name -> the angle last set (the front guard reads where the head looks)
+        self.servo_target = {}  # name -> the angle the head is gliding to
+        self.servo_step_at = {}  # name -> when its glide last stepped
         self.guard_state = "clear"
         self.distance = None
         self.line = {}
@@ -239,6 +259,7 @@ class ADR036(Plugin):
                                                    int(sp["max_pulse"]), int(sp["actuation_range"])), s)
                 self.servos[name][0].angle = float(s["center_deg"])
                 self.head_deg[name] = float(s["center_deg"])
+                self.servo_target[name] = float(s["center_deg"])
         except Exception as e:
             self.motors, self.servos = {}, {}
             self._release()
@@ -324,10 +345,39 @@ class ADR036(Plugin):
             m.throttle = max(-1.0, min(1.0, direction * speeds[name] * mt))
 
     def _servo(self, name, value):
-        servo, spec = self.servos[name]
+        _, spec = self.servos[name]
         angle = servo_angle(value, spec)
-        servo.angle = angle
-        self.head_deg[name] = angle
+        if not self._gliding(name):
+            self.servo_step_at[name] = None  # a head at rest starts with one loop's step, not the time it sat still
+        self.servo_target[name] = angle
+        self._glide(self.now(), only=name)
+
+    def _gliding(self, name=None):
+        names = [name] if name else list(self.head_deg)
+        return any(abs(self.servo_target.get(n, self.head_deg[n]) - self.head_deg[n]) > 1e-6 for n in names if n in self.head_deg)
+
+    def _glide(self, now, only=None):
+        """Each servo one step nearer its target: at most servo_speed_dps for the time since its last step."""
+        speed = float(self.cfg.get("servo_speed_dps") or 0)
+        for name, target in self.servo_target.items():
+            if only is not None and name != only:
+                continue
+            at = self.head_deg.get(name, target)
+            last = self.servo_step_at.get(name)
+            # One loop's worth when it starts; a late loop moves at most 0.1 s worth.
+            dt = 0.02 if last is None else clamp(now - last, 0.0, 0.1)
+            self.servo_step_at[name] = now
+            if abs(target - at) <= 1e-6:
+                continue
+            step = speed * dt
+            nxt = target if speed <= 0 or abs(target - at) <= step + 1e-6 else at + (step if target > at else -step)
+            self.servos[name][0].angle = nxt
+            self.head_deg[name] = nxt
+
+    def hold_head(self):
+        """The head stops where it is now, not where it was going."""
+        for name, at in self.head_deg.items():
+            self.servo_target[name] = at
 
     def _front_scale(self):
         """1.0, or less while the head looks ahead at something close: the front guard (DEFAULT_CONFIG)."""
@@ -421,8 +471,9 @@ class ADR036(Plugin):
             raise RuntimeError("motor stop failed: " + "; ".join(errors))
 
     def stop(self):
-        """Wheels stop, buzzer off. Servos hold their position. Safe before setup and when repeated."""
+        """Wheels stop, buzzer off. Servos hold where they are (a glide stops there). Safe before setup and when repeated."""
         err = None
+        self.hold_head()
         try:
             self.stop_motion()
         except Exception as e:
@@ -437,6 +488,12 @@ class ADR036(Plugin):
     # Telemetry.
     def poll(self):
         now = self.now()
+        if self._gliding():
+            try:
+                self._glide(now)
+            except Exception as e:
+                self.hold_head()
+                self.log("adeept_adr036: servo step failed: %r", e)
         if self.buzzer_until is not None and now >= self.buzzer_until:
             try:
                 self._buzzer_off()
@@ -447,6 +504,11 @@ class ADR036(Plugin):
         self.next_telemetry = now + self.telemetry_period_s
         out = {}
         sensors = {}
+        # Where the head is going (or holds), in the commands' -1..1: Bot shows it on every viewer's look pad, so a pad
+        # never starts from the centre while the camera points elsewhere (2026-12-01).
+        if self.servos:
+            sensors["look"] = {name: servo_value(self.servo_target.get(name, self.head_deg.get(name, spec["center_deg"])), spec)
+                               for name, (_, spec) in self.servos.items()}
         if self.distance is not None:
             sensors["distance_cm"] = self._read("ultrasonic", lambda: round(self.distance.distance * 100.0, 1))
         if self.line:
