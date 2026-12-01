@@ -13,7 +13,7 @@ sys.path.insert(0, PLUGIN_DIR)
 sys.path.insert(0, SDK_DIR)
 
 from openvibe_adeept_adr036 import (ADR036, adc_to_volts, ads7830_command, DEFAULT_CONFIG, mix_mecanum,  # noqa: E402
-                                    note_to_hz, servo_angle, ws2812_encode)
+                                    note_to_hz, servo_angle, servo_value, ws2812_encode)
 from openvibe_adeept_adr036 import hardware  # noqa: E402
 from openvibe_plugin import Fault, Runtime  # noqa: E402
 
@@ -228,6 +228,19 @@ class GlideTest(Base):
             self.advance(0.02)
         self.assertEqual(self.hw.servos["pan"].angle, here)
 
+    def test_telemetry_says_where_the_head_is_going(self):
+        self.advance(0.6)
+        self.assertEqual(self.last()["sensors"]["look"], {"pan": 0.0, "tilt": 0.0})
+        self.cmd("ptz", {"pan": 0.5, "tilt": -1})
+        self.advance(0.6)
+        self.assertEqual(self.last()["sensors"]["look"], {"pan": 0.5, "tilt": -1.0})  # the target, not the glide
+        self.send({"op": "stop"})
+        self.advance(0.6)
+        held = self.last()["sensors"]["look"]
+        self.assertLess(held["pan"], 0.5)  # stopped on the way: where it holds
+        self.assertEqual(held, {"pan": servo_value(self.hw.servos["pan"].angle, DEFAULT_CONFIG["servos"]["pan"]),
+                                "tilt": servo_value(self.hw.servos["tilt"].angle, DEFAULT_CONFIG["servos"]["tilt"])})
+
     def test_steering_never_resets_the_pwm_chip(self):
         writes = len([w for w in self.hw.writes if w.get("dev") == "pwm"])
         for _ in range(5):
@@ -410,7 +423,8 @@ class BatteryTest(Base):
         self.hw.inputs[27] = 1
         self.advance(0.1)
         t = self.last()
-        self.assertEqual(t["sensors"], {"distance_cm": 34.5, "line": {"left": False, "middle": True, "right": False}})
+        self.assertEqual(t["sensors"], {"distance_cm": 34.5, "line": {"left": False, "middle": True, "right": False},
+                                        "look": {"pan": 0.0, "tilt": 0.0}})
         self.assertEqual(t["faults"], [])
 
 

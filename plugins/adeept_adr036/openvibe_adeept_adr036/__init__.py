@@ -109,6 +109,16 @@ def servo_angle(v, spec):
     return c + v * (hi - c) if v >= 0 else c + v * (c - lo)
 
 
+def servo_value(angle, spec):
+    """The normalised position -1..1 an angle stands for (servo_angle's inverse), rounded to 0.001."""
+    lo, c, hi = float(spec["min_deg"]), float(spec["center_deg"]), float(spec["max_deg"])
+    a = float(angle)
+    v = ((a - c) / (hi - c) if hi != c else 0.0) if a >= c else ((a - c) / (c - lo) if c != lo else 0.0)
+    if spec.get("invert"):
+        v = -v
+    return round(clamp(v, -1.0, 1.0), 3)
+
+
 def ads7830_command(chn):
     """ADS7830 single-ended command byte for a channel (as in the kit's ADS7830 code)."""
     return 0x84 | (((chn << 2 | chn >> 1) & 0x07) << 4)
@@ -494,6 +504,11 @@ class ADR036(Plugin):
         self.next_telemetry = now + self.telemetry_period_s
         out = {}
         sensors = {}
+        # Where the head is going (or holds), in the commands' -1..1: Bot shows it on every viewer's look pad, so a pad
+        # never starts from the centre while the camera points elsewhere (2026-12-01).
+        if self.servos:
+            sensors["look"] = {name: servo_value(self.servo_target.get(name, self.head_deg.get(name, spec["center_deg"])), spec)
+                               for name, (_, spec) in self.servos.items()}
         if self.distance is not None:
             sensors["distance_cm"] = self._read("ultrasonic", lambda: round(self.distance.distance * 100.0, 1))
         if self.line:

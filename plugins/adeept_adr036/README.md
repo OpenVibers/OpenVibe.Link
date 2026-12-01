@@ -61,7 +61,8 @@ Enable I2C and SPI (`raspi-config`), then `pip install './plugins/sdk' './plugin
   `lights` (`{"r", "g", "b"[, "index"]}`, `null` = off).
 * `stop` / `estop` / `halt`: wheels to 0 and buzzer off; servos hold their position.
 
-Telemetry (2 Hz): `battery {volts, percent, low}`, `sensors {distance_cm, line {left, middle, right}}` and `faults`
+Telemetry (2 Hz): `battery {volts, percent, low}`, `sensors {distance_cm, line {left, middle, right}, look {pan, tilt}}`
+(`look`: where the head is going or holds, -1..1 as the commands say it; Bot shows it on every look pad) and `faults`
 (sensors that failed to open or read; driving keeps working). A PCA9685 failure is a `hardware` fault at setup.
 
 **OLED / `display`:** not supported (deferred). The plugin advertises no `display` capability and drives no OLED; the
