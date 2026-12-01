@@ -1527,6 +1527,10 @@ func deskExe() string {
 	return ""
 }
 
+// cameraStallAfter: a camera program that writes nothing for this long is restarted (video.CommandSource.StallAfter).
+// Under OpenRestream's 20 s media-stall end, so a hung camera is back before the stream is ended.
+const cameraStallAfter = 8 * time.Second
+
 // chooseSource applies video.source. For "auto" it waits (up to 20 s) for the plugins to describe their cameras.
 func (n *Agent) chooseSource(ctx context.Context) video.Source {
 	vc := n.opt.Config.Video
@@ -1535,7 +1539,7 @@ func (n *Agent) chooseSource(ctx context.Context) video.Source {
 	case "test":
 		return &video.TestPattern{W: vc.Width, H: vc.Height, FPS: fps}
 	case "command":
-		return &video.CommandSource{Argv: vc.Command, Log: n.log}
+		return &video.CommandSource{Argv: vc.Command, StallAfter: cameraStallAfter, Log: n.log}
 	}
 	deadline := time.Now().Add(20 * time.Second)
 	for {
@@ -1554,7 +1558,7 @@ func (n *Agent) chooseSource(ctx context.Context) video.Source {
 			}
 			if argv := strSlice(cam["h264_command"]); len(argv) > 0 && vc.Source == "auto" {
 				if _, err := exec.LookPath(argv[0]); err == nil {
-					return &video.CommandSource{Argv: argv, Log: n.log}
+					return &video.CommandSource{Argv: argv, StallAfter: cameraStallAfter, Log: n.log}
 				}
 				n.log.Warn("camera program not found", "plugin", info.Name, "program", argv[0])
 			}

@@ -36,6 +36,11 @@ openvibe.bot shows this command with the robot's id and a fresh code. `--driver`
 OpenVibe.Network gets `--network <URL> --pairing pair_… --code ABCD-1234` instead of `--robot`. Details, manual
 install, Windows and configuration: [docs/install.md](docs/install.md).
 
+**A hung camera comes back by itself (v0.87).** A camera program (rpicam-vid, or `video.command`) that writes
+nothing for 8 seconds is stopped and started again, under OpenRestream's 20-second media-stall end, so a stuck sensor
+no longer leaves the stream frozen until someone restarts Link. Desk streams, which may be quiet on purpose, are left
+alone.
+
 **The Adeept robot will not ram a wall (v0.86).** Its plugin (0.2.0) reads the ultrasonic distance on every drive
 command while the head looks ahead: forward motion slows from 30 cm and stops at 12 cm; backing away, turning and sliding
 are never limited, and a head turned or tilted away from its centre (the sensor is on it) leaves the drive alone. Set
