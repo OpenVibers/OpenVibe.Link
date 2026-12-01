@@ -127,7 +127,9 @@ class DifferentialTest(Base):
         for name, t in self.hw.throttles().items():
             self.assertLess(t, 0, name)
             self.assertAlmostEqual(t, -0.5)
-        self.assertEqual(self.hw.writes[-5], {"dev": "pwm", "address": 0x5F, "frequency": 50})  # re-asserted
+        # The PCA9685's frequency is set once, at setup: re-setting it before each motor update (the kit's habit) put the
+        # chip to sleep and the camera servos twitched whenever someone steered (2026-12-01).
+        self.assertEqual([w for w in self.hw.writes if w.get("dev") == "pwm"], [{"dev": "pwm", "address": 0x5F, "frequency": 50}])
 
     def test_rotate_left_matches_kit(self):
         # Kit 'rotate-left': M1, M2 backward; M3, M4 forward.
@@ -186,9 +188,56 @@ class MecanumTest(Base):
         self.assertEqual(self.speeds(), {"front_left": -1, "rear_left": -1, "rear_right": 1, "front_right": 1})
 
 
+class GlideTest(Base):
+    """The head glides to a far target at servo_speed_dps (60 by default), never jumps (the owner, 2026-12-01)."""
+
+    def test_far_target_glides(self):
+        self.assertEqual(self.cmd("actuator", {"name": "pan", "value": 1})["op"], "ack")
+        first = self.hw.servos["pan"].angle
+        self.assertAlmostEqual(first, 90 + 60 * 0.02)  # one loop's step at once, not the 80 degrees
+        for _ in range(25):  # half a second of 20 ms loops
+            self.advance(0.02)
+        self.assertAlmostEqual(self.hw.servos["pan"].angle, 90 + 60 * 0.52, delta=60 * 0.02 + 1e-6)
+        for _ in range(100):
+            self.advance(0.02)
+        self.assertEqual(self.hw.servos["pan"].angle, 170)  # arrives and stays
+
+    def test_every_step_is_small(self):
+        self.cmd("ptz", {"pan": -1, "tilt": 1})
+        before = {"pan": self.hw.servos["pan"].angle, "tilt": self.hw.servos["tilt"].angle}
+        for _ in range(200):
+            self.advance(0.02)
+            for name in ("pan", "tilt"):
+                now = self.hw.servos[name].angle
+                self.assertLessEqual(abs(now - before[name]), 60 * 0.02 + 1e-9)
+                before[name] = now
+        self.assertEqual((self.hw.servos["pan"].angle, self.hw.servos["tilt"].angle), (10, 150))
+
+    def test_a_late_loop_moves_at_most_a_tenth_of_a_second(self):
+        self.cmd("actuator", {"name": "tilt", "value": 1})
+        self.advance(2.0)
+        self.assertAlmostEqual(self.hw.servos["tilt"].angle, 90 + 60 * 0.12)
+
+    def test_stop_holds_where_it_is(self):
+        self.cmd("actuator", {"name": "pan", "value": 1})
+        for _ in range(10):
+            self.advance(0.02)
+        here = self.hw.servos["pan"].angle
+        self.send({"op": "stop"})
+        for _ in range(50):
+            self.advance(0.02)
+        self.assertEqual(self.hw.servos["pan"].angle, here)
+
+    def test_steering_never_resets_the_pwm_chip(self):
+        writes = len([w for w in self.hw.writes if w.get("dev") == "pwm"])
+        for _ in range(5):
+            self.cmd("drive", {"throttle": 0.5, "steer": 0.2})
+        self.assertEqual(len([w for w in self.hw.writes if w.get("dev") == "pwm"]), writes)
+
+
 class FrontGuardTest(Base):
     """The front guard (the owner, 2026-11-30): a wall ahead slows, then stops, forward motion; nothing else."""
-    config = {"backend": "fake", "wheels": "mecanum"}
+    config = {"backend": "fake", "wheels": "mecanum", "servo_speed_dps": 0}  # the head where it is told, at once
 
     def fwd(self):
         return self.speeds()["front_left"]
@@ -305,6 +354,8 @@ class SafetyTest(Base):
 
 
 class ServoTest(Base):
+    config = {"backend": "fake", "servo_speed_dps": 0}  # at once: these check where a value points the head
+
     def test_mapping(self):
         pan, tilt = DEFAULT_CONFIG["servos"]["pan"], DEFAULT_CONFIG["servos"]["tilt"]
         self.assertEqual(servo_angle(0, pan), 90)

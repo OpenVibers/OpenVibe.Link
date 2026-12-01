@@ -36,6 +36,12 @@ openvibe.bot shows this command with the robot's id and a fresh code. `--driver`
 OpenVibe.Network gets `--network <URL> --pairing pair_… --code ABCD-1234` instead of `--robot`. Details, manual
 install, Windows and configuration: [docs/install.md](docs/install.md).
 
+**The Adeept camera glides and holds still (v0.88).** Its plugin (0.3.0) turns the pan/tilt servos at most 60 degrees a
+second (`servo_speed_dps`; 0 moves at once), so a command for a far position glides there instead of swinging the head
+across at the servo's full speed, and a stop leaves it where it is. Steering no longer re-sets the PCA9685's frequency
+before each motor update (`reassert_frequency`, now off): that put the chip to sleep for a moment and the camera servos on
+it twitched whenever someone steered, even with the wheels locked.
+
 **A hung camera comes back by itself (v0.87).** A camera program (rpicam-vid, or `video.command`) that writes
 nothing for 8 seconds is stopped and started again, under OpenRestream's 20-second media-stall end, so a stuck sensor
 no longer leaves the stream frozen until someone restarts Link. Desk streams, which may be quiet on purpose, are left
