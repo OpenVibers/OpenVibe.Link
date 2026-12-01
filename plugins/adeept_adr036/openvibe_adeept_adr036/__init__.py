@@ -23,7 +23,7 @@ from openvibe_plugin import Fault, Plugin, clamp
 
 from . import hardware
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 MOTOR_NAMES = ("front_left", "rear_left", "rear_right", "front_right")
 
@@ -40,6 +40,9 @@ DEFAULT_CONFIG = {
     # move extremely fast"); the head now glides there at this rate. 0 moves at once.
     "servo_speed_dps": 60,
     "wheels": "ordinary",  # ordinary (differential) | mecanum
+    # Mecanum wheels on the wrong corners (the kit's A and B swapped) slide the wrong way while forward and turning are
+    # right (2026-12-01: a driver said strafing felt reversed). true flips the sideways axis only.
+    "strafe_reversed": False,
     "max_throttle": 1.0,
     # Kit M1..M4. direction -1: the kit drives forward with throttle = -speed on every motor.
     "motors": {
@@ -328,6 +331,8 @@ class ADR036(Plugin):
                 x, y, r = (clamp(v.get(k, 0), -1, 1) for k in ("x", "y", "rotation"))
             else:  # throttle/steer: steer + is a right (clockwise) turn, rotation + is counter-clockwise
                 x, y, r = clamp(v.get("throttle", 0), -1, 1), 0.0, -clamp(v.get("steer", 0), -1, 1)
+            if self.cfg.get("strafe_reversed"):
+                y = -y
             if x > 0:
                 x *= self._front_scale()
             speeds = mix_mecanum(x, y, r)
