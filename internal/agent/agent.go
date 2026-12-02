@@ -339,16 +339,14 @@ func New(opt Options) (*Agent, error) {
 			opt.Log.Info("video off: no video.whip_url in the config")
 		}
 		if whip != "" && opt.Config.Video.Source != "off" {
-			// A microphone (video.audio) puts the room's sound on the robot's stream (2026-12-02).
-			micDevice := video.FindMicrophone(opt.Config.Video.Audio)
-			if opt.Config.Video.Audio != "" && micDevice == "" {
-				opt.Log.Warn("no microphone found for video.audio", "audio", opt.Config.Video.Audio)
-			}
+			// A microphone (video.audio) puts the room's sound on the robot's stream (2026-12-02). The audio track is
+			// on whenever the setting is, so a microphone plugged in later is heard without a restart.
+			micOn := opt.Config.Video.Audio != "" && opt.Config.Video.Audio != "off" && opt.Config.Video.Audio != "none"
 			n.pub = video.NewPublisher(video.Options{WHIPURL: whip, PublishKey: opt.Creds.PublishKey,
-				ICEServers: opt.Creds.ICEServers, Log: opt.Log, IncludeLoopback: opt.VideoLoopback, Audio: micDevice != ""})
+				ICEServers: opt.Creds.ICEServers, Log: opt.Log, IncludeLoopback: opt.VideoLoopback, Audio: micOn})
 			n.camWHIP, n.camKey = whip, opt.Creds.PublishKey
-			if micDevice != "" {
-				n.mic = video.NewMicSource(micDevice, opt.Config.Video.FFmpeg, opt.Log)
+			if micOn {
+				n.mic = video.NewMicSourceFor(opt.Config.Video.Audio, opt.Config.Video.FFmpeg, opt.Log)
 				n.pub.SetMicSink(n.mic.Next)
 			}
 		}

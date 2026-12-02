@@ -21,14 +21,27 @@ import (
 	"time"
 )
 
-// MicSource captures one microphone.
+// MicSource captures one microphone. With Setting ("auto" or a device) it finds the device again before every start,
+// so a microphone plugged in after the Link started, or unplugged and plugged back (its card may get a new name), is
+// picked up on its own (the owner, 12-02: "make it save. i just plugged in the microphone").
 type MicSource struct {
-	Device string // an ALSA device, as plughw:CARD=Device
-	FFmpeg string // ffmpeg to run (default: ffmpeg on PATH)
-	Log    *slog.Logger
+	Device  string // an ALSA device, as plughw:CARD=Device (used when Setting is empty)
+	Setting string // video.audio: "auto" or a device, looked up before each start
+	FFmpeg  string // ffmpeg to run (default: ffmpeg on PATH)
+	Log     *slog.Logger
 
 	frames chan []byte
 	state  atomic.Value // "starting", "live", "retrying: <why>"
+}
+
+// findMicrophone is FindMicrophone (tests replace it).
+var findMicrophone = FindMicrophone
+
+// NewMicSourceFor is the microphone a video.audio setting names, looked up before every start.
+func NewMicSourceFor(setting, ffmpeg string, log *slog.Logger) *MicSource {
+	m := NewMicSource("", ffmpeg, log)
+	m.Setting = setting
+	return m
 }
 
 // NewMicSource is a microphone on an ALSA device.
@@ -59,23 +72,48 @@ func (m *MicSource) Next() []byte {
 }
 
 // Argv is the ffmpeg command for the device.
-func (m *MicSource) Argv() []string {
+func (m *MicSource) Argv() []string { return m.argvFor(m.Device) }
+
+func (m *MicSource) argvFor(device string) []string {
 	tool := m.FFmpeg
 	if tool == "" {
 		tool = "ffmpeg"
 	}
 	return []string{tool, "-hide_banner", "-loglevel", "error", "-nostdin",
-		"-f", "alsa", "-ac", "1", "-ar", "48000", "-i", m.Device,
+		"-f", "alsa", "-ac", "1", "-ar", "48000", "-i", device,
 		"-c:a", "libopus", "-b:a", "64k", "-vbr", "on", "-application", "audio", "-frame_duration", "20",
 		"-f", "ogg", "-page_duration", "20000", "-flush_packets", "1", "pipe:1"}
 }
 
-// Run captures until ctx ends, restarting ffmpeg with a backoff when it stops.
+// MicPoll is how often a microphone that is not plugged in is looked for again.
+var MicPoll = 10 * time.Second
+
+// Run captures until ctx ends, restarting ffmpeg with a backoff when it stops, and waiting for a microphone while
+// none is plugged in.
 func (m *MicSource) Run(ctx context.Context) {
 	backoff := 2 * time.Second
+	waiting := false
 	for ctx.Err() == nil {
+		device := m.Device
+		if m.Setting != "" {
+			device = findMicrophone(m.Setting)
+		}
+		if device == "" {
+			if !waiting {
+				m.Log.Info("waiting for a microphone", "audio", m.Setting)
+				waiting = true
+			}
+			m.state.Store("waiting for a microphone")
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(MicPoll):
+			}
+			continue
+		}
+		waiting = false
 		started := time.Now()
-		err := m.runOnce(ctx)
+		err := m.runOnce(ctx, device)
 		if ctx.Err() != nil {
 			return
 		}
@@ -84,7 +122,7 @@ func (m *MicSource) Run(ctx context.Context) {
 			why = err.Error()
 		}
 		m.state.Store("retrying: " + why)
-		m.Log.Warn("microphone stopped; retrying", "device", m.Device, "err", why, "in", backoff)
+		m.Log.Warn("microphone stopped; retrying", "device", device, "err", why, "in", backoff)
 		if time.Since(started) > time.Minute {
 			backoff = 2 * time.Second
 		}
@@ -99,8 +137,8 @@ func (m *MicSource) Run(ctx context.Context) {
 	}
 }
 
-func (m *MicSource) runOnce(ctx context.Context) error {
-	argv := m.Argv()
+func (m *MicSource) runOnce(ctx context.Context, device string) error {
+	argv := m.argvFor(device)
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	var stderr strings.Builder
 	cmd.Stderr = &limitedWriter{w: &stderr, n: 2000}
@@ -112,7 +150,7 @@ func (m *MicSource) runOnce(ctx context.Context) error {
 		return err
 	}
 	m.state.Store("live")
-	m.Log.Info("microphone on", "device", m.Device)
+	m.Log.Info("microphone on", "device", device)
 	readErr := ReadOggOpus(bufio.NewReaderSize(out, 64*1024), func(frame []byte) {
 		select {
 		case m.frames <- frame:

@@ -2,8 +2,11 @@ package video
 
 import (
 	"bytes"
+	"context"
 	"os/exec"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // The robot's microphone (2026-12-02): which device "auto" picks, and the Opus frames read out of ffmpeg's Ogg.
@@ -69,6 +72,30 @@ func TestReadOggOpusFromFFmpeg(t *testing.T) {
 		if len(f) == 0 || bytes.HasPrefix(f, []byte("OpusHead")) || bytes.HasPrefix(f, []byte("OpusTags")) {
 			t.Fatal("only audio frames, never the Ogg headers")
 		}
+	}
+}
+
+func TestMicWaitsForAMicrophonePluggedInLater(t *testing.T) {
+	old, oldPoll := findMicrophone, MicPoll
+	defer func() { findMicrophone, MicPoll = old, oldPoll }()
+	MicPoll = 10 * time.Millisecond
+	var asked atomic.Int32
+	findMicrophone = func(setting string) string {
+		if setting != "auto" {
+			t.Errorf("looked up %q", setting)
+		}
+		asked.Add(1)
+		return "" // nothing plugged in yet
+	}
+	m := NewMicSourceFor("auto", "", nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	m.Run(ctx)
+	if asked.Load() < 3 {
+		t.Fatalf("looked for a microphone %d times; it keeps looking while none is plugged in", asked.Load())
+	}
+	if m.State() != "waiting for a microphone" {
+		t.Fatalf("state %q", m.State())
 	}
 }
 
