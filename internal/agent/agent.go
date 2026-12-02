@@ -78,6 +78,7 @@ type Options struct {
 // Agent is a running device agent.
 type Agent struct {
 	opt   Options
+	mic   *video.MicSource // the camera stream's microphone (video.audio), or nil
 	log   *slog.Logger
 	latch *safety.Latch
 	dedup *safety.Dedup
@@ -338,9 +339,16 @@ func New(opt Options) (*Agent, error) {
 			opt.Log.Info("video off: no video.whip_url in the config")
 		}
 		if whip != "" && opt.Config.Video.Source != "off" {
+			// A microphone (video.audio) puts the room's sound on the robot's stream (2026-12-02). The audio track is
+			// on whenever the setting is, so a microphone plugged in later is heard without a restart.
+			micOn := opt.Config.Video.Audio != "" && opt.Config.Video.Audio != "off" && opt.Config.Video.Audio != "none"
 			n.pub = video.NewPublisher(video.Options{WHIPURL: whip, PublishKey: opt.Creds.PublishKey,
-				ICEServers: opt.Creds.ICEServers, Log: opt.Log, IncludeLoopback: opt.VideoLoopback})
+				ICEServers: opt.Creds.ICEServers, Log: opt.Log, IncludeLoopback: opt.VideoLoopback, Audio: micOn})
 			n.camWHIP, n.camKey = whip, opt.Creds.PublishKey
+			if micOn {
+				n.mic = video.NewMicSourceFor(opt.Config.Video.Audio, opt.Config.Video.FFmpeg, opt.Log)
+				n.pub.SetMicFrames(n.mic.Frames())
+			}
 		}
 	}
 	if opt.Config.Worker.Enabled {
@@ -1477,9 +1485,14 @@ func (n *Agent) startVideo(ctx context.Context) {
 	n.videoSrc = src.Name()
 	n.mu.Unlock()
 	n.log.Info("publishing video", "source", src.Name())
+	// The microphone runs beside the camera; with one, the Go publisher carries the picture and the sound together
+	// (ov-desk publishes video only).
+	if n.mic != nil {
+		go n.mic.Run(ctx)
+	}
 	// v0.78: a camera program's H.264 is published by ov-desk itself (Rust end to end, as the screen is since v0.77);
 	// the Go publisher takes over where ov-desk is missing, older, or finds no UDP path (it relays through TURN).
-	if cs, ok := src.(*video.CommandSource); ok {
+	if cs, ok := src.(*video.CommandSource); ok && n.mic == nil {
 		if argv := cameraPublishArgv(cs.Argv, n.camWHIP); argv != nil {
 			np := &video.NativePublisher{Argv: argv, Env: cs.Env, Key: n.camKey, Log: n.log}
 			n.camNative.Store(np)
