@@ -70,9 +70,11 @@ type Publisher struct {
 
 	// voice holds the agent voice sink (S4): the Opus frames it hands over replace the silence frames.
 	voice atomic.Pointer[voiceSinkHolder]
-	// mic holds a microphone's frames (MicSource.Next): heard when no agent voice speaks.
-	mic atomic.Pointer[voiceSinkHolder]
+	// mic is a microphone's frames as they come (MicSource.Frames): they pace the audio track while it runs.
+	mic atomic.Pointer[micHolder]
 }
+
+type micHolder struct{ frames <-chan []byte }
 
 func NewPublisher(opt Options) *Publisher {
 	if opt.Log == nil {
@@ -179,18 +181,12 @@ func (p *Publisher) SetVoiceSink(sink func() []byte) {
 	p.voice.Store(&voiceSinkHolder{sink: sink})
 }
 
-// SetMicSink gives the publisher a microphone (MicSource.Next): its frames go out instead of the silence frames,
-// except while an agent's voice speaks. The audio track must be on (Options.Audio).
-func (p *Publisher) SetMicSink(sink func() []byte) {
-	p.mic.Store(&voiceSinkHolder{sink: sink})
-}
-
-func (p *Publisher) micFrame() []byte {
-	holder := p.mic.Load()
-	if holder == nil || holder.sink == nil {
-		return nil
-	}
-	return holder.sink()
+// SetMicFrames gives the publisher a microphone (MicSource.Frames). Each frame goes out as it comes, so the
+// microphone's own clock paces the track: never on the 20 ms ticker, never between silence frames (2026-12-02: a
+// frame a moment late became a silence frame and the next one doubled up, which crackled). An agent's voice still
+// goes first. The audio track must be on (Options.Audio).
+func (p *Publisher) SetMicFrames(frames <-chan []byte) {
+	p.mic.Store(&micHolder{frames: frames})
 }
 
 // voiceFrame returns the next voice frame, or nil when the agent is not speaking.
@@ -210,22 +206,35 @@ var OpusSilence = []byte{0xf8, 0xff, 0xfe}
 func (p *Publisher) sendSilence(ctx context.Context, track *webrtc.TrackLocalStaticSample) {
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
+	var micFrames <-chan []byte // nil (never ready) without a microphone
+	if h := p.mic.Load(); h != nil {
+		micFrames = h.frames
+	}
+	var lastMic time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case frame := <-micFrames:
+			lastMic = time.Now()
+			if p.mute.Load() {
+				continue
+			}
+			if voice := p.voiceFrame(); voice != nil {
+				frame = voice
+			}
+			_ = track.WriteSample(media.Sample{Data: frame, Duration: 20 * time.Millisecond})
 		case <-tick.C:
+			// While the microphone runs it paces the track; the ticker only fills in when it has stopped.
+			if time.Since(lastMic) < 250*time.Millisecond {
+				continue
+			}
 			if p.mute.Load() {
 				continue
 			}
 			// S4: while the agent speaks, its Opus frames go out instead of the silence frames; the voice is
 			// mixed into the same track, so the viewers hear one stream of sound.
 			if frame := p.voiceFrame(); frame != nil {
-				_ = track.WriteSample(media.Sample{Data: frame, Duration: 20 * time.Millisecond})
-				continue
-			}
-			// The robot's microphone (2026-12-02), when it has one and no agent voice is speaking.
-			if frame := p.micFrame(); frame != nil {
 				_ = track.WriteSample(media.Sample{Data: frame, Duration: 20 * time.Millisecond})
 				continue
 			}

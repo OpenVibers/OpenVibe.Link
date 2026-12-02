@@ -347,7 +347,7 @@ func New(opt Options) (*Agent, error) {
 			n.camWHIP, n.camKey = whip, opt.Creds.PublishKey
 			if micOn {
 				n.mic = video.NewMicSourceFor(opt.Config.Video.Audio, opt.Config.Video.FFmpeg, opt.Log)
-				n.pub.SetMicSink(n.mic.Next)
+				n.pub.SetMicFrames(n.mic.Frames())
 			}
 		}
 	}

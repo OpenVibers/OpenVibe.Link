@@ -57,6 +57,9 @@ func NewMicSource(device, ffmpeg string, log *slog.Logger) *MicSource {
 // State is starting, live, or retrying with the reason.
 func (m *MicSource) State() string { return m.state.Load().(string) }
 
+// Frames is the microphone's 20 ms Opus frames as ffmpeg makes them (Publisher.SetMicFrames sends each as it comes).
+func (m *MicSource) Frames() <-chan []byte { return m.frames }
+
 // Next is the next 20 ms Opus frame, or nil when none is waiting. A backlog (the capture clock a little faster than
 // the publisher's) is dropped down to a few frames, so the sound never falls behind the picture.
 func (m *MicSource) Next() []byte {
@@ -81,6 +84,9 @@ func (m *MicSource) argvFor(device string) []string {
 	}
 	return []string{tool, "-hide_banner", "-loglevel", "error", "-nostdin",
 		"-f", "alsa", "-ac", "1", "-ar", "48000", "-i", device,
+		// A low cut (rumble, handling), gentle noise reduction and a limiter, so a loud sound never clips (2026-12-02:
+		// "sounds like shit with a lot of clipping noise"; the USB mic came up at full gain with its own AGC on).
+		"-af", "highpass=f=90,afftdn=nf=-25,alimiter=limit=0.89:level=disabled",
 		"-c:a", "libopus", "-b:a", "64k", "-vbr", "on", "-application", "audio", "-frame_duration", "20",
 		"-f", "ogg", "-page_duration", "20000", "-flush_packets", "1", "pipe:1"}
 }
