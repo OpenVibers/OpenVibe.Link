@@ -70,6 +70,8 @@ type Publisher struct {
 
 	// voice holds the agent voice sink (S4): the Opus frames it hands over replace the silence frames.
 	voice atomic.Pointer[voiceSinkHolder]
+	// mic holds a microphone's frames (MicSource.Next): heard when no agent voice speaks.
+	mic atomic.Pointer[voiceSinkHolder]
 }
 
 func NewPublisher(opt Options) *Publisher {
@@ -177,6 +179,20 @@ func (p *Publisher) SetVoiceSink(sink func() []byte) {
 	p.voice.Store(&voiceSinkHolder{sink: sink})
 }
 
+// SetMicSink gives the publisher a microphone (MicSource.Next): its frames go out instead of the silence frames,
+// except while an agent's voice speaks. The audio track must be on (Options.Audio).
+func (p *Publisher) SetMicSink(sink func() []byte) {
+	p.mic.Store(&voiceSinkHolder{sink: sink})
+}
+
+func (p *Publisher) micFrame() []byte {
+	holder := p.mic.Load()
+	if holder == nil || holder.sink == nil {
+		return nil
+	}
+	return holder.sink()
+}
+
 // voiceFrame returns the next voice frame, or nil when the agent is not speaking.
 func (p *Publisher) voiceFrame() []byte {
 	holder := p.voice.Load()
@@ -205,6 +221,11 @@ func (p *Publisher) sendSilence(ctx context.Context, track *webrtc.TrackLocalSta
 			// S4: while the agent speaks, its Opus frames go out instead of the silence frames; the voice is
 			// mixed into the same track, so the viewers hear one stream of sound.
 			if frame := p.voiceFrame(); frame != nil {
+				_ = track.WriteSample(media.Sample{Data: frame, Duration: 20 * time.Millisecond})
+				continue
+			}
+			// The robot's microphone (2026-12-02), when it has one and no agent voice is speaking.
+			if frame := p.micFrame(); frame != nil {
 				_ = track.WriteSample(media.Sample{Data: frame, Duration: 20 * time.Millisecond})
 				continue
 			}

@@ -430,6 +430,9 @@ type VideoConfig struct {
 	// WHIPURL is where the camera publishes (with the pairing's publish key). The pair response carries it (Bot
 	// mints one per device); when it is empty, video stays off until it is set here.
 	WHIPURL string `json:"whip_url,omitempty"`
+	// Audio is a microphone for the camera's stream (2026-12-02): "" (none), "auto" (the first USB sound card that can
+	// capture) or an ALSA device such as plughw:CARD=Device. ffmpeg encodes it to Opus (internal/video/mic.go).
+	Audio string `json:"audio,omitempty"`
 }
 
 // Bundled lists the plugins the Link runs as <python> -m <module> without a command: the ones that ship with it, and
