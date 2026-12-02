@@ -88,6 +88,8 @@ func (m *MicSource) argvFor(device string) []string {
 		// "sounds like shit with a lot of clipping noise"; the USB mic came up at full gain with its own AGC on).
 		"-af", "highpass=f=90,afftdn=nf=-25,alimiter=limit=0.89:level=disabled",
 		"-c:a", "libopus", "-b:a", "64k", "-vbr", "on", "-application", "audio", "-frame_duration", "20",
+		// In-band FEC: a packet lost on the robot's Wi-Fi is rebuilt from the next one (the viewers' decoders use it).
+		"-fec", "1", "-packet_loss", "10",
 		"-f", "ogg", "-page_duration", "20000", "-flush_packets", "1", "pipe:1"}
 }
 
