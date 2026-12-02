@@ -51,6 +51,7 @@ Enable I2C and SPI (`raspi-config`), then `pip install './plugins/sdk' './plugin
 | `buzzer` | `{"pin": 18, "octaves": 1, "max_seconds": 2.0}` | tones A4 ± octaves; auto-off after `max_seconds` |
 | `lights` | `{"count": 8, "spi_bus": 0, "spi_device": 0, "order": "GRB", "speed_hz": 6400000}` | |
 | `camera` | `{"width": 640, "height": 480, "framerate": 20}` | used in the `h264_command` the core runs |
+| `speaker` | `{"device": "auto", "volume": 1.0}` | where speech plays: `auto` = the first USB sound card, an ALSA device name, or `off`; `volume` 0 to 4 |
 
 ## Commands
 
@@ -59,7 +60,11 @@ Enable I2C and SPI (`raspi-config`), then `pip install './plugins/sdk' './plugin
 * `ptz` `{"pan": -1..1, "tilt": -1..1}`: absolute position, 0 = center, ±1 = the configured limits.
 * `actuator`: `pan`, `tilt` (-1..1), `buzzer` (`{"note": "A4"}`, `{"hz": 440}`, `null`/`0` = off),
   `lights` (`{"r", "g", "b"[, "index"]}`, `null` = off).
-* `stop` / `estop` / `halt`: wheels to 0 and buzzer off; servos hold their position.
+* `say` (with a speaker and ffmpeg): `{"text", "audio_b64", "mime"}` plays a clip made on OpenVibe (the channel's
+  chat TTS, in the voice each person equipped) on the speaker, after the ones before it; `{"text", "skip": true}`
+  stops the clip playing and drops the waiting ones. The robot has no voice of its own, so plain text is refused.
+  Without a speaker the plugin advertises no `say`.
+* `stop` / `estop` / `halt`: wheels to 0 and buzzer off; servos hold their position. Speech plays on.
 
 Telemetry (2 Hz): `battery {volts, percent, low}`, `sensors {distance_cm, line {left, middle, right}, look {pan, tilt}}`
 (`look`: where the head is going or holds, -1..1 as the commands say it; Bot shows it on every look pad) and `faults`

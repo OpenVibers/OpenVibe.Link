@@ -6,7 +6,8 @@ Hardware (from Adeept's own Move.py / Voltage.py, reimplemented here; none of th
 * pan/tilt servos on the same PCA9685, channels 0 and 1;
 * HC-SR04 ultrasonic sensor (echo 24, trigger 23), three line-tracking inputs (22, 27, 17);
 * ADS7830 ADC at I2C 0x48 reading the 2x18650 pack through a 3k/1k divider;
-* a tonal buzzer on GPIO 18 and WS2812 LEDs driven over SPI 0.0.
+* a tonal buzzer on GPIO 18 and WS2812 LEDs driven over SPI 0.0;
+* optionally, a USB speaker that plays the speech OpenVibe makes (``speaker.py``).
 
 The camera is published by the core (``rpicam-vid``); this plugin only describes the command. The kit's stock server
 (0.0.0.0:8888 with admin/123456, MJPEG on :5000) must stay disabled: it is never started or exposed from here.
@@ -17,14 +18,15 @@ All hardware access goes through ``hardware.py`` so the driver runs against a fa
 import copy
 import math
 import collections
+import shutil
 import statistics
 import time
 
 from openvibe_plugin import Fault, Plugin, clamp
 
-from . import hardware
+from . import hardware, speaker
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 MOTOR_NAMES = ("front_left", "rear_left", "rear_right", "front_right")
 
@@ -83,6 +85,11 @@ DEFAULT_CONFIG = {
     "buzzer": {"pin": 18, "octaves": 1, "max_seconds": 2.0},
     "lights": {"count": 8, "spi_bus": 0, "spi_device": 0, "order": "GRB", "speed_hz": 6400000},
     "camera": {"width": 640, "height": 480, "framerate": 20},
+    # A speaker for the channel's chat TTS (the owner, 2026-12-02: "i also plugged in a usb speaker. make it so tts gets
+    # read outloud off that … the speech should come from openvibe.live site since users equip their voices"). A say
+    # command carries the clip OpenVibe made; the robot plays it (speaker.py). device: "auto" (the first USB sound
+    # card), an ALSA device name, or "off". volume: 1.0 as made, up to 4.0.
+    "speaker": {"device": "auto", "volume": 1.0},
 }
 
 
@@ -198,6 +205,9 @@ class ADR036(Plugin):
 
     def __init__(self):
         self.hardware_factory = hardware.make_hardware  # tests replace this
+        self.which = shutil.which  # tests replace this
+        self.speaker_run = None  # tests replace how a clip is played
+        self.speaker = None
         self.cfg = copy.deepcopy(DEFAULT_CONFIG)
         self.hw = None
         self.motors = {}  # name -> (motor, direction)
@@ -247,7 +257,15 @@ class ADR036(Plugin):
                                  "--framerate", str(cam["framerate"]), "-o", "-"],
                 "jpeg": False,
             },
+            # Speech only with a speaker and ffmpeg to play on it: clips made on OpenVibe, never text of its own.
+            **({"say": {"audio": sorted(speaker.MIMES), "max_chars": 1000}} if self._speaker_device(cfg) else {}),
         }
+
+    def _speaker_device(self, cfg):
+        """(ALSA device, ffmpeg) for the speaker, or None."""
+        dev = speaker.find_device((cfg.get("speaker") or {}).get("device"))
+        ffmpeg = self.which("ffmpeg") if dev else None
+        return (dev, ffmpeg) if dev and ffmpeg else None
 
     # Setup.
     def setup(self, config):
@@ -307,6 +325,10 @@ class ADR036(Plugin):
             self.spi = self.hw.spi(int(lc["spi_bus"]), int(lc["spi_device"]), 0)
             self._show_leds()
         self._optional("lights", open_lights)
+        found = self._speaker_device(cfg)
+        if found:
+            self._optional("speaker", lambda: setattr(self, "speaker", speaker.Speaker(
+                found[0], found[1], cfg["speaker"].get("volume", 1.0), log=self.log, run=self.speaker_run)))
         self.log("adeept_adr036: ready (%s wheels, %s backend, faults: %s)", cfg["wheels"], self.hw.name,
                  ", ".join(sorted(self.faults)) or "none")
 
@@ -338,8 +360,20 @@ class ADR036(Plugin):
                 self._lights(v.get("value"))
             else:
                 raise Fault("unsupported", "no actuator %r" % (name,))
+        elif cmd.kind == "say":
+            self._say(v)
         else:
             raise Fault("unsupported", "kind %s not supported" % cmd.kind)
+
+    def _say(self, v):
+        if self.speaker is None:
+            raise Fault("unsupported", "no speaker: plug a USB speaker into the robot (or set speaker.device)")
+        if v.get("skip") is True:
+            self.speaker.skip()
+            return
+        if "audio_b64" not in v:
+            raise Fault("unsupported", "this robot plays speech made on OpenVibe (audio_b64), not plain text")
+        self.speaker.play(v)
 
     def _drive(self, v):
         mt = clamp(self.cfg["max_throttle"], 0.0, 1.0)
@@ -616,6 +650,9 @@ class ADR036(Plugin):
         return {"volts": round(volts, 2), "percent": int(round(battery_percent(volts, b))), "low": low}
 
     def close(self):
+        if self.speaker is not None:
+            self.speaker.close()
+            self.speaker = None
         try:
             if self.spi is not None:
                 self.leds = [(0, 0, 0)] * len(self.leds)
