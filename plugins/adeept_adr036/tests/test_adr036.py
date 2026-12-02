@@ -1,9 +1,11 @@
+import base64
 import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -14,7 +16,7 @@ sys.path.insert(0, SDK_DIR)
 
 from openvibe_adeept_adr036 import (ADR036, adc_to_volts, ads7830_command, DEFAULT_CONFIG, mix_mecanum,  # noqa: E402
                                     note_to_hz, servo_angle, servo_value, ws2812_encode)
-from openvibe_adeept_adr036 import hardware  # noqa: E402
+from openvibe_adeept_adr036 import hardware, speaker  # noqa: E402
 from openvibe_plugin import Fault, Runtime  # noqa: E402
 
 FORWARD = {"front_left": 1, "rear_left": 1, "rear_right": 1, "front_right": 1}
@@ -43,9 +45,18 @@ class Base(unittest.TestCase):
             hw.fail = fail
             return hw
         self.p.hardware_factory = factory
+        self.p.which = lambda name: None  # no ffmpeg unless a test says so: no speaker
+        self.prepare()
         self.rt = Runtime(self.p, infile=io.StringIO(""), outfile=self.out, clock=self.clock)
         self.send({"op": "hello", "config": self.config})
         self.hw = self.p.hw
+
+    def prepare(self):
+        pass
+
+    def tearDown(self):
+        if self.p.speaker is not None:
+            self.p.speaker.close()
 
     def send(self, m):
         self.rt.feed_line(json.dumps(m))
@@ -582,6 +593,105 @@ class AutoBackendTest(unittest.TestCase):
         m = json.loads(out.getvalue().splitlines()[-1])
         self.assertEqual((m["op"], m["fault_code"]), ("fault", "hardware"))
         self.assertIn("not a Raspberry Pi", m["message"])
+
+
+CARDS = """ 0 [vc4hdmi0       ]: vc4-hdmi - vc4-hdmi-0
+                      vc4-hdmi-0
+ 2 [Headphones     ]: bcm2835_headpho - bcm2835 Headphones
+                      bcm2835 Headphones
+ 3 [Device         ]: USB-Audio - USB2.0 Device
+                      Generic USB2.0 Device at usb-0000:01:00.0-1.4, full speed
+"""
+MP3 = base64.b64encode(b"ID3\x04\x00fake-mp3").decode()
+
+
+class SpeakerTest(Base):
+    """The owner, 12-02: a USB speaker on the robot reads the channel's chat TTS aloud, made on openvibe.live in the
+    voice each person equipped. The robot plays the clip it is sent; it has no voice of its own."""
+
+    def prepare(self):
+        self.cards = speaker.read_cards
+        speaker.read_cards = lambda: CARDS
+        self.p.which = lambda name: "/usr/bin/" + name
+        self.played = []
+        self.gate = threading.Event()
+        self.gate.set()
+        self.done = threading.Semaphore(0)
+
+        def run(argv):
+            self.gate.wait(5)
+            with open(argv[argv.index("-i") + 1], "rb") as f:
+                self.played.append((argv, f.read()))
+            self.done.release()
+        self.p.speaker_run = run
+
+    def tearDown(self):
+        speaker.read_cards = self.cards
+        self.gate.set()
+        super().tearDown()
+
+    def wait_played(self, n):
+        for _ in range(n):
+            self.assertTrue(self.done.acquire(timeout=5), "a clip was not played")
+
+    def test_find_device(self):
+        self.assertEqual(speaker.find_device("auto", CARDS), "plughw:CARD=Device")
+        self.assertIsNone(speaker.find_device("auto", " 0 [vc4hdmi0       ]: vc4-hdmi - vc4-hdmi-0\n"))
+        self.assertEqual(speaker.find_device("plughw:CARD=Headphones", ""), "plughw:CARD=Headphones")
+        for off in ("off", None, False, ""):
+            self.assertIsNone(speaker.find_device(off, CARDS))
+
+    def test_describes_say_only_with_a_speaker_and_ffmpeg(self):
+        say = self.p.describe({"backend": "fake"})["say"]
+        self.assertIn("audio/mpeg", say["audio"])
+        self.assertNotIn("say", self.p.describe({"backend": "fake", "speaker": {"device": "off"}}))
+        self.p.which = lambda name: None
+        self.assertNotIn("say", self.p.describe({"backend": "fake"}))
+
+    def test_plays_clips_in_order_on_the_usb_card(self):
+        self.assertEqual(self.cmd("say", {"text": "hello", "audio_b64": MP3, "mime": "audio/mpeg"}, id="s1"),
+                         {"op": "ack", "id": "s1"})
+        self.assertEqual(self.cmd("say", {"text": "again", "audio_b64": MP3, "mime": "audio/wav"}, id="s2")["op"], "ack")
+        self.wait_played(2)
+        (argv, data), (argv2, _) = self.played
+        self.assertEqual(data, b"ID3\x04\x00fake-mp3")
+        self.assertEqual(argv[0], "/usr/bin/ffmpeg")
+        self.assertEqual(argv[-3:], ["-f", "alsa", "plughw:CARD=Device"])
+        self.assertTrue(argv[argv.index("-i") + 1].endswith(".mp3"))
+        self.assertTrue(argv2[argv2.index("-i") + 1].endswith(".wav"))
+        self.assertIn("volume=1.00", argv)
+
+    def test_refusals(self):
+        self.assertEqual(self.cmd("say", {"text": "hi"})["fault_code"], "unsupported")
+        self.assertEqual(self.cmd("say", {"text": "hi", "audio_b64": "not base64!"})["fault_code"], "bad_value")
+        self.assertEqual(self.cmd("say", {"text": "hi", "audio_b64": MP3, "mime": "video/mp4"})["fault_code"], "bad_value")
+        self.assertEqual(self.cmd("say", {"text": "hi", "audio_b64": "A" * (speaker.MAX_BYTES * 2)})["fault_code"],
+                         "bad_value")
+
+    def test_a_full_queue_is_busy_and_skip_empties_it(self):
+        self.gate.clear()  # the first clip holds the speaker
+        codes = [self.cmd("say", {"text": "x", "audio_b64": MP3}, id="q%d" % i).get("fault_code") for i in range(12)]
+        self.assertIn("busy", codes)
+        self.assertEqual(codes[0], None)
+        self.assertEqual(self.cmd("say", {"text": "skip", "skip": True}, id="k")["op"], "ack")
+        self.assertEqual(self.p.speaker.q.qsize(), 0)
+        self.gate.set()
+        self.wait_played(1)
+
+    def test_close_stops_the_speaker_and_cleans_up(self):
+        self.assertEqual(self.cmd("say", {"text": "x", "audio_b64": MP3})["op"], "ack")
+        self.wait_played(1)
+        folder = self.p.speaker._dir
+        self.p.close()
+        self.assertIsNone(self.p.speaker)
+        self.assertFalse(os.path.exists(folder))
+
+
+class NoSpeakerTest(Base):
+    def test_no_say_without_a_speaker(self):
+        self.assertNotIn("say", self.p.describe({"backend": "fake"}))
+        self.assertIsNone(self.p.speaker)
+        self.assertEqual(self.cmd("say", {"text": "hi", "audio_b64": MP3})["fault_code"], "unsupported")
 
 
 class ChildProcessTest(unittest.TestCase):
