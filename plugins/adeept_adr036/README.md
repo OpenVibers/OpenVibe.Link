@@ -48,14 +48,16 @@ Enable I2C and SPI (`raspi-config`), then `pip install './plugins/sdk' './plugin
 | `servo_speed_dps` | `60` | The head's top speed (degrees a second); `0` moves at once |
 | `servo_accel_dps2` | `600` | How fast that speed may change, so moves ease out and in |
 | `servo_smooth_hz` | `2.0` | The head follows its target on a smooth, critically damped path: a look-pad drag (a spot every 80 ms) is one motion, not a stop at each spot. `0` is the old fixed-speed glide |
+| `servo_stream_s` | `0.3` | A spot within this long of the one before is part of a stream (a look-pad drag): it is queued and reached at the pace the spots arrive, so spots that Wi-Fi delivers bunched still move the head evenly. A spot on its own is the target at once. `0` takes every spot at once |
+| `servo_stream_lead` | `0.5` | How much of a stream's own speed leads the smooth follow (0 to 1), so a long drag does not trail far behind the finger |
 | `servo_release_s` | `1.0` | After this long still, a servo's pulse is turned off so it stops hunting and squeaking; the next move turns it on where it stopped. `0` keeps the pulse on |
 | `ultrasonic` | `{"echo": 24, "trigger": 23, "max_distance_m": 2.0}` | |
 | `line` | `{"left": 22, "middle": 27, "right": 17, "invert": false}` | |
 | `battery` | `{"i2c_bus": 1, "address": 0x48, "channel": 0, "adc_vref": 5.2, "r_top": 3000, "r_bottom": 1000, "full_volts": 8.4, "warning_volts": 6.0, "median_window": 5}` | `low_battery` event once below the warning |
 | `buzzer` | `{"pin": 18, "octaves": 1, "max_seconds": 2.0}` | tones A4 ± octaves; auto-off after `max_seconds` |
 | `lights` | `{"count": 8, "spi_bus": 0, "spi_device": 0, "order": "GRB", "speed_hz": 6400000}` | |
-| `camera` | `{"width": 640, "height": 480, "framerate": 20}` | used in the `h264_command` the core runs |
-| `speaker` | `{"device": "auto", "volume": 1.0}` | where speech plays: `auto` = the first USB sound card, an ALSA device name, or `off`; `volume` 0 to 4 |
+| `camera` | `{"width": 640, "height": 480, "framerate": 30, "bitrate": 2500000, "intra_s": 2}` | used in the `h264_command` the core runs (`rpicam-vid`); `bitrate` in bit/s and `intra_s` (a keyframe every that many seconds) `0` leave the encoder's own |
+| `speaker` | `{"device": "auto", "volume": 1.0, "loudness_lufs": -14, "mixer_percent": 100, "rest": true}` | where speech plays: `auto` = the first USB sound card, an ALSA device name, or `off`; `volume` 0 to 4; each clip evened out to `loudness_lufs` and limited (`0` as made); the card's own volume at `mixer_percent` while it talks and muted between clips (`rest`) |
 
 ## Commands
 
@@ -67,7 +69,10 @@ Enable I2C and SPI (`raspi-config`), then `pip install './plugins/sdk' './plugin
 * `say` (with a speaker and ffmpeg): `{"text", "audio_b64", "mime"}` plays a clip made on OpenVibe (the channel's
   chat TTS, in the voice each person equipped) on the speaker, after the ones before it; `{"text", "skip": true}`
   stops the clip playing and drops the waiting ones. The robot has no voice of its own, so plain text is refused.
-  Without a speaker the plugin advertises no `say`.
+  Without a speaker the plugin advertises no `say`. Between clips the card is muted, and the installer's udev rule
+  (`/etc/udev/rules.d/71-openvibe-usb-audio-rest.rules`) lets a USB sound card suspend while nothing plays, so a
+  speaker's amplifier does not hum while nobody talks; each clip starts after a quarter second of silence while it
+  wakes.
 * `stop` / `estop` / `halt`: wheels to 0 and buzzer off; servos hold their position (where they are, mid-move). Speech plays on.
 
 Telemetry (2 Hz): `battery {volts, percent, low}`, `sensors {distance_cm, line {left, middle, right}, look {pan, tilt}}`

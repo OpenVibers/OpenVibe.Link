@@ -857,6 +857,25 @@ say "platform $OS/$ARCH$( [ $IS_PI = 1 ] && printf ' (Raspberry Pi)')"
 # I2C carries the Adeept kit's motor and servo board and its battery ADC, SPI its lights: both on now and after a reboot
 # (raspi-config applies them at once). Only missing packages are installed: i2c-tools to look at the bus, the camera
 # tools the video uses, venv and lgpio for the plugins, qrencode for the code's QR.
+# A robot's USB speaker hums while its amplifier is on (the owner, 2026-12-03: "it also makes a buzzing noise tho so
+# maybe when no one is talking dont make it on"). A USB sound card may suspend while nothing plays: snd-usb-audio wakes
+# it when a clip or a recording opens it, and the speaker driver leads each clip with a moment of silence for that.
+USB_AUDIO_RULE=/etc/udev/rules.d/71-openvibe-usb-audio-rest.rules
+usb_audio_rest() {
+	[ -d /etc/udev/rules.d ] && [ ! -f "$USB_AUDIO_RULE" ] || return 0
+	say "letting USB sound cards rest while nothing plays"
+	$SUDO tee "$USB_AUDIO_RULE" >/dev/null <<'RULE' || { say "warning: could not write $USB_AUDIO_RULE"; return 0; }
+# OpenVibe Link: a USB sound card (its audio control interface, class 01/01) may suspend while nothing plays.
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", ATTR{bInterfaceClass}=="01", ATTR{bInterfaceSubClass}=="01", RUN+="/bin/sh -c 'echo auto > /sys%p/../power/control'"
+RULE
+	# The cards already plugged in, now.
+	for intf in /sys/bus/usb/devices/*:*; do
+		[ "$(cat "$intf/bInterfaceClass" 2>/dev/null)/$(cat "$intf/bInterfaceSubClass" 2>/dev/null)" = 01/01 ] || continue
+		[ -w "$intf/../power/control" ] || [ -n "$SUDO" ] || continue
+		echo auto | $SUDO tee "$intf/../power/control" >/dev/null 2>&1 || true
+	done
+}
+
 pi_prepare() {
 	[ "$OS" = linux ] && [ "$IS_PI" = 1 ] || return 0
 	if command -v raspi-config >/dev/null 2>&1; then
@@ -876,6 +895,7 @@ pi_prepare() {
 		done
 	fi
 	$SUDO modprobe i2c-dev 2>/dev/null || true
+	usb_audio_rest
 	command -v apt-get >/dev/null 2>&1 || return 0
 	need=""
 	command -v i2cdetect >/dev/null 2>&1 || need="$need i2c-tools"
