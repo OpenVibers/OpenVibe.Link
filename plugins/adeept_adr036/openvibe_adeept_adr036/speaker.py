@@ -7,6 +7,11 @@ an ALSA device, one clip after another on a worker thread. ``handle()`` only que
 
 ``find_device("auto")`` picks the first USB sound card (``plughw:CARD=<id>``, which converts rate and channels for
 it); a setting that names a device is used as it is, and ``off`` (or no device) leaves the robot without speech.
+
+Loud and quiet (the owner, 2026-12-03: "the tts speaker is kinda quiet … it also makes a buzzing noise … when no one
+is talking dont make it on"): ``Mixer`` turns the card's own volume up while a clip plays and mutes it when the queue
+is empty, each clip is evened out (loudnorm) and limited, and starts after a short lead-in, so a speaker waking from
+USB suspend does not lose the first word.
 """
 
 import base64
@@ -29,6 +34,8 @@ MIMES = {
 MAX_BYTES = 768 * 1024  # about a minute and a half of TTS; Link reads at most 1 MiB a frame from Bot
 QUEUE = 8
 PLAY_TIMEOUT_S = 150
+LEAD_IN_MS = 250  # silence before each clip: a USB card waking up (and its amplifier) swallows the first moment
+TAIL_S = 0.3  # and after it, so the last word is out before the device closes
 CARDS_PATH = "/proc/asound/cards"
 _USB_CARD = re.compile(r"^\s*\d+\s+\[(\S+)\s*\]:\s*USB-Audio", re.M)
 
@@ -49,6 +56,66 @@ def find_device(setting, cards=None):
         return str(setting)
     m = _USB_CARD.search(read_cards() if cards is None else cards)
     return "plughw:CARD=%s" % m.group(1) if m else None
+
+
+def card_of(device):
+    """The ALSA card of a device name (plughw:CARD=Device, hw:3,0, default:CARD=X), or None."""
+    m = re.search(r"CARD=([^,]+)", device or "")
+    if m:
+        return m.group(1)
+    m = re.match(r"^(?:plug)?hw:([^,]+)", device or "")
+    return m.group(1) if m else None
+
+
+def _amixer(argv):
+    return subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5,
+                          check=True).stdout
+
+
+class Mixer:
+    """A card's own playback volume: ``percent`` (and unmuted) while a clip plays, muted while the speaker rests.
+    ``run`` (argv → stdout) is replaced in tests. A card with no playback volume, or no amixer, is left alone."""
+
+    def __init__(self, card, percent, log, run=None):
+        self.card = card
+        self.percent = max(0, min(100, int(percent)))
+        self.log = log
+        self.run = run or _amixer
+        self.control = None  # ("PCM,0", whether it has a mute switch)
+        self.broken = False
+
+    def _find(self):
+        """The first simple control with a playback volume."""
+        name, caps = None, []
+        for line in self.run(["amixer", "-c", self.card, "scontents"]).splitlines() + ["Simple mixer control 'end',0"]:
+            m = re.match(r"^Simple mixer control '(.+)',(\d+)", line)
+            if m:
+                if name and "pvolume" in caps:
+                    return name, "pswitch" in caps
+                name, caps = "%s,%s" % (m.group(1), m.group(2)), []
+            elif line.strip().startswith("Capabilities:"):
+                caps = line.split(":", 1)[1].split()
+        return None
+
+    def set(self, playing):
+        if self.broken:
+            return
+        try:
+            if self.control is None:
+                self.control = self._find()
+                if self.control is None:
+                    self.broken = True
+                    self.log("adeept_adr036: speaker: card %s has no playback volume; left as it is", self.card)
+                    return
+            name, switch = self.control
+            if playing:
+                args = ["%d%%" % self.percent] + (["unmute"] if switch else [])
+            else:
+                args = ["mute"] if switch else ["0%"]
+            self.run(["amixer", "-q", "-c", self.card, "sset", name] + args)
+        except Exception as e:
+            self.broken = True
+            self.log("adeept_adr036: speaker: could not set the volume of card %s: %s", self.card, e)
 
 
 def clip_of(value):
@@ -73,12 +140,17 @@ def clip_of(value):
 class Speaker:
     """Plays clips on one ALSA device in order. ``run`` (argv → None, raising on failure) is replaced in tests."""
 
-    def __init__(self, device, ffmpeg, volume=1.0, log=None, run=None):
+    def __init__(self, device, ffmpeg, volume=1.0, log=None, run=None, loudness=-14, mixer_percent=100, rest=True,
+                 mixer_run=None):
         self.device = device
         self.ffmpeg = ffmpeg
         self.volume = max(0.0, min(4.0, float(volume)))
+        self.loudness = max(-40.0, min(-5.0, float(loudness))) if loudness else 0.0
         self.log = log or (lambda *a: None)
         self.run = run or self._run_ffmpeg
+        card = card_of(device)
+        self.mixer = Mixer(card, mixer_percent, self.log, run=mixer_run) if card and mixer_percent else None
+        self.rest = bool(rest)
         self.q = queue.Queue(maxsize=QUEUE)
         self.proc = None
         self.played = 0
@@ -89,9 +161,18 @@ class Speaker:
         self._thread = threading.Thread(target=self._worker, name="adeept-say", daemon=True)
         self._thread.start()
 
+    def filters(self):
+        af = []
+        if self.loudness:
+            # A small speaker makes no bass; without it the words can be louder before they distort.
+            af += ["highpass=f=120", "loudnorm=I=%g:TP=-1.5:LRA=9" % self.loudness, "aresample=48000"]
+        af += ["volume=%.2f" % self.volume, "alimiter=limit=0.9:level=disabled",
+               "adelay=%d:all=1" % LEAD_IN_MS, "apad=pad_dur=%g" % TAIL_S]
+        return ",".join(af)
+
     def argv(self, path):
         return [self.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", path,
-                "-af", "volume=%.2f" % self.volume, "-f", "alsa", self.device]
+                "-af", self.filters(), "-f", "alsa", self.device]
 
     def play(self, value):
         data, suffix = clip_of(value)
@@ -146,10 +227,14 @@ class Speaker:
             raise RuntimeError((err or b"").decode("utf-8", "replace").strip()[-300:] or "ffmpeg exited %s" % code)
 
     def _worker(self):
+        if self.mixer and self.rest:
+            self.mixer.set(False)  # quiet from the start
         while True:
             path = self.q.get()
             if path is None:
                 return
+            if self.mixer:
+                self.mixer.set(True)
             try:
                 self.run(self.argv(path))
                 self.played += 1
@@ -158,6 +243,8 @@ class Speaker:
                 self.log("adeept_adr036: speaker: %s", e)
             finally:
                 _remove(path)
+            if self.mixer and self.rest and self.q.empty():
+                self.mixer.set(False)
 
 
 def _remove(path):

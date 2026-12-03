@@ -26,7 +26,7 @@ from openvibe_plugin import Fault, Plugin, clamp
 
 from . import hardware, speaker
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 MOTOR_NAMES = ("front_left", "rear_left", "rear_right", "front_right")
 # A servo this near its target, this slowly, has arrived (half a PWM step at 50 Hz is about 0.23 degrees).
@@ -53,6 +53,15 @@ DEFAULT_CONFIG = {
     # glide as before.
     "servo_accel_dps2": 600,
     "servo_smooth_hz": 2.0,
+    # A drag on the look pad is a stream of spots, one every 80 ms, and Wi-Fi delivers them unevenly: two together, then
+    # a gap. Taken one by one, the head lurched toward each bunch and paused in each gap (the owner, 2026-12-03:
+    # "improve camera movement more"). A spot that comes within servo_stream_s of the one before is queued and reached
+    # at the pace the spots have been arriving, so the path between them is even whatever the network does; the head
+    # follows that path a little ahead of the smoothing (servo_stream_lead, 0..1, of the path's own speed), so a long
+    # drag does not trail behind the finger. A spot on its own (a slider, a chat command) is the target at once, as
+    # before. 0 servo_stream_s takes every spot at once.
+    "servo_stream_s": 0.3,
+    "servo_stream_lead": 0.5,
     # A servo holding still with its pulse on hunts around the spot and squeaks (the owner, 2026-12-03: "the motors
     # squeak alot even when idle"). After this many seconds at rest its pulse is turned off; its gears hold a camera
     # head, and the next move turns it on where it stopped. 0 keeps the pulse on.
@@ -99,12 +108,23 @@ DEFAULT_CONFIG = {
                 "full_volts": 8.4, "warning_volts": 6.0, "median_window": 5},
     "buzzer": {"pin": 18, "octaves": 1, "max_seconds": 2.0},
     "lights": {"count": 8, "spi_bus": 0, "spi_device": 0, "order": "GRB", "speed_hz": 6400000},
-    "camera": {"width": 640, "height": 480, "framerate": 20},
+    # The camera (the owner, 2026-12-03: "improve camera movement more"). At 20 frames a second every pan looked
+    # steppy; the camera and the Pi's encoder do 30 at this size with room to spare. The encoder's own bitrate ran at
+    # about 4.4 Mbit/s for 640x480 over the robot's Wi-Fi, and it dropped a frame now and then; 2.5 Mbit/s is plenty
+    # for this picture. A keyframe every two seconds: rpicam-vid cannot be asked for one, so a new viewer (and the
+    # picture after a lost packet) waits at most that long. 0 bitrate or intra_s leaves the encoder's own.
+    "camera": {"width": 640, "height": 480, "framerate": 30, "bitrate": 2500000, "intra_s": 2},
     # A speaker for the channel's chat TTS (the owner, 2026-12-02: "i also plugged in a usb speaker. make it so tts gets
     # read outloud off that … the speech should come from openvibe.live site since users equip their voices"). A say
     # command carries the clip OpenVibe made; the robot plays it (speaker.py). device: "auto" (the first USB sound
     # card), an ALSA device name, or "off". volume: 1.0 as made, up to 4.0.
-    "speaker": {"device": "auto", "volume": 1.0},
+    # Loud and quiet (the owner, 2026-12-03: "the tts speaker is kinda quiet … it also makes a buzzing noise tho so
+    # maybe when no one is talking dont make it on … i can hardly hear fools"). The card's own volume sat at 40 %:
+    # mixer_percent is what it is set to while a clip plays, and between clips it is muted (rest) and the USB card is
+    # left to suspend (the installer's udev rule), so the speaker's amplifier is not buzzing while nobody talks. Each
+    # clip is evened out to loudness_lufs (EBU R128; -14 is loud, as music services play) with a limiter so the
+    # loudest word never distorts; 0 plays it as made.
+    "speaker": {"device": "auto", "volume": 1.0, "loudness_lufs": -14, "mixer_percent": 100, "rest": True},
 }
 
 
@@ -137,6 +157,18 @@ def mix_mecanum(x, y, r):
     """x forward +, y left +, r counter-clockwise +. Returns speeds by wheel name (+ = forward)."""
     fl, fr, rl, rr = normalise(x - y - r, x + y + r, x + y - r, x - y + r)
     return {"front_left": fl, "rear_left": rl, "rear_right": rr, "front_right": fr}
+
+
+def camera_command(cam):
+    """The rpicam-vid command line for the camera settings (DEFAULT_CONFIG camera)."""
+    argv = ["rpicam-vid", "-t", "0", "-n", "--codec", "h264", "--inline",
+            "--width", str(int(cam["width"])), "--height", str(int(cam["height"])),
+            "--framerate", str(int(cam["framerate"]))]
+    if int(cam.get("bitrate") or 0) > 0:
+        argv += ["--bitrate", str(int(cam["bitrate"]))]
+    if float(cam.get("intra_s") or 0) > 0:
+        argv += ["--intra", str(max(1, int(round(float(cam["intra_s"]) * float(cam["framerate"])))))]
+    return argv + ["-o", "-"]
 
 
 def servo_angle(v, spec):
@@ -222,6 +254,7 @@ class ADR036(Plugin):
         self.hardware_factory = hardware.make_hardware  # tests replace this
         self.which = shutil.which  # tests replace this
         self.speaker_run = None  # tests replace how a clip is played
+        self.speaker_mixer_run = None  # and how the card's volume is set
         self.speaker = None
         self.cfg = copy.deepcopy(DEFAULT_CONFIG)
         self.hw = None
@@ -235,7 +268,10 @@ class ADR036(Plugin):
         self.servo_step_at = {}  # name -> when its glide last stepped
         self.servo_vel = {}  # name -> how fast it is turning now (degrees a second, + toward higher angles)
         self.servo_rest_since = {}  # name -> since when it has been still at its target
-        self.servo_off = set()  # names whose pulse is off (at rest, servo_release_s)
+        self.servo_off = set()
+        # name -> a look-pad stream (servo_stream_s): when its spots arrived, the spot it left last (time, degrees), and
+        # the spots still to reach, each with the time it is due.
+        self.look_stream = {}  # names whose pulse is off (at rest, servo_release_s)
         self.guard_state = "clear"
         self.distance = None
         self.line = {}
@@ -270,9 +306,7 @@ class ADR036(Plugin):
                         "warning_volts": cfg["battery"]["warning_volts"]},
             "lights": {"count": cfg["lights"]["count"]},
             "camera": {
-                "h264_command": ["rpicam-vid", "-t", "0", "-n", "--codec", "h264", "--inline",
-                                 "--width", str(cam["width"]), "--height", str(cam["height"]),
-                                 "--framerate", str(cam["framerate"]), "-o", "-"],
+                "h264_command": camera_command(cam),
                 "jpeg": False,
             },
             # Speech only with a speaker and ffmpeg to play on it: clips made on OpenVibe, never text of its own.
@@ -346,8 +380,11 @@ class ADR036(Plugin):
         self._optional("lights", open_lights)
         found = self._speaker_device(cfg)
         if found:
+            sc = cfg["speaker"]
             self._optional("speaker", lambda: setattr(self, "speaker", speaker.Speaker(
-                found[0], found[1], cfg["speaker"].get("volume", 1.0), log=self.log, run=self.speaker_run)))
+                found[0], found[1], sc.get("volume", 1.0), log=self.log, run=self.speaker_run,
+                loudness=sc.get("loudness_lufs", -14), mixer_percent=sc.get("mixer_percent", 100),
+                rest=sc.get("rest", True), mixer_run=self.speaker_mixer_run)))
         self.log("adeept_adr036: ready (%s wheels, %s backend, faults: %s)", cfg["wheels"], self.hw.name,
                  ", ".join(sorted(self.faults)) or "none")
 
@@ -462,15 +499,75 @@ class ADR036(Plugin):
     def _servo(self, name, value):
         _, spec = self.servos[name]
         angle = servo_angle(value, spec)
+        now = self.now()
         if not self._gliding(name):
             self.servo_step_at[name] = None  # a head at rest starts with one loop's step, not the time it sat still
-        self.servo_target[name] = angle
-        self._glide(self.now(), only=name)
+        if not self._stream_to(name, angle, now):
+            self.servo_target[name] = angle
+        self._glide(now, only=name)
+
+    def _stream_to(self, name, angle, now):
+        """Queue a spot that is part of a stream (DEFAULT_CONFIG servo_stream_s), due one stream interval after the
+        last queued spot. False for a spot on its own, which the caller makes the target at once."""
+        window = float(self.cfg.get("servo_stream_s") or 0)
+        # Only with the smooth follow: at once (servo_speed_dps 0) and the fixed-speed glide take each spot as it comes.
+        if float(self.cfg.get("servo_speed_dps") or 0) <= 0 or float(self.cfg.get("servo_smooth_hz") or 0) <= 0:
+            window = 0.0
+        st = self.look_stream.setdefault(name, {"arrivals": collections.deque(maxlen=8), "anchor": None,
+                                                "points": collections.deque()})
+        arrivals, points = st["arrivals"], st["points"]
+        self._stream_step(name, now)
+        if window <= 0 or not arrivals or now - arrivals[-1] > window:
+            arrivals.clear()
+            arrivals.append(now)
+            points.clear()
+            st["anchor"] = None
+            return False
+        arrivals.append(now)
+        # The pace the spots come at, over the last few: a bunch and the gap after it average out to the real pace.
+        period = clamp((arrivals[-1] - arrivals[0]) / (len(arrivals) - 1), 0.02, window)
+        if not points:
+            st["anchor"] = (now, self.servo_target.get(name, self.head_deg.get(name, angle)))
+        start = max(now, points[-1][0]) if points else now
+        # Never more than servo_stream_s behind the newest spot.
+        points.append((min(start + period, now + window), angle))
+        return True
+
+    def _stream_step(self, name, now):
+        """Move a stream's target to where its path is now. Returns how fast the path moves (degrees a second), or
+        None when the servo has no stream."""
+        st = self.look_stream.get(name)
+        if not st or st["anchor"] is None:
+            return None
+        points = st["points"]
+        t0, a0 = st["anchor"]
+        while points and points[0][0] <= now:
+            t0, a0 = points.popleft()
+        st["anchor"] = (t0, a0)
+        if not points:
+            st["anchor"] = None
+            self.servo_target[name] = a0
+            return 0.0
+        t1, a1 = points[0]
+        if t1 - t0 <= 1e-6:
+            self.servo_target[name] = a1
+            return 0.0
+        rate = (a1 - a0) / (t1 - t0)
+        self.servo_target[name] = a0 + rate * (now - t0)
+        return rate
+
+    def _look_goal(self, name, spec):
+        """Where the head is going: the last queued spot of a stream, else its target."""
+        st = self.look_stream.get(name)
+        if st and st["points"]:
+            return st["points"][-1][1]
+        return self.servo_target.get(name, self.head_deg.get(name, spec["center_deg"]))
 
     def _gliding(self, name=None):
         names = [name] if name else list(self.head_deg)
         return any(abs(self.servo_target.get(n, self.head_deg[n]) - self.head_deg[n]) > 1e-6
-                   or abs(self.servo_vel.get(n, 0.0)) > 1e-6 for n in names if n in self.head_deg)
+                   or abs(self.servo_vel.get(n, 0.0)) > 1e-6
+                   or bool((self.look_stream.get(n) or {}).get("points")) for n in names if n in self.head_deg)
 
     def _glide(self, now, only=None):
         """Each servo one step along a smooth path to its target (DEFAULT_CONFIG: servo_smooth_hz, servo_speed_dps,
@@ -478,9 +575,13 @@ class ADR036(Plugin):
         speed = float(self.cfg.get("servo_speed_dps") or 0)
         accel = float(self.cfg.get("servo_accel_dps2") or 0)
         w = 2.0 * math.pi * float(self.cfg.get("servo_smooth_hz") or 0)
-        for name, target in self.servo_target.items():
+        lead = clamp(float(self.cfg.get("servo_stream_lead") or 0), 0.0, 1.0)
+        for name in list(self.servo_target):
             if only is not None and name != only:
                 continue
+            # Along a stream the target moves; its speed leads the follow (servo_stream_lead).
+            path = self._stream_step(name, now) or 0.0
+            target = self.servo_target[name]
             at = self.head_deg.get(name, target)
             v = self.servo_vel.get(name, 0.0)
             last = self.servo_step_at.get(name)
@@ -496,13 +597,15 @@ class ADR036(Plugin):
                 nxt = target if abs(target - at) <= step + 1e-6 else at + (step if target > at else -step)
                 v = 0.0 if nxt == target else math.copysign(speed, target - at)
             else:
-                a = w * w * (target - at) - 2.0 * w * v
+                a = w * w * (target - at) + 2.0 * w * (lead * path - v)
                 if accel > 0:
                     a = clamp(a, -accel, accel)
                 v = clamp(v + a * dt, -speed, speed)
                 nxt = at + v * dt
-                # Arrived, or this step would pass it: there, and still.
-                if (abs(target - nxt) <= SERVO_SNAP_DEG and abs(v) <= SERVO_SNAP_DPS) or (target - at) * (target - nxt) < 0:
+                # Arrived, or this step would pass it: there, and still. A target still moving along a stream is
+                # followed through, never snapped to.
+                if not path and ((abs(target - nxt) <= SERVO_SNAP_DEG and abs(v) <= SERVO_SNAP_DPS)
+                                 or (target - at) * (target - nxt) < 0):
                     nxt, v = target, 0.0
             if nxt == at and v == 0.0 and name not in self.servo_off:
                 self.servo_vel[name] = 0.0
@@ -538,6 +641,7 @@ class ADR036(Plugin):
         for name, at in self.head_deg.items():
             self.servo_target[name] = at
             self.servo_vel[name] = 0.0
+        self.look_stream.clear()
 
     def _front_scale(self):
         """1.0, or less while the head looks ahead at something close: the front guard (DEFAULT_CONFIG)."""
@@ -678,7 +782,7 @@ class ADR036(Plugin):
         # Where the head is going (or holds), in the commands' -1..1: Bot shows it on every viewer's look pad, so a pad
         # never starts from the centre while the camera points elsewhere (2026-12-01).
         if self.servos:
-            sensors["look"] = {name: servo_value(self.servo_target.get(name, self.head_deg.get(name, spec["center_deg"])), spec)
+            sensors["look"] = {name: servo_value(self._look_goal(name, spec), spec)
                                for name, (_, spec) in self.servos.items()}
         if self.distance is not None:
             sensors["distance_cm"] = self._read("ultrasonic", lambda: round(self.distance.distance * 100.0, 1))

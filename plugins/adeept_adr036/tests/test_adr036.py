@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -130,6 +131,16 @@ class WiringTest(Base):
         self.assertEqual(caps["camera"]["h264_command"][:3], ["rpicam-vid", "-t", "0"])
         self.assertIn("640", caps["camera"]["h264_command"])
         self.assertFalse(caps["camera"]["jpeg"])
+
+    def test_the_camera_runs_at_30_with_a_set_bitrate_and_keyframes(self):
+        argv = self.p.describe({"backend": "fake"})["camera"]["h264_command"]
+        opt = lambda name: argv[argv.index(name) + 1]  # noqa: E731
+        self.assertEqual((opt("--framerate"), opt("--bitrate"), opt("--intra")), ("30", "2500000", "60"))
+        self.assertEqual(argv[-2:], ["-o", "-"])
+        own = self.p.describe({"camera": {"framerate": 25, "bitrate": 0, "intra_s": 0}})["camera"]["h264_command"]
+        self.assertEqual(own[own.index("--framerate") + 1], "25")
+        self.assertNotIn("--bitrate", own)
+        self.assertNotIn("--intra", own)
 
 
 class DifferentialTest(Base):
@@ -373,6 +384,84 @@ class SmoothFollowTest(Base):
         steps = follow_the_pad(self)
         self.assertGreater(min(steps), 0)  # never stands still while the finger moves
         self.assertLess(max(steps) / min(steps), 1.5)  # and its speed hardly varies
+
+
+def bunched_drag(test, seconds=1.6):
+    """The same drag as follow_the_pad, delivered the way Wi-Fi often does: nothing, then three spots at once, every
+    240 ms. The pan servo's step at each loop once it is under way, and its angle after the drag has settled."""
+    steps, value, before, pending = [], 0.0, test.hw.servos["pan"].angle, []
+    for i in range(int(seconds / 0.02)):
+        if i % 4 == 0:
+            value = min(1.0, value + 0.045)
+            pending.append(round(value, 3))
+        if i % 12 == 11:
+            for v in pending:
+                test.cmd("actuator", {"name": "pan", "value": v})
+            pending = []
+        test.advance(0.02)
+        now = test.hw.servos["pan"].angle
+        if i >= 30:
+            steps.append(now - before)
+        before = now
+    for v in pending:
+        test.cmd("actuator", {"name": "pan", "value": v})
+    return steps, value
+
+
+def unevenness(steps):
+    """How much the head's speed varies: the spread of its steps over their mean."""
+    mean = sum(steps) / len(steps)
+    return (sum((x - mean) ** 2 for x in steps) / len(steps)) ** 0.5 / mean
+
+
+class LookStreamTest(Base):
+    """A drag's spots are played back at the pace they arrive, so spots that come bunched move the head as evenly as
+    spots that come steadily (the owner, 2026-12-03: "improve camera movement more")."""
+    config = {"backend": "fake", "servo_release_s": 0}
+
+    def test_bunched_spots_move_the_head_evenly(self):
+        steps, _ = bunched_drag(self)
+        self.assertGreater(min(steps), 0)  # it never stands still in a gap
+        self.assertLess(unevenness(steps), 0.25)
+
+    def test_it_is_more_even_than_taking_each_spot_as_it_comes(self):
+        steps, _ = bunched_drag(self)
+        other = type("Other", (Base,), {"config": dict(self.config, servo_stream_s=0), "runTest": lambda s: None})()
+        other.setUp()
+        before, _ = bunched_drag(other)
+        self.assertLess(unevenness(steps), unevenness(before) * 0.8)
+
+    def test_it_ends_on_the_last_spot_and_never_passes_it(self):
+        _, value = bunched_drag(self)
+        goal = servo_angle(value, DEFAULT_CONFIG["servos"]["pan"])
+        most = 0.0
+        for _ in range(150):
+            self.advance(0.02)
+            most = max(most, self.hw.servos["pan"].angle)
+        self.assertAlmostEqual(self.hw.servos["pan"].angle, goal)
+        self.assertLessEqual(most, goal + 1e-9)
+
+    def test_a_spot_on_its_own_is_the_target_at_once(self):
+        self.cmd("actuator", {"name": "pan", "value": 0.5})
+        self.assertEqual(self.p.servo_target["pan"], servo_angle(0.5, DEFAULT_CONFIG["servos"]["pan"]))
+        self.assertFalse(self.p.look_stream["pan"]["points"])
+
+    def test_the_pads_are_told_the_last_spot(self):
+        _, value = bunched_drag(self, seconds=0.8)
+        self.assertAlmostEqual(value, 0.45)
+        spec = DEFAULT_CONFIG["servos"]["pan"]
+        self.assertTrue(self.p.look_stream["pan"]["points"])  # still on its way there
+        self.assertEqual(servo_value(self.p._look_goal("pan", spec), spec), round(0.045 * 10, 3))
+        self.advance(1.0)
+        self.assertEqual(self.last()["sensors"]["look"]["pan"], round(0.045 * 10, 3))
+
+    def test_stop_drops_the_spots_still_to_come(self):
+        bunched_drag(self, seconds=0.5)
+        self.send({"op": "stop"})
+        here = self.hw.servos["pan"].angle
+        for _ in range(50):
+            self.advance(0.02)
+        self.assertEqual(self.hw.servos["pan"].angle, here)
 
 
 class FixedSpeedGlideTest(Base):
@@ -712,6 +801,13 @@ CARDS = """ 0 [vc4hdmi0       ]: vc4-hdmi - vc4-hdmi-0
                       Generic USB2.0 Device at usb-0000:01:00.0-1.4, full speed
 """
 MP3 = base64.b64encode(b"ID3\x04\x00fake-mp3").decode()
+# `amixer -c Device scontents` on the owner's robot (a GEMBIRD USB speaker), 2026-12-03.
+SCONTENTS = """Simple mixer control 'PCM',0
+  Capabilities: pvolume pvolume-joined pswitch pswitch-joined
+  Playback channels: Mono
+  Limits: Playback 0 - 255
+  Mono: Playback 102 [40%] [on]
+"""
 
 
 class SpeakerTest(Base):
@@ -733,6 +829,20 @@ class SpeakerTest(Base):
                 self.played.append((argv, f.read()))
             self.done.release()
         self.p.speaker_run = run
+        self.mixer = []
+        self.scontents = SCONTENTS
+
+        def mixer(argv):
+            self.mixer.append(" ".join(argv))
+            return self.scontents if "scontents" in argv else ""
+        self.p.speaker_mixer_run = mixer
+
+    def until(self, check):
+        for _ in range(200):
+            if check():
+                return True
+            time.sleep(0.01)
+        return False
 
     def tearDown(self):
         speaker.read_cards = self.cards
@@ -768,7 +878,50 @@ class SpeakerTest(Base):
         self.assertEqual(argv[-3:], ["-f", "alsa", "plughw:CARD=Device"])
         self.assertTrue(argv[argv.index("-i") + 1].endswith(".mp3"))
         self.assertTrue(argv2[argv2.index("-i") + 1].endswith(".wav"))
-        self.assertIn("volume=1.00", argv)
+        af = argv[argv.index("-af") + 1].split(",")
+        self.assertIn("volume=1.00", af)
+        self.assertIn("loudnorm=I=-14:TP=-1.5:LRA=9", af)  # evened out, loud
+        self.assertIn("alimiter=limit=0.9:level=disabled", af)  # and never over the top
+        self.assertEqual(af[-2:], ["adelay=250:all=1", "apad=pad_dur=0.3"])  # room for a waking card, and the last word
+
+    def test_the_card_is_loud_while_it_talks_and_muted_after(self):
+        """The owner, 12-03: "kinda quiet … it also makes a buzzing noise … when no one is talking dont make it on"."""
+        self.assertTrue(self.until(lambda: self.mixer[-1:] == ["amixer -q -c Device sset PCM,0 mute"]))  # from the start
+        self.cmd("say", {"text": "one", "audio_b64": MP3}, id="s1")
+        self.cmd("say", {"text": "two", "audio_b64": MP3}, id="s2")
+        self.wait_played(2)
+        self.assertTrue(self.until(lambda: self.mixer[-1] == "amixer -q -c Device sset PCM,0 mute"))
+        sets = [m for m in self.mixer if " sset " in m]
+        self.assertEqual(sets[0], "amixer -q -c Device sset PCM,0 mute")
+        self.assertIn("amixer -q -c Device sset PCM,0 100% unmute", sets)
+        self.assertLessEqual(sets.count("amixer -q -c Device sset PCM,0 mute"), 3)  # once at the start, after each run
+        self.assertEqual(len([m for m in self.mixer if "scontents" in m]), 1)  # the control is looked up once
+
+    def test_a_card_without_a_volume_is_left_alone(self):
+        self.scontents = "Simple mixer control 'Mic',0\n  Capabilities: cvolume cswitch\n"
+        self.p.close()
+        self.p.speaker = None
+        self.mixer.clear()
+        quiet = speaker.Speaker("plughw:CARD=Device", "/usr/bin/ffmpeg", run=lambda argv: None,
+                                mixer_run=self.p.speaker_mixer_run)
+        try:
+            quiet.play({"audio_b64": MP3})
+            self.assertTrue(self.until(lambda: quiet.played == 1))
+            self.assertEqual([m for m in self.mixer if " sset " in m], [])
+        finally:
+            quiet.close()
+
+    def test_card_names_and_settings(self):
+        self.assertEqual(speaker.card_of("plughw:CARD=Device"), "Device")
+        self.assertEqual(speaker.card_of("plughw:CARD=Device,DEV=0"), "Device")
+        self.assertEqual(speaker.card_of("hw:3,0"), "3")
+        self.assertIsNone(speaker.card_of("default"))
+        plain = speaker.Speaker("default", "/usr/bin/ffmpeg", loudness=0, run=lambda argv: None)
+        try:
+            self.assertIsNone(plain.mixer)  # no card to turn up
+            self.assertNotIn("loudnorm", plain.filters())  # 0: as made
+        finally:
+            plain.close()
 
     def test_refusals(self):
         self.assertEqual(self.cmd("say", {"text": "hi"})["fault_code"], "unsupported")
