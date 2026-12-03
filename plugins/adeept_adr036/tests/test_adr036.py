@@ -267,34 +267,56 @@ class StrafeReversedTest(Base):
 
 
 class GlideTest(Base):
-    """The head glides to a far target at servo_speed_dps (60 by default), never jumps (the owner, 2026-12-01)."""
+    """The head goes to a far target on a smooth path: never over servo_speed_dps (60), its speed never changing faster
+    than servo_accel_dps2 (600), easing in at the end, never a jump (the owner, 2026-12-01 and 2026-12-03)."""
+    config = {"backend": "fake", "servo_release_s": 0}  # the pulse stays on: these watch the path
 
     def test_far_target_glides(self):
         self.assertEqual(self.cmd("actuator", {"name": "pan", "value": 1})["op"], "ack")
         first = self.hw.servos["pan"].angle
-        self.assertAlmostEqual(first, 90 + 60 * 0.02)  # one loop's step at once, not the 80 degrees
+        self.assertGreater(first, 90)
+        self.assertLessEqual(first - 90, 600 * 0.02 * 0.02 + 1e-9)  # it starts gently, not at full speed
         for _ in range(25):  # half a second of 20 ms loops
             self.advance(0.02)
-        self.assertAlmostEqual(self.hw.servos["pan"].angle, 90 + 60 * 0.52, delta=60 * 0.02 + 1e-6)
+        self.assertGreater(self.hw.servos["pan"].angle, 110)
+        self.assertLess(self.hw.servos["pan"].angle, 90 + 60 * 0.52)
         for _ in range(100):
             self.advance(0.02)
         self.assertEqual(self.hw.servos["pan"].angle, 170)  # arrives and stays
 
-    def test_every_step_is_small(self):
+    def test_every_step_is_small_and_the_speed_changes_gently(self):
         self.cmd("ptz", {"pan": -1, "tilt": 1})
-        before = {"pan": self.hw.servos["pan"].angle, "tilt": self.hw.servos["tilt"].angle}
+        before = {name: self.hw.servos[name].angle for name in ("pan", "tilt")}
+        step = {name: before[name] - 90.0 for name in ("pan", "tilt")}  # the command's own first step
         for _ in range(200):
             self.advance(0.02)
             for name in ("pan", "tilt"):
                 now = self.hw.servos[name].angle
-                self.assertLessEqual(abs(now - before[name]), 60 * 0.02 + 1e-9)
+                moved = now - before[name]
+                self.assertLessEqual(abs(moved), 60 * 0.02 + 1e-9)
+                # The last step onto the target may stop it (SERVO_SNAP_*); every other change of speed is gentle.
+                if now not in (10, 150):
+                    self.assertLessEqual(abs(moved - step[name]), 600 * 0.02 * 0.02 + 1e-9)
+                step[name] = moved
                 before[name] = now
         self.assertEqual((self.hw.servos["pan"].angle, self.hw.servos["tilt"].angle), (10, 150))
 
+    def test_it_never_passes_the_target(self):
+        self.cmd("actuator", {"name": "pan", "value": 0.3})  # 90 -> 114
+        seen = []
+        for _ in range(150):
+            self.advance(0.02)
+            seen.append(self.hw.servos["pan"].angle)
+        self.assertEqual(seen, sorted(seen))
+        self.assertEqual(max(seen), 90 + 80 * 0.3)
+
     def test_a_late_loop_moves_at_most_a_tenth_of_a_second(self):
         self.cmd("actuator", {"name": "tilt", "value": 1})
+        start = self.hw.servos["tilt"].angle
         self.advance(2.0)
-        self.assertAlmostEqual(self.hw.servos["tilt"].angle, 90 + 60 * 0.12)
+        moved = self.hw.servos["tilt"].angle - start
+        self.assertGreater(moved, 0)
+        self.assertLessEqual(moved, 60 * 0.1 + 1e-9)
 
     def test_stop_holds_where_it_is(self):
         self.cmd("actuator", {"name": "pan", "value": 1})
@@ -324,6 +346,93 @@ class GlideTest(Base):
         for _ in range(5):
             self.cmd("drive", {"throttle": 0.5, "steer": 0.2})
         self.assertEqual(len([w for w in self.hw.writes if w.get("dev") == "pwm"]), writes)
+
+
+def follow_the_pad(test, seconds=1.6):
+    """The panel's look pad dragged steadily right: a new pan spot every 80 ms, each 0.045 of the pad further (its
+    LOOK_SEND_MS and LOOK_MAX_STEP), the loop every 20 ms. The pan servo's step at each loop, once it is under way."""
+    steps, value, before = [], 0.0, test.hw.servos["pan"].angle
+    for i in range(int(seconds / 0.02)):
+        if i % 4 == 0:
+            value = min(1.0, value + 0.045)
+            test.cmd("actuator", {"name": "pan", "value": round(value, 3)})
+        test.advance(0.02)
+        now = test.hw.servos["pan"].angle
+        if i >= 20:  # after the first 0.4 s
+            steps.append(now - before)
+        before = now
+    return steps
+
+
+class SmoothFollowTest(Base):
+    """A drag on the look pad moves the head in one smooth motion, not a stop at every spot the pad sends (the owner,
+    2026-12-03: "movements still jaggedy with the camera tilt/pan")."""
+    config = {"backend": "fake", "servo_release_s": 0}
+
+    def test_a_stream_of_spots_moves_without_stopping(self):
+        steps = follow_the_pad(self)
+        self.assertGreater(min(steps), 0)  # never stands still while the finger moves
+        self.assertLess(max(steps) / min(steps), 1.5)  # and its speed hardly varies
+
+
+class FixedSpeedGlideTest(Base):
+    """servo_smooth_hz 0 is the old fixed-speed glide: it arrives at each spot and waits for the next (what was jaggedy)."""
+    config = {"backend": "fake", "servo_release_s": 0, "servo_smooth_hz": 0}
+
+    def test_it_stops_at_every_spot(self):
+        steps = follow_the_pad(self)
+        self.assertEqual(min(steps), 0)
+
+
+class RestTest(Base):
+    """A servo still for servo_release_s (1 s) has its pulse turned off, so it stops hunting and squeaking (the owner,
+    2026-12-03: "the motors squeak alot even when idle"); the next move turns it on where it stopped."""
+
+    def test_the_pulse_rests_after_a_second_still(self):
+        for _ in range(45):
+            self.advance(0.02)
+        self.assertEqual((self.hw.servos["pan"].angle, self.hw.servos["tilt"].angle), (90, 90))  # 0.9 s: still on
+        for _ in range(10):
+            self.advance(0.02)
+        self.assertEqual((self.hw.servos["pan"].angle, self.hw.servos["tilt"].angle), (None, None))
+
+    def test_a_move_turns_it_on_where_it_stopped(self):
+        for _ in range(60):
+            self.advance(0.02)
+        self.assertIsNone(self.hw.servos["pan"].angle)
+        self.cmd("actuator", {"name": "pan", "value": 0.5})
+        first = self.hw.servos["pan"].angle
+        self.assertIsNotNone(first)
+        self.assertLessEqual(abs(first - 90), 60 * 0.02)  # from where it was, no jump
+        self.assertIsNone(self.hw.servos["tilt"].angle)  # the other one rests on
+        for _ in range(40):
+            self.advance(0.02)
+        self.assertIsNotNone(self.hw.servos["pan"].angle)  # moving: on
+
+    def test_the_same_spot_again_does_not_wake_it(self):
+        for _ in range(60):
+            self.advance(0.02)
+        self.cmd("actuator", {"name": "pan", "value": 0})
+        self.advance(0.02)
+        self.assertIsNone(self.hw.servos["pan"].angle)
+
+    def test_telemetry_still_says_where_it_points(self):
+        self.cmd("ptz", {"pan": 0.5, "tilt": 0})
+        for _ in range(150):
+            self.advance(0.02)
+        self.assertIsNone(self.hw.servos["pan"].angle)
+        self.advance(0.6)
+        self.assertEqual(self.last()["sensors"]["look"]["pan"], 0.5)
+
+
+class HoldPulseTest(Base):
+    """servo_release_s 0 keeps the pulse on (a head whose gears do not hold it)."""
+    config = {"backend": "fake", "servo_release_s": 0}
+
+    def test_never_rests(self):
+        for _ in range(200):
+            self.advance(0.02)
+        self.assertEqual((self.hw.servos["pan"].angle, self.hw.servos["tilt"].angle), (90, 90))
 
 
 class FrontGuardTest(Base):

@@ -26,9 +26,12 @@ from openvibe_plugin import Fault, Plugin, clamp
 
 from . import hardware, speaker
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 MOTOR_NAMES = ("front_left", "rear_left", "rear_right", "front_right")
+# A servo this near its target, this slowly, has arrived (half a PWM step at 50 Hz is about 0.23 degrees).
+SERVO_SNAP_DEG = 0.25
+SERVO_SNAP_DPS = 3.0
 
 DEFAULT_CONFIG = {
     "backend": "auto",  # auto (real on a Raspberry Pi, fault elsewhere) | real | fake
@@ -42,6 +45,18 @@ DEFAULT_CONFIG = {
     # agent, the crowd) swung the camera across at the servo's full speed (the owner, 2026-12-01: "can make the motor
     # move extremely fast"); the head now glides there at this rate. 0 moves at once.
     "servo_speed_dps": 60,
+    # How the head gets there (the owner, 2026-12-03: "movements still jaggedy with the camera tilt/pan"). The look pad
+    # sends a new spot every 80 ms; gliding at a fixed speed to each one and stopping there moved the head in starts and
+    # stops, and a late packet made a longer stop. The head now follows its target on a smooth path: a critically damped
+    # follow (servo_smooth_hz: how quickly it closes in), its speed never over servo_speed_dps and never changing faster
+    # than servo_accel_dps2, so it eases out, glides through a stream of spots, and eases in. 0 smooth_hz: the fixed-speed
+    # glide as before.
+    "servo_accel_dps2": 600,
+    "servo_smooth_hz": 2.0,
+    # A servo holding still with its pulse on hunts around the spot and squeaks (the owner, 2026-12-03: "the motors
+    # squeak alot even when idle"). After this many seconds at rest its pulse is turned off; its gears hold a camera
+    # head, and the next move turns it on where it stopped. 0 keeps the pulse on.
+    "servo_release_s": 1.0,
     "wheels": "ordinary",  # ordinary (differential) | mecanum
     # Mecanum wheels on the wrong corners (the kit's A and B swapped) slide the wrong way while forward and turning are
     # right (2026-12-01: a driver said strafing felt reversed). true flips the sideways axis only.
@@ -218,6 +233,9 @@ class ADR036(Plugin):
         self.head_deg = {}  # name -> the angle last set (the front guard reads where the head looks)
         self.servo_target = {}  # name -> the angle the head is gliding to
         self.servo_step_at = {}  # name -> when its glide last stepped
+        self.servo_vel = {}  # name -> how fast it is turning now (degrees a second, + toward higher angles)
+        self.servo_rest_since = {}  # name -> since when it has been still at its target
+        self.servo_off = set()  # names whose pulse is off (at rest, servo_release_s)
         self.guard_state = "clear"
         self.distance = None
         self.line = {}
@@ -298,6 +316,7 @@ class ADR036(Plugin):
                 self.servos[name][0].angle = float(s["center_deg"])
                 self.head_deg[name] = float(s["center_deg"])
                 self.servo_target[name] = float(s["center_deg"])
+                self.servo_vel[name] = 0.0
         except Exception as e:
             self.motors, self.servos = {}, {}
             self._release()
@@ -450,30 +469,75 @@ class ADR036(Plugin):
 
     def _gliding(self, name=None):
         names = [name] if name else list(self.head_deg)
-        return any(abs(self.servo_target.get(n, self.head_deg[n]) - self.head_deg[n]) > 1e-6 for n in names if n in self.head_deg)
+        return any(abs(self.servo_target.get(n, self.head_deg[n]) - self.head_deg[n]) > 1e-6
+                   or abs(self.servo_vel.get(n, 0.0)) > 1e-6 for n in names if n in self.head_deg)
 
     def _glide(self, now, only=None):
-        """Each servo one step nearer its target: at most servo_speed_dps for the time since its last step."""
+        """Each servo one step along a smooth path to its target (DEFAULT_CONFIG: servo_smooth_hz, servo_speed_dps,
+        servo_accel_dps2), or at most servo_speed_dps straight there when servo_smooth_hz is 0."""
         speed = float(self.cfg.get("servo_speed_dps") or 0)
+        accel = float(self.cfg.get("servo_accel_dps2") or 0)
+        w = 2.0 * math.pi * float(self.cfg.get("servo_smooth_hz") or 0)
         for name, target in self.servo_target.items():
             if only is not None and name != only:
                 continue
             at = self.head_deg.get(name, target)
+            v = self.servo_vel.get(name, 0.0)
             last = self.servo_step_at.get(name)
             # One loop's worth when it starts; a late loop moves at most 0.1 s worth.
             dt = 0.02 if last is None else clamp(now - last, 0.0, 0.1)
             self.servo_step_at[name] = now
-            if abs(target - at) <= 1e-6:
+            if abs(target - at) <= 1e-6 and abs(v) <= 1e-6:
                 continue
-            step = speed * dt
-            nxt = target if speed <= 0 or abs(target - at) <= step + 1e-6 else at + (step if target > at else -step)
-            self.servos[name][0].angle = nxt
-            self.head_deg[name] = nxt
+            if speed <= 0:
+                nxt, v = target, 0.0
+            elif w <= 0:
+                step = speed * dt
+                nxt = target if abs(target - at) <= step + 1e-6 else at + (step if target > at else -step)
+                v = 0.0 if nxt == target else math.copysign(speed, target - at)
+            else:
+                a = w * w * (target - at) - 2.0 * w * v
+                if accel > 0:
+                    a = clamp(a, -accel, accel)
+                v = clamp(v + a * dt, -speed, speed)
+                nxt = at + v * dt
+                # Arrived, or this step would pass it: there, and still.
+                if (abs(target - nxt) <= SERVO_SNAP_DEG and abs(v) <= SERVO_SNAP_DPS) or (target - at) * (target - nxt) < 0:
+                    nxt, v = target, 0.0
+            if nxt == at and v == 0.0 and name not in self.servo_off:
+                self.servo_vel[name] = 0.0
+                continue
+            self._set_servo(name, nxt)
+            self.servo_vel[name] = v
+
+    def _set_servo(self, name, angle):
+        """Point a servo (its pulse on again if it was resting)."""
+        self.servos[name][0].angle = angle
+        self.head_deg[name] = angle
+        self.servo_off.discard(name)
+        self.servo_rest_since.pop(name, None)
+
+    def _rest_servos(self, now):
+        """A servo still at its target for servo_release_s: its pulse off, so it stops hunting (and squeaking)."""
+        hold = float(self.cfg.get("servo_release_s") or 0)
+        if hold <= 0:
+            return
+        for name, (servo, _) in self.servos.items():
+            if name in self.servo_off:
+                continue
+            if self._gliding(name):
+                self.servo_rest_since.pop(name, None)
+                continue
+            since = self.servo_rest_since.setdefault(name, now)
+            if now - since >= hold:
+                servo.angle = None
+                self.servo_off.add(name)
 
     def hold_head(self):
         """The head stops where it is now, not where it was going."""
         for name, at in self.head_deg.items():
             self.servo_target[name] = at
+            self.servo_vel[name] = 0.0
 
     def _front_scale(self):
         """1.0, or less while the head looks ahead at something close: the front guard (DEFAULT_CONFIG)."""
@@ -596,6 +660,11 @@ class ADR036(Plugin):
             except Exception as e:
                 self.hold_head()
                 self.log("adeept_adr036: servo step failed: %r", e)
+        if self.servos:
+            try:
+                self._rest_servos(now)
+            except Exception as e:
+                self.log("adeept_adr036: servo rest failed: %r", e)
         if self.buzzer_until is not None and now >= self.buzzer_until:
             try:
                 self._buzzer_off()
