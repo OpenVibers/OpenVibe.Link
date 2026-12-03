@@ -562,6 +562,62 @@ class FrontGuardTest(Base):
         self.assertStopped()
 
 
+    def test_no_echo_yet_is_no_wall(self):
+        """A sensor that has heard nothing (facing open space) neither stops a forward drive nor reports 0 cm."""
+        self.hw.distance_m = None
+        self.cmd("drive", {"x": 1})
+        self.assertEqual(self.speeds(), FORWARD)
+        self.advance(0.6)
+        t = self.last()
+        self.assertNotIn("distance_cm", t.get("sensors", {}))
+        self.assertEqual(t["faults"], [], "no echo yet is not a fault")
+
+
+class NeverWaitingDistanceTest(unittest.TestCase):
+    """The real sensor never blocks the plugin (12-03: a robot facing open space at start-up froze every command)."""
+
+    def test_partial_and_none_before_the_first_echo(self):
+        import sys
+        import types
+        made = {}
+
+        class _Queue:
+            def __init__(self):
+                self.queue = []
+
+        class _Sensor:
+            def __init__(self, **kw):
+                made.update(kw)
+                self._queue = _Queue()
+
+            @property
+            def distance(self):
+                return 0.42
+
+            def close(self):
+                made["closed"] = True
+
+        fake = types.ModuleType("gpiozero")
+        fake.DistanceSensor = _Sensor
+        had = sys.modules.get("gpiozero")
+        sys.modules["gpiozero"] = fake
+        try:
+            hw = hardware.RealHardware.__new__(hardware.RealHardware)
+            hw._closables = []
+            d = hw.distance_sensor(echo=24, trigger=23, max_distance=2.0)
+        finally:
+            if had is None:
+                del sys.modules["gpiozero"]
+            else:
+                sys.modules["gpiozero"] = had
+        self.assertIs(made["partial"], True, "the readings so far count: it never waits for a full set")
+        self.assertIsNone(d.distance, "no echo yet: unknown, never 0 m")
+        d._sensor._queue.queue.append(0.42)
+        self.assertEqual(d.distance, 0.42)
+        hw._closables[0]()
+        self.assertTrue(made["closed"])
+
+
 class FrontGuardOffTest(Base):
     config = {"backend": "fake", "wheels": "mecanum", "front_guard": {"enabled": False}}
 
