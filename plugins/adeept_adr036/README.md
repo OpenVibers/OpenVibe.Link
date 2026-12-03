@@ -45,6 +45,10 @@ Enable I2C and SPI (`raspi-config`), then `pip install './plugins/sdk' './plugin
 | `servo_pulse` | `{"min_pulse": 500, "max_pulse": 2400, "actuation_range": 180}` | |
 | `servos.pan` | `{"channel": 0, "min_deg": 10, "max_deg": 170, "center_deg": 90, "invert": false}` | |
 | `servos.tilt` | `{"channel": 1, "min_deg": 30, "max_deg": 150, "center_deg": 90, "invert": false}` | |
+| `servo_speed_dps` | `60` | The head's top speed (degrees a second); `0` moves at once |
+| `servo_accel_dps2` | `600` | How fast that speed may change, so moves ease out and in |
+| `servo_smooth_hz` | `2.0` | The head follows its target on a smooth, critically damped path: a look-pad drag (a spot every 80 ms) is one motion, not a stop at each spot. `0` is the old fixed-speed glide |
+| `servo_release_s` | `1.0` | After this long still, a servo's pulse is turned off so it stops hunting and squeaking; the next move turns it on where it stopped. `0` keeps the pulse on |
 | `ultrasonic` | `{"echo": 24, "trigger": 23, "max_distance_m": 2.0}` | |
 | `line` | `{"left": 22, "middle": 27, "right": 17, "invert": false}` | |
 | `battery` | `{"i2c_bus": 1, "address": 0x48, "channel": 0, "adc_vref": 5.2, "r_top": 3000, "r_bottom": 1000, "full_volts": 8.4, "warning_volts": 6.0, "median_window": 5}` | `low_battery` event once below the warning |
@@ -64,7 +68,7 @@ Enable I2C and SPI (`raspi-config`), then `pip install './plugins/sdk' './plugin
   chat TTS, in the voice each person equipped) on the speaker, after the ones before it; `{"text", "skip": true}`
   stops the clip playing and drops the waiting ones. The robot has no voice of its own, so plain text is refused.
   Without a speaker the plugin advertises no `say`.
-* `stop` / `estop` / `halt`: wheels to 0 and buzzer off; servos hold their position. Speech plays on.
+* `stop` / `estop` / `halt`: wheels to 0 and buzzer off; servos hold their position (where they are, mid-move). Speech plays on.
 
 Telemetry (2 Hz): `battery {volts, percent, low}`, `sensors {distance_cm, line {left, middle, right}, look {pan, tilt}}`
 (`look`: where the head is going or holds, -1..1 as the commands say it; Bot shows it on every look pad) and `faults`
