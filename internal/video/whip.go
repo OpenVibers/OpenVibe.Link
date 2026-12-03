@@ -181,10 +181,11 @@ func (p *Publisher) SetVoiceSink(sink func() []byte) {
 	p.voice.Store(&voiceSinkHolder{sink: sink})
 }
 
-// SetMicFrames gives the publisher a microphone (MicSource.Frames). Each frame goes out as it comes, so the
-// microphone's own clock paces the track: never on the 20 ms ticker, never between silence frames (2026-12-02: a
-// frame a moment late became a silence frame and the next one doubled up, which crackled). An agent's voice still
-// goes first. The audio track must be on (Options.Audio).
+// SetMicFrames gives the publisher a microphone (MicSource.Frames). Its frames wait in a short queue and leave on the
+// 20 ms beat; a beat with none waiting is skipped, never filled with a silence frame while the microphone runs
+// (2026-12-02: a late frame turned into silence, another Opus config, and crackled; frames sent as they came left in
+// pairs, 40 ms apart, and viewers' players kept stretching the sound). An agent's voice still goes first. The audio
+// track must be on (Options.Audio).
 func (p *Publisher) SetMicFrames(frames <-chan []byte) {
 	p.mic.Store(&micHolder{frames: frames})
 }
@@ -203,6 +204,9 @@ type voiceSinkHolder struct{ sink func() []byte }
 // OpusSilence is one 20 ms silence frame (pion/webrtc e2e_test.go's silentOpusFrame: 8 kHz mono, 20 ms).
 var OpusSilence = []byte{0xf8, 0xff, 0xfe}
 
+// micQueueMax is how many microphone frames may wait for the beat (80 ms): more, and the oldest go.
+const micQueueMax = 4
+
 func (p *Publisher) sendSilence(ctx context.Context, track *webrtc.TrackLocalStaticSample) {
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
@@ -211,21 +215,32 @@ func (p *Publisher) sendSilence(ctx context.Context, track *webrtc.TrackLocalSta
 		micFrames = h.frames
 	}
 	var lastMic time.Time
+	var queue [][]byte
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case frame := <-micFrames:
 			lastMic = time.Now()
-			if p.mute.Load() {
+			queue = append(queue, frame)
+			if len(queue) > micQueueMax { // a burst, or the mic's clock a little fast: the oldest go
+				queue = queue[len(queue)-micQueueMax:]
+			}
+		case <-tick.C:
+			if len(queue) > 0 {
+				frame := queue[0]
+				queue = queue[1:]
+				if p.mute.Load() {
+					continue
+				}
+				if voice := p.voiceFrame(); voice != nil {
+					frame = voice
+				}
+				_ = track.WriteSample(media.Sample{Data: frame, Duration: 20 * time.Millisecond})
 				continue
 			}
-			if voice := p.voiceFrame(); voice != nil {
-				frame = voice
-			}
-			_ = track.WriteSample(media.Sample{Data: frame, Duration: 20 * time.Millisecond})
-		case <-tick.C:
-			// While the microphone runs it paces the track; the ticker only fills in when it has stopped.
+			// No frame waiting: while the microphone runs this beat is skipped (its next frame is a moment late);
+			// the silence frames fill in only once it has stopped.
 			if time.Since(lastMic) < 250*time.Millisecond {
 				continue
 			}

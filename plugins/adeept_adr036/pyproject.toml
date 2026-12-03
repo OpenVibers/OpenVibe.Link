@@ -13,6 +13,9 @@ dependencies = ["openvibe-plugin"]
 [project.optional-dependencies]
 pi = [
     "adafruit-circuitpython-pca9685",
+    # Blinka 10.4 refuses to drive the board with gpiod below 2.2.2 (2026-12-02: the plugin faulted at boot, "PCA9685 at
+    # 0x5f: Blinka found installed platform dependencies with unsupported versions").
+    "gpiod>=2.2.2,<3",
     "adafruit-circuitpython-motor",
     "gpiozero",
     "spidev",
