@@ -123,9 +123,11 @@ class RealHardware:
 
     def distance_sensor(self, echo, trigger, max_distance):
         from gpiozero import DistanceSensor
-        d = DistanceSensor(echo=echo, trigger=trigger, max_distance=max_distance)
+        # partial: the readings so far count. Without it .distance waits for a full set of echoes, forever when none
+        # comes (a robot facing open space), and the plugin's one loop waited with it: every command timed out (the owner, 2026-12-03: "now its broken completely cant even look around").
+        d = DistanceSensor(echo=echo, trigger=trigger, max_distance=max_distance, partial=True)
         self._closables.append(d.close)
-        return d  # .distance in metres, 0..max_distance
+        return NeverWaitingDistance(d)  # .distance in metres, 0..max_distance, or None before its first echo
 
     def input_pin(self, pin):
         from gpiozero import InputDevice
@@ -192,13 +194,33 @@ class _FakeServo:
         self.hw.record(dev="servo", name=self.name, channel=self.channel, angle=value)
 
 
+class NeverWaitingDistance:
+    """gpiozero's DistanceSensor (partial=True) that says None, unknown, until it has heard an echo: a partial sensor
+    with no readings answers 0.0 m, which the front guard would take for a wall at the bumper and hold every forward
+    drive."""
+
+    def __init__(self, sensor):
+        self._sensor = sensor
+
+    @property
+    def distance(self):
+        q = getattr(getattr(self._sensor, "_queue", None), "queue", None)
+        if q is not None and len(q) == 0:
+            return None
+        return self._sensor.distance
+
+    def close(self):
+        self._sensor.close()
+
+
 class _FakeDistance:
     def __init__(self, hw, echo, trigger, max_distance):
         self.hw, self.echo, self.trigger, self.max_distance = hw, echo, trigger, max_distance
 
     @property
     def distance(self):
-        return min(self.hw.distance_m, self.max_distance)
+        # None: no echo yet (NeverWaitingDistance).
+        return None if self.hw.distance_m is None else min(self.hw.distance_m, self.max_distance)
 
 
 class _FakeInput:

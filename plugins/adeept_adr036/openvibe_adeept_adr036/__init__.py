@@ -26,7 +26,7 @@ from openvibe_plugin import Fault, Plugin, clamp
 
 from . import hardware, speaker
 
-__version__ = "0.7.0"
+__version__ = "0.7.1"
 
 MOTOR_NAMES = ("front_left", "rear_left", "rear_right", "front_right")
 # A servo this near its target, this slowly, has arrived (half a PWM step at 50 Hz is about 0.23 degrees).
@@ -654,7 +654,10 @@ class ADR036(Plugin):
                 if abs(self.head_deg.get(name, centre) - centre) > float(g.get(key, 0)):
                     return 1.0
         try:
-            cm = float(self.distance.distance) * 100.0
+            d = self.distance.distance
+            if d is None:  # no echo yet: no guard, never a wall that is not there
+                return 1.0
+            cm = float(d) * 100.0
         except Exception:
             return 1.0
         stop, slow = float(g.get("stop_cm", 12)), float(g.get("slow_cm", 30))
@@ -785,7 +788,10 @@ class ADR036(Plugin):
             sensors["look"] = {name: servo_value(self._look_goal(name, spec), spec)
                                for name, (_, spec) in self.servos.items()}
         if self.distance is not None:
-            sensors["distance_cm"] = self._read("ultrasonic", lambda: round(self.distance.distance * 100.0, 1))
+            # None before the sensor's first echo: no distance yet, which is not a fault.
+            cm = self._read("ultrasonic", self._distance_cm)
+            if cm is not None:
+                sensors["distance_cm"] = cm
         if self.line:
             inv = bool(self.cfg["line"].get("invert"))
             sensors["line"] = self._read("line", lambda: {k: bool(d.value) != inv for k, d in self.line.items()})
@@ -807,6 +813,10 @@ class ADR036(Plugin):
         if self.faults.get(component, "").startswith("read failed"):
             del self.faults[component]
         return value
+
+    def _distance_cm(self):
+        d = self.distance.distance
+        return None if d is None else round(d * 100.0, 1)
 
     def _battery(self):
         b = self.cfg["battery"]
