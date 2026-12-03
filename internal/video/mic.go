@@ -84,14 +84,25 @@ func (m *MicSource) argvFor(device string) []string {
 	}
 	return []string{tool, "-hide_banner", "-loglevel", "error", "-nostdin",
 		"-f", "alsa", "-ac", "1", "-ar", "48000", "-i", device,
-		// A low cut (rumble, handling), gentle noise reduction and a limiter, so a loud sound never clips (2026-12-02:
-		// "sounds like shit with a lot of clipping noise"; the USB mic came up at full gain with its own AGC on).
-		"-af", "highpass=f=90,afftdn=nf=-25,alimiter=limit=0.89:level=disabled",
+		// MicFilter: rumble out, noise down, peaks held (see its comment).
+		"-af", MicFilter,
 		"-c:a", "libopus", "-b:a", "64k", "-vbr", "on", "-application", "audio", "-frame_duration", "20",
 		// In-band FEC: a packet lost on the robot's Wi-Fi is rebuilt from the next one (the viewers' decoders use it).
 		"-fec", "1", "-packet_loss", "10",
 		"-f", "ogg", "-page_duration", "20000", "-flush_packets", "1", "pipe:1"}
 }
+
+// MicFilter is the microphone's ffmpeg filter chain. A robot's mic sits on the chassis: on the Adeept (2026-12-02)
+// 98 % of what a USB mic heard was below 300 Hz, tones from 20 to 270 Hz pulsing three times a second (the board's
+// and charger's buzz through the body), which buried speech ("the mic is still trash"). Two 2-pole high-passes at
+// 150 Hz (24 dB an octave), a low-pass at 9 kHz (above it a cheap mic gives hiss), adaptive FFT noise reduction that
+// follows a steady hum (tn), and a limiter below full scale so the encoder never clips.
+const MicFilter = "highpass=f=150:poles=2,highpass=f=150:poles=2,lowpass=f=9000,afftdn=nf=-30:tn=1,alimiter=limit=0.8:level=disabled"
+
+// MicStall is how long a running microphone may produce nothing before its ffmpeg is restarted. A Raspberry Pi has no
+// clock battery: an ffmpeg started at boot, before the clock is set, went silent when the clock jumped 11 minutes
+// (2026-12-02), and only a restart brought the sound back.
+var MicStall = 3 * time.Second
 
 // MicPoll is how often a microphone that is not plugged in is looked for again.
 var MicPoll = 10 * time.Second
@@ -159,7 +170,31 @@ func (m *MicSource) runOnce(ctx context.Context, device string) error {
 	}
 	m.state.Store("live")
 	m.Log.Info("microphone on", "device", device)
+	// The stall watchdog: no frame for MicStall (after a first grace of twice that) kills ffmpeg; Run starts it again.
+	var lastFrame atomic.Int64
+	lastFrame.Store(time.Now().Add(MicStall).UnixNano())
+	watch, stopWatch := context.WithCancel(ctx)
+	defer stopWatch()
+	go func() {
+		tick := time.NewTicker(MicStall / 3)
+		defer tick.Stop()
+		for {
+			select {
+			case <-watch.Done():
+				return
+			case <-tick.C:
+				if time.Since(time.Unix(0, lastFrame.Load())) > MicStall {
+					m.Log.Warn("microphone stalled; restarting it", "device", device, "silent_for", MicStall)
+					if cmd.Process != nil {
+						_ = cmd.Process.Kill()
+					}
+					return
+				}
+			}
+		}
+	}()
 	readErr := ReadOggOpus(bufio.NewReaderSize(out, 64*1024), func(frame []byte) {
+		lastFrame.Store(time.Now().UnixNano())
 		select {
 		case m.frames <- frame:
 		default: // full: the oldest goes (Next keeps the backlog short anyway)
