@@ -911,6 +911,10 @@ func (n *Agent) command(c protocol.Command, sentMS int64, seq uint64, received m
 		nack(protocol.FaultUnsupported, "no driver on this device handles "+c.Kind)
 		return
 	}
+	// The microphone hears the motors: its denoiser comes in as they start and goes as they stop (video/mic_motors.go).
+	if c.Kind == protocol.KindDrive && n.mic != nil {
+		n.mic.Motors(driveMoves(value), time.Now().Add(time.Duration(deadline)*time.Millisecond))
+	}
 	// Where it came from, unchanged, so a driver can check it without keeping old ids (Maticus, 2026-10-26, LOOI).
 	prov := &plugins.Provenance{Session: session, Seq: seq, IssuedAtMS: sentMS, ExpiresAtMS: c.DeadlineMS, ClockUncertaintyMS: uncertainty}
 	// The window counts from receipt, not from now: nothing the Agent does after the frame arrived extends it.
@@ -1959,4 +1963,18 @@ func (n *Agent) control(r localctl.Request) localctl.Response {
 		return localctl.Response{OK: true, Data: b}
 	}
 	return localctl.Response{Error: fmt.Sprintf("unknown command %q", strings.TrimSpace(r.Cmd))}
+}
+
+// driveMoves says whether a drive value turns the wheels: any of its numbers (x, y, rotation, speed, turn …) away from 0.
+func driveMoves(value json.RawMessage) bool {
+	var v map[string]any
+	if json.Unmarshal(value, &v) != nil {
+		return false
+	}
+	for _, x := range v {
+		if f, ok := x.(float64); ok && (f > 0.02 || f < -0.02) {
+			return true
+		}
+	}
+	return false
 }

@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -32,6 +33,11 @@ type MicSource struct {
 
 	frames chan []byte
 	state  atomic.Value // "starting", "live", "retrying: <why>"
+
+	// PlainFilter keeps MicFilter alone (no motor denoiser, mic_motors.go), whatever the ffmpeg has.
+	PlainFilter bool
+	motors      *motorState
+	motorsOnce  sync.Once
 }
 
 // findMicrophone is FindMicrophone (tests replace it).
@@ -75,17 +81,20 @@ func (m *MicSource) Next() []byte {
 }
 
 // Argv is the ffmpeg command for the device.
-func (m *MicSource) Argv() []string { return m.argvFor(m.Device) }
+func (m *MicSource) Argv() []string { return m.argvFor(m.Device, MicFilter) }
 
-func (m *MicSource) argvFor(device string) []string {
-	tool := m.FFmpeg
-	if tool == "" {
-		tool = "ffmpeg"
+func (m *MicSource) tool() string {
+	if m.FFmpeg == "" {
+		return "ffmpeg"
 	}
-	return []string{tool, "-hide_banner", "-loglevel", "error", "-nostdin",
+	return m.FFmpeg
+}
+
+func (m *MicSource) argvFor(device, filter string) []string {
+	return []string{m.tool(), "-hide_banner", "-loglevel", "error", "-nostdin",
 		"-f", "alsa", "-ac", "1", "-ar", "48000", "-i", device,
-		// MicFilter: rumble out, noise down, peaks held (see its comment).
-		"-af", MicFilter,
+		// MicFilter: rumble out, noise down, peaks held (see its comment); with the motor denoiser when it can.
+		"-af", filter,
 		"-c:a", "libopus", "-b:a", "64k", "-vbr", "on", "-application", "audio", "-frame_duration", "20",
 		// In-band FEC: a packet lost on the robot's Wi-Fi is rebuilt from the next one (the viewers' decoders use it).
 		"-fec", "1", "-packet_loss", "10",
@@ -156,8 +165,27 @@ func (m *MicSource) Run(ctx context.Context) {
 	}
 }
 
+// motorFilter is the filter chain with the motor denoiser and the address its commands go to, or MicFilter and "" when
+// this ffmpeg cannot (no arnndn or azmq), the model cannot be written, or PlainFilter says not to.
+func (m *MicSource) motorFilter() (string, string) {
+	if m.PlainFilter || !ffmpegHasMotorFilters(m.tool()) {
+		return MicFilter, ""
+	}
+	model, err := modelFile()
+	if err != nil {
+		m.Log.Warn("microphone without the motor denoiser", "err", err)
+		return MicFilter, ""
+	}
+	addr, err := freeLoopbackPort()
+	if err != nil {
+		return MicFilter, ""
+	}
+	return MotorFilterFor(addr, model), addr
+}
+
 func (m *MicSource) runOnce(ctx context.Context, device string) error {
-	argv := m.argvFor(device)
+	filter, zaddr := m.motorFilter()
+	argv := m.argvFor(device, filter)
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	var stderr strings.Builder
 	cmd.Stderr = &limitedWriter{w: &stderr, n: 2000}
@@ -169,7 +197,12 @@ func (m *MicSource) runOnce(ctx context.Context, device string) error {
 		return err
 	}
 	m.state.Store("live")
-	m.Log.Info("microphone on", "device", device)
+	m.Log.Info("microphone on", "device", device, "motor_denoiser", zaddr != "")
+	if zaddr != "" {
+		stopMotors := make(chan struct{})
+		defer close(stopMotors)
+		go m.followMotors(stopMotors, newZmqReq(zaddr)) // it closes its own connection when stopped
+	}
 	// The stall watchdog: no frame for MicStall (after a first grace of twice that) kills ffmpeg; Run starts it again.
 	var lastFrame atomic.Int64
 	lastFrame.Store(time.Now().Add(MicStall).UnixNano())

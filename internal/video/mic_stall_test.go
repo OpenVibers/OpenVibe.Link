@@ -24,6 +24,7 @@ func TestMicStallRestartsASilentFFmpeg(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := NewMicSource("plughw:CARD=Mic,DEV=0", fake, nil)
+	m.PlainFilter = true // the stand-in never lists its filters (mic_motors.go asks a real ffmpeg once, up to 5 s)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	start := time.Now()
