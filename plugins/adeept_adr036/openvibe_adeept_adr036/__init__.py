@@ -26,12 +26,14 @@ from openvibe_plugin import Fault, Plugin, clamp
 
 from . import hardware, speaker
 
-__version__ = "0.7.1"
+__version__ = "0.8.0"
 
 MOTOR_NAMES = ("front_left", "rear_left", "rear_right", "front_right")
-# A servo this near its target, this slowly, has arrived (half a PWM step at 50 Hz is about 0.23 degrees).
-SERVO_SNAP_DEG = 0.25
-SERVO_SNAP_DPS = 3.0
+# A servo this near its target, this slowly, has arrived: the last step goes straight there. One PWM step at 50 Hz is
+# about 0.46 degrees and a hobby servo ignores less than that, so creeping the last half degree in tiny steps only made
+# the head settle late and unevenly (2026-12-05).
+SERVO_SNAP_DEG = 0.6
+SERVO_SNAP_DPS = 8.0
 
 DEFAULT_CONFIG = {
     "backend": "auto",  # auto (real on a Raspberry Pi, fault elsewhere) | real | fake
@@ -517,13 +519,20 @@ class ADR036(Plugin):
                                                 "points": collections.deque()})
         arrivals, points = st["arrivals"], st["points"]
         self._stream_step(name, now)
+        # A stream is a drag: at least two spots just before this one. Two clicks that happen to arrive close together
+        # are two places, not a path: following a path through the first made the head swing toward a spot already left
+        # and come back past the second (the owner, 2026-12-05: "kind of goes there and then … wiggles around").
         if window <= 0 or not arrivals or now - arrivals[-1] > window:
             arrivals.clear()
             arrivals.append(now)
             points.clear()
             st["anchor"] = None
             return False
+        dragging = len(arrivals) >= 2 and now - arrivals[-2] <= 2 * window
         arrivals.append(now)
+        if not dragging and not points:
+            st["anchor"] = None
+            return False
         # The pace the spots come at, over the last few: a bunch and the gap after it average out to the real pace.
         period = clamp((arrivals[-1] - arrivals[0]) / (len(arrivals) - 1), 0.02, window)
         if not points:
