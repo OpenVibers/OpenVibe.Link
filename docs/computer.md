@@ -114,6 +114,20 @@ A program runs in its own process group with the Link account's rights, at most 
 from `screencapture` (macOS), `grim` (Wayland) or `import`, `scrot` or `gnome-screenshot` (X11), so the Link must run in
 your graphical session for `screen`; without one the plugin simply does not offer it.
 
+### Text on the screen, clicks by words, receipts (Link automations step 1)
+
+- **`screen` with `find`** (`{"kind": "screen", "find": "Save changes"}`): where that text is written on the screen,
+  read with tesseract (`apt install tesseract-ocr`, `brew install tesseract`). The answer is the screenshot's `width`
+  and `height` and `matches`, best first: `{text, x, y, w, h, cx, cy, score}` in that screenshot's pixels. Case and
+  punctuation are ignored and a small misread is forgiven; light words on a dark theme or a coloured button are read
+  too. Same level as `screen` (observe).
+- **`input` with `target`** (`{"kind": "input", "action": "click", "target": "Save"}`): clicks the middle of the best
+  match, read from the screen when the action runs (after any approval). No match: refused (`bad_value`), never a
+  guessed pixel. For move, click, double_click and right_click, on this machine's screen and its desks.
+- **`receipt: true`** on any input: after the action, `receipt` says whether the screen changed (`changed`), where
+  (`box`, in a 960-wide picture's pixels) and a JPEG `crop` of that part. Nothing changed usually means the input
+  missed. Needs Pillow.
+
 ### The live screen (`screen_stream`, Link v0.12.0)
 
 You can watch your machine's screen live on openvibe.bot (**Your machines** → **Show screen**), for 30 seconds to
