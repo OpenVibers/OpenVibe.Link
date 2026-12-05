@@ -129,6 +129,7 @@ from .sandbox_desk import SandboxDesktop
 from .egress import EgressProxy, not_public
 from .stream import PageScreencast, capture_kinds, desktop_capture
 from .files import Files, Handles
+from . import ocr as _ocr
 
 # The desk stream's curtain heartbeat: the core declares the curtain lost if it hears nothing for two seconds, so this
 # must stay well under that (and the test patches it to run fast).
@@ -175,6 +176,11 @@ SCREEN_MAX_BYTES = 300 * 1024
 STREAM_WIDTH = 1600
 STREAM_QUALITY = 70
 STREAM_MAX_FAILURES = 5
+# Input receipts (automations step 1): the picture's width, the wait for the screen to settle, and the level difference
+# that counts as a change (JPEG noise stays under it).
+RECEIPT_WIDTH = 960
+RECEIPT_SETTLE_S = 0.35
+RECEIPT_THRESHOLD = 24
 INPUT_ACTIONS = frozenset({"move", "click", "double_click", "right_click", "scroll", "type", "key"})
 BROWSER_READS = frozenset({"read", "screenshot", "close", "active_origin"})
 # page_check (plan §AD.25): opens a page like open does (so it is an act at level ask) and answers it as a phone and a
@@ -1031,6 +1037,12 @@ class Computer(Plugin):
             tool = self._x11_tool() if desk_env else self._screen_tool()
             if not tool:
                 raise Fault("unsupported", "no screen capture tool on this machine")
+            if v.get("find") is not None:
+                # Where a text is on the screen (automations step 1): its boxes in a screenshot's pixels, with that
+                # screenshot's width and height, ready for input's x, y, width and height.
+                query = self._find_query(v.get("find"))
+                width = _int(v.get("max_width"), "max_width", 640, 3840, 2560)
+                return self._start(cmd, lambda: self._find_on_screen(tool, width, query, env=desk_env))
             width = _int(v.get("max_width"), "max_width", 320, 3840, 1280)
             return self._start(cmd, lambda: self._screen(tool, width, env=desk_env))
         if cmd.kind == "screen_stream":
@@ -2406,7 +2418,21 @@ class Computer(Plugin):
         if action not in INPUT_ACTIONS:
             raise Fault("bad_value", "action is one of %s" % ", ".join(sorted(INPUT_ACTIONS)))
         point = None
-        if action in POINT_ACTIONS or (action == "scroll" and v.get("x") is not None):
+        # A point by its words (automations step 1): target "Save" clicks the middle of where "Save" is written, read
+        # from the screen when the action runs (after any approval), never a guessed pixel.
+        target = None
+        if v.get("target") is not None:
+            if action not in POINT_ACTIONS:
+                raise Fault("bad_value", "target is for move, click, double_click and right_click")
+            if v.get("x") is not None or v.get("y") is not None:
+                raise Fault("bad_value", "give target or x and y, not both")
+            if tool == "page" or lent is not None:
+                raise Fault("unsupported", "target works on this machine's screen and its desks")
+            target = self._find_query(v.get("target"))
+        receipt = v.get("receipt") is True
+        if target is not None:
+            pass
+        elif action in POINT_ACTIONS or (action == "scroll" and v.get("x") is not None):
             x = _int(v.get("x"), "x", 0, 16384, None)
             y = _int(v.get("y"), "y", 0, 16384, None)
             if x is None or y is None:
@@ -2432,9 +2458,31 @@ class Computer(Plugin):
                 raise Fault("bad_value", "keys is one key or chord, for example Return or ctrl+s")
 
         def run():
+            nonlocal point
             self._check_identity()
             if tool == "page":
                 return self._on_page(desk, lambda b: self._page_input(b, action, point, v))
+            if lent is None and (target is not None or receipt):
+                shot_tool = self._x11_tool() if env else self._screen_tool()
+                if target is not None:
+                    if not shot_tool:
+                        raise Fault("unsupported", "no screen capture tool on this machine")
+                    found = self._find_on_screen(shot_tool, 2560, target, env=env)
+                    if not found["matches"]:
+                        raise Fault("bad_value", 'no "%s" on the screen' % target[:60])
+                    best = found["matches"][0]
+                    point = (best["cx"], best["cy"], found["width"], found["height"])
+                before = self._receipt_shot(shot_tool, env) if receipt and shot_tool else None
+                out = run_point()
+                if target is not None:
+                    out["target"] = {"text": best["text"], "box": [best["x"], best["y"], best["w"], best["h"]],
+                                     "width": found["width"], "height": found["height"]}
+                if receipt:
+                    out["receipt"] = self._receipt(shot_tool, before, env) if before is not None else {"available": False}
+                return out
+            return run_point()
+
+        def run_point():
             if lent is not None:
                 # A lent desktop: the same xdotool command, run inside its sandbox by its helper.
                 at = self._desk_scale(point, desk) if point else None
@@ -2487,9 +2535,13 @@ class Computer(Plugin):
             summary = "press %s%s" % (_plain(v["keys"]), where)
         elif action == "scroll":
             summary = "scroll %s %d%s" % ("up" if v["dy"] < 0 else "down", abs(v["dy"]), where)
+        elif target is not None:
+            summary = "%s on the text %r%s" % (action.replace("_", " "), _plain(target)[:80], where)
         else:
             x, y, w, h = point
             summary = "%s at %d, %d%s%s" % (action.replace("_", " "), x, y, " of a %d×%d picture of the screen" % (w, h) if w else "", where)
+        if receipt:
+            summary += ", with a receipt"
         return run, summary
 
     def _desk_scale(self, point, desk="private"):
@@ -2604,6 +2656,60 @@ class Computer(Plugin):
                 if self.which("gnome-screenshot"):
                     return ("gnome-screenshot", lambda out: ["gnome-screenshot", "-f", out])
         return None
+
+    # ---- text on the screen and receipts (automations step 1) ----------------------------------------------------------
+    @staticmethod
+    def _find_query(value):
+        if not isinstance(value, str) or not value.strip() or len(value) > _ocr.MAX_QUERY or "\x00" in value:
+            raise Fault("bad_value", "the text to find is 1 to %d characters" % _ocr.MAX_QUERY)
+        return value.strip()
+
+    def _find_on_screen(self, tool, max_width, query, env=None):
+        """Where a text is written on the screen: {width, height, matches: [{text, x, y, w, h, cx, cy, score}]}."""
+        if not _ocr.available(self.which):
+            raise Fault("unsupported", "finding text needs tesseract (apt install tesseract-ocr, brew install tesseract)")
+        shot = self._screen(tool, max_width, env=env)
+        try:
+            words = _ocr.read_words(base64.b64decode(shot["content_b64"]))
+        except _ocr.OcrError as e:
+            raise Fault("hardware", str(e))
+        return {"width": shot["width"], "height": shot["height"], "query": query, "matches": _ocr.find(words, query)}
+
+    def _receipt_shot(self, tool, env=None):
+        """A small picture of the screen before an input, for its receipt; None when there is no way to take or compare one."""
+        if not self._have_pillow():
+            return None
+        try:
+            return self._screen(tool, RECEIPT_WIDTH, env=env)
+        except Fault:
+            return None
+
+    def _receipt(self, tool, before, env=None):
+        """What an input changed on the screen: whether anything did, where (in the receipt picture's pixels), and a
+        crop of that part after the change. "Nothing changed" usually means the input missed."""
+        import io
+        from PIL import Image, ImageChops
+        time.sleep(RECEIPT_SETTLE_S)
+        after = self._receipt_shot(tool, env)
+        if after is None:
+            return {"available": False}
+        a = Image.open(io.BytesIO(base64.b64decode(before["content_b64"]))).convert("L")
+        b_rgb = Image.open(io.BytesIO(base64.b64decode(after["content_b64"]))).convert("RGB")
+        b = b_rgb.convert("L")
+        if a.size != b.size:
+            return {"available": True, "changed": True, "box": [0, 0, b.size[0], b.size[1]], "width": b.size[0], "height": b.size[1], "note": "the screen changed size"}
+        # JPEG noise is a few levels; a real change is more.
+        box = ImageChops.difference(a, b).point(lambda px: 255 if px > RECEIPT_THRESHOLD else 0).getbbox()
+        out = {"available": True, "changed": bool(box), "width": b.size[0], "height": b.size[1]}
+        if box:
+            x0, y0, x1, y1 = box
+            out["box"] = [x0, y0, x1 - x0, y1 - y0]
+            pad = 12
+            crop = b_rgb.crop((max(0, x0 - pad), max(0, y0 - pad), min(b.size[0], x1 + pad), min(b.size[1], y1 + pad)))
+            buf = io.BytesIO()
+            crop.save(buf, format="JPEG", quality=70)
+            out["crop"] = {"format": "jpeg", "width": crop.size[0], "height": crop.size[1], "content_b64": base64.b64encode(buf.getvalue()).decode("ascii")}
+        return out
 
     def _screen(self, tool, max_width, env=None):
         self._check_identity()
