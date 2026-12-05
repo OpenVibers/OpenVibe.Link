@@ -1076,6 +1076,13 @@ $SUDO rm -rf "$STATE/plugins"
 $SUDO mkdir -p "$STATE/plugins"
 $SUDO tar -xzf "$TMP/openvibe-link-plugins.tar.gz" -C "$STATE/plugins"
 if [ ! -x "$STATE/venv/bin/python" ]; then
+	# A fresh Ubuntu or Debian server (a rented VPS) has python3 without venv: add it rather than stop (12-05, a TierHive
+	# Ubuntu 24.04 VPS stopped here).
+	if ! python3 -c 'import ensurepip' >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+		say "installing python3-venv (the plugins' environment needs it)"
+		$SUDO apt-get update -qq >/dev/null 2>&1 || true
+		$SUDO apt-get install -y -qq python3-venv >/dev/null 2>&1 || say "warning: apt-get could not install python3-venv"
+	fi
 	say "creating the plugin environment in $STATE/venv"
 	# --system-site-packages lets the Pi use the OS's picamera2/lgpio builds.
 	$SUDO python3 -m venv --system-site-packages "$STATE/venv" || die "python3 -m venv failed (sudo apt install python3-venv)"
