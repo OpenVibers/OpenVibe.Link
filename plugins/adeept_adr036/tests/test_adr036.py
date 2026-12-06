@@ -483,7 +483,8 @@ class RestTest(Base):
         self.assertEqual((self.hw.servos["pan"].angle, self.hw.servos["tilt"].angle), (90, 90))  # 0.9 s: still on
         for _ in range(10):
             self.advance(0.02)
-        self.assertEqual((self.hw.servos["pan"].angle, self.hw.servos["tilt"].angle), (None, None))
+        # the pan rests; the tilt holds the camera's weight (2026-12-06: released, the head sank and snapped back)
+        self.assertEqual((self.hw.servos["pan"].angle, self.hw.servos["tilt"].angle), (None, 90))
 
     def test_a_move_turns_it_on_where_it_stopped(self):
         for _ in range(60):
@@ -493,7 +494,7 @@ class RestTest(Base):
         first = self.hw.servos["pan"].angle
         self.assertIsNotNone(first)
         self.assertLessEqual(abs(first - 90), 60 * 0.02)  # from where it was, no jump
-        self.assertIsNone(self.hw.servos["tilt"].angle)  # the other one rests on
+        self.assertEqual(self.hw.servos["tilt"].angle, 90)  # the tilt holds where it is
         for _ in range(40):
             self.advance(0.02)
         self.assertIsNotNone(self.hw.servos["pan"].angle)  # moving: on
@@ -512,6 +513,16 @@ class RestTest(Base):
         self.assertIsNone(self.hw.servos["pan"].angle)
         self.advance(0.6)
         self.assertEqual(self.last()["sensors"]["look"]["pan"], 0.5)
+
+
+class TiltReleaseTest(Base):
+    """A servo's own release_s overrides servo_release_s: a tilt set to rest does rest, a pan set to hold does hold."""
+    config = {"backend": "fake", "servos": {"tilt": {"release_s": 1.0}, "pan": {"release_s": 0}}}
+
+    def test_each_servo_its_own(self):
+        for _ in range(60):
+            self.advance(0.02)
+        self.assertEqual((self.hw.servos["pan"].angle, self.hw.servos["tilt"].angle), (90, None))
 
 
 class HoldPulseTest(Base):

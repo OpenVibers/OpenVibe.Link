@@ -26,7 +26,7 @@ from openvibe_plugin import Fault, Plugin, clamp
 
 from . import hardware, speaker
 
-__version__ = "0.8.0"
+__version__ = "0.8.1"
 
 MOTOR_NAMES = ("front_left", "rear_left", "rear_right", "front_right")
 # A servo this near its target, this slowly, has arrived: the last step goes straight there. One PWM step at 50 Hz is
@@ -65,8 +65,10 @@ DEFAULT_CONFIG = {
     "servo_stream_s": 0.3,
     "servo_stream_lead": 0.5,
     # A servo holding still with its pulse on hunts around the spot and squeaks (the owner, 2026-12-03: "the motors
-    # squeak alot even when idle"). After this many seconds at rest its pulse is turned off; its gears hold a camera
-    # head, and the next move turns it on where it stopped. 0 keeps the pulse on.
+    # squeak alot even when idle"). After this many seconds at rest its pulse is turned off and the next move turns it
+    # on where it stopped. 0 keeps the pulse on. A servo's own "release_s" (servos below) overrides this for it: the
+    # tilt carries the camera's weight, so it holds (2026-12-06, the owner: "the camera still jerks around and makes
+    # weird noises and its stuck looking up": released, the head sank to its stop, and the next move snapped it back).
     "servo_release_s": 1.0,
     "wheels": "ordinary",  # ordinary (differential) | mecanum
     # Mecanum wheels on the wrong corners (the kit's A and B swapped) slide the wrong way while forward and turning are
@@ -96,7 +98,7 @@ DEFAULT_CONFIG = {
     "servo_pulse": {"min_pulse": 500, "max_pulse": 2400, "actuation_range": 180},
     "servos": {
         "pan": {"channel": 0, "min_deg": 10, "max_deg": 170, "center_deg": 90, "invert": False},
-        "tilt": {"channel": 1, "min_deg": 30, "max_deg": 150, "center_deg": 90, "invert": False},
+        "tilt": {"channel": 1, "min_deg": 30, "max_deg": 150, "center_deg": 90, "invert": False, "release_s": 0},
     },
     "ultrasonic": {"echo": 24, "trigger": 23, "max_distance_m": 2.0},
     # The front guard (the owner, 2026-11-30: drivers should not be able to "mash into the wall over and over", but "don't
@@ -631,11 +633,10 @@ class ADR036(Plugin):
 
     def _rest_servos(self, now):
         """A servo still at its target for servo_release_s: its pulse off, so it stops hunting (and squeaking)."""
-        hold = float(self.cfg.get("servo_release_s") or 0)
-        if hold <= 0:
-            return
-        for name, (servo, _) in self.servos.items():
-            if name in self.servo_off:
+        for name, (servo, spec) in self.servos.items():
+            own = spec.get("release_s")
+            hold = float((self.cfg.get("servo_release_s") if own is None else own) or 0)
+            if hold <= 0 or name in self.servo_off:
                 continue
             if self._gliding(name):
                 self.servo_rest_since.pop(name, None)
