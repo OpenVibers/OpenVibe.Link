@@ -432,6 +432,8 @@ class Computer(Plugin):
         self.desk_profile_max_mb = 256
         self.desk_programs = {}    # desk name -> programs started there with detach, ended with the desk
         self.desk_idle_s = 900
+        self.person_quiet_ms = 1500   # input on the person's own screen waits for this much stillness (0: off)
+        self.person_wait_s = 8        # and gives up after this long
         self.browser_locks = {}    # "main" or a desk name -> one action at a time in that browser
         self.resolve = resolve or (lambda host: [ai[4][0] for ai in socket.getaddrinfo(host, None)])
 
@@ -486,6 +488,8 @@ class Computer(Plugin):
         self.allow_desk = config.get("allow_desk", True) is not False
         self.desks.max_desks = _int(config.get("max_desks"), "max_desks", 1, MAX_DESKS_CAP, default_max_desks())
         self.desk_idle_s = _int(config.get("desk_idle_s"), "desk_idle_s", 60, 86400, 900)
+        self.person_quiet_ms = _int(config.get("person_quiet_ms"), "person_quiet_ms", 0, 60000, 1500)
+        self.person_wait_s = _int(config.get("person_wait_s"), "person_wait_s", 1, 120, 8)
         self.desk_profile_max_mb = _int(config.get("desk_profile_max_mb"), "desk_profile_max_mb", 16, 4096, 256)
         self.desks.base_dir = os.path.normpath(os.path.expanduser(config.get("desk_dir") or os.path.join(node_data_dir(), "desks")))
         self.browser_path = config.get("browser_path") or None
@@ -1725,6 +1729,59 @@ class Computer(Plugin):
         except (OSError, AttributeError):
             pass
 
+    # ---- the person always wins (Link automations step 2, 2026-12-05) ---------------------------------------------------
+    def _person_idle_ms(self):
+        """How long the person's keyboard and mouse have been still, in ms, or None when this machine cannot tell
+        (X11: the XScreenSaver extension; macOS: the HID system's idle time)."""
+        if self.platform == "darwin":
+            try:
+                out = subprocess.run(["ioreg", "-c", "IOHIDSystem"], capture_output=True, text=True, timeout=3).stdout
+                m = re.search(r'"HIDIdleTime" = (\d+)', out)
+                return int(m.group(1)) // 1_000_000 if m else None
+            except (OSError, subprocess.SubprocessError):
+                return None
+        if not self.env.get("DISPLAY"):
+            return None
+        try:
+            x11 = ctypes.cdll.LoadLibrary("libX11.so.6")
+            xss = ctypes.cdll.LoadLibrary("libXss.so.1")
+        except OSError:
+            return None
+
+        class Info(ctypes.Structure):
+            _fields_ = [("window", ctypes.c_ulong), ("state", ctypes.c_int), ("kind", ctypes.c_int),
+                        ("til_or_since", ctypes.c_ulong), ("idle", ctypes.c_ulong), ("eventMask", ctypes.c_ulong)]
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        xss.XScreenSaverAllocInfo.restype = ctypes.POINTER(Info)
+        d = x11.XOpenDisplay(self.env.get("DISPLAY").encode())
+        if not d:
+            return None
+        try:
+            info = xss.XScreenSaverAllocInfo()
+            xss.XScreenSaverQueryInfo(ctypes.c_void_p(d), ctypes.c_ulong(x11.XDefaultRootWindow(ctypes.c_void_p(d))), info)
+            idle = int(info.contents.idle)
+            x11.XFree(info)
+            return idle
+        finally:
+            x11.XCloseDisplay(ctypes.c_void_p(d))
+
+    def _person_first(self):
+        """Input on the person's own screen waits until they have been still for person_quiet_ms, and gives up with
+        busy after person_wait_s rather than fight them for the mouse. Our own last input does not count as theirs."""
+        if not self.person_quiet_ms:
+            return
+        deadline = self.clock() + self.person_wait_s
+        while True:
+            idle = self._person_idle_ms()
+            if idle is None:
+                return   # this machine cannot tell: the approval and the tray stay the guard
+            since_ours = (self.clock() - self.input_ended) * 1000 if self.input_ended else None
+            if idle >= self.person_quiet_ms or (since_ours is not None and since_ours <= idle + 250):
+                return
+            if self.clock() >= deadline:
+                raise Fault("not_ready", "the person is using the computer right now; try again when they stop")
+            time.sleep(0.25)
+
     def _driving(self, run):
         """An input command, counted while it runs so desktop approvals wait it out (INPUT_GUARD_S)."""
         def go():
@@ -2495,6 +2552,8 @@ class Computer(Plugin):
                 if at:
                     out["x"], out["y"] = at
                 return out
+            if not env:
+                self._person_first()   # the person's own screen: never while they are using it
             at = (self._desk_scale(point, desk) if env else self._scale(tool, point)) if point else None
             argv = self._input_argv(tool, action, at, v)
             proc = self._spawn(argv, kind="input", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

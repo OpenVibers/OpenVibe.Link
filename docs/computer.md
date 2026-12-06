@@ -114,6 +114,14 @@ A program runs in its own process group with the Link account's rights, at most 
 from `screencapture` (macOS), `grim` (Wayland) or `import`, `scrot` or `gnome-screenshot` (X11), so the Link must run in
 your graphical session for `screen`; without one the plugin simply does not offer it.
 
+### The person always wins (Link automations step 2)
+
+Input on the person's own screen (not a desk) waits until their keyboard and mouse have been still for
+`person_quiet_ms` (default 1500; 0 turns it off) and gives up after `person_wait_s` (default 8) with `not_ready`
+("the person is using the computer right now"), rather than fight them for the mouse. Link's own last input does not
+count as theirs. X11 reads the XScreenSaver idle time, macOS the HID system's; a machine that cannot tell is guarded by
+the approval and the tray as before. Desks and lent desktops are not gated (nobody types there).
+
 ### Text on the screen, clicks by words, receipts (Link automations step 1)
 
 - **`screen` with `find`** (`{"kind": "screen", "find": "Save changes"}`): where that text is written on the screen,
