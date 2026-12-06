@@ -50,7 +50,7 @@ Enable I2C and SPI (`raspi-config`), then `pip install './plugins/sdk' './plugin
 | `servo_smooth_hz` | `2.0` | The head follows its target on a smooth, critically damped path: a look-pad drag (a spot every 80 ms) is one motion, not a stop at each spot. `0` is the old fixed-speed glide |
 | `servo_stream_s` | `0.3` | A spot within this long of the one before is part of a stream (a look-pad drag): it is queued and reached at the pace the spots arrive, so spots that Wi-Fi delivers bunched still move the head evenly. A spot on its own is the target at once. `0` takes every spot at once |
 | `servo_stream_lead` | `0.5` | How much of a stream's own speed leads the smooth follow (0 to 1), so a long drag does not trail far behind the finger |
-| `servo_release_s` | `1.0` | After this long still, a servo's pulse is turned off so it stops hunting and squeaking; the next move turns it on where it stopped. `0` keeps the pulse on |
+| `servo_release_s` | `1.0` | After this long still, a servo's pulse is turned off so it stops hunting and squeaking; the next move turns it on where it stopped. `0` keeps the pulse on. A servo's own `release_s` (in `servos.pan` / `servos.tilt`) overrides it: the tilt defaults to `0` (it holds the camera's weight; released, the head sank to its stop and snapped back on the next move) |
 | `ultrasonic` | `{"echo": 24, "trigger": 23, "max_distance_m": 2.0}` | |
 | `line` | `{"left": 22, "middle": 27, "right": 17, "invert": false}` | |
 | `battery` | `{"i2c_bus": 1, "address": 0x48, "channel": 0, "adc_vref": 5.2, "r_top": 3000, "r_bottom": 1000, "full_volts": 8.4, "warning_volts": 6.0, "median_window": 5}` | `low_battery` event once below the warning |
