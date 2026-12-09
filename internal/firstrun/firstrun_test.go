@@ -154,6 +154,37 @@ func TestCheck(t *testing.T) {
 	}
 }
 
+// A server that keeps /api/health to host-local probes (openvibe.bot answers 404 there) is up when its front page
+// answers; one whose front page fails too is down, and a 503 on /api/health is a failure at once (no second ask).
+func TestCheckHealthKeptLocal(t *testing.T) {
+	kept := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer kept.Close()
+	gone := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) }))
+	defer gone.Close()
+	asked := []string{}
+	busy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked = append(asked, r.URL.Path)
+		http.Error(w, "no", http.StatusServiceUnavailable)
+	}))
+	defer busy.Close()
+
+	if good, reason := Check(context.Background(), kept.Client(), kept.URL, ""); !good || reason != "" {
+		t.Fatalf("health kept local, front page up: %v %q", good, reason)
+	}
+	if good, reason := Check(context.Background(), gone.Client(), gone.URL, ""); good || !strings.Contains(reason, "OpenVibe.Bot answered HTTP 404") {
+		t.Fatalf("nothing answers: %v %q", good, reason)
+	}
+	if good, reason := Check(context.Background(), busy.Client(), busy.URL, ""); good || !strings.Contains(reason, "HTTP 503") || len(asked) != 1 {
+		t.Fatalf("a 503 is a failure at once: %v %q %v", good, reason, asked)
+	}
+}
+
 func TestGatherNeverStoresTheDirectory(t *testing.T) {
 	dir := t.TempDir()
 	i := Gather(dir)
