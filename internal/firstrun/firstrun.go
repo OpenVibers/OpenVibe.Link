@@ -310,7 +310,9 @@ func scrubAddresses(s string) string {
 }
 
 // Check answers whether this machine reaches Bot and, for a Network-paired machine, Network: GET <origin>/api/health,
-// a 2xx being up. The reason is safe to store (no address, no path) and short.
+// a 2xx being up. A server that keeps its health answer for host-local probes (openvibe.bot answers 404 there: it
+// lists devices and queued events) is asked for its front page instead, so a 404 on /api/health alone is not a
+// failure (12-09: every first run on openvibe.bot reported "Self-check: FAILED"). The reason is safe to store (no address, no path) and short.
 func Check(ctx context.Context, client *http.Client, botURL, networkURL string) (bool, string) {
 	if client == nil {
 		client = &http.Client{Timeout: 8 * time.Second}
@@ -332,25 +334,34 @@ func Check(ctx context.Context, client *http.Client, botURL, networkURL string) 
 }
 
 func probe(ctx context.Context, client *http.Client, name, origin string) (bool, string) {
-	u := strings.TrimSuffix(strings.TrimSpace(origin), "/") + "/api/health"
+	base := strings.TrimSuffix(strings.TrimSpace(origin), "/")
+	ok, reason, status := get(ctx, client, name, base+"/api/health")
+	if !ok && status == http.StatusNotFound {
+		ok, reason, _ = get(ctx, client, name, base+"/")
+	}
+	return ok, reason
+}
+
+// get asks one address: up is a 2xx; the status is 0 when nothing answered.
+func get(ctx context.Context, client *http.Client, name, u string) (bool, string, int) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return false, fmt.Sprintf("%s: the configured address is not usable", name)
+		return false, fmt.Sprintf("%s: the configured address is not usable", name), 0
 	}
 	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return false, fmt.Sprintf("%s did not answer in time", name)
+			return false, fmt.Sprintf("%s did not answer in time", name), 0
 		}
 		var ne net.Error
 		if errors.As(err, &ne) && ne.Timeout() {
-			return false, fmt.Sprintf("%s did not answer in time", name)
+			return false, fmt.Sprintf("%s did not answer in time", name), 0
 		}
-		return false, fmt.Sprintf("%s is unreachable from this machine", name)
+		return false, fmt.Sprintf("%s is unreachable from this machine", name), 0
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
-		return false, fmt.Sprintf("%s answered HTTP %d", name, resp.StatusCode)
+		return false, fmt.Sprintf("%s answered HTTP %d", name, resp.StatusCode), resp.StatusCode
 	}
-	return true, ""
+	return true, "", resp.StatusCode
 }
