@@ -1552,11 +1552,15 @@ if [ "$SERVICE" = 1 ] && [ -z "$LOCAL" ] && [ "$(uname -s)" = Linux ] && command
 """OpenVibe Link, kept current (Link v0.78). When the latest release is newer than this machine's Link and nothing is
 running here, that release's install.sh is checked against its SHA256SUMS and run with the flags the machine was
 installed with (/etc/openvibe-link/install-args), which keeps its pairing. Prints one line saying what it did."""
-import hashlib, json, os, re, shlex, subprocess, sys, tempfile, urllib.request
+import hashlib, json, os, re, shlex, subprocess, sys, tempfile, time, urllib.request
 
 REPO = os.environ.get("OPENVIBE_LINK_REPO", "https://github.com/OpenVibers/OpenVibe.Link")
 ARGS = os.environ.get("OPENVIBE_LINK_INSTALL_ARGS", "/etc/openvibe-link/install-args")
 OFF = os.environ.get("OPENVIBE_LINK_NO_AUTO_UPDATE", "/etc/openvibe-link/no-auto-update")
+# A busy machine is watched for an idle moment instead of skipped (12-10: ov-node-01 runs ~400 CI jobs an hour, so it
+# was never idle at the one look every six hours and stayed on an old Link). Every STEP seconds for up to WAIT.
+WAIT = float(os.environ.get("OPENVIBE_LINK_UPDATE_WAIT", "5400"))
+STEP = max(0.05, float(os.environ.get("OPENVIBE_LINK_UPDATE_STEP", "20")))
 SEMVER = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 
 
@@ -1609,6 +1613,10 @@ def main():
         print("current (v%d.%d.%d)" % have)
         return 0
     why = busy()
+    end = time.time() + WAIT
+    while why and time.time() < end:
+        time.sleep(min(STEP, max(0.0, end - time.time())))
+        why = busy()
     if why:
         print("v%d.%d.%d is out; waiting: %s" % (want + (why,)))
         return 0
