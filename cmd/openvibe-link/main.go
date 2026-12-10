@@ -81,8 +81,10 @@ Usage:
   openvibe-link mcp install claude|codex|muse|opencode   ask before adding to a CLI
   openvibe-link access request <machine> --scope agent,send [--for 1h] [--reason text]
   openvibe-link access list|approve <id>|deny <id>|revoke <id>
-  openvibe-link approve <ID>         let it run
-  openvibe-link deny <ID>            refuse it
+  openvibe-link approve <ID>         let it run (a copilot proposal: accept the step)
+  openvibe-link deny <ID>            refuse it (a copilot proposal: skip the step)
+  openvibe-link edit <ID> <TEXT>     a copilot proposal to type: type TEXT instead (quote it; -- before a TEXT
+                                     that starts with -)
   openvibe-link tray [--autostart on|off]
                     the Link in your notification area (Linux, Windows): what waits with Approve and Deny, stop,
                     resume, Open Link; --autostart starts it when you sign in
@@ -322,6 +324,12 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 			return 2
 		}
 		err = cmdAnswer(g, cmd, positional[0], stdout)
+	case "edit":
+		if len(positional) != 2 {
+			fmt.Fprintln(stderr, "usage: openvibe-link edit <ID> <TEXT>   (quote the text; -- before a text that starts with -)")
+			return 2
+		}
+		err = cmdEdit(g, positional[0], positional[1], stdout)
 	case "tray":
 		err = cmdTray(g, *autoArg, stdout)
 	case "panel":
@@ -862,13 +870,38 @@ func cmdApprovals(g *globals, asJSON bool, stdout io.Writer) error {
 		fmt.Fprintln(stdout, "Nothing waits for approval.")
 		return nil
 	}
+	proposals := false
 	for _, a := range list {
 		age := time.Since(time.UnixMilli(a.At)).Round(time.Second)
 		// The id is quoted so it can be copied into a command; kind and summary are untrusted text and are shown
 		// with their control, ANSI and bidi characters made visible.
-		fmt.Fprintf(stdout, "%q  %s, %s ago: %s\n", a.ID, safety.DisplayText(a.Kind), age, safety.DisplayText(a.Summary))
+		what := safety.DisplayText(a.Kind)
+		if a.Copilot {
+			proposals = true
+			what = "proposed " + what
+			if a.Editable {
+				what += " (text editable)"
+			}
+		}
+		fmt.Fprintf(stdout, "%q  %s, %s ago: %s\n", a.ID, what, age, safety.DisplayText(a.Summary))
 	}
 	fmt.Fprintln(stdout, "\nopenvibe-link approve <ID> lets one run; openvibe-link deny <ID> refuses it.")
+	if proposals {
+		fmt.Fprintln(stdout, "A proposed step: approve accepts it, deny skips it, and openvibe-link edit <ID> '<text>' types your text instead.")
+	}
+	return nil
+}
+
+// cmdEdit accepts a copilot proposal to type with the person's own text.
+func cmdEdit(g *globals, id, text string, stdout io.Writer) error {
+	resp, err := localctl.Call(g.paths.SocketPath(), localctl.Request{Cmd: localctl.CmdEdit, ID: strings.TrimSpace(id), Text: text}, 2*time.Second)
+	if err != nil {
+		return fmt.Errorf("the node is not running (%v)", err)
+	}
+	if !resp.OK {
+		return errors.New(resp.Error)
+	}
+	fmt.Fprintln(stdout, "Accepted with your text: it runs now.")
 	return nil
 }
 
@@ -888,7 +921,7 @@ func cmdAnswer(g *globals, cmd, id string, stdout io.Writer) error {
 	if c == localctl.CmdApprove {
 		fmt.Fprintln(stdout, "Approved: it runs now.")
 	} else {
-		fmt.Fprintln(stdout, "Denied: it does not run.")
+		fmt.Fprintln(stdout, "Denied: it does not run (a proposed step is skipped).")
 	}
 	return nil
 }

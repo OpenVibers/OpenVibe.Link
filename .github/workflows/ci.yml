@@ -220,6 +220,14 @@ jobs:
           OPENVIBE_HEADLESS_SHELL_ROOT="$d" python3 -I <(awk '/update-headless-shell && chmod 0755/{f=1;next} /^PY$/{if(f){exit}} f' install/install.sh)
           OPENVIBE_HEADLESS_SHELL="$d/chrome-headless-shell/chrome-headless-shell" python -m pytest -q plugins/computer/tests/test_browser.py -k RealHeadlessShellTest -rs | tee /tmp/chs.log
           grep -qE '[0-9]+ passed' /tmp/chs.log && ! grep -q skipped /tmp/chs.log
+      # Copilot's outline on a real X11 display (Link automations step 2): the test's own Xvfb, read back with xwininfo,
+      # clicked with xdotool; OPENVIBE_EXPECT_X11 makes a missing tool a failure, not a skip.
+      - name: computer plugin copilot outline (Xvfb)
+        if: matrix.python == '3.11'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb x11-utils xdotool
+          OPENVIBE_EXPECT_X11=1 python -m pytest -q -rs plugins/computer/tests/test_copilot_x11.py | tee /tmp/x11.log
+          grep -qE '[0-9]+ passed' /tmp/x11.log && ! grep -q skipped /tmp/x11.log
       - run: python -m pytest -q plugins/voice/tests
       # The machine-pool tests run llama.cpp RPC's stand-ins in their own user and network namespaces.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true

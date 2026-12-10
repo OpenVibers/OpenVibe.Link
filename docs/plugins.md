@@ -664,7 +664,11 @@ leaves the desktop prompts to the tray.
 
 **SDK additions it uses:** `handle()` may return a dict (the ack's `data`) or raise `Deferred` and answer later with
 `complete(id, data)` / `fail(id, code, message)` from any thread; `on_approval(id, approved)`; kinds that move nothing
-keep their full `deadline_ms` (motion kinds stay capped at 5 s).
+keep their full `deadline_ms` (motion kinds stay capped at 5 s). A copilot proposal (computer.md, "Copilot") is an
+approval whose event says `copilot: true` and `editable`; `openvibe-link edit <id> <text>` answers an editable one with
+`{"op": "approval", "id", "approved": false, "edit": {"text"}}`, which the SDK hands to `on_approval_edited(id, edit)`.
+Its default refuses (`on_approval(id, False)`), and a runtime older than edits sees only `approved: false`: an edit is
+never taken as an approval of the unedited request.
 
 ## Community plugins
 

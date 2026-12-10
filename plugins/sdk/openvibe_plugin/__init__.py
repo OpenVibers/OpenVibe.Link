@@ -306,6 +306,12 @@ class Plugin:
         """The owner answered, on the machine (`openvibe-link approve|deny <id>`), an approval this plugin asked for
         with emit_event("approval", id=…). Runs on the runtime's main thread."""
 
+    def on_approval_edited(self, cid, edit):
+        """The owner changed what a waiting request would do and accepted it (`openvibe-link edit <id> <text>`):
+        edit is {"text": …}. The core sends one only for an approval whose event said editable: true. The default
+        refuses it: a plugin that does not know edits must never run the unedited request in its place."""
+        self.on_approval(cid, False)
+
     def on_voice(self, on, call_word):
         """Vibe by voice (contracts 0.214.0): the owner lets Vibe answer their voice on this machine (on) and chose
         call_word, or stopped it. Sent to plugins whose describe lists the `voice` capability, after every config from
@@ -513,7 +519,11 @@ class Runtime:
         elif op == "approval":
             try:
                 with self.lock:
-                    self.plugin.on_approval(msg.get("id"), msg.get("approved") is True)
+                    # An edit comes with approved false, so a runtime that does not know edits refuses it.
+                    if isinstance(msg.get("edit"), dict):
+                        self.plugin.on_approval_edited(msg.get("id"), msg["edit"])
+                    else:
+                        self.plugin.on_approval(msg.get("id"), msg.get("approved") is True)
             except Exception as e:
                 self.plugin.log("approval handler failed: %r", e)
         elif op == "tray":

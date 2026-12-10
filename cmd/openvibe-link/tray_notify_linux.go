@@ -129,6 +129,9 @@ func (n *dbusNotifier) Ask(a agent.Approval, again string) {
 		if a.Plugin == "machine-access" {
 			actions[1] = "Allow"
 		}
+		if a.Copilot {
+			actions[1], actions[3] = "Accept", "Skip"
+		}
 	} else {
 		body += "\nopenvibe-link approve " + safety.QuoteHint(a.ID) + "  (or deny " + safety.QuoteHint(a.ID) + ")"
 	}
@@ -142,6 +145,12 @@ func (n *dbusNotifier) Ask(a agent.Approval, again string) {
 	hints := map[string]dbus.Variant{"urgency": dbus.MakeVariant(byte(2)), "desktop-entry": dbus.MakeVariant("openvibe-link-tray")}
 	var nid uint32
 	title := "OpenVibe: your agent asks"
+	if a.Copilot {
+		title = "OpenVibe: your agent proposes a step"
+		if a.Editable {
+			body += "\nOther text: openvibe-link edit " + safety.QuoteHint(a.ID) + " '<your text>'"
+		}
+	}
 	if a.Plugin == "machine-access" {
 		title = a.Title
 		if title == "" {

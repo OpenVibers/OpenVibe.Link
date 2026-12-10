@@ -277,6 +277,123 @@ func TestComputerApproveWaitsOutTheMouse(t *testing.T) {
 	}
 }
 
+// Copilot (Link automations step 2): an input the agent proposes waits in the approvals with Copilot (and Editable for
+// typing) whatever the level; approve accepts it, deny skips it (an ack the agent may go on from), and `edit` types the
+// person's text instead. The input tool is a stand-in that records what it was told, and DISPLAY names a display
+// nobody serves: nothing here touches a real screen.
+func TestComputerCopilotAcceptEditSkip(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("xdotool (Linux X11) and cliclick (macOS) are the input tools")
+	}
+	fake := t.TempDir()
+	record := filepath.Join(fake, "input.log")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$OV_FAKE_INPUT_LOG\"\n"
+	for _, name := range []string{"xdotool", "cliclick"} {
+		if err := os.WriteFile(filepath.Join(fake, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e, _ := startComputerWith(t, "trusted", func(pc *config.PluginConfig, _ *Options) {
+		pc.Config["notify"] = false
+		pc.Config["person_quiet_ms"] = 0
+		pc.Env["PATH"] = fake + string(os.PathListSeparator) + os.Getenv("PATH")
+		pc.Env["DISPLAY"] = ":4097"
+		pc.Env["WAYLAND_DISPLAY"] = ""
+		pc.Env["OV_FAKE_INPUT_LOG"] = record
+	})
+	recorded := func() string { b, _ := os.ReadFile(record); return string(b) }
+	propose := func(id string, value map[string]any) Approval {
+		t.Helper()
+		value["copilot"] = true
+		b, _ := json.Marshal(value)
+		if err := e.conn.Command(protocol.Command{ID: id, Kind: protocol.KindInput, Value: b}, 20000); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			for _, a := range e.node.Approvals() {
+				if a.CommandID == id {
+					return a
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("%s was not proposed", id)
+		return Approval{}
+	}
+	call := func(req localctl.Request) localctl.Response {
+		r, _ := localctl.Call(e.paths.SocketPath(), req, 2*time.Second) // a refusal is r.Error
+		return r
+	}
+	reply := func(id string) protocol.Message {
+		t.Helper()
+		m, err := e.conn.Reply(id, 10*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+
+	// A click has no text to change; skipping it is no error, and nothing clicks.
+	a := propose("cp1", map[string]any{"action": "click", "x": 10, "y": 20})
+	if !a.Copilot || a.Editable || a.Summary != "Click at 10, 20" {
+		t.Fatalf("click proposal: %+v", a)
+	}
+	if r := call(localctl.Request{Cmd: localctl.CmdEdit, ID: a.ID, Text: "x"}); r.OK || !strings.Contains(r.Error, "no text to change") {
+		t.Fatalf("an edit of a click: %+v", r)
+	}
+	if r := call(localctl.Request{Cmd: localctl.CmdDeny, ID: a.ID}); !r.OK {
+		t.Fatal(r.Error)
+	}
+	d := dataOf(t, reply("cp1"))
+	if d["done"] != false || d["skipped"] != true || d["reason"] != "the person skipped this step" {
+		t.Fatalf("skipped: %v", d)
+	}
+	if note, _ := d["outline"].(string); !strings.HasPrefix(note, "not drawn: ") {
+		t.Fatalf("a display nobody serves: the answer says the outline was not drawn: %v", d)
+	}
+	if recorded() != "" {
+		t.Fatal("a skipped step ran:", recorded())
+	}
+
+	// Accepted: the normal answer. A skipped step touched nothing, so the next one is taken at once.
+	a = propose("cp2", map[string]any{"action": "key", "keys": "ctrl+s"})
+	if r := call(localctl.Request{Cmd: localctl.CmdApprove, ID: a.ID}); !r.OK {
+		t.Fatal("right after a skip:", r.Error)
+	}
+	if d := dataOf(t, reply("cp2")); d["done"] != true || d["action"] != "key" || len(d) != 2 {
+		t.Fatalf("accepted: %v", d)
+	}
+
+	// Typing at trusted still waits for the person; their own text replaces the agent's. Right after the key ran, an
+	// answer is not taken (its keystroke could be what answered): the person answers again a moment later.
+	a = propose("cp3", map[string]any{"action": "type", "text": "hello"})
+	if !a.Copilot || !a.Editable || a.Summary != "Type 'hello' into the focused field" {
+		t.Fatalf("typing proposal: %+v", a)
+	}
+	if r := call(localctl.Request{Cmd: localctl.CmdEdit, ID: a.ID, Text: strings.Repeat("x", 2001)}); r.OK {
+		t.Fatal("an edit longer than one input was taken")
+	}
+	edited := call(localctl.Request{Cmd: localctl.CmdEdit, ID: a.ID, Text: "bye"})
+	if edited.OK || !strings.Contains(edited.Error, "mouse or keyboard") {
+		t.Fatalf("an edit right after the key ran: %+v", edited)
+	}
+	deadline := time.Now().Add(InputGuard + 3*time.Second)
+	for !edited.OK && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+		edited = call(localctl.Request{Cmd: localctl.CmdEdit, ID: a.ID, Text: "bye"})
+	}
+	if !edited.OK {
+		t.Fatal(edited.Error)
+	}
+	if d := dataOf(t, reply("cp3")); d["done"] != true || d["action"] != "type" || d["edited"] != true || len(d) != 3 {
+		t.Fatalf("edited: %v", d)
+	}
+	if got := recorded(); !strings.Contains(got, "bye") || strings.Contains(got, "hello") {
+		t.Fatalf("typed %q", got)
+	}
+}
+
 // The tray says it is there on every poll; the core tells the computer plugin at most every trayRetell, and at once
 // when the tray quits.
 func TestComputerTrayPresenceReachesThePlugin(t *testing.T) {

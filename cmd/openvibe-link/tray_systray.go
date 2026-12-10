@@ -149,12 +149,15 @@ func (u *systrayUI) SetSlots(slots []traySlot) {
 	u.bindings = append([]traySlot(nil), slots...)
 	for _, slot := range slots {
 		item := u.requests.AddSubMenuItem(slot.Label, "")
-		label := "Approve"
+		label, no := "Approve", "Deny"
 		if slot.Approval.Plugin == "machine-access" {
 			label = "Allow"
 		}
+		if slot.Approval.Copilot {
+			label, no = "Accept", "Skip"
+		}
 		approve := item.AddSubMenuItem(label, "Let it run")
-		deny := item.AddSubMenuItem("Deny", "Refuse it")
+		deny := item.AddSubMenuItem(no, "Refuse it")
 		u.slots = append(u.slots, item)
 		forwardTrayClicks(approve.ClickedCh, u.answers, slot.Approval.ID, true)
 		forwardTrayClicks(deny.ClickedCh, u.answers, slot.Approval.ID, false)

@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/access"
 	"github.com/OpenVibers/OpenVibe.Link/internal/firstrun"
@@ -718,12 +719,32 @@ func (n *Agent) panelStop(id string) error {
 	return fmt.Errorf("nothing is running with the id %q", id)
 }
 
-// answerApproval lets one waiting request run or refuses it; the tray, the CLI and the window all end here.
+// answerApproval lets one waiting request run or refuses it; the tray, the CLI and the window all end here. For a copilot
+// proposal, approve accepts the step and deny skips it.
 func (n *Agent) answerApproval(nonce string, approved bool) error {
+	return n.answer(nonce, approved, nil)
+}
+
+// maxEditRunes is the longest text a copilot edit may type (the computer plugin's own limit for one input).
+const maxEditRunes = 2000
+
+// editApproval accepts a copilot proposal to type with the person's own text instead (`openvibe-link edit <id> <text>`).
+// Only a proposal whose plugin said it is editable takes one; anything else is refused here and runs nothing.
+func (n *Agent) editApproval(nonce, text string) error {
+	if strings.ContainsRune(text, 0) || utf8.RuneCountInString(text) > maxEditRunes || !utf8.ValidString(text) {
+		return fmt.Errorf("the text is at most %d characters, with no NUL", maxEditRunes)
+	}
+	return n.answer(nonce, true, &text)
+}
+
+func (n *Agent) answer(nonce string, approved bool, edit *string) error {
 	n.mu.Lock()
 	for _, a := range n.approvals {
 		if a.ID == nonce && a.Plugin == "machine-access" {
 			n.mu.Unlock()
+			if edit != nil {
+				return errors.New("a machine's access request has no text to change: allow or deny it")
+			}
 			return n.answerAccessApproval(a, approved)
 		}
 	}
@@ -736,6 +757,10 @@ func (n *Agent) answerApproval(nonce string, approved bool) error {
 			a, ok = candidate, true
 			break
 		}
+	}
+	if ok && edit != nil && !a.Editable {
+		n.mu.Unlock()
+		return errors.New("this request has no text to change: only a copilot proposal to type takes an edit (approve or deny it)")
 	}
 	if ok && approved && n.drivingLocked() {
 		n.mu.Unlock()
@@ -752,12 +777,25 @@ func (n *Agent) answerApproval(nonce string, approved bool) error {
 	if p == nil {
 		return errors.New("the plugin that asked is gone")
 	}
-	if err := p.Answer(a.binding, approved); err != nil {
+	var err error
+	if edit != nil {
+		err = p.AnswerEdited(a.binding, *edit)
+	} else {
+		err = p.Answer(a.binding, approved)
+	}
+	if err != nil {
 		return err
 	}
 	verb := "denied"
-	if approved {
+	switch {
+	case edit != nil:
+		verb = "changed the text of and accepted"
+	case approved && a.Copilot:
+		verb = "accepted"
+	case approved:
 		verb = "approved"
+	case a.Copilot:
+		verb = "skipped"
 	}
 	n.addActivity(fmt.Sprintf("You %s: %s", verb, strings.TrimSpace(a.Summary)))
 	return nil
