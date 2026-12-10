@@ -41,15 +41,15 @@ var (
 
 // Options configure a Prober.
 type Options struct {
-	Command  []string      // the probe: [node, /opt/openvibe-codes/…/openvibe-codes.js, logins, --json]
-	Home     string        // HOME for the probe; empty means the Link user's home
+	Command []string // the probe: [node, /opt/openvibe-codes/…/openvibe-codes.js, logins, --json]
+	Home    string   // HOME for the probe; empty means the Link user's home
 	// Env is added to the probe's environment: OPENVIBE_SANDBOX, the machine owner's sandbox, when the Codes entry keeps
 	// one (12-10, plan 8.9: a sign-in made through Codes lives there, and a probe of the Link user's home said "not
 	// signed in").
 	Env []string
 	// Prepare changes the command before it runs: as the jobs' user, so a probe in a sandbox never leaves a file of
 	// the Link's user in it.
-	Prepare func(*exec.Cmd)
+	Prepare  func(*exec.Cmd)
 	Interval time.Duration // default DefaultInterval
 	Timeout  time.Duration // default DefaultTimeout
 	Log      *slog.Logger
