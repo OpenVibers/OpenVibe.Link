@@ -39,6 +39,11 @@ Command kinds and their answers (the ack's ``data``):
   ``height`` (the ``screen`` answer) and are scaled to the real screen. An acting command: refused at observe, approved
   one by one at ask. xdotool on X11, cliclick on macOS (no scroll there); none on Wayland yet. Config
   ``allow_input: false`` turns it off.
+* **Copilot** (``copilot.py``): with config ``copilot: true``, or ``"copilot": true`` on one ``input`` or browser step
+  (``open``, ``page_check``, ``click``, ``fill``, ``press``, ``back``), the step is a proposal: its place outlined on
+  the screen, its words shown, and it waits for the person at every level that acts (observe still refuses it). Accept
+  answers the step's normal answer, Skip ``{done: false, skipped: true, reason}`` (an ack), an edit of a typing step
+  the edited step's answer with ``edited: true``; unanswered it expires as approvals do, and a stop denies it.
 * ``browser`` ``{"action", "url"?, "selector"?, "text"?, "key"?, "max_width"?}`` (every connection it makes, a page's own
   scripts included, goes through the egress guard, ``egress.py``: never the machine's own network below level full): a
   Chromium the agent drives, in a profile
@@ -129,6 +134,7 @@ from .sandbox_desk import SandboxDesktop
 from .egress import EgressProxy, not_public
 from .stream import PageScreencast, capture_kinds, desktop_capture
 from .files import Files, Handles
+from . import copilot as _copilot
 from . import ocr as _ocr
 
 # The desk stream's curtain heartbeat: the core declares the curtain lost if it hears nothing for two seconds, so this
@@ -186,6 +192,8 @@ BROWSER_READS = frozenset({"read", "screenshot", "close", "active_origin"})
 # page_check (plan §AD.25): opens a page like open does (so it is an act at level ask) and answers it as a phone and a
 # desktop draw it, dark and light, with measured faults and pictures.
 BROWSER_ACTS = frozenset({"open", "page_check", "click", "fill", "press", "back", "blind_fill", "profile_export", "profile_import", "profile_sign_out"})
+# The browser's steps a copilot proposal covers (blind_fill has its own grant; profiles are a desk's sign-ins, not steps).
+COPILOT_BROWSER = frozenset({"open", "page_check", "click", "fill", "press", "back"})
 MAX_URL = 2048
 MAX_DESK_PROGRAMS = 16
 PROFILE_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,23}$")
@@ -228,11 +236,14 @@ def _parse_notify_send(out):
 
 
 def _parse_dialog(out):
-    """osascript's display dialog: "button returned:Approve, gave up:false"; giving up answers nothing."""
+    """osascript's display dialog: "button returned:Approve, gave up:false"; giving up answers nothing. A copilot
+    proposal's dialog says Accept and Skip instead."""
     out = out or ""
     if "gave up:true" in out:
         return None
-    return True if "button returned:Approve" in out else False if "button returned:Deny" in out else None
+    if "button returned:Approve" in out or "button returned:Accept" in out:
+        return True
+    return False if "button returned:Deny" in out or "button returned:Skip" in out else None
 
 
 def _plain(value):
@@ -344,7 +355,8 @@ class Computer(Plugin):
     telemetry_interval_s = 2.0
 
     def __init__(self, which=shutil.which, popen=subprocess.Popen, clock=time.monotonic, env=None, platform=None, screen_size=None,
-                 browser_factory=None, resolve=None, desk=None, desk_factory=None, sandbox_desktop_factory=None):
+                 browser_factory=None, resolve=None, desk=None, desk_factory=None, sandbox_desktop_factory=None,
+                 outline_factory=None):
         self.which = which
         self.popen = popen
         self.screen_size = screen_size or self._screen_size
@@ -369,6 +381,11 @@ class Computer(Plugin):
         self.input_ended = None
         self.approval_timeout_s = 120
         self.pending = {}  # command id -> ((run, threaded), expires_at, summary)
+        # Copilot (Link automations step 2): every input and browser step is a proposal the person accepts, edits or
+        # skips (config copilot: true), or the steps a command asks for (its copilot: true). Never above the level.
+        self.copilot = False
+        self.proposals = {}  # command id -> copilot.Proposal, from preparing until it is answered (it is in pending then)
+        self.outline_factory = outline_factory or _copilot.Outline
         self.procs = set()          # programs still running (their parent is this process)
         self.groups = set()         # process groups/sessions of exec'd programs, kept after the parent exits
         self.inputs = set()         # input tool processes (xdotool/cliclick), killed by stop and counted by the guard
@@ -490,6 +507,10 @@ class Computer(Plugin):
         self.desk_idle_s = _int(config.get("desk_idle_s"), "desk_idle_s", 60, 86400, 900)
         self.person_quiet_ms = _int(config.get("person_quiet_ms"), "person_quiet_ms", 0, 60000, 1500)
         self.person_wait_s = _int(config.get("person_wait_s"), "person_wait_s", 1, 120, 8)
+        copilot = config.get("copilot", False)
+        if copilot is not None and not isinstance(copilot, bool):
+            raise Fault("bad_value", "copilot is true or false")
+        self.copilot = copilot is True
         self.desk_profile_max_mb = _int(config.get("desk_profile_max_mb"), "desk_profile_max_mb", 16, 4096, 256)
         self.desks.base_dir = os.path.normpath(os.path.expanduser(config.get("desk_dir") or os.path.join(node_data_dir(), "desks")))
         self.browser_path = config.get("browser_path") or None
@@ -514,6 +535,8 @@ class Computer(Plugin):
                 raise Fault("unsupported", "desk_isolation sandbox needs Linux (namespaces and cgroup v2)")
             if level not in ("observe", "trusted"):
                 raise Fault("bad_value", "a desk host for other people runs at level trusted (or observe): nobody is at the machine to approve")
+            if self.copilot:
+                raise Fault("bad_value", "copilot needs a person at the machine to accept each step: a desk host for other people has none")
         self.desk_isolation = isolation
         self.desk_limits = {"memory_mb": _int(config.get("desk_memory_mb"), "desk_memory_mb", 256, 16384, 1024),
                             "cpu_millis": _int(config.get("desk_cpu_millis"), "desk_cpu_millis", 100, 16000, 1000),
@@ -641,6 +664,10 @@ class Computer(Plugin):
             inputs = list(self.inputs)
             waiting = list(self.pending.keys())
             self.pending.clear()
+            proposals = list(self.proposals.items())
+            self.proposals.clear()
+        for _, prop in proposals:   # the outlines go first: nothing on the screen points at a step that will not run
+            prop.take_down()
         for p in inputs:
             self._kill(p)
         for p in procs:
@@ -664,6 +691,9 @@ class Computer(Plugin):
             self._close_prompt(cid)
             self.emit_event("approval_done", id=cid, approved=False, reason="stopped")
             self.fail(cid, "local_stop", "stopped on the machine before it ran")
+        for cid, _ in proposals:
+            if cid not in waiting:   # still being prepared: it was never shown, so only its command is answered
+                self.fail(cid, "local_stop", "stopped on the machine before it ran")
 
     def _kill(self, proc):
         """End a program and its process group/session. Falls back to the handle when the group is gone (Windows)."""
@@ -886,17 +916,22 @@ class Computer(Plugin):
                 self.log("desk %s stopped after %d s without a command", name, self.desk_idle_s)
             elif name not in self.desk_used:
                 self.desk_used[name] = now
-        expired = []
+        expired, outlines = [], []
         with self.mu:
             for cid, (_, at, _) in list(self.pending.items()):
                 if now >= at:
                     expired.append(cid)
                     del self.pending[cid]
+                    prop = self.proposals.pop(cid, None)
+                    if prop is not None:
+                        outlines.append(prop)
             waiting, running = len(self.pending), self.running
             for pid in list(self.groups):
                 if not self._group_alive(pid):
                     self.groups.discard(pid)
         self._reap_orphans()
+        for prop in outlines:
+            prop.take_down()
         for cid in expired:
             self._close_prompt(cid)
             self.emit_event("approval_done", id=cid, approved=False, reason="expired")
@@ -1024,6 +1059,8 @@ class Computer(Plugin):
         level = self.effective_level()
         if self._shared():
             self._shared_check(cmd.kind, v)
+            if v.get("copilot") is True:
+                raise Fault("not_allowed", "copilot needs a person at the machine to accept each step: a desk host for other people has none")
         if cmd.kind == "desk":
             return self._desk_op(cmd, v, level)
         lent = self._lent_desktop(v) if cmd.kind in ("screen", "input", "browser") else None
@@ -1075,16 +1112,26 @@ class Computer(Plugin):
                 tool = ("xdotool" if self.which("xdotool") else None) if desk_env else self._input_tool()
             if not tool:
                 raise Fault("unsupported", "no input tool on this machine (xdotool on X11, cliclick on macOS)")
-            run, summary = self._input_op(tool, v, env=desk_env, desk=desk_name)
+            copilot = self._copilot_wanted(v)
+            run, summary = self._input_op(tool, v, env=desk_env, desk=desk_name)   # every check, before any proposal
+            if copilot:
+                return self._propose(cmd, level, self._input_plan(tool, v, desk_env, desk_name))
             return self._act(cmd, level, self._driving(run), summary, threaded=True)
         if cmd.kind == "browser":
+            copilot = self._copilot_wanted(v)
             run, summary, acting = self._browser_op(v, level, env=desk_env, desk=desk_name)
-            if v.get("action") == "blind_fill":
+            action = v.get("action")
+            if acting and action not in COPILOT_BROWSER and v.get("copilot") is True:
+                raise Fault("bad_value", "copilot proposes the browser's %s steps; %s keeps its own approval"
+                            % (", ".join(sorted(COPILOT_BROWSER)), action))
+            if action == "blind_fill":
                 if RANK[level] < RANK["ask"]:
                     raise Fault("not_allowed", "this machine allows observing only")
                 # The Node has opened and checked the single-use encrypted Companion grant. At level ask this is the
                 # owner's approval; observe-only and the Node's stop still refuse it.
                 return self._act(cmd, "trusted", run, summary, threaded=True)
+            if acting and copilot and action in COPILOT_BROWSER:
+                return self._propose(cmd, level, self._browser_plan(v, run, desk_env, desk_name))
             if acting:
                 return self._act(cmd, level, run, summary, threaded=True)
             return self._start(cmd, run)
@@ -1586,15 +1633,19 @@ class Computer(Plugin):
             return ("scrot", lambda out: ["scrot", "-o", out])
         return None
 
-    def _act(self, cmd, level, run, summary, threaded):
-        self._check_identity()
-        # This is the authorization instant: a stop after it (before the worker runs) must fail the check below.
-        generation = self.generation
+    def _refuse_below_ask(self, level):
+        """An acting command at observe (the owner's level, or a stop): refused, whatever the command asks for."""
         if RANK[level] < RANK["ask"]:
             stopped = self.runtime is not None and self.runtime.estopped
             raise Fault("local_stop" if stopped else "not_allowed",
                         "stopped on the machine: observe only" if stopped else
                         "this machine allows observing only (its owner sets the level on the machine)")
+
+    def _act(self, cmd, level, run, summary, threaded):
+        self._check_identity()
+        # This is the authorization instant: a stop after it (before the worker runs) must fail the check below.
+        generation = self.generation
+        self._refuse_below_ask(level)
         if level == "ask":
             # An approval never outlives the command it answers: whichever of the approval timeout and the request's
             # own deadline comes first. The request's deadline is counted on the runtime's clock and the approval's
@@ -1622,20 +1673,29 @@ class Computer(Plugin):
         """Tell the desktop that a request waits (config `notify`, on by default) when the Node runs in a graphical
         session and the Node's tray does not show it already (`openvibe-link tray`). On Linux the notification has
         Approve and Deny buttons when notify-send can show them (libnotify 0.7.10+); on macOS a dialog asks, with Deny
-        as its default button. Best effort: it never blocks or fails a command."""
+        as its default button. A copilot proposal says Accept and Skip. Best effort: it never blocks or fails a command."""
         if not self.notify or self.clock() < self.tray_until:
             return
-        title = "OpenVibe: your agent asks"
+        with self.mu:
+            prop = self.proposals.get(cid)
+        # A copilot proposal says Accept and Skip (and how to change its text); the answers are the same approve and deny.
+        copilot = prop is not None
+        editable = copilot and prop.plan is not None and prop.plan.edit is not None
+        yes, no = ("Accept", "Skip") if copilot else ("Approve", "Deny")
+        title = "OpenVibe: your agent proposes a step" if copilot else "OpenVibe: your agent asks"
         summary = _plain(summary)
-        hint = "openvibe-link approve %s  (or deny %s)" % (shlex.quote(_plain(cid)), shlex.quote(_plain(cid)))
+        q = shlex.quote(_plain(cid))
+        hint = ("accept: openvibe-link approve %s, skip: openvibe-link deny %s" % (q, q) if copilot else
+                "openvibe-link approve %s  (or deny %s)" % (q, q))
+        edit_hint = "\nOther text: openvibe-link edit %s '<your text>'" % q if editable else ""
         parse = None
         if self.platform.startswith("linux") and (self.env.get("DISPLAY") or self.env.get("WAYLAND_DISPLAY")) and self.which("notify-send"):
             # A notification cannot show an arbitrarily long request; when it is longer than this surface can show in
             # full, it offers no button at all and points at the full view instead of approving a cut summary.
             if self._notify_can_act() and len(summary) <= NOTIFY_SUMMARY_MAX:
                 argv = ["notify-send", "--app-name=OpenVibe Link", "--urgency=critical", "--wait",
-                        "--expire-time=%d" % (self.approval_timeout_s * 1000), "--action=approve=Approve",
-                        "--action=deny=Deny", "--", title, _markup(summary)]
+                        "--expire-time=%d" % (self.approval_timeout_s * 1000), "--action=approve=%s" % yes,
+                        "--action=deny=%s" % no, "--", title, _markup(summary + edit_hint)]
                 parse = _parse_notify_send
             elif len(summary) > NOTIFY_SUMMARY_MAX:
                 argv = ["notify-send", "--app-name=OpenVibe Link", "--urgency=critical",
@@ -1643,12 +1703,13 @@ class Computer(Plugin):
                         _markup("This request is too long to show whole here. Run `%s` to read it and answer it.\n%s"
                                 % (FULL_VIEW_HINT, hint))]
             else:
-                argv = ["notify-send", "--app-name=OpenVibe Link", title, _markup("%s\n%s" % (summary, hint))]
+                argv = ["notify-send", "--app-name=OpenVibe Link", title, _markup("%s\n%s%s" % (summary, hint, edit_hint))]
         elif self.platform == "darwin" and self.which("osascript"):
             quote = lambda s: '"%s"' % s.replace("\\", "\\\\").replace('"', '\\"')
             if len(summary) <= DIALOG_SUMMARY_MAX:
-                argv = ["osascript", "-e", 'display dialog %s with title %s buttons {"Deny", "Approve"} default button "Deny" '
-                        "giving up after %d with icon caution" % (quote(summary), quote(title), self.approval_timeout_s)]
+                argv = ["osascript", "-e", 'display dialog %s with title %s buttons {"%s", "%s"} default button "%s" '
+                        "giving up after %d with icon caution" % (quote(summary + edit_hint.replace("\n", " ")), quote(title),
+                                                                 no, yes, no, self.approval_timeout_s)]
                 parse = _parse_dialog
             else:
                 argv = ["osascript", "-e", "display notification %s with title %s" % (
@@ -1795,6 +1856,245 @@ class Computer(Plugin):
                     self.input_ended = self.clock()
         return go
 
+    # ---- copilot: the agent proposes, the person accepts, edits or skips (Link automations step 2, 2026-12-10) ----
+    def _copilot_wanted(self, v):
+        """Whether this step is a proposal: the owner's config copilot makes every input and browser step one, and a
+        command may ask for one (copilot: true). A command cannot turn the owner's copilot off, and a proposal never
+        acts above the level: it is one more person's yes in front of the step, never one less."""
+        asked = v.get("copilot")
+        if asked is not None and not isinstance(asked, bool):
+            raise Fault("bad_value", "copilot is true or false")
+        return self.copilot or asked is True
+
+    def _propose(self, cmd, level, prepare):
+        """Hold an acting step as a proposal. The level is checked as for any acting command (observe refuses it); at
+        ask the person's Accept is the approval, at trusted and full the step waits for it too. Finding the place,
+        drawing the outline and the words happen on a thread of its own (reading the screen takes a moment); then the
+        proposal waits in pending like an approval: the same surfaces answer it, it expires the same way, a stop
+        denies it."""
+        self._check_identity()
+        self._refuse_below_ask(level)
+        left = cmd.deadline - self._deadline_clock()()
+        expires = self.clock() + min(self.approval_timeout_s, left)
+        generation = self.generation
+        prop = _copilot.Proposal(cmd.id)
+        with self.mu:
+            if cmd.id in self.pending or cmd.id in self.proposals:
+                raise Fault("not_ready", "an approval with id %s already waits on the machine" % _plain(cmd.id))
+            if len(set(self.pending) | set(self.proposals)) >= MAX_WAITING:
+                raise Fault("not_ready", "%d requests already wait for approval on the machine" % MAX_WAITING)
+            self.proposals[cmd.id] = prop
+        threading.Thread(target=self._prepare_proposal, args=(cmd.id, cmd.kind, prop, prepare, expires, generation),
+                         name="computer-propose-%s" % cmd.id, daemon=True).start()
+        raise Deferred()
+
+    def _prepare_proposal(self, cid, kind, prop, prepare, expires, generation):
+        self._gate.generation = generation   # a stop meanwhile stops anything the preparing would start
+        try:
+            plan = prepare()
+        except Fault as f:
+            if self._drop_proposal(prop):
+                self.fail(cid, f.code, f.message)
+            return
+        except Exception as e:  # noqa: BLE001
+            if self._drop_proposal(prop):
+                self.fail(cid, "hardware", str(e))
+            return
+        finally:
+            try:
+                del self._gate.generation
+            except AttributeError:
+                pass
+        outline, note = self._draw_outline(plan)
+        say = plan.say + (" (outlined on the screen)" if outline is not None else "")
+        with self.mu:
+            ours = self.proposals.get(cid) is prop and generation == self.generation
+            if ours:
+                prop.plan = plan
+                prop.set_outline(outline, note)
+                self.pending[cid] = ((plan.run, True), expires, say)
+        if not ours:   # stopped while it was prepared: the stop answered it
+            if outline is not None:
+                outline.remove()
+            return
+        event = {"id": cid, "kind": kind, "summary": say, "copilot": True, "editable": plan.edit is not None,
+                 "expires_s": max(1, min(self.approval_timeout_s, int(round(expires - self.clock()))))}
+        if note:
+            event["outline"] = "not drawn: " + note
+        self.emit_event("approval", **event)
+        self._notify(cid, say)
+        self.log("proposing %s: %s", cid, say)
+
+    def _drop_proposal(self, prop):
+        """Forget a proposal that ended before it was shown; True when answering its command is still this caller's."""
+        with self.mu:
+            ours = self.proposals.get(prop.cid) is prop
+            if ours:
+                del self.proposals[prop.cid]
+        prop.take_down()
+        return ours
+
+    def _draw_outline(self, plan):
+        """(outline, note): the outline around the step's place, or why there is none. A step with no place on the
+        screen (typing, a key, a scroll without a point, open and back in the browser) has neither."""
+        if plan.box is None:
+            return None, plan.unplaced
+        reason = _copilot.unavailable(plan.display, self.platform)
+        if reason:
+            return None, reason
+        try:
+            return self.outline_factory(plan.display, plan.box).show(), None
+        except _copilot.OutlineUnavailable as e:
+            return None, str(e)
+        except Exception as e:  # noqa: BLE001 - a proposal never fails because its outline could not be drawn
+            return None, "the outline could not be drawn (%s)" % e
+
+    def _real_point(self, tool, point, env, desk):
+        """A point in a picture of the screen (or a desk), on the real screen: the same scaling input uses."""
+        return self._desk_scale(point, desk) if env else self._scale(tool, point)
+
+    def _input_plan(self, tool, v, env, desk):
+        """How an input proposal is prepared. Its place is found and scaled to the real screen now, so the outline is
+        where the step will act, and the step then acts there: what the person accepted, not what the screen says
+        later."""
+        action = v["action"]
+        step = {k: val for k, val in v.items() if k != "copilot"}
+        where = (" on the private desk" if desk == "private" else " on desk %s" % desk) if env else ""
+        page = tool == "page"
+        display = env.get("DISPLAY") if env else (self.env.get("DISPLAY") if tool == "xdotool" else None)
+
+        def prepare():
+            found = target = at = box = None
+            if v.get("target") is not None:
+                query = self._find_query(v["target"])
+                shot_tool = self._x11_tool() if env else self._screen_tool()
+                if not shot_tool:
+                    raise Fault("unsupported", "no screen capture tool on this machine")
+                seen = self._find_on_screen(shot_tool, 2560, query, env=env)
+                if not seen["matches"]:
+                    raise Fault("bad_value", 'no "%s" on the screen' % query[:60])
+                best = seen["matches"][0]
+                pw, ph = seen["width"], seen["height"]
+                found = best["text"]
+                target = {"text": best["text"], "box": [best["x"], best["y"], best["w"], best["h"]], "width": pw, "height": ph}
+                at = self._real_point(tool, (best["cx"], best["cy"], pw, ph), env, desk)
+                x0, y0 = self._real_point(tool, (best["x"], best["y"], pw, ph), env, desk)
+                x1, y1 = self._real_point(tool, (best["x"] + best["w"], best["y"] + best["h"], pw, ph), env, desk)
+                box = (x0, y0, max(1, x1 - x0), max(1, y1 - y0))
+            elif v.get("x") is not None:
+                point = (_int(v.get("x"), "x", 0, 16384, None), _int(v.get("y"), "y", 0, 16384, None),
+                         _int(v.get("width"), "width", 1, 16384, None), _int(v.get("height"), "height", 1, 16384, None))
+                if page:   # a browser desk's page scales the point itself when the step runs
+                    at = point[:2]
+                else:
+                    at = self._real_point(tool, point, env, desk)
+                    box = _copilot.point_box(*at)
+            if box is not None:
+                for k in ("target", "width", "height"):
+                    step.pop(k, None)
+                step["x"], step["y"] = at
+            run, _ = self._input_op(tool, step, env=env, desk=desk)
+            edit = None
+            if action == "type":
+                def edit(text):
+                    again, _ = self._input_op(tool, dict(step, text=text), env=env, desk=desk)
+                    return self._driving(again)
+            say = _copilot.say_input(action, v, at=at, found=found, where=where, hide_text=bool(desk),
+                                     digest=_digest, plain=_plain)
+            unplaced = "a browser desk's page is not on a display" if page and at is not None else None
+            finish = (lambda out: dict(out, target=target)) if target is not None else None
+            return _copilot.Plan(self._driving(run), say, edit=edit, box=box, display=display if box else None,
+                                 unplaced=unplaced, finish=finish)
+        return prepare
+
+    def _browser_plan(self, v, run, env, desk):
+        """How a browser proposal is prepared: in words (the page itself is not outlined), its text editable for fill."""
+        action = v["action"]
+        where = "" if not env else (" on the private desk" if desk == "private" else " on desk %s" % desk)
+
+        def prepare():
+            edit = None
+            if action == "fill":
+                def edit(text):
+                    again, _, _ = self._browser_op(dict(v, text=text), self.effective_level(), env=env, desk=desk)
+                    return again
+            say = _copilot.say_browser(action, v, where=where, digest=_digest, plain=_plain)
+            unplaced = "a browser step is proposed in words: its page is not outlined" if action in ("click", "fill") else None
+            return _copilot.Plan(run, say, edit=edit, unplaced=unplaced)
+        return prepare
+
+    def _answer_proposal(self, cid, item, prop, generation, approved, text=None):
+        """Accept (the step as proposed, its normal answer), Skip (not an error: the agent may go on) or Edit (the
+        person's text instead, its answer marked edited). The outline goes before anything runs."""
+        prop.take_down()
+        _, expires, say = item
+        edited = text is not None
+        note = prop.note
+
+        def noted(out):
+            return dict(out, outline="not drawn: " + note) if note and isinstance(out, dict) else out
+        if not approved and not edited:
+            self.emit_event("approval_done", id=cid, approved=False, reason="skipped")
+            self.log("skipped %s: %s", cid, say)
+            self.complete(cid, noted(dict(_copilot.SKIPPED)))
+            return
+        self.emit_event("approval_done", id=cid, approved=True, **({"edited": True} if edited else {}))
+        try:
+            self._check_identity()
+        except Fault as f:
+            self.fail(cid, f.code, f.message)
+            return
+        if self.effective_level() == "observe":
+            self.fail(cid, "local_stop", "stopped on the machine before it ran")
+            return
+        with self.mu:
+            expired = self.clock() >= expires
+            driving = self._input_guard_locked()
+        if expired:
+            self.fail(cid, "expired", "its deadline passed before it was accepted")
+            return
+        if driving:
+            self.fail(cid, "not_ready", "the agent is driving the mouse or keyboard right now")
+            return
+        plan = prop.plan
+        try:
+            run = plan.edit(text) if edited else plan.run
+        except Fault as f:
+            self.fail(cid, f.code, "the edited text: %s" % f.message)
+            return
+
+        def step():
+            out = run()
+            if plan.finish is not None:
+                out = plan.finish(out)
+            if edited:
+                out = dict(out, edited=True)
+            return noted(out)
+        self.log("%s %s: %s", "edited and accepted" if edited else "accepted", cid, say)
+        try:
+            self._thread(cid, self._authorized(step, expires, generation))
+        except Fault as f:
+            self.fail(cid, f.code, f.message)
+
+    def on_approval_edited(self, cid, edit):
+        """The person changed a proposal's text and accepted it (`openvibe-link edit <id> <text>`). Only a proposal
+        that offered an edit (editable: typing) takes one; any other edit is a refusal, never an approval."""
+        text = edit.get("text") if isinstance(edit, dict) else None
+        with self.mu:
+            prop = self.proposals.get(cid)
+            editable = (cid in self.pending and prop is not None and prop.plan is not None and prop.plan.edit is not None
+                        and isinstance(text, str))
+            item = self.pending.pop(cid) if editable else None
+            if editable:
+                del self.proposals[cid]
+            generation = self.generation
+        if not editable:
+            self.log("an edit for %s, which takes none: refused", cid)
+            self.on_approval(cid, False)
+            return
+        self._close_prompt(cid)
+        self._answer_proposal(cid, item, prop, generation, True, text)
+
     def on_tray(self, attached, ttl_s):
         try:
             ttl = max(1.0, min(float(ttl_s or 15), 60.0))
@@ -1805,10 +2105,14 @@ class Computer(Plugin):
     def on_approval(self, cid, approved):
         with self.mu:
             item = self.pending.pop(cid, None)
+            prop = self.proposals.pop(cid, None) if item is not None else None
             generation = self.generation   # the approval is the authorization; a later stop invalidates it
         if item is None:
             return
         self._close_prompt(cid)
+        if prop is not None:
+            self._answer_proposal(cid, item, prop, generation, approved)
+            return
         (work, expires, summary) = item
         run, threaded = work
         self.emit_event("approval_done", id=cid, approved=bool(approved))

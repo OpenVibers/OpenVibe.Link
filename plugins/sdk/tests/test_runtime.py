@@ -640,6 +640,30 @@ class DeferredTest(unittest.TestCase):
         self.assertEqual(p.answers[-1], ("c", False), "only a JSON true approves")
         self.assertEqual(lines(out)[-1], {"op": "nack", "id": "c", "fault_code": "not_allowed", "message": "denied"})
 
+    def test_an_edit_reaches_only_a_plugin_that_takes_edits(self):
+        # The core sends an edit with approved false: a plugin without on_approval_edited refuses it (the base default),
+        # and never runs the request it was asked about unedited.
+        rt, p, out, clock = make(Later())
+        rt.dispatch({"op": "hello", "config": {}})
+        rt.dispatch({"op": "command", "id": "e", "kind": "ask", "value": {}})
+        rt.dispatch({"op": "approval", "id": "e", "approved": False, "edit": {"text": "other"}})
+        self.assertEqual(p.answers[-1], ("e", False))
+        self.assertEqual(lines(out)[-1]["op"], "nack")
+
+        class Edits(Later):
+            def on_approval_edited(self, cid, edit):
+                self.answers.append((cid, "edited", edit))
+                self.complete(cid, {"done": True, "edited": True})
+        rt, p, out, clock = make(Edits())
+        rt.dispatch({"op": "hello", "config": {}})
+        rt.dispatch({"op": "command", "id": "f", "kind": "ask", "value": {}})
+        rt.dispatch({"op": "approval", "id": "f", "approved": False, "edit": {"text": "other"}})
+        self.assertEqual(p.answers[-1], ("f", "edited", {"text": "other"}))
+        self.assertEqual(lines(out)[-1], {"op": "ack", "id": "f", "data": {"done": True, "edited": True}})
+        rt.dispatch({"op": "command", "id": "g", "kind": "ask", "value": {}})
+        rt.dispatch({"op": "approval", "id": "g", "approved": True, "edit": "not an object"})
+        self.assertEqual(p.answers[-1], ("g", True), "an edit that is not an object is no edit")
+
     def test_the_tray_op_reaches_the_plugin(self):
         rt, p, out, clock = make(Later())
         rt.dispatch({"op": "hello", "config": {}})

@@ -5,7 +5,8 @@ package main
 //
 //   - the state in the icon: blue when all is well, amber while a computer request waits for an answer, red while a
 //     stop is latched, grey when the Link does not answer;
-//   - what waits for approval (the computer plugin at level "ask"), each with Approve and Deny;
+//   - what waits for approval (the computer plugin at level "ask"), each with Approve and Deny (a copilot proposal:
+//     Accept and Skip);
 //   - Stop everything (the local kill switch), Resume, and the machines page on openvibe.bot.
 //
 // A new request also raises a desktop notification with Approve and Deny buttons where the desktop offers them

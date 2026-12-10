@@ -70,3 +70,30 @@ func TestApprovalAnswerIsSingleUse(t *testing.T) {
 		t.Fatal("unexpected messages", len(p.queue))
 	}
 }
+
+// An edit (copilot: the person's own text for a typing step) goes to the plugin as approved false with the edit beside
+// it, so a runtime that does not know edits refuses it; it is single-use like any answer.
+func TestApprovalEditGoesAsARefusalCarryingTheText(t *testing.T) {
+	p := newPlugin(Spec{Name: "computer"}, slog.Default(), make(chan Output, 8))
+	p.state, p.queue = StateReady, make(chan line, 8)
+	p.Begin(context.Background(), "cloud", "input", json.RawMessage(`{"action":"type","text":"hello"}`), 10000)
+	<-p.queue
+	a := p.approval("cloud", 10)
+	if err := p.AnswerEdited(a, "bye"); err != nil {
+		t.Fatal(err)
+	}
+	var sent map[string]any
+	if err := json.Unmarshal((<-p.queue).b, &sent); err != nil {
+		t.Fatal(err)
+	}
+	edit, _ := sent["edit"].(map[string]any)
+	if sent["op"] != "approval" || sent["id"] != "cloud" || sent["approved"] != false || edit["text"] != "bye" {
+		t.Fatalf("edit answer: %v", sent)
+	}
+	if p.AnswerEdited(a, "again") == nil || p.Answer(a, true) == nil {
+		t.Fatal("an edit was answered twice")
+	}
+	if p.AnswerEdited(nil, "x") == nil || p.Answer(nil, true) == nil {
+		t.Fatal("a missing approval was answered")
+	}
+}

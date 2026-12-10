@@ -49,7 +49,8 @@ a file with more than one name (a hard link to a file outside the folder), below
 plugin compares path names only: there a name that changes under it is still a name.
 
 **Approvals** (level `ask`): a request waits on the machine until you answer it, for at most `approval_timeout_s`
-(default 120 s) and never longer than the request's own deadline:
+(default 120 s) and never longer than the request's own deadline (copilot proposals wait the same way at every level
+that acts: see "Copilot" below):
 
 ```sh
 openvibe-link approvals          # what waits: id, kind, what it would do
@@ -106,7 +107,7 @@ latch, never this computer.
 | `fs`     | `op` `list` / `stat` / `read` (`offset`, `length`) / `write` (`content_b64`, `mode` `create`, `overwrite` or `append`) / `mkdir`, and an absolute `path` | `entries` (≤ 1000), the stat, `content_b64` (≤ `max_read_bytes`), `written`, `created` |
 | `probe`  | `target`: `http(s)://…` (one GET, no redirect followed) or `tcp://host:port`; `timeout_s` | `status`, `content_type`, `etag`, `last_modified`, `body` (≤ 64 KB), `ms`; or `open`, `ms` |
 | `screen` | `max_width` (default 1280)                                                                    | `format` (`jpeg` with Pillow, else `png` ≤ 300 KB), `width`, `height`, `content_b64` |
-| `input`  | `action`: `move`, `click`, `double_click`, `right_click` (`x`, `y`), `scroll` (`dy` clicks, ±20), `type` (`text`, ≤ 2000), `key` (`keys`: one key or chord, `ctrl+s`, `Return`); `width`, `height`: the picture `x`, `y` are measured in | `done`, `action`, and the real `x`, `y` it used |
+| `input`  | `action`: `move`, `click`, `double_click`, `right_click` (`x`, `y`), `scroll` (`dy` clicks, ±20), `type` (`text`, ≤ 2000), `key` (`keys`: one key or chord, `ctrl+s`, `Return`); `width`, `height`: the picture `x`, `y` are measured in; `copilot`: propose it first (see "Copilot") | `done`, `action`, and the real `x`, `y` it used |
 | `browser` | `action`: `open` (`url`, http or https), `click` (`selector`, or the `text` a button or link shows), `fill` (`selector`, `text` ≤ 2000), `press` (`key`: Enter, Tab, Escape, Backspace, Delete, arrows, PageUp, PageDown, Home, End, Space), `back`, `read`, `screenshot` (`max_width`), `close` | a page: `url`, `title`, `text` (visible text, capped at 20,000 serialized bytes), `truncated`, `links` (up to 60); `screenshot`: `format`, `width`, `height`, `content_b64`; `fill`: `done`, `chars` |
 
 A program runs in its own process group with the Link account's rights, at most 2 at a time, and is killed at
@@ -121,6 +122,78 @@ Input on the person's own screen (not a desk) waits until their keyboard and mou
 ("the person is using the computer right now"), rather than fight them for the mouse. Link's own last input does not
 count as theirs. X11 reads the XScreenSaver idle time, macOS the HID system's; a machine that cannot tell is guarded by
 the approval and the tray as before. Desks and lent desktops are not gated (nobody types there).
+
+### Copilot: the agent proposes each step, you accept, edit or skip it (Link automations step 2)
+
+In copilot mode a mouse, keyboard or browser step does not run when the agent sends it: it waits on the machine as a
+**proposal**, with where it will act outlined on the screen and what it will do said in plain words ("Click 'Save'",
+"Type 'hello' into the focused field", "Press ctrl+s"). You **accept** it, **edit** its text, or **skip** it.
+
+**Who turns it on: both.** Set `copilot: true` in the plugin's config and every step is a proposal. Without it, a
+command can ask for one: `"copilot": true` on an `input`, or on the browser's `open`, `page_check`, `click`, `fill`,
+`press` and `back`. A command cannot turn your `copilot: true` off (`"copilot": false` changes nothing then).
+
+**It never acts above your level.** A proposal is one more yes in front of a step, never one less:
+
+| level     | a proposal                                                                  |
+|-----------|-----------------------------------------------------------------------------|
+| `observe` | refused like any acting command (`nack not_allowed`; `local_stop` while stopped) |
+| `ask`     | your Accept is the step's approval                                          |
+| `trusted`, `full` | the step waits for your Accept too                                  |
+
+Everything the step would be checked for is checked before it is proposed (a bad key, an address on your own network
+below `full`), and the edited step is checked again. Running programs and writing files keep following the level:
+copilot covers the mouse, the keyboard and the browser's steps. A blind sign-in (`blind_fill`) and saved sign-ins
+(`profile_*`) keep their own approval, and asking copilot for them is `bad_value`. A desk host for other people refuses
+copilot: nobody is at that machine to accept a step.
+
+**The outline.** Four thin amber bars around the place: a 36 px square around a point, or the box of the words a
+`target` found. It is scaled to your real screen the way `input` scales `x` and `y`, so it is exactly where the click
+will land. The bars are override-redirect X11 windows drawn through Xlib (ctypes, nothing to install): no window
+manager frames or focuses them and the plugin never gives them focus; where the X server has the Shape extension
+(every current one) their input region is empty, so a click on a bar falls through to what is under it. They sit just
+outside the place, never on it, and they are on the plugin's own connection to the display, so they also vanish if the
+plugin ends. They go away when you answer, when the proposal expires and on every stop, before anything runs. A
+`target` is read from the screen once, for the proposal, and the accepted click lands where the outline was, not
+wherever the screen says later. On a desk the outline is drawn on the desk's own display (the viewer shows it).
+
+Where nothing can be drawn (no X11 display, macOS, a display that does not open, a browser desk's page, the browser's
+`click` and `fill`, whose page is not outlined yet) the proposal is in words only, and both the `approval` event and the
+answer say why: `"outline": "not drawn: no X11 display"`. A step with no place on the screen (typing, a key, a scroll
+without a point, `open`, `press`, `back`) is in words only and carries no such note.
+
+**Answering** uses the surfaces approvals already have: a notification's **Accept** and **Skip** buttons (Linux; on
+macOS a dialog whose default button is Skip), the tray's **Accept** and **Skip**, and
+
+```sh
+openvibe-link approvals                   # a proposal shows as "proposed input" ("(text editable)" for typing)
+openvibe-link approve <ID>                # accept it
+openvibe-link deny <ID>                   # skip it
+openvibe-link edit <ID> 'your own text'   # a typing step (input type, browser fill): type this instead
+```
+
+`edit` takes up to 2000 characters (quote it; put `--` before a text that starts with `-`) and only for a proposal
+whose event says `editable: true`; for anything else it is refused and nothing runs. The edit reaches the plugin as
+`{"op": "approval", "id", "approved": false, "edit": {"text"}}`, so a plugin runtime that does not know edits refuses
+it rather than type the agent's text.
+
+**What the agent is told:**
+
+| the person | the answer |
+|------------|------------|
+| accepts    | the step's normal answer, exactly as without copilot |
+| skips      | `ack` with `{"done": false, "skipped": true, "reason": "the person skipped this step"}`: not an error, the agent may go on |
+| edits      | the edited step's normal answer, plus `"edited": true` |
+| does not answer | as any approval: `nack not_allowed` "nobody answered on the machine in time", after `approval_timeout_s` (or the command's own deadline) |
+| stops (kill switch, remote stop) | `nack local_stop` |
+
+Each of the first three also carries `"outline": "not drawn: …"` when the place could not be outlined.
+
+**Unchanged:** the person always wins (after Accept the step still waits for you to be still on your own screen), an
+answer is not taken while the agent drives the mouse or keyboard or for 2 seconds after (a skipped step drove nothing),
+at most 8 requests and proposals wait at once, and the kill switch and a remote stop deny what waits and take the
+outline down. The `approval` event carries `copilot: true` and `editable`, and `approval_done` carries
+`reason: "skipped"` or `edited: true`.
 
 ### Text on the screen, clicks by words, receipts (Link automations step 1)
 
@@ -488,6 +561,7 @@ only where both are on.
 | `max_output_bytes`   | 65536 (≤ 192 KB) | stdout and stderr are each cut there |
 | `max_read_bytes`     | 262144 (≤ 256 KB) | the most one read or write moves |
 | `approval_timeout_s` | 120 (≤ 600)    | how long a request waits for you |
+| `copilot`            | `false`        | `true`: every mouse, keyboard and browser step is a proposal you accept, edit or skip, at every level that acts (see "Copilot"); a command cannot turn it off |
 | `notify`             | `true`         | the plugin's own prompt when a request waits and no tray shows it (graphical session only) |
 | `probe`              | `true`         | `false`: no probes (OpenVibe.Watch's `node` source) |
 | `allow_input`        | `true`         | `false`: never use the mouse or keyboard (no `input` capability) |

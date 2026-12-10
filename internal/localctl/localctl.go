@@ -1,5 +1,5 @@
 // Package localctl is the running Link's local control socket: `openvibe-link stop`, `resume`, `quit`, `status`, `plugins`,
-// `approvals`, `approve`, `deny` and `tray` talk to it. It is a Unix domain socket (Windows 10+ supports them too) in the state directory with mode
+// `approvals`, `approve`, `deny`, `edit` and `tray` talk to it. It is a Unix domain socket (Windows 10+ supports them too) in the state directory with mode
 // 0600, so only the account running the Link and root can use it. One JSON request per connection, one JSON answer.
 package localctl
 
@@ -25,6 +25,9 @@ const (
 	CmdApprovals = "approvals"
 	CmdApprove   = "approve"
 	CmdDeny      = "deny"
+	// CmdEdit accepts a copilot proposal with the person's own text instead of the agent's (a typing step whose
+	// approval says editable): ID is the approval nonce, Text the text.
+	CmdEdit = "edit"
 	// CmdTray: `openvibe-link tray` shows the approvals (On) or has quit; the computer plugin's own desktop prompts
 	// stay quiet while it does.
 	CmdTray = "tray"
@@ -44,7 +47,8 @@ const (
 
 type Request struct {
 	Cmd   string          `json:"cmd"`
-	ID    string          `json:"id,omitempty"`    // approve and deny: the locally minted approval nonce (never the cloud command ID)
+	ID    string          `json:"id,omitempty"`    // approve, deny and edit: the locally minted approval nonce (never the cloud command ID)
+	Text  string          `json:"text,omitempty"`  // edit: the person's text
 	Agent string          `json:"agent,omitempty"` // MCP: which local CLI launched the server
 	On    bool            `json:"on,omitempty"`    // tray: the tray is running
 	Data  json.RawMessage `json:"data,omitempty"`  // first_run: the telemetry events to report

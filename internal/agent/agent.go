@@ -225,6 +225,10 @@ type Approval struct {
 	Summary   string `json:"summary,omitempty"`
 	At        int64  `json:"at"`
 	ExpiresS  int64  `json:"expires_s,omitempty"`
+	// Copilot: a step the agent proposes (accept runs it, deny skips it, which the agent is told is no error);
+	// Editable: its text may be changed with `openvibe-link edit` (a typing step). Both from the plugin's own event.
+	Copilot  bool `json:"copilot,omitempty"`
+	Editable bool `json:"editable,omitempty"`
 }
 
 // New builds a Agent. Run starts it.
@@ -1113,7 +1117,7 @@ func (n *Agent) computer(c protocol.Command, entry *safety.Entry, sentMS int64, 
 		if c.Kind == protocol.KindInput {
 			n.mu.Lock()
 			delete(n.inputs, c.ID)
-			if r.OK || (r.FaultCode != protocol.FaultNotAllowed && r.FaultCode != protocol.FaultLocalStop) {
+			if (r.OK && !skippedStep(r.Data)) || (!r.OK && r.FaultCode != protocol.FaultNotAllowed && r.FaultCode != protocol.FaultLocalStop) {
 				n.inputEnded = time.Now() // it ran (or may have run part way)
 			}
 			n.mu.Unlock()
@@ -1133,6 +1137,16 @@ func (n *Agent) computer(c protocol.Command, entry *safety.Entry, sentMS int64, 
 		n.dedup.Complete(entry, msg)
 		n.send(msg)
 	}()
+}
+
+// skippedStep: the answer to an input is a copilot proposal the person skipped, so nothing touched the mouse or keyboard
+// and the input guard is not armed by it.
+func skippedStep(data json.RawMessage) bool {
+	var d struct {
+		Done    *bool `json:"done"`
+		Skipped bool  `json:"skipped"`
+	}
+	return json.Unmarshal(data, &d) == nil && d.Skipped && d.Done != nil && !*d.Done
 }
 
 // noteHaltEpoch records a halt's turn_epoch for its robot (the newest wins); haltEpoch reads it (0: none seen).
@@ -1802,6 +1816,9 @@ func (n *Agent) trackApproval(plugin, name string, data map[string]any, at time.
 	if e, ok := data["expires_s"].(float64); ok {
 		a.ExpiresS = int64(e)
 	}
+	a.Copilot, _ = data["copilot"].(bool)
+	a.Editable, _ = data["editable"].(bool)
+	a.Editable = a.Editable && a.Copilot
 	n.approvals[id] = a
 	what := strings.TrimSpace(safety.DisplayText(a.Summary))
 	if what == "" {
@@ -1881,6 +1898,11 @@ func (n *Agent) control(r localctl.Request) localctl.Response {
 		return n.accessControl(r.ID, r.Data)
 	case localctl.CmdApprove, localctl.CmdDeny:
 		if err := n.answerApproval(r.ID, r.Cmd == localctl.CmdApprove); err != nil {
+			return localctl.Response{Error: err.Error()}
+		}
+		return localctl.Response{OK: true}
+	case localctl.CmdEdit:
+		if err := n.editApproval(r.ID, r.Text); err != nil {
 			return localctl.Response{Error: err.Error()}
 		}
 		return localctl.Response{OK: true}

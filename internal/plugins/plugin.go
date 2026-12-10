@@ -385,12 +385,27 @@ func (p *Plugin) approvalValidLocked(a *ApprovalRequest) bool {
 
 // Answer binds validation and enqueue to the same process queue under the lock.
 func (p *Plugin) Answer(a *ApprovalRequest, approved bool) error {
+	return p.answer(a, func(id string) map[string]any {
+		return map[string]any{"op": "approval", "id": id, "approved": approved}
+	})
+}
+
+// AnswerEdited accepts a request with the person's own text in place of the request's (a copilot proposal to type). It
+// goes as approved false with the edit beside it: a plugin runtime that does not know edits refuses it, and never runs
+// the request unedited.
+func (p *Plugin) AnswerEdited(a *ApprovalRequest, text string) error {
+	return p.answer(a, func(id string) map[string]any {
+		return map[string]any{"op": "approval", "id": id, "approved": false, "edit": map[string]any{"text": text}}
+	})
+}
+
+func (p *Plugin) answer(a *ApprovalRequest, msg func(id string) map[string]any) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !p.approvalValidLocked(a) {
 		return errors.New("approval expired or its request is no longer pending")
 	}
-	b, err := json.Marshal(map[string]any{"op": "approval", "id": a.id, "approved": approved})
+	b, err := json.Marshal(msg(a.id))
 	if err != nil {
 		return err
 	}
