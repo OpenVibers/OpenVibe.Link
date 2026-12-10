@@ -684,10 +684,16 @@ if node and codes:
     # The act binary the installer fetched and checked for check jobs (kept when the owner named another).
     if os.path.isfile(os.path.join(codes, 'act')):
         env.setdefault('OPENVIBE_CODES_ACT_BIN', os.path.join(codes, 'act'))
+    # interactive: an agent's own sign-in reads the code its page shows (job_stdin); sandbox: each person's jobs get
+    # their own persistent /sandbox, so a sign-in is theirs alone on a machine that serves others (12-10: the entry was
+    # written without both, so every install or self-update dropped them: ov-th-van-1's sign-ins lost their input and
+    # the runner stopped the agent 5 s after it started). An owner who set either to false keeps that.
     functions.append({
         'name': 'openvibe-codes', 'version': '1.0.0', 'class': 'code',
         'command': [node, os.path.join(codes, 'node_modules', 'openvibe-codes', 'bin', 'openvibe-codes.js'), 'job'],
         'artifact_dir': codes, 'env': env,
+        'interactive': previous.get('interactive', True) is not False,
+        'sandbox': previous.get('sandbox', True) is not False,
     })
 worker['functions'] = functions
 # Other people's jobs too (--serve-others); a second run without the flag keeps the owner's earlier choice.

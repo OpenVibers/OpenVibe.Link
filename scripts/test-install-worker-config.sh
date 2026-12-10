@@ -25,6 +25,7 @@ assert w['caps']['max_wall_ms'] == 3600000 and w['caps']['max_mem_bytes'] == 4 <
 assert (f['name'], f['version'], f['class'], f['artifact_dir']) == ('openvibe-codes', '1.0.0', 'code', '/opt/openvibe-codes')
 assert f['command'] == ['/usr/bin/node', '/opt/openvibe-codes/node_modules/openvibe-codes/bin/openvibe-codes.js', 'job']
 assert f['env']['DEEPSEEK_API_KEY'] == '' and f['env']['HOME'] == '/tmp'
+assert f['interactive'] is True and f['sandbox'] is True, 'sign-ins read their code, and each person has their own sandbox'
 assert w['dns'] == ['1.1.1.1', '9.9.9.9'], 'a coding job needs names resolved'
 PY
 # The owner adds a key and changes a cap; running the installer again keeps both and declares the runner once.
@@ -32,6 +33,7 @@ python3 - "$conf" <<'PY'
 import json, sys
 c = json.load(open(sys.argv[1]))
 c['worker']['functions'][0]['env']['DEEPSEEK_API_KEY'] = 'kept'
+c['worker']['functions'][0]['sandbox'] = False
 c['worker']['caps']['max_jobs'] = 2
 json.dump(c, open(sys.argv[1], 'w'))
 PY
@@ -41,6 +43,7 @@ python3 - "$conf" <<'PY' || fail "second run"
 import json, sys
 w = json.load(open(sys.argv[1]))['worker']
 assert len(w['functions']) == 1 and w['functions'][0]['env']['DEEPSEEK_API_KEY'] == 'kept' and w['caps']['max_jobs'] == 2
+assert w['functions'][0]['sandbox'] is False and w['functions'][0]['interactive'] is True, 'an owner\'s false is kept; the rest stays on'
 PY
 # With act beside the runner (the installer fetched and checked it), check jobs are told where it is.
 codes="$tmp/codes"
