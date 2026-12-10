@@ -195,6 +195,7 @@ for _a in "$@"; do
 	if [ "$_skip" = 1 ]; then _skip=0; continue; fi
 	case "$_a" in
 	--code|--setup|--pairing|--version|--local) _skip=1; continue ;;
+	--code=*|--setup=*|--pairing=*|--version=*|--local=*) continue ;;
 	--no-auto-update) continue ;;
 	esac
 	SAVED_ARGS="$SAVED_ARGS '$(printf '%s' "$_a" | sed "s/'/'\\\\''/g")'"
@@ -254,7 +255,16 @@ DESK_LENDS="$DESK_HOST"
 # --pairing takes the pair_… id; with no --code, anything else there is the code itself.
 case "$PAIRING" in ""|pair_*) ;; *) [ -z "$CODE" ] || die "--pairing must be a pair_… id"; CODE="$PAIRING"; PAIRING="" ;; esac
 if [ -n "$PAIRING" ] && [ -z "$NETWORK" ]; then die "--pairing needs --network, the OpenVibe.Network URL"; fi
-if [ -n "$NETWORK" ] && [ -z "$CODE" ]; then die "--network needs the pairing code (--code)"; fi
+if [ -n "$NETWORK" ] && [ -z "$CODE" ]; then
+	# The updater runs this with the saved flags, which keep --network and never the one-time code (12-10: every machine
+	# paired through Network was refused here and stayed on its old Link). A paired machine keeps its pairing; only a
+	# first pairing needs the code.
+	if [ -z "$PAIRING" ] && command -v openvibe-link >/dev/null 2>&1 && openvibe-link status --json 2>/dev/null | grep -q '"paired":true'; then
+		say "paired already: an update needs no pairing code"
+	else
+		die "--network needs the pairing code (--code)"
+	fi
+fi
 case "$NETWORK" in ""|https://*|http://localhost*|http://127.0.0.1*) ;; *) die "--network must be an https:// URL" ;; esac
 # A card's setup key: the one command below, approved by the key (openvibe.bot/setup/sd-card), so it stands alone.
 if [ -n "$SETUP" ]; then

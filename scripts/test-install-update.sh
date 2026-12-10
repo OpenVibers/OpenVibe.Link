@@ -15,7 +15,7 @@ e=$(awk -v s="$s" 'NR>s && /^done$/{print NR; exit}' install/install.sh)
 sed -n "${s},${e}p" install/install.sh > "$T/save.sh"
 # shellcheck disable=SC2016 # the line is for save.sh, which expands it
 printf 'printf "%%s" "$SAVED_ARGS"\n' >> "$T/save.sh"
-saved=$(sh "$T/save.sh" --worker --code ABC123 --name "Ada's box" --setup sk_secret --version v0.1.0 --plan-logins --no-auto-update)
+saved=$(sh "$T/save.sh" --worker --code ABC123 --name "Ada's box" --setup sk_secret --version v0.1.0 --plan-logins --no-auto-update --code=XYZ789 --setup=sk_two --pairing=pair_x)
 got=$(printf '%s' "$saved" | python3 -c 'import shlex, sys; print(shlex.split(sys.stdin.read()))')
 [ "$got" = "['--worker', '--name', \"Ada's box\", '--plan-logins']" ] || { echo "saved flags: $got"; exit 1; }
 

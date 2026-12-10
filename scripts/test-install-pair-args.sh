@@ -40,4 +40,22 @@ refuses --network https://openvibe.network --pairing "$pairing"
 refuses --network http://openvibe.network --pairing "$pairing" --code ABCD-1234
 refuses --network https://openvibe.network --pairing nope --code ABCD-1234
 
+# An update of a machine paired through Network: the saved flags keep --network and drop the code. Accepted when this
+# machine's Link says it is paired, refused when it is not (12-10, ov-th-van-1 stuck on v0.90.0).
+fake="$(mktemp -d)"
+trap 'rm -rf "$fake"' EXIT
+# shellcheck disable=SC2016 # the line is for the fake, which expands it
+printf '#!/bin/sh\n[ "$1" = status ] && cat "%s/status.json"\n' "$fake" > "$fake/openvibe-link"
+chmod 0755 "$fake/openvibe-link"
+printf '{"paired":true}' > "$fake/status.json"
+PATH="$fake:$PATH" OPENVIBE_INSTALL_PAIR_ARGS_ONLY=1 sh "$installer" --network https://openvibe.network --worker --serve-others >/dev/null 2>&1 \
+	|| fail "an update of a paired machine with --network and no code was refused"
+if PATH="$fake:$PATH" OPENVIBE_INSTALL_PAIR_ARGS_ONLY=1 sh "$installer" --network https://openvibe.network --pairing "$pairing" >/dev/null 2>&1; then
+	fail "--pairing with no code was accepted on a paired machine"
+fi
+printf '{"paired":false}' > "$fake/status.json"
+if PATH="$fake:$PATH" OPENVIBE_INSTALL_PAIR_ARGS_ONLY=1 sh "$installer" --network https://openvibe.network --worker >/dev/null 2>&1; then
+	fail "--network with no code was accepted on a machine that is not paired"
+fi
+
 echo "install.sh pair arguments: ok"
