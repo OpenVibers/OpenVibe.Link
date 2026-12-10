@@ -259,7 +259,14 @@ func (w *Worker) AdmitFrom(j protocol.Job, origin Origin) (fault, reason string)
 			running++
 		}
 	}
-	if running >= w.caps.MaxJobs {
+	// One more for the owner's own interactive job (a sign-in, a session they type to; 12-10, plan 8.9: test jobs filled
+	// ov-node-01's slots and its owner's Claude Code sign-in was refused "worker busy"): a machine full of batch work
+	// still answers its owner, one such job at a time.
+	extra := 0
+	if origin == OriginOwner && fn.Interactive {
+		extra = 1
+	}
+	if running >= w.caps.MaxJobs+extra {
 		return protocol.FaultNotReady, protocol.JobBusy
 	}
 	w.jobs[j.ID] = &job{origin: origin, req: j, fn: fn, sandbox: sandbox, received: time.Now(), ttl: ms(min(j.TTLMS, w.caps.MaxTTLMS)),

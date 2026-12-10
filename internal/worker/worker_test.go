@@ -121,6 +121,35 @@ func helperConfig(t *testing.T, caps config.WorkerCaps, modes ...string) config.
 
 func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
+// TestAdmitOwnerInteractiveSlot: a machine whose max_jobs are full of batch jobs still admits its owner's own
+// interactive job (a sign-in), one at a time; another person's, or a second one, is refused busy (12-10, plan 8.9).
+func TestAdmitOwnerInteractiveSlot(t *testing.T) {
+	s := &sink{}
+	cfg := helperConfig(t, config.WorkerCaps{MaxJobs: 1}, "sleep", "talk")
+	for i := range cfg.Functions {
+		if cfg.Functions[i].Name == "talk" {
+			cfg.Functions[i].Interactive = true
+		}
+	}
+	cfg.ServeOthers = true
+	w := New(cfg, s.send, quiet())
+	if f, r := w.Admit(testJob(1, "sleep")); f != "" {
+		t.Fatalf("the first batch job: %s %s", f, r)
+	}
+	if f, r := w.Admit(testJob(2, "sleep")); f != protocol.FaultNotReady || r != protocol.JobBusy {
+		t.Fatalf("a second batch job over max_jobs: %q %q", f, r)
+	}
+	if f, r := w.AdmitFrom(testJob(3, "talk"), OriginOther); f != protocol.FaultNotReady || r != protocol.JobBusy {
+		t.Fatalf("someone else's interactive job takes no extra slot: %q %q", f, r)
+	}
+	if f, r := w.Admit(testJob(4, "talk")); f != "" {
+		t.Fatalf("the owner's interactive job gets the extra slot: %s %s", f, r)
+	}
+	if f, r := w.Admit(testJob(5, "talk")); f != protocol.FaultNotReady || r != protocol.JobBusy {
+		t.Fatalf("one at a time: %q %q", f, r)
+	}
+}
+
 // TestAdmitRefusals: only a declared function at its exact version is admitted, never another class; max_jobs bounds
 // the jobs held at once; while the stop latch is set every job is refused with its fault; nothing ever starts.
 func TestAdmitRefusals(t *testing.T) {
