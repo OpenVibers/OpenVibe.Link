@@ -2,10 +2,45 @@ package agent
 
 import (
 	"os"
+	"path/filepath"
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/codesrunner"
 	"github.com/OpenVibers/OpenVibe.Link/internal/config"
+	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
 )
+
+// sandboxesDir is where the people's persistent sandboxes live: the worker's setting, else beside the state directory
+// (never in it: no job may see the Link's state). "" when neither is known.
+func sandboxesDir(w config.WorkerConfig, stateDir string) string {
+	if w.SandboxesDir != "" {
+		return w.SandboxesDir
+	}
+	if stateDir == "" {
+		return ""
+	}
+	st := filepath.Clean(stateDir)
+	return filepath.Join(filepath.Dir(st), filepath.Base(st)+"-sandboxes")
+}
+
+// ownerSandbox is the machine owner's sandbox for the fleet probe (plan 8.9), when the openvibe-codes entry keeps one
+// and it exists (made by the owner's first job); "" otherwise, and the probe reads the Link user's home as before.
+func ownerSandbox(w config.WorkerConfig, stateDir string) string {
+	keeps := false
+	for _, f := range w.Functions {
+		if f.Name == "openvibe-codes" && f.EffectiveClass() == config.ClassCode && f.Sandbox {
+			keeps = true
+		}
+	}
+	dir := sandboxesDir(w, stateDir)
+	if !keeps || dir == "" {
+		return ""
+	}
+	p := filepath.Join(dir, protocol.SandboxOwner)
+	if fi, err := os.Stat(p); err != nil || !fi.IsDir() {
+		return ""
+	}
+	return p
+}
 
 // codesProbeCommand builds the fleet probe (Codes C9c) from the worker's declared OpenVibe.Codes entry: the same
 // interpreter and script the jobs run, asked for `logins --json` instead of `job`. Nil when the machine has no such
