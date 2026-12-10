@@ -67,16 +67,23 @@ open(args, "w").write(" '--worker' '--name' 'Ada'\\''s box'\n")
 mark = os.path.join(T, "ran")
 
 
-def run(have, st, off=False):
+def run(have, st, off=False, wait="0", step="0.1", idle_after=None):
     open(status, "w").write(json.dumps(st))
+    flip = None
+    if idle_after is not None:
+        flip = threading.Timer(idle_after, lambda: open(status, "w").write(json.dumps({"jobs": [], "screen": {"state": "off"}})))
+        flip.start()
     if os.path.exists(mark):
         os.remove(mark)
     env = dict(os.environ, PATH=bin_dir + os.pathsep + os.environ["PATH"], HAVE=have, MARK=mark,
                OPENVIBE_LINK_REPO="http://127.0.0.1:%d" % srv.server_address[1], OPENVIBE_LINK_INSTALL_ARGS=args,
-               OPENVIBE_LINK_NO_AUTO_UPDATE=os.path.join(T, "off" if off else "absent"))
+               OPENVIBE_LINK_NO_AUTO_UPDATE=os.path.join(T, "off" if off else "absent"),
+               OPENVIBE_LINK_UPDATE_WAIT=wait, OPENVIBE_LINK_UPDATE_STEP=step)
     if off:
         open(os.path.join(T, "off"), "w").close()
     r = subprocess.run([sys.executable, "-I", os.path.join(T, "update-link.py")], env=env, capture_output=True, text=True, timeout=60)
+    if flip:
+        flip.cancel()
     ran = open(mark).read().strip() if os.path.exists(mark) else None
     return r.returncode, r.stdout.strip(), ran
 
@@ -85,6 +92,12 @@ idle = {"jobs": [], "screen": {"state": "off"}}
 code, out, ran = run("0.76.0", idle)
 assert code == 0 and ran == "--version v0.80.0 --worker --name Ada's box", (code, out, ran)
 code, out, ran = run("0.76.0", {"jobs": [{"id": "job_1"}], "screen": {"state": "off"}})
+assert ran is None and "waiting: 1 job(s) running" in out, (out, ran)
+# A busy machine is watched for an idle moment (12-10, ov-node-01): busy, then idle half a second later: installed.
+code, out, ran = run("0.76.0", {"jobs": [{"id": "job_1"}], "screen": {"state": "off"}}, wait="10", step="0.1", idle_after=0.5)
+assert ran == "--version v0.80.0 --worker --name Ada's box", (code, out, ran)
+# Busy for the whole wait: it gives up and says why.
+code, out, ran = run("0.76.0", {"jobs": [{"id": "job_1"}], "screen": {"state": "off"}}, wait="0.4", step="0.1")
 assert ran is None and "waiting: 1 job(s) running" in out, (out, ran)
 code, out, ran = run("0.76.0", {"jobs": [], "screen": {"state": "live"}})
 assert ran is None and "the screen is live" in out, (out, ran)
