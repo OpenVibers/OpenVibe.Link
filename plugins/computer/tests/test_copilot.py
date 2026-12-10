@@ -328,6 +328,27 @@ class CopilotTest(unittest.TestCase):
         r = reply(self.out, self.cmd("input", {"action": "key", "keys": "a", "copilot": True}))
         self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_ready"))
 
+    def test_a_plain_request_never_replaces_a_proposal_being_prepared(self):
+        self.boot("ask")
+        reading, release = threading.Event(), threading.Event()
+
+        def slow_find(*a, **kw):
+            reading.set()
+            release.wait(10)
+            return {"width": 100, "height": 100, "matches": [{"text": "Go", "x": 1, "y": 1, "w": 5, "h": 5, "cx": 3, "cy": 3, "score": 1}]}
+        with mock.patch.object(self.plugin, "_find_on_screen", side_effect=slow_find), \
+                mock.patch.object(self.plugin, "_screen_tool", return_value=("import", None)):
+            self.rt.dispatch({"op": "command", "id": "same", "kind": "input", "deadline_ms": 30000,
+                              "value": {"action": "click", "target": "Go", "copilot": True}})
+            self.assertTrue(reading.wait(5))
+            self.rt.dispatch({"op": "command", "id": "same", "kind": "input", "deadline_ms": 30000,
+                              "value": {"action": "key", "keys": "Return"}})
+            r = reply(self.out, "same")
+            release.set()
+            ev = event(self.out, "same")
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_ready"))
+        self.assertEqual(ev["summary"], "Click 'Go' (outlined on the screen)", "the proposal is what waits")
+
     def test_an_accept_while_the_agent_drives_is_not_taken(self):
         self.boot("trusted")
         cid, _ = self.propose({"action": "key", "keys": "a"})

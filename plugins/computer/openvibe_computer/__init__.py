@@ -1653,9 +1653,9 @@ class Computer(Plugin):
             left = cmd.deadline - self._deadline_clock()()
             expires = self.clock() + min(self.approval_timeout_s, left)
             with self.mu:
-                if cmd.id in self.pending:
+                if cmd.id in self.pending or cmd.id in self.proposals:
                     raise Fault("not_ready", "an approval with id %s already waits on the machine" % _plain(cmd.id))
-                if len(self.pending) >= MAX_WAITING:
+                if len(set(self.pending) | set(self.proposals)) >= MAX_WAITING:
                     raise Fault("not_ready", "%d requests already wait for approval on the machine" % MAX_WAITING)
                 self.pending[cmd.id] = ((run, threaded), expires, summary)
             self.emit_event("approval", id=cmd.id, kind=cmd.kind, summary=summary,
