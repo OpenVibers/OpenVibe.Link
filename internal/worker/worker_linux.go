@@ -196,12 +196,18 @@ func (s *sandbox) started() {
 	s.child = nil
 }
 
+// sandboxReadyWait is how long the init has to stand confined and report. It copies the artifact directory first (the
+// Codes runner: its node_modules and act, under the job's io.max), which on a small machine with a cold cache took over
+// the 10 s this was (12-10, ov-th-van-1 and ov-node-01: a machine's first sign-in failed "the sandbox did not report:
+// i/o timeout", the next one passed). Still a bound: an init that never reports is not waited on forever.
+const sandboxReadyWait = 90 * time.Second
+
 // ready waits until the sandbox init stands confined, about to execute the function, moves the job's veth into its
 // network namespace (under egress public or openvibe-only) and checks from the host that it runs with no_new_privs and the seccomp filter, that nothing but its /tmp, /proc and device nodes is mounted
 // writable and that every block device has the job's io.max. The init waits for run meanwhile, so it cannot have
 // exited. An error means the function must not run.
 func (s *sandbox) ready(pid int) error {
-	_ = s.status.SetReadDeadline(time.Now().Add(10 * time.Second))
+	_ = s.status.SetReadDeadline(time.Now().Add(sandboxReadyWait))
 	var b [1]byte
 	if _, err := io.ReadFull(s.status, b[:]); err != nil {
 		return fmt.Errorf("the sandbox did not report: %w", err)
