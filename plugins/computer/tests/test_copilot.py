@@ -73,9 +73,10 @@ class CopilotTest(unittest.TestCase):
         self.plugin = Computer(which=lambda n: "/usr/bin/" + n if n == tool else None, popen=popen, env=env,
                                platform=platform, screen_size=lambda t: size,
                                outline_factory=lambda display, box: FakeOutline(self.outlines, display, box))
-        self.plugin.person_quiet_ms = 0
         self.rt = Runtime(self.plugin, infile=io.StringIO(""), outfile=self.out)
-        self.rt.dispatch({"op": "hello", "config": {"level": level, "roots": [self.dir], "notify": False, **config}})
+        # person_quiet_ms 0: the person-first wait is test_person_first's; here it would read a real display's idle time.
+        cfg = {"level": level, "roots": [self.dir], "notify": False, "person_quiet_ms": 0, **config}
+        self.rt.dispatch({"op": "hello", "config": cfg})
         self.n = 0
         return self.out.msgs()
 
