@@ -296,7 +296,15 @@ func New(opt Options) (*Agent, error) {
 	// Codes C9c: the same Codes runner the worker runs, asked for its logins instead of a job. The probe runs as the
 	// Agent's user, the home worker.plan_logins names are under, and only its answer (labels, numbers, times) leaves.
 	if cmd := codesProbeCommand(opt.Config.Worker.Functions); cmd != nil {
-		n.fleet = fleet.New(fleet.Options{Command: cmd, Log: opt.Log})
+		fo := fleet.Options{Command: cmd, Log: opt.Log}
+		// The person's own sign-ins live in their sandbox when the Codes entry keeps one (12-10, plan 8.9): the probe
+		// reads the machine owner's sandbox, as the jobs' user, the way a job there sees it (runner 0.20.0 reads
+		// OPENVIBE_SANDBOX). Only a sandbox that exists: the probe never makes one.
+		if dir := ownerSandbox(opt.Config.Worker, opt.Paths.StateDir); dir != "" {
+			fo.Env = []string{"OPENVIBE_SANDBOX=" + dir}
+			fo.Prepare = asJobsUser(opt.Config.Worker.RunAs)
+		}
+		n.fleet = fleet.New(fo)
 	}
 	// v0.76.0: the same entry's runner, kept at the release openvibe.codes names (the owner, 11-17: Link does it, nobody
 	// logs in). Only the installer's shape, only where this Link can write beside it, and never mid-job.
@@ -675,10 +683,7 @@ func (n *Agent) startWorker(why string) bool {
 	// No job may see the Agent's config, credential, state or control socket (they all lie in these).
 	wcfg.LinkDirs = []string{n.opt.Paths.ConfigDir, n.opt.Paths.StateDir}
 	// The people's persistent sandboxes: beside the state directory, never in it (no job may see the Link's state).
-	if wcfg.SandboxesDir == "" && n.opt.Paths.StateDir != "" {
-		st := filepath.Clean(n.opt.Paths.StateDir)
-		wcfg.SandboxesDir = filepath.Join(filepath.Dir(st), filepath.Base(st)+"-sandboxes")
-	}
+	wcfg.SandboxesDir = sandboxesDir(wcfg, n.opt.Paths.StateDir)
 	w := worker.New(wcfg, n.sendJobFrame, n.log)
 	if err := w.Probe(); err != nil {
 		n.log.Error("worker off: jobs cannot run isolated here, every job is refused", "err", err)

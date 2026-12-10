@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -83,6 +84,10 @@ func TestFleetHelperProcess(t *testing.T) {
 		fmt.Fprint(os.Stdout, `[{"id":"codex","installed":true,"signed_in":true,"windows":[{"name":"week","used":10,"limit":100,"resets_at":"2026-11-04T00:00:00Z"}]}]`)
 	case "empty":
 		fmt.Fprint(os.Stdout, `[]`)
+	case "sandbox":
+		// Signed in only when the probe names the person's sandbox, as the runner reads it (runner 0.20.0).
+		signed := os.Getenv("OPENVIBE_SANDBOX") != ""
+		fmt.Fprintf(os.Stdout, `[{"id":"claude-code","installed":true,"signed_in":%t,"windows":[]}]`, signed)
 	case "bad":
 		fmt.Fprint(os.Stdout, "not json")
 	case "count":
@@ -134,6 +139,25 @@ func TestProberReadsTheRunnerAndKeepsItsLastAnswer(t *testing.T) {
 	broken.probe(context.Background())
 	if got := broken.Latest(); got != nil {
 		t.Fatalf("a machine that never answered reports nothing: %+v", got)
+	}
+}
+
+func TestProberPassesItsEnvAndPrepare(t *testing.T) {
+	withHelper(t, "sandbox")
+	plain := New(Options{Command: helperCommand(), Log: quiet()})
+	plain.probe(context.Background())
+	if got := plain.Latest(); len(got) != 1 || got[0].SignedIn {
+		t.Fatalf("without the sandbox the probe reads the Link user's home: %+v", got)
+	}
+	prepared := false
+	boxed := New(Options{Command: helperCommand(), Env: []string{"OPENVIBE_SANDBOX=/var/lib/openvibe-link-sandboxes/owner"}, Log: quiet(),
+		Prepare: func(cmd *exec.Cmd) { prepared = cmd != nil }})
+	boxed.probe(context.Background())
+	if got := boxed.Latest(); len(got) != 1 || !got[0].SignedIn {
+		t.Fatalf("with the sandbox named, the probe reads it: %+v", got)
+	}
+	if !prepared {
+		t.Fatal("Prepare runs on the command before it starts")
 	}
 }
 
