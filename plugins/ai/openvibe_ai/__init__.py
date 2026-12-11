@@ -23,6 +23,9 @@ Config (the plugin's block in config.json):
   Ollama (``http://127.0.0.1:11434``), LM Studio (``http://127.0.0.1:1234``) and llama.cpp's server
   (``http://127.0.0.1:8080``).
 * ``models``: the models offered (a list); by default every model the server lists.
+* ``extra_endpoints``: more OpenAI-compatible servers on this machine (bases without ``/v1``, at most 4), each answering
+  the models it lists (plan 3.3b, 12-11: Vision's CLIP server at ``http://127.0.0.1:7997`` beside Ollama). An embedding
+  for one of their models goes to its own server, even while the main one is down.
 * ``max_tokens``: the most a reply may be (default 2048, at most 32768).
 * ``timeout_s``: how long one reply may take (default 180, at most 900).
 * ``offer``: the network offer, off unless ``enabled`` is true: ``models`` (default: the served ones), ``hours``
@@ -67,12 +70,27 @@ from openvibe_plugin import Deferred, Fault, Plugin
 
 from openvibe_ai import serve as served_models
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 DEFAULT_ENDPOINTS = ("http://127.0.0.1:11434", "http://127.0.0.1:1234", "http://127.0.0.1:8080")
 MAX_REPLY_CHARS = 200 * 1024     # well inside the core's answer limit (512 KB)
 MAX_MESSAGES = 200
 MAX_EMBED_INPUTS = 64         # bot.command@1 1.1.0 (contracts 0.448.0): an embedding request's texts
 MAX_EMBED_CHARS = 8192
+MAX_EMBED_IMAGES = 8          # plan 3.3b: an embedding item may be {"image": base64} (CLIP), at most 8 per request
+MAX_EMBED_IMAGE_BYTES = 2 * 1024 * 1024
+_B64 = re.compile(r"^(?:data:image/[a-z0-9.+-]+;base64,)?[A-Za-z0-9+/=\s]+$", re.I)
+
+
+def _embed_item_ok(t):
+    """One embedding input: a text, {"text"} or {"image": base64 of at most 2 MB}."""
+    if isinstance(t, str):
+        return 0 < len(t) <= MAX_EMBED_CHARS
+    if isinstance(t, dict) and list(t) == ["text"]:
+        return isinstance(t["text"], str) and 0 < len(t["text"]) <= MAX_EMBED_CHARS
+    if isinstance(t, dict) and list(t) == ["image"] and isinstance(t["image"], str):
+        raw = t["image"].split(",", 1)[1] if t["image"].startswith("data:") else t["image"]
+        return bool(raw) and _B64.match(t["image"]) is not None and len(raw) * 3 // 4 <= MAX_EMBED_IMAGE_BYTES
+    return False
 MAX_EMBED_REPLY = 450 * 1024    # the vectors as JSON, inside the core's answer limit (512 KB)
 MAX_CONTENT = 64 * 1024
 ROLES = ("system", "user", "assistant", "tool")
@@ -429,6 +447,16 @@ class Ai(Plugin):
         if wanted is not None and (not isinstance(wanted, list) or not all(isinstance(m, str) and m for m in wanted)):
             raise Fault("bad_value", "models is a list of model names")
         self.models = [m for m in (listed or []) if wanted is None or m in wanted] if listed is not None else list(wanted or [])
+        # More servers on this machine, each answering what it lists (plan 3.3b: CLIP beside Ollama).
+        extra = cfg.get("extra_endpoints")
+        if extra is not None and (not isinstance(extra, list) or len(extra) > 4 or not all(isinstance(e, str) and e.startswith(("http://", "https://")) for e in extra)):
+            raise Fault("bad_value", "extra_endpoints is a list of at most 4 http(s) bases, for example http://127.0.0.1:7997")
+        self.extra = {}
+        for e in extra or []:
+            for m in self._list_models(e) or []:
+                if (wanted is None or m in wanted) and m not in self.models and m not in self.extra:
+                    self.extra[m] = e.rstrip("/")
+        self.models = self.models + list(self.extra)
         before = self.offer.get("idle_only")
         self.offer = _offer_config(cfg, self.models)
         if before is None or before != self.offer["idle_only"]:
@@ -508,7 +536,10 @@ class Ai(Plugin):
 
     def _endpoint_for(self, model):
         running = self.served.get(model)
-        return running.endpoint if running is not None and running.ready else self.endpoint
+        if running is not None and running.ready:
+            return running.endpoint
+        extra = getattr(self, "extra", {}).get(model)
+        return extra or self.endpoint
 
     def _raw_busy(self):
         """(busy, reason) from the injected probe or the machine's own signals, cached for five seconds."""
@@ -836,11 +867,13 @@ class Ai(Plugin):
         heavy work runs on the shared node via Link; embeddings were the last model on production."""
         texts = v.get("input")
         if (not isinstance(texts, list) or not 0 < len(texts) <= MAX_EMBED_INPUTS or v.get("messages") is not None
-                or any(not isinstance(t, str) or not t or len(t) > MAX_EMBED_CHARS for t in texts)):
-            raise Fault("bad_value", "input is 1 to %d texts of at most %d characters, without messages" % (MAX_EMBED_INPUTS, MAX_EMBED_CHARS))
-        if not self.reachable:
+                or any(not _embed_item_ok(t) for t in texts)
+                or sum(1 for t in texts if isinstance(t, dict) and "image" in t) > MAX_EMBED_IMAGES):
+            raise Fault("bad_value", "input is 1 to %d items (texts of at most %d characters, or {\"image\": base64} of at most 2 MB, %d images at most), without messages" % (MAX_EMBED_INPUTS, MAX_EMBED_CHARS, MAX_EMBED_IMAGES))
+        own_server = model in getattr(self, "extra", {})
+        if not self.reachable and not own_server:
             self._configure_again()
-        if not self.reachable:
+        if not self.reachable and not own_server:
             raise Fault("not_ready", "no model server answers on this machine (start Ollama, LM Studio or llama.cpp's server)")
         if model not in self.models:
             self._configure_again()

@@ -70,6 +70,33 @@ class FakeServer(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class ClipServer(http.server.BaseHTTPRequestHandler):
+    """Vision's CLIP server (plan 3.3b): one model, texts and images in one space."""
+    seen = []
+
+    def _send(self, status, doc):
+        body = json.dumps(doc).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/v1/models":
+            return self._send(200, {"object": "list", "data": [{"id": "clip-vit-b-32"}]})
+        self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        ClipServer.seen.append((self.path, body))
+        rows = [{"index": i, "embedding": [1.0 if isinstance(t, dict) and "image" in t else 0.0, 0.5]} for i, t in enumerate(body["input"])]
+        self._send(200, {"object": "list", "model": "clip-vit-b-32", "data": rows})
+
+    def log_message(self, *a):
+        pass
+
+
 class Out(io.StringIO):
     def msgs(self):
         return [json.loads(x) for x in self.getvalue().splitlines() if x]
@@ -124,6 +151,37 @@ class AiPluginTest(unittest.TestCase):
         path, body = FakeServer.seen[-1]
         self.assertEqual(path, "/v1/chat/completions")
         self.assertEqual((body["max_tokens"], body["temperature"], body["stream"]), (50, 0.2, False))
+
+    def test_a_second_server_answers_its_own_models_with_images(self):
+        clip = socketserver.ThreadingTCPServer(("127.0.0.1", 0), ClipServer)
+        clip.daemon_threads = True
+        threading.Thread(target=clip.serve_forever, daemon=True).start()
+        clip_url = "http://127.0.0.1:%d" % clip.server_address[1]
+        ClipServer.seen = []
+        try:
+            caps = self.boot(extra_endpoints=[clip_url])[0]["capabilities"]["ai"]
+            self.assertIn("clip-vit-b-32", caps["models"], "the second server's model is offered")
+            png = "data:image/png;base64,iVBORw0KGgo="
+            r = self.ask({"model": "clip-vit-b-32", "input": ["a red car", {"image": png}, {"text": "a dog"}]})
+            self.assertEqual(r["op"], "ack", r)
+            self.assertEqual(r["data"]["embeddings"], [[0.0, 0.5], [1.0, 0.5], [0.0, 0.5]])
+            self.assertEqual(ClipServer.seen[-1], ("/v1/embeddings", {"model": "clip-vit-b-32", "input": ["a red car", {"image": png}, {"text": "a dog"}]}))
+            self.assertFalse(any(p == "/v1/embeddings" for p, _ in FakeServer.seen), "Ollama never saw it")
+            # Refused before any server: nine images, an image over 2 MB, something that is not base64, an unknown key.
+            big = "A" * (2 * 1024 * 1024 * 4 // 3 + 8)
+            for bad in ([{"image": png}] * 9, [{"image": big}], [{"image": "not base64!"}], [{"video": "x"}], [{"text": "x", "image": png}]):
+                r = self.ask({"model": "clip-vit-b-32", "input": bad})
+                self.assertEqual(r["op"], "nack", bad[:1])
+            # Ollama down: the CLIP server still answers its own model.
+            self.boot(endpoint="http://127.0.0.1:9", extra_endpoints=[clip_url])
+            r = self.ask({"model": "clip-vit-b-32", "input": ["a cat"]})
+            self.assertEqual(r["op"], "ack", r)
+            # A bad setting is said plainly (a fault naming the shape), not taken.
+            msgs = self.boot(extra_endpoints="http://127.0.0.1:7997")
+            fault = [m for m in msgs if m.get("op") == "fault"]
+            self.assertTrue(fault and "extra_endpoints is a list" in fault[0]["message"], msgs)
+        finally:
+            clip.shutdown()
 
     def test_embeddings_come_back_one_per_text_in_order(self):
         caps = self.boot()[0]["capabilities"]["ai"]

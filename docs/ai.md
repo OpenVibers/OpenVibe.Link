@@ -175,6 +175,12 @@ usage?, ms}`: one vector per text, in the order given, from the model server's O
 rounded to 6 places, and vectors too large for one answer (over 450 KB) are refused with "send fewer texts". `describe`
 says `ai.embed: true`. OpenVibe.AI uses it to run embeddings on the shared node instead of production.
 
+**Images and a second server (ai plugin 0.6.0, plan 3.3b).** An input item may also be `{"text": …}` or
+`{"image": base64}` (a data URL is fine; at most 2 MB, 8 images per request) for a model that embeds images, such as CLIP.
+`extra_endpoints` (at most 4 bases) names more OpenAI-compatible servers on the machine, each answering the models it
+lists: Vision's CLIP server (`npm run clip-server` in OpenVibe.Vision, `http://127.0.0.1:7997`) beside Ollama gives
+`clip-vit-b-32`, and its requests go to it even while Ollama is down.
+
 ## Machine pools (Linux)
 
 Several of your machines on the same local network can serve one model together, as one offer: a gaming PC and a
