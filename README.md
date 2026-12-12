@@ -9,6 +9,19 @@ One service for your computers, servers, Raspberry Pis, phones and robots: pair 
 like **OpenVibe.Bot** (robots: drive, cameras, sensors, with safety) and **OpenVibe.Actor** (computer control for AI
 agents, at the level you set on the machine) can use the device. It connects out, needs no open ports, and keeps a local kill switch.
 
+**Sharing, plainly.** Out of the box Link works for you alone. It can also share a machine with other people, and every
+way of doing so is off until you set it up on that machine and switch it on (Your machines on
+[openvibe.link](https://openvibe.link/), For other people):
+- **Other people's coding tasks, agents and tools** run in a locked box of their own (a separate user, its own files):
+  never your files, sign-ins or keys; tasks and agents reach the public internet through your connection, tools get no
+  network ([docs/worker.md](docs/worker.md)).
+- **Lent browsers and desktops** run sandboxed with the public internet only, never your home network; their visits go
+  out through your internet connection, so the sites they open see your address ([docs/computer.md](docs/computer.md)).
+- **Your AI models** answer only people who chose community computers, only while the machine is idle (by default), and
+  each answer is labelled Community; the machine sees their prompts and nothing of yours ([docs/ai.md](docs/ai.md)).
+Visiting an OpenVibe site never needs Link: a web page installs nothing and never uses your computer for anyone else.
+More in plain words: [How OpenVibe works](https://openvibe.network/how-it-works).
+
 Every release is built by CI for every system: **Windows x64 and ARM64**, **macOS Apple silicon and Intel**, **Linux
 x64 and ARM64** (`.deb`, `.rpm`, a tarball, and the `curl | sh` script), and the **Android APK**. The
 [openvibe.link install page](https://openvibe.link/#install) picks the visitor's OS and offers the others; the
