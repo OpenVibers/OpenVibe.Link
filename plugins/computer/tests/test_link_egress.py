@@ -23,6 +23,14 @@ class LinkEgressTest(unittest.TestCase):
             self.assertEqual(browser.sandbox.count("--link-egress-desk"), 1)
         self.assertFalse(any("credential" in arg for arg in browser.sandbox))
 
+    def test_a_browser_command_on_a_desk_passes_its_task_origins(self):
+        # The browser command calls _desk_browser(desk, binary, env, origins); this override must take all four (12-13).
+        plugin = LinkComputer()
+        browser = SimpleNamespace(sandbox=None)
+        with mock.patch.object(Computer, "_desk_browser", return_value=browser) as base, mock.patch.object(plugin, "_shared", return_value=False):
+            self.assertIs(plugin._desk_browser("desk-a", "/usr/bin/chromium", {"DISPLAY": ":5"}, ["https://example.org"]), browser)
+            base.assert_called_once_with("desk-a", binary="/usr/bin/chromium", env={"DISPLAY": ":5"}, origins=["https://example.org"])
+
     def test_personal_desks_keep_their_normal_start(self):
         plugin = LinkComputer()
         browser = SimpleNamespace(sandbox=None)
