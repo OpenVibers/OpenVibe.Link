@@ -718,6 +718,21 @@ func (n *Agent) hasDeskHost() bool {
 	return false
 }
 
+// sharesDesks says whether this machine is a shared desk host: its desks serve other people, each in a sandbox (the
+// installer's --desk-host --shared writes desk_isolation "sandbox"). It is OpenVibe's machine, or one lent or rented
+// to serve others, never someone's home internet.
+func (n *Agent) sharesDesks() bool {
+	for _, p := range n.opt.Config.Plugins {
+		if p.Name != "computer" && p.Name != "computer.py" {
+			continue
+		}
+		if iso, _ := p.Config["desk_isolation"].(string); iso == "sandbox" {
+			return true
+		}
+	}
+	return false
+}
+
 // hasAIHost says whether this machine was installed with the ai plugin (the local model server).
 func (n *Agent) hasAIHost() bool {
 	for _, p := range n.opt.Config.Plugins {

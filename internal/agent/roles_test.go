@@ -119,7 +119,19 @@ func TestRoleFeatures(t *testing.T) {
 	if (&Agent{opt: Options{Config: off}}).hasDeskHost() {
 		t.Error("a computer plugin with desks off is not a desk host")
 	}
+	// A shared desk host (desk_isolation sandbox) never offers its connection as someone's home internet (12-13).
+	shared := config.Default()
+	shared.Plugins = []config.PluginConfig{{Name: "computer", Config: map[string]any{"allow_desk": true, "desk_isolation": "sandbox", "desk_egress": "public"}}}
+	if !(&Agent{opt: Options{Config: shared}}).sharesDesks() {
+		t.Error("desk_isolation sandbox is a shared desk host")
+	}
+	if (&Agent{opt: Options{Config: flat}}).sharesDesks() || (&Agent{opt: Options{Config: off}}).sharesDesks() {
+		t.Error("a desk host of the person's own is not shared")
+	}
 	plain := &Agent{opt: Options{Config: config.Default()}}
+	if plain.sharesDesks() {
+		t.Error("a machine without the computer plugin shares no desks")
+	}
 	if plain.hasDeskHost() || plain.hasAIHost() {
 		t.Error("a machine with neither plugin has neither feature")
 	}
