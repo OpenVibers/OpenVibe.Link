@@ -291,8 +291,13 @@ func savePanelSettings(dir string, clipboard, autoAccept bool) error {
 
 // startPanel serves Link's window until ctx ends. A failure leaves the Agent running without it.
 func (n *Agent) startPanel(ctx context.Context) {
-	if !n.opt.NoShares {
+	// "Use my computer's internet" is for a person's own computer. A shared desk host never offers it (12-13: the
+	// owner's agents were sent through one of his servers, a shared desk host in a data centre, and every page failed
+	// with ERR_TUNNEL_CONNECTION_FAILED; a rented worker would have been offered the same way).
+	if !n.opt.NoShares && !n.sharesDesks() {
 		go egress.Run(ctx, n.opt.Creds, n.opt.Paths.StateDir)
+	} else if n.sharesDesks() {
+		n.log.Info("browsing through this machine is off: it is a shared desk host")
 	}
 	token, err := panel.NewToken()
 	if err != nil {
