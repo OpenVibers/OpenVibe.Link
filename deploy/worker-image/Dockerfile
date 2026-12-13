@@ -18,9 +18,14 @@ RUN apt-get update \
 
 # The installer of this checkout, with the release's own binary and plugins (it verifies them against SHA256SUMS).
 COPY install/install.sh /tmp/install.sh
+# A container has no systemd: the installer (set -eu) writes its units and timers, which a container never runs, and calls
+# systemctl, which a slim image lacks. During the build the units folder exists and a stand-in systemctl answers yes; it
+# is gone before the image is done. chrome-headless-shell is current as of the build; each Link release builds it again.
 RUN test -n "$LINK_VERSION" \
- && sh /tmp/install.sh --desk-host --shared --no-service --no-auto-update --version "$LINK_VERSION" \
- && rm -f /tmp/install.sh \
+ && mkdir -p /etc/systemd/system \
+ && printf '#!/bin/sh\nexit 0\n' > /usr/local/bin/systemctl && chmod 0755 /usr/local/bin/systemctl \
+ && sh /tmp/install.sh --desk-host --shared --no-service --no-auto-update --no-claim --driver none --version "$LINK_VERSION" \
+ && rm -f /tmp/install.sh /usr/local/bin/systemctl \
  && openvibe-link version
 
 COPY deploy/worker-image/entrypoint.sh /usr/local/bin/openvibe-rental
