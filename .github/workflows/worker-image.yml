@@ -1,0 +1,59 @@
+name: worker-image
+
+# The image rented machines boot (deploy/worker-image, plan S12): built on every PR that touches it (from the latest
+# release), and published to ghcr.io/openvibers/link-worker after each release succeeds, tagged with the release.
+on:
+  pull_request:
+    paths:
+      - "deploy/worker-image/**"
+      - "install/install.sh"
+      - ".github/workflows/worker-image.yml"
+  workflow_run:
+    workflows: ["release"]
+    types: [completed]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    if: github.event_name == 'pull_request' || (github.event.workflow_run.conclusion == 'success' && startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch || github.sha }}
+      - name: which release
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" = workflow_run ]; then
+            echo "version=${{ github.event.workflow_run.head_branch }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=$(gh release view --repo "${{ github.repository }}" --json tagName -q .tagName)" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: github.event_name == 'workflow_run'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/worker-image/Dockerfile
+          build-args: LINK_VERSION=${{ steps.v.outputs.version }}
+          push: ${{ github.event_name == 'workflow_run' }}
+          tags: |
+            ghcr.io/openvibers/link-worker:${{ steps.v.outputs.version }}
+            ghcr.io/openvibers/link-worker:latest
+      - name: the image says which Link it runs
+        if: github.event_name == 'pull_request'
+        run: |
+          docker buildx build --load -f deploy/worker-image/Dockerfile --build-arg LINK_VERSION=${{ steps.v.outputs.version }} -t link-worker:check .
+          docker run --rm --entrypoint openvibe-link link-worker:check version
+          # Without a code it refuses to start, and says why.
+          if docker run --rm link-worker:check; then echo "started without a join code"; exit 1; fi
