@@ -24,7 +24,7 @@ COPY install/install.sh /tmp/install.sh
 RUN test -n "$LINK_VERSION" \
  && mkdir -p /etc/systemd/system \
  && printf '#!/bin/sh\nexit 0\n' > /usr/local/bin/systemctl && chmod 0755 /usr/local/bin/systemctl \
- && sh /tmp/install.sh --desk-host --shared --no-service --no-auto-update --version "$LINK_VERSION" \
+ && sh /tmp/install.sh --desk-host --shared --no-service --no-auto-update --no-claim --driver none --version "$LINK_VERSION" \
  && rm -f /tmp/install.sh /usr/local/bin/systemctl \
  && openvibe-link version
 
