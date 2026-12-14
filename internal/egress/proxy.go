@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"strconv"
@@ -80,7 +81,20 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	session, credential := r.Header.Get("X-OV-Session"), r.Header.Get("X-OV-Egress")
 	grant, err := e.Client.Open(r.Context(), session, credential, e.Link)
-	if err != nil || e.Pause() || e.Budget.Reserve(0, grant.Cap) != nil {
+	// Why a browsing session was refused, in the log (12-13: QA's sessions failed with ERR_TUNNEL_CONNECTION_FAILED twice
+	// and nothing on either machine said why). The session id only; never the credential.
+	if err != nil {
+		slog.Warn("browsing through this computer refused: OpenVibe did not confirm the session", "session", session, "err", err)
+		http.Error(w, "refused", 403)
+		return
+	}
+	if e.Pause() {
+		slog.Warn("browsing through this computer refused: paused (on battery or a metered connection)", "session", session)
+		http.Error(w, "refused", 403)
+		return
+	}
+	if e.Budget.Reserve(0, grant.Cap) != nil {
+		slog.Warn("browsing through this computer refused: the month's limit is used", "session", session)
 		http.Error(w, "refused", 403)
 		return
 	}
@@ -305,6 +319,13 @@ func (e *Endpoint) socks(ctx context.Context, c net.Conn, br *bufio.Reader, sess
 
 // Bridge is bound to one isolated desk. It speaks an ordinary HTTP proxy to Chrome and the authenticated
 // WebSocket byte pipe to Link. It never changes to a direct route after Link accepted a connection.
+func statusOf(resp *http.Response) int {
+	if resp == nil {
+		return 0
+	}
+	return resp.StatusCode
+}
+
 func Bridge(ctx context.Context, listener net.Listener, p Plan, testDial ...DialFunc) *http.Server {
 	directDial := PublicDial
 	if len(testDial) > 0 {
@@ -327,8 +348,11 @@ func Bridge(ctx context.Context, listener net.Listener, p Plan, testDial ...Dial
 			if err == nil {
 				remote = &wsConn{Conn: ws}
 			} else if p.Offline == "openvibe" && (resp == nil || resp.StatusCode == 503) {
+				slog.Info("browsing: your computer is not reachable, using OpenVibe's address", "session", p.Session, "host", host, "status", statusOf(resp))
 				direct = true
 			} else {
+				// 12-13: the reason a page failed with ERR_TUNNEL_CONNECTION_FAILED, on the desk's side.
+				slog.Warn("browsing: the relay to your computer refused", "session", p.Session, "host", host, "status", statusOf(resp), "err", err)
 				http.Error(w, "Your computer is unavailable.", 503)
 				return
 			}
