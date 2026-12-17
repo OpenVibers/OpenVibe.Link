@@ -11,13 +11,14 @@ import sys
 import threading
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 
 from openvibe_plugin import Runtime  # noqa: E402
-from openvibe_ai import Ai  # noqa: E402
+from openvibe_ai import Ai, PRIVATE_CLIP_ALIAS, PRIVATE_CLIP_URL  # noqa: E402
 
 
 class FakeServer(http.server.BaseHTTPRequestHandler):
@@ -182,6 +183,53 @@ class AiPluginTest(unittest.TestCase):
             self.assertTrue(fault and "extra_endpoints is a list" in fault[0]["message"], msgs)
         finally:
             clip.shutdown()
+
+    def test_private_clip_is_pinned_to_loopback_without_proxy_redirect_or_fallback(self):
+        self.assertEqual(PRIVATE_CLIP_URL, "http://127.0.0.1:7997/v1/embeddings")
+        seen = []
+        mode = {"value": "ok"}
+        redirect = self.endpoint + "/do-not-send-image-here"
+
+        class PrivateClip(ClipServer):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                seen.append((self.path, body))
+                if mode["value"] == "redirect":
+                    self.send_response(307)
+                    self.send_header("Location", redirect)
+                    self.end_headers()
+                    return
+                answer = {"data": [{"index": 0, "embedding": [1.0] + [0.0] * 511}]}
+                if mode["value"] != "missing-model":
+                    answer["model"] = "clip-vit-b-32" if mode["value"] == "ok" else "other"
+                self._send(200, answer)
+
+        with socketserver.ThreadingTCPServer(("127.0.0.1", 0), PrivateClip) as server:
+            server.daemon_threads = True
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            self.boot(extra_endpoints=[self.endpoint])
+            sent_before = list(FakeServer.seen)
+            base = "http://127.0.0.1:%d/v1/embeddings" % server.server_address[1]
+            item = {"image": "iVBORw0KGgo="}
+            try:
+                with mock.patch("openvibe_ai.PRIVATE_CLIP_URL", base), mock.patch.dict(
+                        os.environ, {"http_proxy": self.endpoint, "https_proxy": self.endpoint, "no_proxy": ""}):
+                    value = {"model": PRIVATE_CLIP_ALIAS, "input": [item]}
+                    result = self.ask(value)
+                    self.assertEqual(result["op"], "ack", result)
+                    self.assertEqual(result["data"]["model"], PRIVATE_CLIP_ALIAS)
+                    self.assertEqual(result["data"]["embeddings"], [[1.0] + [0.0] * 511])
+                    self.assertEqual(seen[-1], ("/v1/embeddings", {"model": "clip-vit-b-32", "input": [item]}))
+                    for case in ("redirect", "wrong-model", "missing-model"):
+                        mode["value"] = case
+                        self.assertEqual(self.ask(value)["op"], "nack", case)
+                    self.assertEqual(self.ask({**value, "model": "community/" + PRIVATE_CLIP_ALIAS})["op"], "nack")
+                    self.assertEqual(self.ask({"model": PRIVATE_CLIP_ALIAS, "messages": []})["op"], "nack")
+                self.assertEqual(len(seen), 4)
+                self.assertEqual(FakeServer.seen, sent_before, "private bytes never reach a proxy, fallback or redirect target")
+            finally:
+                server.shutdown()
 
     def test_embeddings_come_back_one_per_text_in_order(self):
         caps = self.boot()[0]["capabilities"]["ai"]

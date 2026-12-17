@@ -181,6 +181,15 @@ says `ai.embed: true`. OpenVibe.AI uses it to run embeddings on the shared node 
 lists: Vision's CLIP server (`npm run clip-server` in OpenVibe.Vision, `http://127.0.0.1:7997`) beside Ollama gives
 `clip-vit-b-32`, and its requests go to it even while Ollama is down.
 
+OpenVibe's opt-in private Vision route uses the separate command model
+`local/clip-vit-b-32`. It is embeddings-only, is not a community offer, and calls
+only `http://127.0.0.1:7997/v1/embeddings` with proxies and redirects disabled.
+The server must identify itself as `clip-vit-b-32` and return 512 finite floats
+per item; no generic provider can substitute for a missing or failed sidecar.
+On the OpenVibe-managed node, start Vision's loopback CLIP server with its
+preinstalled weights before enabling the relay. Keep all model-download and
+rollout switches unchanged until the operator's verification.
+
 ## Machine pools (Linux)
 
 Several of your machines on the same local network can serve one model together, as one offer: a gaming PC and a
