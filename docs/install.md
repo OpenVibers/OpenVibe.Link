@@ -38,33 +38,44 @@ shasum -a 256 --check --ignore-missing SHA256SUMS    # macOS
 ### 2. Verify the Sigstore signature
 
 Install [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) (for example `brew install cosign` on
-macOS or `go install github.com/sigstore/cosign/v2/cmd/cosign@latest`), then verify the file against the workflow's
-keyless identity:
+macOS or `go install github.com/sigstore/cosign/v2/cmd/cosign@latest`), set `TAG` to the exact release tag you
+downloaded (for example `v0.93.4`; never a wildcard), then verify the file against that tag and this repository's
+release workflow:
 
 ```sh
+TAG=v0.93.4   # the exact release tag you are verifying
 cosign verify-blob \
   --bundle openvibe-link-linux-amd64.sigstore.json \
-  --certificate-identity-regexp '^https://github\.com/OpenVibers/OpenVibe\.Link/\.github/workflows/release\.yml@refs/tags/v.*$' \
+  --certificate-identity "https://github.com/OpenVibers/OpenVibe.Link/.github/workflows/release.yml@refs/tags/${TAG}" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   openvibe-link-linux-amd64
 ```
 
 Use the release file's own `.sigstore.json` bundle and name; the command prints the verified workflow identity, tag
-and transparency-log entry. A matching signature only verifies if the file is byte-for-byte the released artifact.
+and transparency-log entry. `--certificate-identity` is the exact identity for `${TAG}`: a signature from another tag
+or another workflow is rejected. A matching signature only verifies if the file is byte-for-byte the released
+artifact.
 
 ### 3. Inspect the SBOM and verify build provenance
 
 The `.spdx.json` beside each artifact is a standard SPDX 2.3 JSON document describing the file, its packages and
 checksums; read it with `jq '.spdxVersion, .packages | length' openvibe-link-linux-amd64.spdx.json` or any SPDX viewer.
-To verify that the artifact was built by this repository's release workflow on GitHub, use the GitHub CLI:
+To verify that the artifact was built by this repository's release workflow on GitHub for the same exact tag, use
+the GitHub CLI and pin both the release workflow and the tag:
 
 ```sh
-gh attestation verify openvibe-link-linux-amd64 --repo OpenVibers/OpenVibe.Link
+TAG=v0.93.4   # the exact release tag you are verifying
+gh attestation verify openvibe-link-linux-amd64 \
+  --repo OpenVibers/OpenVibe.Link \
+  --cert-identity "https://github.com/OpenVibers/OpenVibe.Link/.github/workflows/release.yml@refs/tags/${TAG}" \
+  --source-ref "refs/tags/${TAG}"
 ```
 
-The same commands work for the `.deb`, `.rpm`, `.tar.gz`, `.exe`, `ov-desk-linux-*`, `install.sh` and the plugin bundle
+The provenance check rejects an attestation from another workflow or another tag in this repository. The same
+commands work for the `.deb`, `.rpm`, `.tar.gz`, `.exe`, `ov-desk-linux-*`, `install.sh` and the plugin bundle
 (`openvibe-link-plugins.tar.gz`). The release workflow checks that each artifact has both its `.sigstore.json` bundle
-and `.spdx.json` before publishing.
+and `.spdx.json` and runs a non-publishing verification smoke test of the signed binary and `SHA256SUMS` against
+these exact identities before publishing.
 
 ### Windows (x64 and ARM64)
 

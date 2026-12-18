@@ -78,6 +78,23 @@ jobs:
             test -s "${f}.spdx.json" || { echo "missing SPDX SBOM for $f"; exit 1; }
           done < "$RUNNER_TEMP/release-artifacts.txt"
           ls -l dist
+      # Non-publishing smoke test: the exact commands in docs/install.md must verify the signed binary and the checksum
+      # manifest against this tag and this release workflow before anything is uploaded.
+      - name: verify the signatures and provenance with the documented exact identities (no publish)
+        run: |
+          set -euo pipefail
+          for f in dist/openvibe-link-linux-amd64 dist/SHA256SUMS; do
+            cosign verify-blob \
+              --bundle "${f}.sigstore.json" \
+              --certificate-identity "https://github.com/OpenVibers/OpenVibe.Link/.github/workflows/release.yml@refs/tags/${GITHUB_REF_NAME}" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              "$f" >/dev/null
+            gh attestation verify "$f" \
+              --repo OpenVibers/OpenVibe.Link \
+              --cert-identity "https://github.com/OpenVibers/OpenVibe.Link/.github/workflows/release.yml@refs/tags/${GITHUB_REF_NAME}" \
+              --source-ref "refs/tags/${GITHUB_REF_NAME}" >/dev/null
+          done
+          echo "Signatures and provenance verified for the exact tag and release workflow"
       - name: publish the release
         env:
           GH_TOKEN: ${{ github.token }}
