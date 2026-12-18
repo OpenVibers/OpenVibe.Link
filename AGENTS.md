@@ -40,7 +40,7 @@ openvibe-link profile verify community.<name> [--key-id <id>]
 
 Install: `curl -fsSL https://openvibe.link/install | sh` (and `--robot/--driver`, `--network/--pairing/--code`,
 `--computer`, `--ai`, `--worker`, `--plan-logins`). CI builds Windows x64/ARM64, macOS arm64/Intel, Linux x64/ARM64
-(`.deb`, `.rpm`, tarball, install script) and the Android APK; releases carry SHA256SUMS only (no code signing yet).
+(`.deb`, `.rpm`, tarball, install script) and the Android APK; releases carry SHA256SUMS, keyless Sigstore bundles, SPDX SBOMs and GitHub build provenance (Authenticode/Developer ID still to be decided).
 
 ## Architecture at a Glance
 
