@@ -38,17 +38,23 @@ if grep -Eq 'certificate-identity-regexp|refs/tags/v\*' "$release"; then
 fi
 
 # 2. Sign a throwaway artifact with a temporary local key and verify it; a modified copy must fail verification.
-cp "$(command -v true)" "$work/artifact.bin"
+# An explicit executable fixture (not `command -v true`, which returns the shell builtin name).
+fixture_bin=/bin/true
+[ -x "$fixture_bin" ] || fixture_bin=/usr/bin/true
+[ -x "$fixture_bin" ] || fail "no fixture executable for the signing smoke test"
+cp "$fixture_bin" "$work/artifact.bin"
+chmod 755 "$work/artifact.bin"
 (cd "$work" && COSIGN_PASSWORD=smoke-test-password cosign generate-key-pair >/dev/null 2>&1) ||
     fail "cosign could not create a throwaway key pair"
-COSIGN_PASSWORD=smoke-test-password cosign sign-blob --yes --key "$work/cosign.key" \
+# --tlog-upload=false keeps the throwaway smoke-signing local (nothing is published to a transparency log).
+COSIGN_PASSWORD=smoke-test-password cosign sign-blob --yes --tlog-upload=false --key "$work/cosign.key" \
     --bundle "$work/artifact.bin.sigstore.json" "$work/artifact.bin" >/dev/null ||
     fail "cosign sign-blob failed"
-cosign verify-blob --key "$work/cosign.pub" --bundle "$work/artifact.bin.sigstore.json" "$work/artifact.bin" >/dev/null ||
+cosign verify-blob --offline --insecure-ignore-tlog=true --key "$work/cosign.pub" --bundle "$work/artifact.bin.sigstore.json" "$work/artifact.bin" >/dev/null 2>&1 ||
     fail "cosign verify-blob refused the freshly signed artifact"
 cp "$work/artifact.bin" "$work/tampered.bin"
 printf 'x' >> "$work/tampered.bin"
-if cosign verify-blob --key "$work/cosign.pub" --bundle "$work/artifact.bin.sigstore.json" "$work/tampered.bin" >/dev/null 2>&1; then
+if cosign verify-blob --offline --insecure-ignore-tlog=true --key "$work/cosign.pub" --bundle "$work/artifact.bin.sigstore.json" "$work/tampered.bin" >/dev/null 2>&1; then
     fail "cosign verify-blob accepted a tampered artifact"
 fi
 
