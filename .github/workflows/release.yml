@@ -81,6 +81,8 @@ jobs:
       # Non-publishing smoke test: the exact commands in docs/install.md must verify the signed binary and the checksum
       # manifest against this tag and this release workflow before anything is uploaded.
       - name: verify the signatures and provenance with the documented exact identities (no publish)
+        env:
+          GH_TOKEN: ${{ github.token }}   # gh attestation verify reads the attestations through the GitHub API
         run: |
           set -euo pipefail
           for f in dist/openvibe-link-linux-amd64 dist/SHA256SUMS; do

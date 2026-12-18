@@ -31,6 +31,8 @@ grep -Fq -- '--cert-identity "https://github.com/OpenVibers/OpenVibe.Link/.githu
     fail "release.yml does not verify provenance against the exact tag and release workflow"
 grep -Fq -- '--source-ref "refs/tags/${GITHUB_REF_NAME}"' "$release" ||
     fail "release.yml does not pin the provenance ref to the exact tag"
+test "$(grep -Fc 'GH_TOKEN: ${{ github.token }}' "$release")" -ge 2 ||
+    fail "release.yml does not give the attestation verification step a GitHub token"
 grep -Fq 'scripts/test-release-signing.sh' "$ci" ||
     fail "ci.yml does not run this signing smoke test"
 if grep -Eq 'certificate-identity-regexp|refs/tags/v\*' "$release"; then
