@@ -6,6 +6,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write          # keyless Sigstore cosign signing and GitHub build provenance (OIDC)
+  attestations: write      # actions/attest-build-provenance stores the attestations (contents: read comes with write)
 
 jobs:
   release:
@@ -49,6 +51,52 @@ jobs:
             dist/ov-desk-linux-amd64 dist/ov-desk-linux-arm64; do
             test -s "$f" || { echo "missing $f"; exit 1; }
           done
+      # Task CL (12-17; the owner): free keyless release signing, no paid certificates. Every artifact in dist/
+      # gets a Sigstore bundle (.sigstore.json), an SPDX JSON SBOM (.spdx.json) and GitHub build provenance;
+      # they are published beside SHA256SUMS by the same release upload.
+      - uses: sigstore/cosign-installer@v3
+      - uses: anchore/sbom-action/download-syft@v0
+      - name: attest build provenance of every release artifact
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*
+      - name: sign and SBOM every release artifact
+        run: |
+          set -euo pipefail
+          # The list is taken before the sidecars exist, so each real artifact (and SHA256SUMS) is signed once.
+          find dist -maxdepth 1 -type f | sort > "$RUNNER_TEMP/release-artifacts.txt"
+          while IFS= read -r f; do
+            echo "signing and SBOM: $f"
+            cosign sign-blob --yes --bundle "${f}.sigstore.json" "$f"
+            syft "$f" -o "spdx-json=${f}.spdx.json"
+          done < "$RUNNER_TEMP/release-artifacts.txt"
+      - name: every release artifact carries its signature and SBOM
+        run: |
+          set -euo pipefail
+          while IFS= read -r f; do
+            test -s "${f}.sigstore.json" || { echo "missing Sigstore bundle for $f"; exit 1; }
+            test -s "${f}.spdx.json" || { echo "missing SPDX SBOM for $f"; exit 1; }
+          done < "$RUNNER_TEMP/release-artifacts.txt"
+          ls -l dist
+      # Non-publishing smoke test: the exact commands in docs/install.md must verify the signed binary and the checksum
+      # manifest against this tag and this release workflow before anything is uploaded.
+      - name: verify the signatures and provenance with the documented exact identities (no publish)
+        env:
+          GH_TOKEN: ${{ github.token }}   # gh attestation verify reads the attestations through the GitHub API
+        run: |
+          set -euo pipefail
+          for f in dist/openvibe-link-linux-amd64 dist/SHA256SUMS; do
+            cosign verify-blob \
+              --bundle "${f}.sigstore.json" \
+              --certificate-identity "https://github.com/OpenVibers/OpenVibe.Link/.github/workflows/release.yml@refs/tags/${GITHUB_REF_NAME}" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              "$f" >/dev/null
+            gh attestation verify "$f" \
+              --repo OpenVibers/OpenVibe.Link \
+              --cert-identity "https://github.com/OpenVibers/OpenVibe.Link/.github/workflows/release.yml@refs/tags/${GITHUB_REF_NAME}" \
+              --source-ref "refs/tags/${GITHUB_REF_NAME}" >/dev/null
+          done
+          echo "Signatures and provenance verified for the exact tag and release workflow"
       - name: publish the release
         env:
           GH_TOKEN: ${{ github.token }}

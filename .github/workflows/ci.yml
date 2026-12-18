@@ -9,6 +9,18 @@ permissions:
   contents: read
 
 jobs:
+  release-signing-smoke:
+    name: release signing and verification smoke test (no publishing)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: sigstore/cosign-installer@v3
+      - uses: anchore/sbom-action/download-syft@v0
+      - name: sign and verify a throwaway artifact, and check the documented pins
+        run: sh scripts/test-release-signing.sh
+
   go:
     name: go vet and test (race)
     # ubuntu-24.04, not -latest: on 2026-11-01 -latest moved to 26.04, whose runner scope will not delegate the cgroup v2

@@ -11,6 +11,72 @@ Apple silicon and Intel, Linux x64 and ARM64 (.deb, .rpm, tarball and the `curl 
 Links for every file are on [openvibe.link](https://openvibe.link/#install); the release page has the same files and
 `SHA256SUMS`.
 
+## Verify a release (checksums, Sigstore, SBOM and provenance)
+
+Every release artifact from the release workflow has its line in **`SHA256SUMS`** (the installer checks the binary
+and plugin bundle against it) and, beside it on the release page:
+
+- a keyless **Sigstore** bundle, **`<file>.sigstore.json`**, made by `cosign sign-blob` with the release workflow's
+  GitHub Actions identity (no private key or paid certificate to manage);
+- an **SPDX JSON SBOM**, **`<file>.spdx.json`**, made by `syft`;
+- a **GitHub build provenance** attestation (Sigstore-backed, stored by GitHub, made by
+  `actions/attest-build-provenance`).
+
+`SHA256SUMS` itself is signed, given an SBOM and attested the same way.
+
+The Android APK is attached by the Android workflow and is signed by its Android key when configured; it is not part
+of `SHA256SUMS`. These are not Windows Authenticode certificates or Apple Developer ID notarisation: SmartScreen and
+Gatekeeper prompts stay as described for each OS above, and whether to buy those certificates is up to the project.
+
+### 1. Check the SHA-256 checksum
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS        # Linux
+shasum -a 256 --check --ignore-missing SHA256SUMS    # macOS
+```
+
+### 2. Verify the Sigstore signature
+
+Install [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) (for example `brew install cosign` on
+macOS or `go install github.com/sigstore/cosign/v2/cmd/cosign@latest`), set `TAG` to the exact release tag you
+downloaded (for example `v0.93.4`; never a wildcard), then verify the file against that tag and this repository's
+release workflow:
+
+```sh
+TAG=v0.93.4   # the exact release tag you are verifying
+cosign verify-blob \
+  --bundle openvibe-link-linux-amd64.sigstore.json \
+  --certificate-identity "https://github.com/OpenVibers/OpenVibe.Link/.github/workflows/release.yml@refs/tags/${TAG}" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  openvibe-link-linux-amd64
+```
+
+Use the release file's own `.sigstore.json` bundle and name; the command prints the verified workflow identity, tag
+and transparency-log entry. `--certificate-identity` is the exact identity for `${TAG}`: a signature from another tag
+or another workflow is rejected. A matching signature only verifies if the file is byte-for-byte the released
+artifact.
+
+### 3. Inspect the SBOM and verify build provenance
+
+The `.spdx.json` beside each artifact is a standard SPDX 2.3 JSON document describing the file, its packages and
+checksums; read it with `jq '.spdxVersion, .packages | length' openvibe-link-linux-amd64.spdx.json` or any SPDX viewer.
+To verify that the artifact was built by this repository's release workflow on GitHub for the same exact tag, use
+the GitHub CLI and pin both the release workflow and the tag:
+
+```sh
+TAG=v0.93.4   # the exact release tag you are verifying
+gh attestation verify openvibe-link-linux-amd64 \
+  --repo OpenVibers/OpenVibe.Link \
+  --cert-identity "https://github.com/OpenVibers/OpenVibe.Link/.github/workflows/release.yml@refs/tags/${TAG}" \
+  --source-ref "refs/tags/${TAG}"
+```
+
+The provenance check rejects an attestation from another workflow or another tag in this repository. The same
+commands work for the `.deb`, `.rpm`, `.tar.gz`, `.exe`, `ov-desk-linux-*`, `install.sh` and the plugin bundle
+(`openvibe-link-plugins.tar.gz`). The release workflow checks that each artifact has both its `.sigstore.json` bundle
+and `.spdx.json` and runs a non-publishing verification smoke test of the signed binary and `SHA256SUMS` against
+these exact identities before publishing.
+
 ### Windows (x64 and ARM64)
 
 1. Download `openvibe-link-windows-amd64.exe` (x64) or `openvibe-link-windows-arm64.exe` (ARM64) from
