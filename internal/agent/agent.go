@@ -104,8 +104,10 @@ type Agent struct {
 	// screen is the owner's live view of the machine's screen (screen.go), apart from a robot's camera.
 	screen screenState
 	// deskStream is the agent's desk stream (stream.go, Agent Streams S1); one at a time.
-	deskMu     sync.Mutex
-	deskStream *stream.Agent
+	deskMu      sync.Mutex
+	deskStream  *stream.Agent
+	deskCapture deskCaptureID
+	deskStarts  map[deskCaptureID]*deskStreamStart
 	// liveTokens buys node tokens for openvibe.live (Agent Streams S1). Nil unless this machine is Network-paired.
 	// chatTokens buys node tokens for openvibe.chat (Agent Streams S4): the desk asks Chat for the sound of a
 	// line, with the person's own token.
@@ -1290,10 +1292,10 @@ func (n *Agent) onLatch(st safety.LatchState) {
 	} else {
 		n.log.Warn("stop cleared; motion allowed again")
 	}
-	n.applyPluginLatch(st, true)
 	if st.Stopped() || st.Computer {
-		n.stopDeskStream(true) // the kill switch: Live ends the WHIP session at once
+		n.stopDeskStream(true) // Revoke before the plugin's ordinary capture-ended event can arrive.
 	}
+	n.applyPluginLatch(st, true)
 
 	n.sendEstopState()
 	n.sendStatus()
@@ -1374,6 +1376,11 @@ func (n *Agent) output(o plugins.Output) {
 		if name == "voice_ready" {
 			n.tellVoice(n.mgr.Get(o.Plugin))
 			return
+		}
+		if name == "desk_stream_ended" {
+			sid, _ := o.Data["sid"].(string)
+			n.deskStreamEnded(o.Plugin, sid)
+			return // private lifecycle signal, not telemetry for Bot
 		}
 		if name == "curtain" {
 			n.deskCurtainEvent(o.Plugin, o.Data)

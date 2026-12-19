@@ -79,3 +79,47 @@ func TestACurtainHeartbeatFromThePluginIsObserved(t *testing.T) {
 		t.Fatal("one clear heartbeat lowered the curtain without the hold")
 	}
 }
+
+func TestDeskCaptureEndsOnlyItsBoundPublisher(t *testing.T) {
+	n, a := newWatchAgent(t)
+	n.deskCapture = deskCaptureID{"computer", "current"}
+	for _, event := range []struct{ plugin, sid string }{
+		{"computer", ""}, {"other", "current"}, {"computer", "previous"},
+	} {
+		n.output(plugins.Output{Plugin: event.plugin, Kind: plugins.OutEvent,
+			Data: map[string]any{"name": "desk_stream_ended", "sid": event.sid}})
+		if n.currentDeskStream() != a {
+			t.Fatalf("foreign or delayed event ended the current publisher: %+v", event)
+		}
+	}
+	n.deskCurtainEvent("computer", map[string]any{"sid": "previous", "up": true})
+	if a.Status().Curtain {
+		t.Fatal("stale cast moved the replacement's curtain")
+	}
+	n.output(plugins.Output{Plugin: "computer", Kind: plugins.OutEvent,
+		Data: map[string]any{"name": "desk_stream_ended", "sid": "current"}})
+	if n.currentDeskStream() != nil || n.deskStreamStatus() != nil {
+		t.Fatal("matching capture end left status running")
+	}
+}
+
+func TestDeskCaptureEndBeforeAckCannotInstallPublisher(t *testing.T) {
+	n, a := newWatchAgent(t)
+	n.deskCapture = deskCaptureID{"computer", "old"}
+	key := deskCaptureID{"computer", "pending"}
+	start := n.beginDeskStream(key)
+	n.deskStreamEnded(key.plugin, key.sid)
+	if installed, revoked := n.finishDeskStreamStart(key, start, a, true); installed || revoked {
+		t.Fatal("capture end before ACK must close normally without starting a publisher")
+	}
+	if n.currentDeskStream() != a {
+		t.Fatal("ending a pending capture stopped the still-bound older publisher")
+	}
+	start = n.beginDeskStream(key)
+	if !n.stopDeskStream(true) {
+		t.Fatal("E-stop did not remove the active publisher")
+	}
+	if installed, revoked := n.finishDeskStreamStart(key, start, a, true); installed || !revoked {
+		t.Fatal("E-stop must revoke the pending publisher too")
+	}
+}

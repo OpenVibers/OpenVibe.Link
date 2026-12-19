@@ -494,6 +494,24 @@ func TestCurtainUpBeforeRunBlanksTheFirstFrames(t *testing.T) {
 	}
 }
 
+func TestAgentStopBeforeRunEndsWithoutStartingPublisher(t *testing.T) {
+	api := &fakeAPI{}
+	a, _ := newTestAgent(t, api, AgentOptions{Client: api,
+		NewPublisher: func(video.Options) publisher {
+			t.Fatal("ended desk capture started a publisher")
+			return nil
+		}})
+	a.Stop()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := a.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if atomic.LoadInt32(&api.ended) != 1 || atomic.LoadInt32(&api.revoked) != 0 {
+		t.Fatal("a normal capture stop should end and keep its card, not revoke")
+	}
+}
+
 func TestAgentRevokeIsTheKillSwitch(t *testing.T) {
 	api := &fakeAPI{}
 	a, _ := newTestAgent(t, api, AgentOptions{Client: api, CurtainFrames: []video.Sample{{Data: []byte("C"), Key: true}},

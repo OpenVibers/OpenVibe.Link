@@ -91,6 +91,7 @@ class PageScreencast:
         self.fps = max(1, min(10, fps))
         self.clock = clock
         self.stop_event = threading.Event()
+        self.finished = threading.Event()
         self.publish_mu = threading.Lock()   # only nonblocking FIFO writes, never a browser call
         self.thread = None
         self.dir = tempfile.mkdtemp(prefix="openvibe-page-stream-")
@@ -107,23 +108,19 @@ class PageScreencast:
     def _loop(self):
         fd = None
         try:
-            # OPENVIBE's ffmpeg opens the read end; wait for it without blocking the plugin's stop.
-            while not self.stop_event.is_set():
-                try:
-                    fd = os.open(self.fifo, os.O_WRONLY | os.O_NONBLOCK)
-                    break
-                except OSError as e:
-                    if e.errno not in (errno.ENXIO, errno.ENOENT):
-                        self.error = str(e)
-                        return
-                    self.stop_event.wait(0.1)
-            if fd is None:
-                return
-            os.set_blocking(fd, False)
             frame = os.path.join(self.dir, "frame-%d.jpg" % os.getpid())
             period = 1.0 / self.fps
             failures = 0
             while not self.stop_event.is_set():
+                if fd is None:
+                    try:
+                        fd = os.open(self.fifo, os.O_WRONLY | os.O_NONBLOCK)
+                    except OSError as e:
+                        if e.errno != errno.ENXIO:
+                            self.error = str(e)
+                            return
+                        self.stop_event.wait(0.1)
+                        continue
                 started = self.clock()
                 try:
                     self.browser.frame(frame, self.width, PAGE_STREAM_QUALITY)
@@ -136,15 +133,20 @@ class PageScreencast:
                         while view:
                             try:
                                 n = os.write(fd, view)
+                            except BrokenPipeError:
+                                # The core closes ffmpeg when there are no viewers, during curtain, or to
+                                # change resolution. Only a FIFO reader's departure permits reconnect.
+                                os.close(fd)
+                                fd = None
+                                break
                             except BlockingIOError:
                                 # ffmpeg is behind: drop this frame rather than grow a queue.
                                 n = len(view)
                             view = view[n:]
-                        self.frames += 1
+                        if fd is not None:
+                            self.frames += 1
                     failures = 0
                 except OSError as e:
-                    if e.errno == errno.EPIPE:
-                        return
                     self.error = str(e)
                     return
                 except Exception as e:  # a page that is navigating, a browser that restarted: try again briefly
@@ -154,6 +156,7 @@ class PageScreencast:
                         return
                 self.stop_event.wait(max(0.0, period - (self.clock() - started)))
         finally:
+            self.finished.set()
             if fd is not None:
                 try:
                     os.close(fd)

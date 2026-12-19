@@ -42,6 +42,11 @@ type deskStreamValue struct {
 	Reason     string      `json:"reason"`
 }
 
+// deskCaptureID fences local events by plugin and by the opaque id sent before capture begins.
+type deskCaptureID struct{ plugin, sid string }
+
+type deskStreamStart struct{ ended, revoked bool }
+
 // deskStreamCommand answers one desk.stream command. start creates the stream on Live and publishes; stop ends it;
 // curtain blanks it; status reads it. None of them ever carries the ticket.
 func (n *Agent) deskStreamCommand(c protocol.Command, entry *safety.Entry, received mono.Instant, nack func(code, msg string)) {
@@ -63,12 +68,10 @@ func (n *Agent) deskStreamCommand(c protocol.Command, entry *safety.Entry, recei
 		n.send(r)
 		return
 	case "stop":
-		stopped := n.stopDeskStream(false)
+		key, stopped := n.stopCurrentDeskStream(false)
 		p := n.mgr.Route(protocol.KindDeskStream, c.Target, "")
-		if p != nil {
-			// Best effort: the core's answer does not depend on the plugin.
-			wait := p.Begin(n.ctx, c.ID+":stop", protocol.KindDeskStream, json.RawMessage(`{"action":"stop"}`), 10000)
-			go wait()
+		if stopped && p != nil && (key.plugin == "" || key.plugin == p.Name()) {
+			n.stopPluginDeskCapture(p, c.ID+":stop", key.sid)
 		}
 		data, _ := json.Marshal(map[string]any{"stopping": stopped})
 		r := protocol.AckData{ID: c.ID, LatencyMS: mono.Since(received).Milliseconds(), Data: data}
@@ -77,7 +80,7 @@ func (n *Agent) deskStreamCommand(c protocol.Command, entry *safety.Entry, recei
 		return
 	case "curtain":
 		n.deskMu.Lock()
-		a := n.deskStream
+		a, key := n.deskStream, n.deskCapture
 		n.deskMu.Unlock()
 		if a == nil {
 			nack(protocol.FaultNotReady, "no desk stream is running")
@@ -89,8 +92,12 @@ func (n *Agent) deskStreamCommand(c protocol.Command, entry *safety.Entry, recei
 		}
 		a.SetCurtain(v.Up, reason)
 		p := n.mgr.Route(protocol.KindDeskStream, c.Target, "")
-		if p != nil {
-			body, _ := json.Marshal(map[string]any{"action": "curtain", "up": v.Up, "reason": reason})
+		if p != nil && (key.plugin == "" || key.plugin == p.Name()) {
+			value := map[string]any{"action": "curtain", "up": v.Up, "reason": reason}
+			if key.sid != "" {
+				value["sid"] = key.sid
+			}
+			body, _ := json.Marshal(value)
 			wait := p.Begin(n.ctx, c.ID, protocol.KindDeskStream, body, 10000)
 			go wait()
 		}
@@ -113,7 +120,8 @@ func (n *Agent) deskStreamCommand(c protocol.Command, entry *safety.Entry, recei
 		nack(protocol.FaultUnsupported, "an agent stream needs this machine paired through OpenVibe.Network (pair again with --network)")
 		return
 	}
-	if p := n.mgr.Route(protocol.KindDeskStream, c.Target, ""); p == nil {
+	p := n.mgr.Route(protocol.KindDeskStream, c.Target, "")
+	if p == nil {
 		nack(protocol.FaultUnsupported, "the computer plugin is off: no desk to stream")
 		return
 	}
@@ -149,21 +157,43 @@ func (n *Agent) deskStreamCommand(c protocol.Command, entry *safety.Entry, recei
 		nack(protocol.FaultHardware, err.Error())
 		return
 	}
-	// The plugin is asked after Live minted the ticket: if it cannot start, the stream is ended at once.
-	p := n.mgr.Route(protocol.KindDeskStream, c.Target, "")
+	// Register before asking the plugin, so a stop arriving before the capture's ack is not lost.
+	key := deskCaptureID{p.Name(), created.Stream.ID}
+	start := n.beginDeskStream(key)
+	closeTicket := func(revoke bool) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if revoke {
+			_ = client.Revoke(ctx, created.Stream.ID, created.Publish.Ticket)
+		} else {
+			_ = client.End(ctx, created.Stream.ID, created.Publish.Ticket)
+		}
+	}
 	toPlugin, _ := json.Marshal(map[string]any{"action": "start", "desk": v.Desk, "allow_sites": v.AllowSites,
-		"visibility": v.Visibility, "title": v.Title})
+		"visibility": v.Visibility, "title": v.Title, "sid": key.sid})
 	go func() {
+		if start == nil {
+			closeTicket(true)
+			nack(protocol.FaultLocalStop, "stopped on the machine while the stream was starting")
+			return
+		}
+		fail := func(code, message string) {
+			_, revoke := n.finishDeskStreamStart(key, start, nil, false)
+			closeTicket(revoke)
+			nack(code, message)
+		}
 		wait := p.Begin(n.ctx, c.ID, protocol.KindDeskStream, toPlugin, 120_000)
 		r := wait()
 		if !r.OK {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			_ = client.End(ctx, created.Stream.ID, created.Publish.Ticket)
-			cancel()
+			// A no-ack failure may be an older plugin, which ignores unknown keys on stop. Do not
+			// send it an unconfirmed stop that could end a different cast.
+			_, revoke := n.finishDeskStreamStart(key, start, nil, false)
+			closeTicket(revoke)
 			nack(r.FaultCode, r.Message)
 			return
 		}
 		var got struct {
+			SID     string         `json:"sid"`
 			Capture stream.Capture `json:"capture"`
 			Curtain struct {
 				Up     bool   `json:"up"`
@@ -171,11 +201,12 @@ func (n *Agent) deskStreamCommand(c protocol.Command, entry *safety.Entry, recei
 			} `json:"curtain"`
 		}
 		_ = json.Unmarshal(r.Data, &got)
+		matched := got.SID == key.sid
 		if got.Capture.Kind == "" {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			_ = client.End(ctx, created.Stream.ID, created.Publish.Ticket)
-			cancel()
-			nack(protocol.FaultHardware, "the desk plugin returned no capture source")
+			if matched {
+				n.stopPluginDeskCapture(p, c.ID+":cancel", key.sid)
+			}
+			fail(protocol.FaultHardware, "the desk plugin returned no capture source")
 			return
 		}
 		enc := stream.DefaultEncode()
@@ -190,10 +221,22 @@ func (n *Agent) deskStreamCommand(c protocol.Command, entry *safety.Entry, recei
 			Snapshot: n.deskSnapshotFunc(p, v.Desk),
 		})
 		if err != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			_ = client.End(ctx, created.Stream.ID, created.Publish.Ticket)
-			cancel()
-			nack(protocol.FaultHardware, err.Error())
+			if matched {
+				n.stopPluginDeskCapture(p, c.ID+":cancel", key.sid)
+			}
+			fail(protocol.FaultHardware, err.Error())
+			return
+		}
+		if installed, revoke := n.finishDeskStreamStart(key, start, agent, matched); !installed {
+			if matched {
+				n.stopPluginDeskCapture(p, c.ID+":cancel", key.sid)
+			}
+			closeTicket(revoke)
+			code := protocol.FaultNotReady
+			if revoke {
+				code = protocol.FaultLocalStop
+			}
+			nack(code, "the desk capture ended before publishing")
 			return
 		}
 		// The plugin starts its curtain up (fail closed) before it answers; its change event can arrive before this
@@ -205,13 +248,17 @@ func (n *Agent) deskStreamCommand(c protocol.Command, entry *safety.Entry, recei
 			}
 			agent.SetCurtain(true, reason)
 		}
-		n.stopDeskStream(false)
-		n.deskMu.Lock()
-		n.deskStream = agent
-		n.deskMu.Unlock()
 		go func() {
 			if err := agent.Run(n.ctx); err != nil {
 				n.log.Warn("desk stream ended", "stream", created.Stream.ID, "err", err)
+			}
+			n.deskMu.Lock()
+			if n.deskStream == agent {
+				n.deskStream, n.deskCapture = nil, deskCaptureID{}
+			}
+			n.deskMu.Unlock()
+			if matched {
+				n.stopPluginDeskCapture(p, c.ID+":ended", key.sid)
 			}
 		}()
 		data, _ := json.Marshal(map[string]any{"streaming": true, "id": created.Stream.ID,
@@ -223,13 +270,81 @@ func (n *Agent) deskStreamCommand(c protocol.Command, entry *safety.Entry, recei
 	}()
 }
 
-// stopDeskStream ends the running desk stream, if any → whether one ran. revoke is the kill switch: Live ends the WHIP
+func (n *Agent) stopPluginDeskCapture(p *plugins.Plugin, id, sid string) {
+	value := map[string]any{"action": "stop"}
+	if sid != "" {
+		value["sid"] = sid
+	}
+	body, _ := json.Marshal(value)
+	wait := p.Begin(n.ctx, id, protocol.KindDeskStream, body, 10_000)
+	go wait()
+}
+
+func (n *Agent) deskCaptureLatched() bool {
+	if n.latch == nil {
+		return false
+	}
+	st := n.latch.State()
+	return st.Stopped() || st.Computer
+}
+
+func (n *Agent) beginDeskStream(key deskCaptureID) *deskStreamStart {
+	n.deskMu.Lock()
+	defer n.deskMu.Unlock()
+	if n.deskCaptureLatched() {
+		return nil
+	}
+	if n.deskStarts == nil {
+		n.deskStarts = make(map[deskCaptureID]*deskStreamStart)
+	}
+	start := &deskStreamStart{}
+	n.deskStarts[key] = start
+	return start
+}
+
+// A stop and install compete for the same slot. The pending entry exists before the plugin can
+// report the end, even when its reply and its events travel through different Go goroutines.
+func (n *Agent) finishDeskStreamStart(key deskCaptureID, start *deskStreamStart, a *stream.Agent, matched bool) (bool, bool) {
+	n.deskMu.Lock()
+	delete(n.deskStarts, key)
+	revoked := start.revoked || n.deskCaptureLatched()
+	if revoked || start.ended || a == nil {
+		n.deskMu.Unlock()
+		return false, revoked
+	}
+	old := n.deskStream
+	n.deskStream = a
+	n.deskCapture = key
+	if !matched {
+		n.deskCapture.sid = "" // an older plugin's curtain events have no stream id
+	}
+	n.deskMu.Unlock()
+	if old != nil {
+		old.Stop()
+	}
+	return true, false
+}
+
+// stopDeskStream ends the running desk stream, if any. Revoke is the kill switch: Live ends the WHIP
 // session at once. Otherwise the stream ends and its card stays.
 func (n *Agent) stopDeskStream(revoke bool) bool {
+	_, stopped := n.stopCurrentDeskStream(revoke)
+	return stopped
+}
+
+func (n *Agent) stopCurrentDeskStream(revoke bool) (deskCaptureID, bool) {
 	n.deskMu.Lock()
-	a := n.deskStream
-	n.deskStream = nil
+	for _, start := range n.deskStarts {
+		start.ended = true
+		start.revoked = start.revoked || revoke
+	}
+	a, key := n.deskStream, n.deskCapture
+	n.deskStream, n.deskCapture = nil, deskCaptureID{}
 	n.deskMu.Unlock()
+	return key, closeDeskPublisher(a, revoke)
+}
+
+func closeDeskPublisher(a *stream.Agent, revoke bool) bool {
 	if a == nil {
 		return false
 	}
@@ -239,6 +354,25 @@ func (n *Agent) stopDeskStream(revoke bool) bool {
 		a.Stop()
 	}
 	return true
+}
+
+func (n *Agent) deskStreamEnded(plugin, sid string) {
+	if sid == "" {
+		return
+	}
+	key := deskCaptureID{plugin, sid}
+	n.deskMu.Lock()
+	revoked := n.deskCaptureLatched()
+	if start := n.deskStarts[key]; start != nil {
+		start.ended, start.revoked = true, start.revoked || revoked
+	}
+	var a *stream.Agent
+	if n.deskCapture == key {
+		a = n.deskStream
+		n.deskStream, n.deskCapture = nil, deskCaptureID{}
+	}
+	n.deskMu.Unlock()
+	closeDeskPublisher(a, revoked)
 }
 
 func (n *Agent) deskStreamStatus() *stream.Status {
@@ -320,9 +454,10 @@ func pngToJPEG(raw []byte) ([]byte, error) {
 // and blanks the picture. A detector that failed already raised it in the plugin.
 func (n *Agent) deskCurtainEvent(plugin string, data map[string]any) {
 	n.deskMu.Lock()
-	a := n.deskStream
+	a, key := n.deskStream, n.deskCapture
 	n.deskMu.Unlock()
-	if a == nil || (a.PluginName() != "" && a.PluginName() != plugin) {
+	sid, _ := data["sid"].(string)
+	if a == nil || (a.PluginName() != "" && a.PluginName() != plugin) || (key.sid != "" && key.sid != sid) {
 		return
 	}
 	up, _ := data["up"].(bool)

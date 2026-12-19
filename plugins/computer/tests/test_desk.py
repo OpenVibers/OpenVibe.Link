@@ -790,7 +790,8 @@ class DeskPluginTest(unittest.TestCase):
                 with mock.patch("openvibe_computer.PageScreencast") as screencast:
                     cast = screencast.return_value.start.return_value
                     cast.fifo = "/tmp/fixture-only"
-                    started = self.cmd("desk.stream", {"action": "start", "desk": "desk-a"})
+                    cast.finished = threading.Event()
+                    started = self.cmd("desk.stream", {"action": "start", "desk": "desk-a", "sid": "cast-a"})
                     self.assertEqual(reply(self.out, started)["op"], "ack")
                     st = self.plugin.desk_stream
                     other = self.cmd("desk", {"action": "stop", "desk": "desk-b"})
@@ -810,6 +811,79 @@ class DeskPluginTest(unittest.TestCase):
                     self.assertTrue(st["heartbeat"].is_set())
                     self.assertFalse(st["heartbeat_thread"].is_alive())
                     self.assertFalse(self.plugin.desks.status("desk-a")["running"])
+                    ends = [m["sid"] for m in self.out.msgs() if m.get("name") == "desk_stream_ended"]
+                    self.assertEqual(ends, ["cast-a"], "only the matching publisher is told to stop")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "browser desks use a named pipe")
+    def test_browser_close_and_scope_change_end_only_the_bound_cast_before_retirement(self):
+        for how in ("close", "replace"):
+            with self.subTest(how=how):
+                self.boot("trusted", max_desks=2)
+                p = self.plugin
+                p.browser_factory = FakePageBrowser
+                p._desk_stream_detectors = lambda *args: {}
+                # Only the browser identity and origin change matter here; the fake browser makes no network calls.
+                p._set_task_origins = lambda b, origins: setattr(b, "allowed_origins", tuple(origins or ()))
+
+                def run(kind, value):
+                    r = reply(self.out, self.cmd(kind, value))
+                    self.assertEqual(r["op"], "ack", r)
+                    return r.get("data", {})
+
+                try:
+                    for desk in ("desk-a", "desk-b"):
+                        run("desk", {"action": "start", "desk": desk, "kind": "browser"})
+                        run("browser", {"action": "open", "desk": desk, "url": "https://example.org/"})
+                    started = run("desk.stream", {"action": "start", "desk": "desk-a", "sid": "cast-a"})
+                    old, cast = p.desk_browsers["desk-a"], p.desk_stream["screencast"]
+                    run("browser", {"action": "close", "desk": "desk-b"})
+                    self.assertIs(p.desk_stream["screencast"], cast)
+                    self.assertTrue(os.path.exists(started["capture"]["pipe"]))
+                    close = old.close
+
+                    def check_closed(graceful=False):
+                        self.assertTrue(cast.stop_event.is_set(), "capture writes are stopped before Chrome retires")
+                        self.assertIsNone(p.desk_stream)
+                        return close(graceful=graceful)
+
+                    old.close = check_closed
+                    if how == "close":
+                        run("browser", {"action": "close", "desk": "desk-a"})
+                        self.assertNotIn("desk-a", p.desk_browsers)
+                    else:
+                        current = p._desk_browser("desk-a", origins=[("https", "example.org", 443)])
+                        self.assertIsNot(current, old, "the new scope uses a replacement browser")
+                    self.assertFalse(run("desk.stream", {"action": "status"})["streaming"])
+                    self.assertFalse(os.path.exists(started["capture"]["pipe"]))
+                    ends = [m["sid"] for m in self.out.msgs() if m.get("name") == "desk_stream_ended"]
+                    self.assertEqual(ends, ["cast-a"])
+                    self.assertTrue(p.desks.status("desk-a")["running"], "the kept desk itself stays open")
+                finally:
+                    p.stop()
+
+    def test_failed_idle_retire_keeps_the_writer_but_does_not_block_another_idle_desk(self):
+        home = tempfile.TemporaryDirectory(prefix="ov-idle-writer-")
+        self.addCleanup(home.cleanup)
+        self.boot("trusted", max_desks=2, browser_profile=os.path.join(home.name, "browser"))
+        p = self.plugin
+        p.browser_factory = ProfileBrowser
+        for desk in ("desk-a", "desk-b"):
+            value = {"action": "start", "desk": desk, "kind": "browser"}
+            if desk == "desk-a":
+                value["profile"] = "fixture"
+            self.assertEqual(reply(self.out, self.cmd("desk", value))["op"], "ack")
+            p.desk_used[desk] = p.clock() - p.desk_idle_s - 1
+        b = p._desk_browser("desk-a")
+        b.sign_in("fixture-cookie")
+        with mock.patch.object(b, "retire", side_effect=BrowserError("hardware", "waiting for browser exit"), create=True):
+            p.poll()
+            self.assertIn("fixture", p.profile_writers)
+            self.assertIs(p.desk_browsers["desk-a"], b)
+            self.assertTrue(p.desks.status("desk-a")["running"])
+            self.assertFalse(p.desks.status("desk-b")["running"])
+        p.poll()
+        self.assertFalse(p.desks.status("desk-a")["running"])
+        self.assertEqual(p.profile_writers, {})
 
     def test_profile_claim_survives_save_and_stopped_generation_cannot_publish(self):
         home = tempfile.TemporaryDirectory(prefix="ov-writer-")

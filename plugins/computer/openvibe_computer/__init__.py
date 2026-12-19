@@ -687,8 +687,8 @@ class Computer(Plugin):
         except Fault as error:
             errors.append(error.message)
         self._end_stream("stopped on the machine")
-        errors.extend(self._close_desk_browsers())
         self._stop_desk_stream("stopped on the machine")
+        errors.extend(self._close_desk_browsers())
         self._end_desk_programs()
         self.desks.stop_all()
         self._drop_desk_profiles()
@@ -925,7 +925,13 @@ class Computer(Plugin):
                 with self._desk_lifecycle_lock(name):
                     if now - self.desk_used.get(name, now) <= self.desk_idle_s:
                         continue
-                    self._stop_named_desk(name)
+                    try:
+                        self._stop_named_desk(name)
+                    except Fault as error:
+                        # A browser which has not yet exited must retain its writer. Retry this desk on the
+                        # next sweep, but do not keep another idle desk alive or skip the rest of poll().
+                        self.log("idle desk %s could not stop: %s", name, error.message)
+                        continue
                     self.desk_used.pop(name, None)
                 self.emit_event("desk_idle_stopped", desk=name, idle_s=self.desk_idle_s)
                 self.log("desk %s stopped after %d s without a command", name, self.desk_idle_s)
@@ -1734,6 +1740,9 @@ class Computer(Plugin):
     def _close_desk_browser(self, name, graceful=False):
         b = self.desk_browsers.get(name)
         if b is not None:
+            # Both browser.close and origin replacement go through here. Stop only the cast bound to
+            # this browser; a desktop display capture or another desk is not being retired.
+            self._stop_desk_stream("browser closed", desk=name, browser=b)
             self._retire_browser(b, graceful=graceful)
             with self.mu:
                 if self.desk_browsers.get(name) is b:
@@ -3296,11 +3305,11 @@ class Computer(Plugin):
         if action == "status":
             return self._desk_stream_status()
         if action == "stop":
-            return {"streaming": False, "stopped": self._stop_desk_stream("stopped by its owner")}
+            return {"streaming": False, "stopped": self._stop_desk_stream("stopped by its owner", sid=v.get("sid"))}
         if action == "curtain":
             with self.desk_stream_mu:
                 st = self.desk_stream
-            if st is None:
+            if st is None or (v.get("sid") is not None and st["sid"] != v["sid"]):
                 raise Fault("not_ready", "no desk stream is running")
             up = v.get("up") is True
             reason = v.get("reason") if v.get("reason") in ("manual", "site", "detector") else "manual"
@@ -3360,16 +3369,21 @@ class Computer(Plugin):
                                           ffmpeg=self.which("ffmpeg") or "ffmpeg")
             except ValueError as e:
                 raise Fault("unsupported", str(e))
+        sid = v.get("sid")  # Core supplies its unique stream id before the capture is started.
+        if not isinstance(sid, str) or not (1 <= len(sid) <= 128):
+            sid = os.urandom(8).hex()
         current_url = (lambda: browser.last_navigation) if browser_desk else None
         detectors = self._desk_stream_detectors(allow_sites, env if not browser_desk else None, current_url)
-        curtain = Curtain(detectors=list(detectors.values()), on_change=self._desk_stream_curtain_changed)
+        curtain = Curtain(detectors=list(detectors.values()),
+                          on_change=lambda up, reason: self._desk_stream_curtain_changed(sid, up, reason))
         # Fail closed: the picture starts blank and only clears after every detector has been clear for two seconds.
         curtain.raise_("detector")
         curtain.start()
         hotkey = Hotkey(self._desk_stream_toggle, self.desk_stream_hotkey)
         hotkey.start()
-        self._sigusr1_old = install_sigusr1(self._desk_stream_toggle)
-        st = {"sid": os.urandom(8).hex(), "desk": desk, "capture": capture, "screencast": screencast,
+        if self._sigusr1_old is None:
+            self._sigusr1_old = install_sigusr1(self._desk_stream_toggle)
+        st = {"sid": sid, "desk": desk, "capture": capture, "screencast": screencast,
               "curtain": curtain, "hotkey": hotkey, "detectors": detectors, "allow_sites": allow_sites,
               "since": self.clock()}
         stop = threading.Event()
@@ -3391,9 +3405,12 @@ class Computer(Plugin):
         """Tell the core the curtain state every second. Its watchdog blanks the desk if this goes quiet for two
         seconds, so a hung plugin cannot leave a picture up; a clear state still has to last two seconds there."""
         while not stop.is_set():
+            if self._desk_cast_finished(st):
+                return
             snap = st["curtain"].snapshot()
             try:
-                self.emit_event("curtain", up=bool(snap["up"]), reason=snap["reason"] or "detector", heartbeat=True)
+                self.emit_event("curtain", sid=st["sid"], up=bool(snap["up"]),
+                                reason=snap["reason"] or "detector", heartbeat=True)
             except Exception:
                 pass
             stop.wait(DESK_STREAM_HEARTBEAT_S)
@@ -3401,7 +3418,7 @@ class Computer(Plugin):
     def _desk_stream_status(self):
         with self.desk_stream_mu:
             st = self.desk_stream
-        if st is None:
+        if st is None or self._desk_cast_finished(st):
             return {"streaming": False}
         out = {"streaming": True, "sid": st["sid"], "desk": st["desk"], "capture": st["capture"],
                "curtain": st["curtain"].snapshot(), "detectors": sorted(st["detectors"]), "allow_sites": st["allow_sites"]}
@@ -3410,12 +3427,29 @@ class Computer(Plugin):
             out["page"] = cast.status()
         return out
 
-    def _stop_desk_stream(self, reason, desk=None):
+    def _desk_cast_finished(self, st):
+        cast = st.get("screencast")
+        if cast is None or not cast.finished.is_set():
+            return False
+        self._stop_desk_stream("browser capture exited", expected=st)
+        return True
+
+    def _stop_desk_stream(self, reason, desk=None, browser=None, sid=None, expected=None):
         with self.desk_stream_mu:
             st = self.desk_stream
-            if st is None or (desk is not None and st["desk"] != desk):
+            if (st is None or (desk is not None and st["desk"] != desk)
+                    or (sid is not None and st["sid"] != sid) or (expected is not None and st is not expected)):
+                return False
+            if browser is not None and getattr(st.get("screencast"), "browser", None) is not browser:
                 return False
             self.desk_stream = None
+            st["heartbeat"].set()
+        # End the matching publisher even if ffmpeg is paused (there need not be a FIFO reader).
+        # Local cleanup must finish even when the link carrying the event has closed.
+        try:
+            self.emit_event("desk_stream_ended", sid=st["sid"])
+        except Exception:
+            pass
         self._dispose_desk_stream(st, reason)
         return True
 
@@ -3435,8 +3469,9 @@ class Computer(Plugin):
             try:
                 signal.signal(signal.SIGUSR1, self._sigusr1_old)
             except (ValueError, OSError):
-                pass
-            self._sigusr1_old = None
+                pass  # a background exit leaves the no-op handler for the next main-thread start/stop
+            else:
+                self._sigusr1_old = None
         self.log("desk stream ended (%s)", reason)
 
     def _desk_stream_detectors(self, allow_sites, env=None, current_url=None):
@@ -3452,8 +3487,8 @@ class Computer(Plugin):
             out["site"] = SiteDetector(allow_sites, current_url=current_url)
         return out
 
-    def _desk_stream_curtain_changed(self, up, reason):
-        self.emit_event("curtain", up=bool(up), reason=reason)
+    def _desk_stream_curtain_changed(self, sid, up, reason):
+        self.emit_event("curtain", sid=sid, up=bool(up), reason=reason)
         self.log("curtain %s (%s)", "up" if up else "down", reason)
 
     def _desk_stream_toggle(self, _reason="manual"):
