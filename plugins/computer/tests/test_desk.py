@@ -562,6 +562,66 @@ class DeskPluginTest(unittest.TestCase):
         caps = self.plugin.describe({"level": "trusted"})
         self.assertTrue(caps["desk"]["profiles"])
 
+    def test_two_kept_profiles_route_input_and_observation_to_their_own_task(self):
+        # Only the browser backend is fake. Start, restore, read and input go through the real plugin protocol.
+        from openvibe_computer.browser import receipt
+
+        class ObservedProfileBrowser(ProfileBrowser):
+            def __init__(self, binary, profile, headless, env=None):
+                super().__init__(binary, profile, headless, env)
+                self.inputs, self.url = [], None
+
+            def page(self):
+                pass
+
+            def viewport(self):
+                return self.window
+
+            def open(self, url):
+                super().open(url)
+                self.url = url
+                return self.read()
+
+            def read(self):
+                return {"url": self.url, "text": "\n".join([self.found or "blank profile"] + self.inputs)}
+
+            def insert(self, text):
+                before = self.read()
+                self.inputs.append(text)
+                return {"done": True, "receipt": receipt(before, self.read())}
+
+        profiles = tempfile.mkdtemp(prefix="ov-test-profiles-")
+        self.addCleanup(lambda: shutil.rmtree(profiles, ignore_errors=True))
+        self.boot("trusted", max_desks=2, browser_profile=os.path.join(profiles, "local-browser"))
+        self.addCleanup(self.plugin.stop)
+        self.plugin.browser_factory = ObservedProfileBrowser
+        self.plugin.resolve = lambda _: ["93.184.216.34"]  # fixture DNS never leaves the process
+        # Two different kept sign-ins are harmless local marker files, not copied browser data or real credentials.
+        for profile, marker in (("alpha", "Alpha page"), ("beta", "Beta page")):
+            folder = os.path.join(profiles, "local-browser-kept-" + profile, "Default")
+            os.makedirs(folder)
+            with open(os.path.join(folder, "Cookies"), "w", encoding="utf-8") as f:
+                f.write(marker)
+
+        def command(operation, desk, **value):
+            r = reply(self.out, self.cmd(operation, {"desk": desk, **value}))
+            self.assertEqual(r["op"], "ack", r)
+            return r["data"]
+
+        native_before = list(self.calls)
+        url = "https://example.org/profile-fixture"
+        for desk, profile, marker in (("desk-task-alpha", "alpha", "Alpha page"), ("desk-task-beta", "beta", "Beta page")):
+            self.assertEqual(command("desk", desk, action="start", kind="browser", profile=profile)["profile"], profile)
+            self.assertEqual(command("browser", desk, action="open", url=url)["text"], marker)
+        beta_before = command("browser", "desk-task-beta", action="read")
+        text = "Alpha task input"
+        acted = command("input", "desk-task-alpha", action="type", text=text)
+        self.assertEqual(acted["receipt"], {"url_changed": False, "appeared": [text], "gone": 0})
+        self.assertEqual(command("browser", "desk-task-alpha", action="read")["text"], "Alpha page\n" + text)
+        self.assertEqual(command("browser", "desk-task-beta", action="read"), beta_before)
+        self.assertEqual(self.plugin.desk_browsers["desk-task-beta"].inputs, [])
+        self.assertEqual(self.calls, native_before, "nothing ran on the person's display")
+
     def test_programs_on_a_desk(self):
         # Node v0.26.0: a program runs in a desk's session (its windows there); detach starts one that keeps running
         # and ends with its desk. Real processes stand in for the programs: env shows where it ran, sleep keeps running.
