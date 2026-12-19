@@ -573,3 +573,38 @@ Accepted jobs end with `job_exit.reason`:
 | `limit`     | `wall_ms`, `cpu_ms` (sampled, or `RLIMIT_CPU`'s SIGXCPU) or `mem_bytes` (sampled, or the cgroup's OOM kill) exceeded, stdout past `max_output_bytes`, or a result over 256 KiB (over `media.max_bytes` with `media` on) |
 | `stopped`   | the stop or local stop latched, or the Link shut down                                                    |
 | `failed`    | the job could not run isolated: sandbox, cgroup or namespaces not set up, spawn error, working directory not made, CPU limit not set; never run with less isolation. Also: an input not fetched or not matching its digest (nothing ran), or a large result not uploaded |
+
+### Optional desk host measurements (disposable Linux fixture)
+
+The real shared-browser and lent-desktop smoke tests can also record a small
+baseline. On the existing delegated Ubuntu 24.04 fixture runner in
+[Link CI](../.github/workflows/ci.yml), with the same sandbox, test binary,
+Chrome and desktop dependencies, pass `OPENVIBE_DESK_HOST_BENCHMARK=1` into
+the fixture process alongside its existing `OPENVIBE_DESK_SANDBOX_TESTS=require`.
+Run the same named fixtures; do not run this on a live host or with a real
+profile. They run with desk egress off and do not enroll or rent anything.
+
+```sh
+python3 plugins/computer/tests/test_shared_desks.py -v RealSharedDeskTest
+python3 plugins/computer/tests/test_lent_desktops.py -v RealLentDesktopTest
+```
+
+Each fixture emits one `link.desk-host-benchmark@1` JSON line for one resident
+desk and one for two resident desks, three rounds per line. Starts and first
+screens are serial. The first screen starts a browser that is lazy; in the
+two-desk rounds both sandboxes are then resident during the fixture reads or
+input. The record splits start acknowledgment, first-screen request time, and
+elapsed time from the start request to the first frame. It measures stop
+through fixture command completion, checking process exit, sandbox-root cleanup
+and release of the fixture desk slots. It reports every sample plus median and slowest, not a percentile or
+a performance gate. Measurements start after dependencies are installed;
+each desk gets a fresh sandbox, but the host's disk cache is not flushed.
+
+Memory is cgroup-charged bytes (not browser RSS), CPU is cumulative microseconds
+through the workload, and PID peak depends on kernel support. The batch memory
+figure sums consecutive current readings while desks remain resident, not
+per-desk peaks or an exact simultaneous host peak. Unavailable counters or
+cleanup observations are `null`, never zero or inferred from configured caps.
+Keep the Link commit, runner class, browser version and kernel version with the
+numeric result. Use these as a fixture baseline only, not as a production
+packing limit, vendor startup measurement, or statement about funding/payout.
