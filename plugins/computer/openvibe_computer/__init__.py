@@ -67,7 +67,7 @@ Command kinds and their answers (the ack's ``data``):
   minutes by default) is stopped, so a desk an agent left behind (it crashed or restarted mid-task) ends by itself.
   ``"profile": "<name>"`` on start (Node v0.24, Desks plan D7 on one machine) keeps the desk's browser profile by
   name: the desk's browser starts from that profile (its cookies and site storage: sign in once, on any desk) and the
-  desk saves it back when it stops (the last desk to stop wins), then removes its own copy. Caches are never kept, a
+  desk saves it back when it stops (one writable desk per kept profile), then removes its own copy. Caches are never kept, a
   profile larger than ``desk_profile_max_mb`` is not saved, and the kill switch saves nothing.
   ``"kind": "browser"`` on start (Node v0.23, Desks plan D2) makes a **browser desk**: a headless browser alone, with no
   display, about half the cost of a whole desk (``kind: desktop``, the default), on Linux or macOS. Its page is its
@@ -120,6 +120,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import weakref
 import time
 import urllib.parse
 
@@ -446,6 +447,8 @@ class Computer(Plugin):
         self.desk_profiles = {}    # desk name -> the kept profile it started with (Node v0.24.0)
         self.desk_restored = set() # desks whose browser started from their kept profile (so it is saved back on stop)
         self.profile_locks = {}    # profile name -> one copy in or out at a time
+        self.profile_writers = {}  # profile -> (desk, generation); held from accepted start through save/discard
+        self.desk_lifecycle_locks = weakref.WeakValueDictionary()  # only live operations hold locks
         self.desk_profile_max_mb = 256
         self.desk_programs = {}    # desk name -> programs started there with detach, ended with the desk
         self.desk_idle_s = 900
@@ -908,10 +911,11 @@ class Computer(Plugin):
         # own stop, and a desk left running would hold its share of the machine and its browser's sessions.
         for name in self.desks.running_names():
             if now - self.desk_used.get(name, now) > self.desk_idle_s:
-                self._end_desk_browser(name)
-                self._end_desk_programs(name)
-                self.desks.stop(name)
-                self.desk_used.pop(name, None)
+                with self._desk_lifecycle_lock(name):
+                    if now - self.desk_used.get(name, now) <= self.desk_idle_s:
+                        continue
+                    self._stop_named_desk(name)
+                    self.desk_used.pop(name, None)
                 self.emit_event("desk_idle_stopped", desk=name, idle_s=self.desk_idle_s)
                 self.log("desk %s stopped after %d s without a command", name, self.desk_idle_s)
             elif name not in self.desk_used:
@@ -1400,15 +1404,35 @@ class Computer(Plugin):
 
             def start():
                 self._check_identity()
-                st = self.desks.start(name, width, height, kind)
-                with self.mu:
-                    if self._generation_changed():
-                        self.desks.stop(name)
-                        raise Fault("local_stop", "stopped on the machine before the desk started")
-                if profile and self.desk_profiles.get(name) != profile:
-                    self.desk_profiles[name] = profile
-                    self.desk_restored.discard(name)
-                return dict(st, profile=profile) if profile else st
+                with self._desk_lifecycle_lock(name):
+                    # A running desk must never be rebound to a different kept profile.
+                    active = self.desks.status(name).get("running")
+                    old = self.desk_profiles.get(name)
+                    if (active or old) and profile is not None and profile != old:
+                        raise Fault("not_ready", "stop this desk before changing its kept profile")
+                    with self.mu:
+                        if self._generation_changed():
+                            raise Fault("local_stop", "stopped on the machine before the desk started")
+                        claim = (name, self.generation)
+                        if profile and self.profile_writers.get(profile, claim) != claim:
+                            raise Fault("not_ready", "the kept profile already has a writer; stop that desk first")
+                        new_claim = bool(profile and profile not in self.profile_writers)
+                        if new_claim:
+                            self.profile_writers[profile] = claim
+                    try:
+                        st = self.desks.start(name, width, height, kind)
+                        with self.mu:
+                            if self._generation_changed():
+                                self.desks.stop(name)
+                                raise Fault("local_stop", "stopped on the machine before the desk started")
+                            if new_claim:
+                                self.desk_profiles[name] = profile
+                                self.desk_restored.discard(name)
+                        return dict(st, profile=profile) if profile else st
+                    except BaseException:
+                        if new_claim:
+                            self._release_writer(profile, name)
+                        raise
             return self._act(cmd, level, start,
                              "start %s (%d×%d) where your agent works without touching your screen%s"
                              % (what, width, height, ", in your kept browser profile %s" % profile if profile else ""),
@@ -1416,16 +1440,36 @@ class Computer(Plugin):
 
         def stop():
             self._check_identity()
-            saved = self._end_desk_browser(name)
-            self._end_desk_programs(name)
-            out = self.desks.stop(name)
-            return dict(out, profile_saved=saved) if saved is not None else out
+            with self._desk_lifecycle_lock(name):
+                return self._stop_named_desk(name)
         return self._act(cmd, level, stop, "stop %s (and close what runs on it)" % what, threaded=False)
+
+    def _desk_lifecycle_lock(self, desk):
+        with self.mu:
+            return self.desk_lifecycle_locks.setdefault(desk, threading.Lock())
+
+    def _release_writer(self, profile, desk):
+        with self.mu:
+            claim = self.profile_writers.get(profile)
+            if claim and claim[0] == desk:
+                del self.profile_writers[profile]
+
+    def _stop_named_desk(self, name):
+        # Same-desk start/stop is serialized. Keep the writer claimed through promotion and teardown.
+        profile = self.desk_profiles.get(name)
+        saved = self._end_desk_browser(name)
+        self._end_desk_programs(name)
+        out = self.desks.stop(name)
+        self.desk_profiles.pop(name, None)
+        self._release_writer(profile, name)
+        return dict(out, profile_saved=saved) if saved is not None else out
 
     def _desk_browser(self, desk, binary=None, env=None, origins=None):
         """The agent's browser on a desk, started on first use: shown on a whole desk's display, headless on a browser
         desk (its window the desk's size: its page is the desk's screen). Its own profile, downloads and temp folder."""
-        with self.browser_mu:
+        with self._desk_lifecycle_lock(desk), self.browser_mu:
+            if not self.desks.status(desk).get("running"):
+                raise Fault("not_ready", "start the desk first")
             b = self.desk_browsers.get(desk)
             if b is not None and b.alive() and origins is not None and b.allowed_origins != tuple(origins):
                 b.close()   # a task may not inherit an earlier browser's unrestricted connections
@@ -1551,7 +1595,7 @@ class Computer(Plugin):
 
     def _end_desk_browser(self, desk):
         """Close a desk's browser so it writes everything down, save its profile back when it started from a kept one
-        (the last desk to stop wins), and remove the desk's own copy. → True when saved, False when not (too large or
+        (one writable desk per kept profile), and remove the desk's own copy. → True when saved, False when not (too large or
         a failed copy), None for a desk without a kept profile."""
         b = self.desk_browsers.pop(desk, None)
         profile = self.desk_profiles.get(desk)
@@ -1567,7 +1611,6 @@ class Computer(Plugin):
                 self.log("desk %s: its session cookies were not kept: %s", desk, getattr(e, "message", e))
         if b is not None:
             b.close(graceful=True)
-        profile = self.desk_profiles.pop(desk, None)
         used = desk in self.desk_restored
         self.desk_restored.discard(desk)
         if not profile:
@@ -1586,9 +1629,15 @@ class Computer(Plugin):
                 shutil.rmtree(old, ignore_errors=True)
                 shutil.copytree(own, new, symlinks=True, ignore=PROFILE_SKIP)
                 os.chmod(new, 0o700)
-                if os.path.isdir(kept):
-                    os.rename(kept, old)
-                os.rename(new, kept)
+                with self.mu:
+                    current = self.profile_writers.get(profile) == (desk, self.generation)
+                    if current:
+                        if os.path.isdir(kept):
+                            os.rename(kept, old)
+                        os.rename(new, kept)
+                if not current:
+                    shutil.rmtree(new, ignore_errors=True)
+                    return False
                 shutil.rmtree(old, ignore_errors=True)
             return True
         except OSError as e:
@@ -1611,10 +1660,17 @@ class Computer(Plugin):
 
     def _drop_desk_profiles(self):
         """The kill switch: nothing is saved, and the desks' own copies go."""
-        for desk in list(self.desk_profiles):
-            self.desk_profiles.pop(desk, None)
-            self.desk_restored.discard(desk)
-            shutil.rmtree(self._desk_profile_dir(desk), ignore_errors=True)
+        with self.mu:
+            claims = list(self.profile_writers.items())
+        for profile, (desk, gen) in claims:
+            with self._desk_lifecycle_lock(desk):
+                with self.mu:
+                    if self.profile_writers.get(profile) != (desk, gen) or gen == self.generation:
+                        continue
+                    self.profile_writers.pop(profile, None)
+                self.desk_profiles.pop(desk, None)
+                self.desk_restored.discard(desk)
+                shutil.rmtree(self._desk_profile_dir(desk), ignore_errors=True)
 
     def _close_desk_browser(self, name):
         b = self.desk_browsers.pop(name, None)

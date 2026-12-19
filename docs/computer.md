@@ -439,7 +439,9 @@ task's desk from the profile `agent`.
   person signs in on an agent's desk (a "Needs you" step), the next task is already signed in.
 - **Saved when the desk stops.** The browser is asked to quit first, so it writes its cookies down. The desk's profile
   is then saved back (`profile_saved` in the answer), and the desk's own copy is removed, so a desk per task leaves
-  nothing behind. When two desks with the same profile stop, the last one wins.
+  nothing behind. On a Link node only one running desk may write a given kept profile. Another start using it
+  returns `not_ready` until the writer stops; use a different profile for parallel work. A running desk cannot
+  switch profiles.
 - **Session sign-ins too** (Link v0.24.1). Many sites sign people in with a cookie that ends when the browser quits,
   and Chrome throws those away as it closes. Before the desk's browser quits, its session cookies are kept beside the
   profile (`ov-session-cookies.json`, 0600), and the next desk's browser gets them back as soon as it starts.

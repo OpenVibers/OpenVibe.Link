@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -314,7 +315,10 @@ class ProfileBrowser:
         self.profile, self.download_dir, self.window, self.page_size = profile, None, (1280, 900), None
         self.on, self.graceful = True, None
         path = os.path.join(profile, "Default", "Cookies")
-        self.found = open(path).read() if os.path.exists(path) else None   # what the desk started with
+        self.found = None   # what the desk started with
+        if os.path.exists(path):
+            with open(path) as handle:
+                self.found = handle.read()
         self.after_start, self.session, self.restored = None, [], None
         ProfileBrowser.made.append(self)
 
@@ -366,6 +370,7 @@ class DeskPluginTest(unittest.TestCase):
             p.communicate = lambda timeout=None: (b"", b"")
             return p
         self.plugin = Computer(env={"DISPLAY": ":0"}, platform="linux", desk=self.desk, desk_factory=desk_factory, popen=popen,
+                               resolve=lambda host: ["93.184.216.34"],  # fake browsers do not use network DNS
                                which=lambda n: "/usr/bin/" + n, screen_size=lambda tool: (2000, 1000))
         self.rt = Runtime(self.plugin, infile=io.StringIO(""), outfile=self.out)
         self.rt.dispatch({"op": "hello", "config": {"level": level, "roots": [tempfile.gettempdir()], "notify": False,
@@ -614,7 +619,7 @@ class DeskPluginTest(unittest.TestCase):
 
     def test_a_kept_profile_follows_the_agent_from_desk_to_desk(self):
         # Node v0.24.0: sign in once. A desk started with profile "agent" starts from the kept profile and saves it back
-        # when it stops (the last to stop wins); its own copy is removed; caches are never kept.
+        # when it stops; its own copy is removed; caches are never kept.
         home = tempfile.mkdtemp(prefix="ov-prof-")
         self.addCleanup(lambda: shutil.rmtree(home, ignore_errors=True))
         self.boot("trusted", max_desks=4, browser_profile=os.path.join(home, "browser"), desk_profile_max_mb=16)
@@ -650,19 +655,21 @@ class DeskPluginTest(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.desk_dir, "desk-a")), "and its empty folders")
         if os.name != "nt":
             self.assertEqual(os.stat(os.path.dirname(kept)).st_mode & 0o777, 0o700)
-        # Two desks at once start from the same kept profile; the last to stop wins.
-        start("desk-b", profile="agent")
-        start("desk-c", profile="agent")
-        b, c = use("desk-b"), use("desk-c")
-        self.assertEqual((b.found, c.found), ("one", "one"), "signed in on both")
+        # One writer owns this profile from start through save, even before the browser first opens.
+        self.assertEqual(start("desk-b", profile="agent")["op"], "ack")
+        self.assertEqual(start("desk-c", profile="agent")["fault_code"], "not_ready")
+        self.assertFalse(self.plugin.desks.status("desk-c")["running"])
+        self.assertEqual(start("desk-b", profile="agent")["op"], "ack", "same desk, same profile is idempotent")
+        self.assertEqual(start("desk-b", profile="other")["fault_code"], "not_ready")
+        b = use("desk-b")
+        self.assertEqual(b.found, "one")
         self.assertEqual([x["name"] for x in b.restored], ["sid"], "the session cookie is back as the browser starts")
         self.assertFalse(os.path.exists(os.path.join(b.profile, "ov-session-cookies.json")), "read once, not left in the copy")
-        c.sign_in("three")
         b.sign_in("two")
-        stop("desk-c")
-        stop("desk-b")
-        with open(os.path.join(kept, "Cookies")) as f:
-            self.assertEqual(f.read(), "two")
+        self.assertTrue(stop("desk-b")["profile_saved"])
+        self.assertEqual(start("desk-c", profile="agent")["op"], "ack")
+        self.assertEqual(use("desk-c").found, "two", "successor starts from the last committed writer")
+        self.assertTrue(stop("desk-c")["profile_saved"])
         # A desk whose browser never opened leaves the kept profile alone; a desk without a profile keeps its own folder.
         start("desk-d", profile="agent")
         self.assertEqual(stop("desk-d")["profile_saved"], False)
@@ -692,6 +699,92 @@ class DeskPluginTest(unittest.TestCase):
         self.assertEqual(r["fault_code"], "bad_value")
         caps = self.plugin.describe({"level": "trusted"})
         self.assertTrue(caps["desk"]["profiles"])
+
+    def test_failed_desk_start_releases_the_new_claim_and_failed_stop_keeps_it(self):
+        self.boot("trusted", max_desks=2)
+        def command(action, name):
+            value = {"action": action, "desk": name}
+            if action == "start":
+                value.update(kind="browser", profile="fixture")
+            return reply(self.out, self.cmd("desk", value))
+
+        with mock.patch.object(self.plugin.desks, "start", side_effect=Fault("not_ready", "fixture start failed")):
+            self.assertEqual(command("start", "desk-a")["fault_code"], "not_ready")
+        self.assertEqual(command("start", "desk-b")["op"], "ack", "the failed start acquired no writer")
+        with mock.patch.object(self.plugin.desks, "stop", side_effect=Fault("not_ready", "fixture stop failed")):
+            self.assertEqual(command("stop", "desk-b")["fault_code"], "not_ready")
+        self.assertEqual(command("start", "desk-c")["fault_code"], "not_ready", "do not reuse an unclosed desk")
+        self.assertEqual(command("stop", "desk-b")["op"], "ack")
+        self.assertEqual(command("start", "desk-c")["op"], "ack")
+        self.assertEqual(command("stop", "desk-c")["op"], "ack")
+
+    def test_profile_claim_survives_save_and_stopped_generation_cannot_publish(self):
+        home = tempfile.TemporaryDirectory(prefix="ov-writer-")
+        self.addCleanup(home.cleanup)
+        self.boot("trusted", max_desks=3, browser_profile=os.path.join(home.name, "browser"))
+        self.plugin.browser_factory = ProfileBrowser
+
+        def operation(action, desk):
+            spec = {"action": action, "desk": desk}
+            if action == "start":
+                spec.update(kind="browser", profile="fixture")
+            return reply(self.out, self.cmd("desk", spec))
+
+        def use(name, marker):
+            self.assertEqual(operation("start", name)["op"], "ack")
+            self.assertEqual(reply(self.out, self.cmd("browser", {"action": "open", "url": "https://example.org/",
+                                                                   "desk": name}))["op"], "ack")
+            ProfileBrowser.made[-1].sign_in(marker)
+
+        use("desk-first", "committed")
+        self.assertTrue(operation("stop", "desk-first")["data"]["profile_saved"])
+        use("desk-next", "uncommitted")
+        # Pause the completed temporary copy just before promotion, not for an estimated amount of time.
+        copied, resume, stopping = threading.Event(), threading.Event(), threading.Event()
+        copy = shutil.copytree
+
+        def pending_copy(source, target, *args, **kw):
+            value = copy(source, target, *args, **kw)
+            if str(target) == self.plugin._kept_profile_dir("fixture") + ".new":
+                copied.set()
+                if not resume.wait(5):
+                    raise AssertionError("test did not release the copy")
+            return value
+
+        result = []
+        with mock.patch.object(shutil, "copytree", pending_copy):
+            # Idle cleanup also uses this path outside the SDK dispatcher lock, concurrently with commands.
+            def stop_idle_desk():
+                with self.plugin._desk_lifecycle_lock("desk-next"):
+                    result.append(self.plugin._stop_named_desk("desk-next"))
+            save = threading.Thread(target=stop_idle_desk)
+            save.start()
+            try:
+                self.assertTrue(copied.wait(5))
+                self.assertEqual(operation("start", "desk-contender")["fault_code"], "not_ready")
+                # stop() increments the generation before this first cleanup call.
+                close_browser = self.plugin._close_browser
+                def stopping_browser():
+                    stopping.set()
+                    close_browser()
+                with mock.patch.object(self.plugin, "_close_browser", stopping_browser):
+                    halt = threading.Thread(target=self.plugin.stop)
+                    halt.start()
+                    try:
+                        self.assertTrue(stopping.wait(5))
+                    finally:
+                        resume.set()
+                        halt.join(5)
+                    self.assertFalse(halt.is_alive())
+            finally:
+                resume.set()
+                save.join(5)
+            self.assertFalse(save.is_alive())
+        self.assertFalse(result[0]["profile_saved"])
+        self.assertEqual(self.plugin.profile_writers, {})
+        with open(os.path.join(self.plugin._kept_profile_dir("fixture"), "Default", "Cookies")) as f:
+            self.assertEqual(f.read(), "committed")
+        self.assertFalse(os.path.exists(self.plugin._kept_profile_dir("fixture") + ".new"))
 
     def test_two_kept_profiles_route_input_and_observation_to_their_own_task(self):
         # Only the browser backend is fake. Start, restore, read and input go through the real plugin protocol.
