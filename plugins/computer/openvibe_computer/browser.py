@@ -316,6 +316,8 @@ class Browser:
         self.page_size = None      # on a browser desk, the page's exact size (the desk's: its page is its screen)
         self.write_mu = threading.Lock()   # one message at a time on the pipe: actions and the live view share it
         self.start_mu = threading.Lock()
+        self.spawn_mu = threading.Lock()  # Stop fences process creation without waiting for CDP to become ready
+        self.retired = False
         self.target = None         # the page in front: the agent reads and acts on it, a browser desk shows it
         self.behind = []           # (target, session) of the pages it was opened from, newest last
         self.tab_events = []       # Target.targetCreated / targetDestroyed seen since the last _follow
@@ -334,10 +336,28 @@ class Browser:
     def start(self):
         # One start at a time: an action and a browser desk's live view may both find the browser closed at once.
         with self.start_mu:
+            if self.retired:
+                raise BrowserError("not_ready", "this browser was stopped")
             if not self.alive():
                 self._start()
 
     def _start(self):
+        with self.spawn_mu:
+            if self.retired:
+                raise BrowserError("not_ready", "this browser was stopped")
+            self._spawn_and_attach_pipes()
+        # Do not hold the spawn lock while waiting for Chrome's first reply. A local stop can close the pipes.
+        target = self.call("Target.createTarget", {"url": "about:blank"}, session=False, timeout_s=max(self.timeout_s, STARTUP_S))["targetId"]
+        self.target, self.behind = target, []
+        self._attach(target)
+        # Pages this page opens (a sign-in popup, a link to a new tab) are followed: see _follow.
+        self.call("Target.setDiscoverTargets", {"discover": True}, session=False)
+        self._apply_download_policy()
+        if self.after_start:
+            hook, self.after_start = self.after_start, None
+            hook()
+
+    def _spawn_and_attach_pipes(self):
         if not self.sandbox:
             os.makedirs(self.profile, mode=0o700, exist_ok=True)
         to_chrome_r, to_chrome_w = os.pipe()
@@ -369,17 +389,7 @@ class Browser:
         os.close(from_chrome_w)
         self.out = os.fdopen(to_chrome_w, "wb", buffering=0)
         self.inp = os.fdopen(from_chrome_r, "rb", buffering=0)
-        threading.Thread(target=self._reader, name="computer-browser", daemon=True).start()
-        # A first start on a fresh profile can take a while on a slow machine: the first command gets a longer window.
-        target = self.call("Target.createTarget", {"url": "about:blank"}, session=False, timeout_s=max(self.timeout_s, STARTUP_S))["targetId"]
-        self.target, self.behind = target, []
-        self._attach(target)
-        # Pages this page opens (a sign-in popup, a link to a new tab) are followed: see _follow.
-        self.call("Target.setDiscoverTargets", {"discover": True}, session=False)
-        self._apply_download_policy()
-        if self.after_start:
-            hook, self.after_start = self.after_start, None
-            hook()
+        threading.Thread(target=self._reader, args=(self.inp,), name="computer-browser", daemon=True).start()
 
     def _apply_download_policy(self):
         """Below level full nothing is downloaded (not into a desk folder, not the browser's own); at full a desk's own
@@ -464,11 +474,12 @@ class Browser:
         for line in iter(stream.readline, b""):
             self.stderr_tail = (self.stderr_tail + [line.decode("utf-8", "replace").strip()])[-5:]
 
-    def _reader(self):
+    def _reader(self, stream=None):
+        stream = self.inp if stream is None else stream
         buf = b""
         while True:
             try:
-                chunk = self.inp.read(65536)
+                chunk = stream.read(65536)
             except (OSError, ValueError):
                 chunk = b""
             if not chunk:
@@ -1020,6 +1031,12 @@ class Browser:
             self.call("Storage.setCookies", {"cookies": [{k: c[k] for k in COOKIE_FIELDS if k in c} for c in ok]}, session=False)
         return len(ok)
 
+    def retire(self, graceful=False):
+        """Close a discarded browser permanently; in-flight callers cannot reopen it."""
+        with self.spawn_mu:
+            self.retired = True
+        return self.close(graceful=graceful)
+
     def close(self, graceful=False):
         """End the browser. graceful: ask it to quit first (a few seconds), so it writes its cookies and storage to the
         profile (a desk's profile is kept, Node v0.24.0); else, and when it does not quit, it is killed."""
@@ -1032,15 +1049,18 @@ class Browser:
                 self.proc.wait(timeout=5)
             except Exception:
                 pass
-        proc, self.proc, self.session = self.proc, None, None
-        self.target, self.behind = None, []
-        for f in (self.out, self.inp):
+        with self.spawn_mu:
+            proc, self.proc, self.session = self.proc, None, None
+            self.target, self.behind = None, []
+            files = (self.out, self.inp)
+            self.out = self.inp = None
+            egress, self.task_egress = self.task_egress, None
+        for f in files:
             try:
                 if f:
                     f.close()
             except OSError:
                 pass
-        self.out = self.inp = None
         if proc is not None and self.sandbox and proc.poll() is None:
             # The sandbox ends its desk and removes its cgroup, network and root on SIGTERM; killed, it would leave them.
             try:
@@ -1066,7 +1086,6 @@ class Browser:
                     proc.stderr.close()
                 except OSError:
                     pass
-        if self.task_egress is not None:
-            self.task_egress.stop()
-            self.task_egress = None
+        if egress is not None:
+            egress.stop()
         return {"done": True, "closed": proc is not None}

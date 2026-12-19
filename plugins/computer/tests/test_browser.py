@@ -20,6 +20,20 @@ from openvibe_plugin import Runtime  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
 
 
+class BrowserRetirementTests(unittest.TestCase):
+    def test_retirement_withdraws_permission_to_spawn_without_starting_a_process(self):
+        def require_no_process(*args, **kwargs):
+            self.fail("a retired browser must not launch a child")
+
+        b = Browser("unused", "/unused", popen=require_no_process)
+        b.retire()
+        self.assertFalse(b.alive())
+        for ensure in (b.start, b.page):
+            with self.assertRaises(BrowserError) as fault:
+                ensure()
+            self.assertEqual(fault.exception.code, "not_ready")
+
+
 class ActorProfileTests(unittest.TestCase):
     def test_restart_and_site_only_signout(self):
         state = {"cookies": [{"name": "login", "value": "fixture-a", "domain": ".a.example", "path": "/"}, {"name": "login", "value": "fixture-b", "domain": "b.example", "path": "/"}, {"name": "sso", "value": "fixture-c", "domain": "accounts.a.example", "path": "/"}], "origins": {"https://a.example": [["theme", "dark"]]}}
