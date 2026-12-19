@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+from urllib.parse import quote, unquote
 
 from openvibe_plugin import Fault
 
@@ -46,6 +47,50 @@ def short_tmp_root(name, base=None):
     return "/tmp"
 
 
+# A named Linux desk must not inherit endpoints that locate the owner's desktop.
+BASE_SESSION = frozenset(("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"))
+OWNER_SESSION = BASE_SESSION | frozenset((
+    "WAYLAND_SOCKET", "XDG_RUNTIME_DIR", "SESSION_MANAGER", "ICEAUTHORITY",
+    "SWAYSOCK", "I3SOCK", "HYPRLAND_INSTANCE_SIGNATURE", "NIRI_SOCKET", "WAYFIRE_SOCKET",
+    "DBUS_STARTER_ADDRESS", "DBUS_STARTER_BUS_TYPE",
+    "AT_SPI_BUS_ADDRESS", "ATSPI_BUS_ADDRESS",
+    "PIPEWIRE_RUNTIME_DIR", "PIPEWIRE_REMOTE", "OPENVIBE_PIPEWIRE_NODE",
+    "PULSE_SERVER", "PULSE_RUNTIME_PATH", "PULSE_COOKIE", "PULSE_CLIENTCONFIG",
+    "GDK_BACKEND", "QT_QPA_PLATFORM", "SDL_VIDEODRIVER", "XDG_SESSION_TYPE",
+))
+
+
+def _new_runtime():
+    # A short, mode-0700, per-start directory, not a link to the user's runtime.
+    return tempfile.TemporaryDirectory(prefix="ov-desk-run-", dir=short_tmp_root("desk-run"))
+
+
+def _session_env(base, runtime=None, display=None, bus=None):
+    blocked = OWNER_SESSION if runtime else BASE_SESSION
+    env = {k: v for k, v in base.items() if k not in blocked}
+    # An unset D-Bus address can enable platform discovery/autolaunch.
+    env["DBUS_SESSION_BUS_ADDRESS"] = bus or "disabled:"
+    if runtime:
+        env["XDG_RUNTIME_DIR"] = runtime
+        env["PIPEWIRE_RUNTIME_DIR"] = runtime
+        # Use the private runtime rather than a server read from user configuration or X11 properties.
+        env["PULSE_RUNTIME_PATH"] = os.path.join(runtime, "pulse")
+        env["PULSE_SERVER"] = "unix:" + os.path.join(runtime, "pulse", "native")
+        env["NO_AT_BRIDGE"] = "1"  # AT-SPI needs an explicitly authorized desk-owned bridge, not the host's
+    if display is not None:
+        env["DISPLAY"] = ":%d" % display
+        env["XDG_SESSION_TYPE"] = "x11"
+    return env
+
+
+def _owns_bus_address(address, socket):
+    parts = address.split(",")
+    # Require the exact Unix path requested from our child; no alternate addresses or transports.
+    return (1 <= len(parts) <= 2 and ";" not in address and parts[0].startswith("unix:path=")
+            and unquote(parts[0][len("unix:path="):]) == socket
+            and (len(parts) == 1 or re.fullmatch(r"guid=[0-9a-fA-F]{32}", parts[1]) is not None))
+
+
 class PrivateDesk:
     kind = "desktop"
 
@@ -66,6 +111,7 @@ class PrivateDesk:
         self.since = None
         self.bus = None
         self.wm = None
+        self.runtime = None
 
     # ---- what this machine has -------------------------------------------------------------------------------------
     def available(self):
@@ -100,24 +146,27 @@ class PrivateDesk:
             if not self.available():
                 raise Fault("unsupported", "a private desk needs Xvfb on this machine (Debian/Ubuntu: apt install xvfb)")
             n = self._free_display()
-            xvfb = self.popen(["Xvfb", ":%d" % n, "-screen", "0", "%dx%dx24" % (width, height), "-nolisten", "tcp",
-                               "-noreset"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                              start_new_session=True)
-            self.procs = [("Xvfb", xvfb)]
-            if not self._wait_for(lambda: self.exists("/tmp/.X11-unix/X%d" % n) or xvfb.poll() is not None):
+            self.runtime = _new_runtime()
+            try:
+                xvfb = self.popen(["Xvfb", ":%d" % n, "-screen", "0", "%dx%dx24" % (width, height), "-nolisten", "tcp",
+                                   "-noreset"], env=self._env_locked(display=n), stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                self.procs = [("Xvfb", xvfb)]
+                if not self._wait_for(lambda: self.exists("/tmp/.X11-unix/X%d" % n) or xvfb.poll() is not None):
+                    raise Fault("hardware", "the private desk did not start in %d s" % START_TIMEOUT_S)
+                if xvfb.poll() is not None:
+                    raise Fault("hardware", "Xvfb ended as it started (display :%d)" % n)
+                self.display, self.width, self.height, self.since = n, width, height, self.clock()
+                self.bus = self._start_bus()
+                self.wm = self.window_manager()
+                if self.wm:
+                    self.procs.append((self.wm, self.popen([self.wm], env=self._env_locked(), stdin=subprocess.DEVNULL,
+                                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                                           start_new_session=True)))
+                return self._status_locked()
+            except BaseException:
                 self._end_locked()
-                raise Fault("hardware", "the private desk did not start in %d s" % START_TIMEOUT_S)
-            if xvfb.poll() is not None:
-                self._end_locked()
-                raise Fault("hardware", "Xvfb ended as it started (display :%d)" % n)
-            self.display, self.width, self.height, self.since = n, width, height, self.clock()
-            self.bus = self._start_bus()
-            self.wm = self.window_manager()
-            if self.wm:
-                self.procs.append((self.wm, self.popen([self.wm], env=self._env_locked(), stdin=subprocess.DEVNULL,
-                                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                                       start_new_session=True)))
-            return self._status_locked()
+                raise
 
     def stop(self):
         with self.mu:
@@ -137,12 +186,8 @@ class PrivateDesk:
         return {"running": True, "display": ":%d" % self.display, "width": self.width, "height": self.height,
                 "window_manager": self.wm, "since": int(self.since)}
 
-    def _env_locked(self):
-        env = {k: v for k, v in self.base_env.items() if k not in ("WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XAUTHORITY")}
-        env["DISPLAY"] = ":%d" % self.display
-        if self.bus:
-            env["DBUS_SESSION_BUS_ADDRESS"] = self.bus
-        return env
+    def _env_locked(self, display=None):
+        return _session_env(self.base_env, self.runtime.name, self.display if display is None else display, self.bus)
 
     def _free_display(self):
         for n in self.displays:
@@ -159,25 +204,39 @@ class PrivateDesk:
         return ready()
 
     def _start_bus(self):
-        """A D-Bus session of the desk's own; its address, or None where there is no dbus-daemon (apps then share none)."""
-        if not self.which("dbus-daemon"):
+        """A D-Bus session on this desk's own Unix socket, or None (never autolaunch)."""
+        daemon = self.which("dbus-daemon")
+        if not daemon:
             return None
-        env = self._env_locked()
-        proc = self.popen(["dbus-daemon", "--session", "--nofork", "--print-address=1"], env=env, stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True, text=True)
+        socket = os.path.join(self.runtime.name, "bus")
+        address = "unix:path=" + quote(socket, safe="/-._")
+        proc = self.popen([daemon, "--session", "--address=" + address, "--nofork", "--print-address=1"],
+                          env=self._env_locked(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, start_new_session=True, text=True)
         self.procs.append(("dbus-daemon", proc))
         got = []
-        reader = threading.Thread(target=lambda: got.append(proc.stdout.readline().strip()), daemon=True)
+
+        def read_address():
+            with proc.stdout as pipe:
+                got.append(pipe.readline(1024).strip())
+
+        reader = threading.Thread(target=read_address, daemon=True)
         reader.start()
         reader.join(3.0)
-        address = got[0] if got and got[0].startswith(("unix:", "tcp:")) else None
-        return address
+        if got and proc.poll() is None and _owns_bus_address(got[0], socket):
+            return got[0]
+        self._kill(proc)
+        self.procs.pop()
+        return None
 
     def _end_locked(self):
         for _, proc in reversed(self.procs):
             self._kill(proc)
         self.procs = []
         self.display = self.width = self.height = self.since = self.bus = self.wm = None
+        if self.runtime:
+            runtime, self.runtime = self.runtime, None
+            runtime.cleanup()
 
     @staticmethod
     def _kill(proc):
@@ -199,11 +258,6 @@ class PrivateDesk:
                 pass
 
 
-# What a browser desk leaves out of the machine's environment: the owner's display, session bus and X cookie, so
-# nothing started for it can reach the owner's screen or their desktop apps.
-OWNER_SESSION = ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XAUTHORITY")
-
-
 class BrowserDesk:
     """A browser desk (Desks plan D2): a browser alone, with no display, on Linux or macOS.
 
@@ -221,6 +275,7 @@ class BrowserDesk:
         self.mu = threading.Lock()
         self.on = False
         self.width = self.height = self.since = None
+        self.runtime = None
 
     def available(self):
         return True   # the plugin checks for a browser before it starts one
@@ -240,12 +295,17 @@ class BrowserDesk:
     def start(self, width=1280, height=800):
         with self.mu:
             if not self.on:
+                if sys.platform.startswith("linux"):
+                    self.runtime = _new_runtime()
                 self.on, self.width, self.height, self.since = True, width, height, self.clock()
         return self.status()
 
     def stop(self):
         with self.mu:
             was, self.on = self.on, False
+            if self.runtime:
+                runtime, self.runtime = self.runtime, None
+                runtime.cleanup()
             self.width = self.height = self.since = None
         return {"running": False, "stopped": was}
 
@@ -253,11 +313,7 @@ class BrowserDesk:
         with self.mu:
             if not self.on:
                 raise Fault("not_ready", "start the desk first (desk start)")
-            env = {k: v for k, v in self.base_env.items() if k not in OWNER_SESSION}
-            # No session bus at all, and none started: without an address Chrome tries to auto-launch one, which can
-            # hang its start on a machine with no display (a CI runner, a desk host's service).
-            env["DBUS_SESSION_BUS_ADDRESS"] = "disabled:"
-            return env
+            return _session_env(self.base_env, self.runtime.name if self.runtime else None)
 
 
 # A browser desk counts as half a desk against max_desks (a whole desk counts 2 of 2 * max_desks).
