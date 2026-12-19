@@ -344,7 +344,8 @@ class ComputerTest(unittest.TestCase):
 
     def test_console_exec_needs_approval_and_local_stop_ends_it(self):
         # Exercise the real command, approval, Popen and local-stop entry points without an interactive desktop.
-        self.boot("ask", timeout_s=30, plugin_platform=sys.platform)
+        # The protocol supplies approval below; desktop notifications are not part of this process spy.
+        self.boot("ask", timeout_s=30, notify=False, plugin_platform=sys.platform)
         self.addCleanup(self.plugin.stop)
         ready = os.path.join(self.dir, "console-ready")
         argv = [sys.executable, "-c",
