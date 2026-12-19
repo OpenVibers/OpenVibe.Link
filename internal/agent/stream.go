@@ -178,7 +178,7 @@ func (n *Agent) deskStreamCommand(c protocol.Command, entry *safety.Entry, recei
 			return
 		}
 		fail := func(code, message string) {
-			_, revoke := n.finishDeskStreamStart(key, start, nil, false)
+			_, revoke := n.finishDeskStreamStart(key, start, nil, false, nil)
 			closeTicket(revoke)
 			nack(code, message)
 		}
@@ -187,7 +187,7 @@ func (n *Agent) deskStreamCommand(c protocol.Command, entry *safety.Entry, recei
 		if !r.OK {
 			// A no-ack failure may be an older plugin, which ignores unknown keys on stop. Do not
 			// send it an unconfirmed stop that could end a different cast.
-			_, revoke := n.finishDeskStreamStart(key, start, nil, false)
+			_, revoke := n.finishDeskStreamStart(key, start, nil, false, nil)
 			closeTicket(revoke)
 			nack(r.FaultCode, r.Message)
 			return
@@ -227,7 +227,7 @@ func (n *Agent) deskStreamCommand(c protocol.Command, entry *safety.Entry, recei
 			fail(protocol.FaultHardware, err.Error())
 			return
 		}
-		if installed, revoke := n.finishDeskStreamStart(key, start, agent, matched); !installed {
+		if installed, revoke := n.finishDeskStreamStart(key, start, agent, matched, r.DeskCast); !installed {
 			if matched {
 				n.stopPluginDeskCapture(p, c.ID+":cancel", key.sid)
 			}
@@ -304,11 +304,16 @@ func (n *Agent) beginDeskStream(key deskCaptureID) *deskStreamStart {
 
 // A stop and install compete for the same slot. The pending entry exists before the plugin can
 // report the end, even when its reply and its events travel through different Go goroutines.
-func (n *Agent) finishDeskStreamStart(key deskCaptureID, start *deskStreamStart, a *stream.Agent, matched bool) (bool, bool) {
+func (n *Agent) finishDeskStreamStart(key deskCaptureID, start *deskStreamStart, a *stream.Agent, matched bool, cast *plugins.DeskCast) (bool, bool) {
 	n.deskMu.Lock()
-	delete(n.deskStarts, key)
+	pending := n.deskStarts[key] == start
+	if pending {
+		delete(n.deskStarts, key)
+	}
 	revoked := start.revoked || n.deskCaptureLatched()
-	if revoked || start.ended || a == nil {
+	// The Go event pump may still have the old End queued. Bind only the capture
+	// the plugin's own stdout says is current, never the last waiter to wake up.
+	if !pending || revoked || start.ended || a == nil || !cast.Current() {
 		n.deskMu.Unlock()
 		return false, revoked
 	}

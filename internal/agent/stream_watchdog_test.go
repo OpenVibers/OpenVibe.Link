@@ -109,7 +109,7 @@ func TestDeskCaptureEndBeforeAckCannotInstallPublisher(t *testing.T) {
 	key := deskCaptureID{"computer", "pending"}
 	start := n.beginDeskStream(key)
 	n.deskStreamEnded(key.plugin, key.sid)
-	if installed, revoked := n.finishDeskStreamStart(key, start, a, true); installed || revoked {
+	if installed, revoked := n.finishDeskStreamStart(key, start, a, true, nil); installed || revoked {
 		t.Fatal("capture end before ACK must close normally without starting a publisher")
 	}
 	if n.currentDeskStream() != a {
@@ -119,7 +119,7 @@ func TestDeskCaptureEndBeforeAckCannotInstallPublisher(t *testing.T) {
 	if !n.stopDeskStream(true) {
 		t.Fatal("E-stop did not remove the active publisher")
 	}
-	if installed, revoked := n.finishDeskStreamStart(key, start, a, true); installed || !revoked {
+	if installed, revoked := n.finishDeskStreamStart(key, start, a, true, nil); installed || !revoked {
 		t.Fatal("E-stop must revoke the pending publisher too")
 	}
 }
