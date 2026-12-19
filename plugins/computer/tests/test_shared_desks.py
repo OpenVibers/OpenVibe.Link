@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 from openvibe_computer import SANDBOX_DOWNLOADS, SANDBOX_PROFILE, Computer  # noqa: E402
 from openvibe_computer.browser import Browser  # noqa: E402
 from openvibe_plugin import Fault, Runtime  # noqa: E402
+from desk_measure import enabled as desk_measure_enabled, exercise_desks  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
 from test_desk import FakePageBrowser  # noqa: E402
 
@@ -179,9 +180,14 @@ class RealSharedDeskTest(unittest.TestCase):
         self.assertTrue(binary and os.environ.get("OPENVIBE_LINK_EXE"), "CI's root step has Chrome and builds the Node")
         out = Out()
         plugin = Computer(platform="linux")
+        tmp = tempfile.TemporaryDirectory(prefix="ov-desks-")
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(plugin.stop)
+        measure = desk_measure_enabled()
         rt = Runtime(plugin, infile=io.StringIO(""), outfile=out)
         rt.dispatch({"op": "hello", "config": {"level": "trusted", "notify": False, "desk_isolation": "sandbox", "desk_egress": "none",
-                                                "browser_path": binary, "desk_dir": tempfile.mkdtemp(prefix="ov-desks-")}})
+                                                "browser_path": binary, "desk_dir": tmp.name,
+                                                **({"max_desks": 2} if measure else {})}})
         self.assertEqual(out.msgs()[-1]["op"], "ready", out.msgs())
         n = [0]
 
@@ -190,22 +196,17 @@ class RealSharedDeskTest(unittest.TestCase):
             cid = "r%d" % n[0]
             rt.dispatch({"op": "command", "id": cid, "kind": kind, "value": value, "deadline_ms": 60000})
             return out.wait_for(lambda m: m.get("id") == cid and m.get("op") in ("ack", "nack"), timeout=120)   # the browser gets STARTUP_S (90 s) for a first start
-        self.assertEqual(cmd("desk", {"action": "start", "desk": "desk-a", "kind": "browser", "width": 800, "height": 600})["op"], "ack")
-        try:
-            shot = cmd("screen", {"desk": "desk-a", "max_width": 400})
-            b = plugin.desk_browsers.get("desk-a")
+
+        def exercise(desk, shot):
+            b = plugin.desk_browsers.get(desk)
             self.assertEqual(shot["op"], "ack", "%r\nthe sandbox said: %s" % (shot, "\n".join(b.stderr_tail) if b else "(no browser)"))
             self.assertEqual(shot["data"]["format"], "jpeg")
             self.assertEqual(b.sandbox[1], "desk-sandbox")
-            page = cmd("browser", {"action": "read", "desk": "desk-a"})
+            page = cmd("browser", {"action": "read", "desk": desk})
             self.assertEqual(page["op"], "ack", page)
-            proc = b.proc
-        finally:
-            cmd("desk", {"action": "stop", "desk": "desk-a"})
-        self.assertIsNotNone(proc.poll(), "the desk's sandbox ended with it")
-        self.assertEqual([d for d in os.listdir(tempfile.gettempdir()) if d.startswith("openvibe-desk-")], [],
-                         "the sandbox removed its root (SIGTERM, not killed)")
-        plugin.stop()
+            return b.proc
+
+        exercise_desks(self, "browser", cmd, exercise, measure=measure)
 
 
 if __name__ == "__main__":

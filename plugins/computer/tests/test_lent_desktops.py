@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 from openvibe_computer import Computer  # noqa: E402
 from openvibe_computer.sandbox_desk import HELPER, SandboxDesktop  # noqa: E402
 from openvibe_plugin import Fault, Runtime  # noqa: E402
+from desk_measure import enabled as desk_measure_enabled, exercise_desks  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
 from test_desk import FakePageBrowser  # noqa: E402
 
@@ -298,9 +299,14 @@ class RealLentDesktopTest(unittest.TestCase):
         self.assertTrue(os.environ.get("OPENVIBE_LINK_EXE"), "CI's root step builds the Node")
         out = Out()
         plugin = Computer(platform="linux")
+        tmp = tempfile.TemporaryDirectory(prefix="ov-desks-")
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(plugin.stop)
+        measure = desk_measure_enabled()
         rt = Runtime(plugin, infile=io.StringIO(""), outfile=out)
         rt.dispatch({"op": "hello", "config": {"level": "trusted", "notify": False, "desk_isolation": "sandbox", "desk_egress": "none",
-                                                "desk_shared_kinds": ["desktop"], "desk_dir": tempfile.mkdtemp(prefix="ov-desks-")}})
+                                                "desk_shared_kinds": ["desktop"], "desk_dir": tmp.name,
+                                                **({"max_desks": 2} if measure else {})}})
         self.assertEqual(out.msgs()[-1]["op"], "ready", out.msgs())
         self.assertEqual(out.msgs()[0]["capabilities"]["desk"]["kinds"], ["desktop"],
                          "CI's root step installs Xvfb, xdotool, ImageMagick, openbox and xterm: %r" % plugin.sandbox_desktop_factory().missing())
@@ -311,15 +317,13 @@ class RealLentDesktopTest(unittest.TestCase):
             cid = "d%d" % n[0]
             rt.dispatch({"op": "command", "id": cid, "kind": kind, "value": value, "deadline_ms": 60000})
             return out.wait_for(lambda m: m.get("id") == cid and m.get("op") in ("ack", "nack"), timeout=120)
-        r = cmd("desk", {"action": "start", "desk": "desk-a", "kind": "desktop", "width": 800, "height": 600})
-        lent = plugin.desks.get("desk-a")
-        self.assertEqual(r["op"], "ack", "%r\nthe sandbox said: %s" % (r, "\n".join(getattr(lent, "stderr_tail", []) or [])))
-        try:
-            shot = cmd("screen", {"desk": "desk-a", "max_width": 400})
+
+        def exercise(desk, shot):
+            lent = plugin.desks.get(desk)
             self.assertEqual(shot["op"], "ack", "%r\nthe sandbox said: %s" % (shot, "\n".join(lent.stderr_tail)))
             self.assertIn(shot["data"]["format"], ("jpeg", "png"))
-            self.assertEqual(cmd("input", {"action": "click", "x": 400, "y": 300, "desk": "desk-a"})["op"], "ack")
-            self.assertEqual(cmd("input", {"action": "type", "text": "echo sandboxed", "desk": "desk-a"})["op"], "ack")
+            self.assertEqual(cmd("input", {"action": "click", "x": 400, "y": 300, "desk": desk})["op"], "ack")
+            self.assertEqual(cmd("input", {"action": "type", "text": "echo sandboxed", "desk": desk})["op"], "ack")
             self.assertEqual(lent.xdotool(["xdotool", "getdisplaygeometry"])["out"].split(), ["800", "600"], "its own display")
             # Its programs run (the terminal needs the desk's own ptys, Link v0.65.1), and say why when they do not.
             self.assertTrue(lent.native, "CI installs the Link under /usr: a native helper runs (Link v0.67)")
@@ -330,13 +334,9 @@ class RealLentDesktopTest(unittest.TestCase):
             info = lent.logs()
             self.assertTrue(info["running"].get("display") and info["running"].get("wm"), info)
             self.assertTrue(info["running"].get("terminal"), "the terminal runs: %r" % info)
-            proc = lent.proc
-        finally:
-            cmd("desk", {"action": "stop", "desk": "desk-a"})
-        self.assertIsNotNone(proc.poll(), "the desktop's sandbox ended with it")
-        self.assertEqual([d for d in os.listdir(tempfile.gettempdir()) if d.startswith("openvibe-desk-")], [],
-                         "the sandbox removed its root (SIGTERM, not killed)")
-        plugin.stop()
+            return lent.proc
+
+        exercise_desks(self, "desktop", cmd, exercise, measure=measure)
 
 
 
