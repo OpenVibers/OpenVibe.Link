@@ -384,4 +384,87 @@ mod tests {
         assert_eq!(h, 1);
         assert_eq!(&dst[..8], &[128, 128, 128, 255, 128, 128, 128, 255]);
     }
+
+    // Run in the Xvfb-equipped CI step, never against the caller's DISPLAY.
+    #[test]
+    #[ignore = "needs Xvfb with one private display per capture path"]
+    fn synthetic_xvfb_frames_are_current() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child, Command, Stdio};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct TestDisplay(Child);
+        impl Drop for TestDisplay {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        fn paint(d: &Display, color: u32) {
+            d.conn
+                .change_window_attributes(
+                    d.root,
+                    &xproto::ChangeWindowAttributesAux::new().background_pixel(color),
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+            d.conn.clear_area(false, d.root, 0, 0, 0, 0).unwrap().check().unwrap();
+        }
+
+        fn assert_pixels(d: &mut Display, width: usize, size: (usize, usize), bgr: [u8; 3]) {
+            let (frame, w, h) = d.frame_bgrx(width).expect("capture synthetic frame");
+            assert_eq!((w, h), size);
+            assert_eq!(frame.len(), w * h * 4);
+            for (x, y) in [(w / 4, h / 4), (w / 2, h / 2), (w * 3 / 4, h * 3 / 4)] {
+                let i = (y * w + x) * 4;
+                assert_eq!(&frame[i..i + 3], bgr.as_slice(), "stale pixel at {x},{y}");
+            }
+        }
+
+        for path in ["shm", "socket"] {
+            let mut cmd = Command::new("Xvfb");
+            cmd.args(["-displayfd", "1", "-screen", "0", "800x600x24", "-nolisten", "tcp", "-noreset"])
+                .env_remove("DISPLAY")
+                .env_remove("XAUTHORITY")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped());
+            if path == "socket" {
+                cmd.args(["-extension", "MIT-SHM"]);
+            }
+            let mut server = TestDisplay(cmd.spawn().expect("start private Xvfb"));
+            let output = server.0.stdout.take().expect("Xvfb readiness pipe");
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let mut line = String::new();
+                let result = BufReader::new(output).read_line(&mut line).map(|_| line);
+                let _ = tx.send(result);
+            });
+            let output = rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("private Xvfb did not become ready")
+                .expect("read private Xvfb display number");
+            let display = output.trim().parse::<u16>().expect("private Xvfb did not print a number");
+            let mut d = Display::open(&format!(":{display}")).expect("open only the private display");
+            assert!(server.0.try_wait().unwrap().is_none(), "private Xvfb exited");
+            assert_eq!(d.paths().0, path, "fixture must exercise the selected capture path");
+
+            paint(&d, 0xff0000);
+            assert_pixels(&mut d, 0, (800, 600), [0, 0, 255]);
+            // Two completed paints between reads: no queued green image can be
+            // returned before the most recently painted blue one.
+            paint(&d, 0x00ff00);
+            paint(&d, 0x0000ff);
+            assert_pixels(&mut d, 0, (800, 600), [255, 0, 0]);
+
+            // Also exercise reuse of the downscaled buffer, not just native-size reads.
+            assert_pixels(&mut d, 400, (400, 300), [255, 0, 0]);
+            paint(&d, 0x00ff00);
+            assert_pixels(&mut d, 400, (400, 300), [0, 255, 0]);
+            assert_eq!(d.paths().0, path, "capture silently fell back during the test");
+        }
+        println!("synthetic capture: current pixels confirmed over SHM and socket");
+    }
 }
