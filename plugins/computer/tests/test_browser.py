@@ -159,7 +159,7 @@ class FakeBrowser:
 
     def fill(self, selector, text):
         self.calls.append(("fill", selector, text))
-        return {"done": True, "selector": selector, "chars": len(text)}
+        return {"done": True, "selector": selector, "chars": len(text), "receipt": {"outcome": "input_sent"}}
 
     def press(self, key):
         self.calls.append(("press", key))
@@ -257,7 +257,8 @@ class BrowserKindTest(unittest.TestCase):
         self.assertEqual((ev["kind"], ev["summary"]), ("browser", "type 5 characters into #q in the browser: 'hello'"))
         self.assertEqual(self.made, [], "nothing happens before the owner approves")
         self.plugin.on_approval(cid, True)
-        self.assertEqual(reply(self.out, cid)["data"], {"done": True, "selector": "#q", "chars": 5})
+        self.assertEqual(reply(self.out, cid)["data"], {"done": True, "selector": "#q", "chars": 5,
+                                                   "receipt": {"outcome": "input_sent"}})
         cid = self.cmd({"action": "click", "text": "Sign in"})
         ev = self.out.wait_for(lambda m: m.get("op") == "event" and m.get("name") == "approval" and m.get("id") == cid)
         self.assertEqual(ev["summary"], "click the 'Sign in' button or link in the browser")
@@ -571,7 +572,9 @@ class RealBrowserTest(unittest.TestCase):
         self.assertEqual((page["title"], [l["text"] for l in page["links"]]), ("Home", ["Second page"]))
         self.assertEqual(b.click(text="Second page")["title"], "Two")
         self.assertEqual(b.back()["title"], "Home")
-        self.assertEqual(b.fill("#q", "two words")["chars"], 9)
+        self.assertEqual(b.fill("#q", "two words"), {
+            "done": True, "selector": "#q", "chars": 9, "receipt": {"outcome": "input_sent"},
+        })
         self.assertTrue(b.press("Enter")["url"].endswith("/two?q=two+words"))
         shot = b.screenshot(640)
         self.assertEqual((shot["format"], shot["width"] <= 1280), ("jpeg", True))

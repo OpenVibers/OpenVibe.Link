@@ -437,6 +437,7 @@ class BrowserCopilotTest(unittest.TestCase):
         self.rt.dispatch({"op": "approval", "id": cid, "approved": False, "edit": {"text": "dogs"}})
         r = reply(self.out, cid)
         self.assertEqual(r["data"], {"done": True, "selector": "#q", "chars": 4, "edited": True,
+                                     "receipt": {"outcome": "input_sent"},
                                      "outline": "not drawn: a browser step is proposed in words: its page is not outlined"})
         self.assertEqual(self.made[0].calls, [("fill", "#q", "dogs")])
 
