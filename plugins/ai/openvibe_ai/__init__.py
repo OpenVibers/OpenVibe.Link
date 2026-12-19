@@ -56,6 +56,7 @@ switch on any machine pause the whole pool; leaving the pool drops the link and 
 
 import datetime
 import json
+import math
 import os
 import re
 import shutil
@@ -78,7 +79,16 @@ MAX_EMBED_INPUTS = 64         # bot.command@1 1.1.0 (contracts 0.448.0): an embe
 MAX_EMBED_CHARS = 8192
 MAX_EMBED_IMAGES = 8          # plan 3.3b: an embedding item may be {"image": base64} (CLIP), at most 8 per request
 MAX_EMBED_IMAGE_BYTES = 2 * 1024 * 1024
+PRIVATE_CLIP_ALIAS = "local/clip-vit-b-32"
+PRIVATE_CLIP_MODEL = "clip-vit-b-32"
+PRIVATE_CLIP_URL = "http://127.0.0.1:7997/v1/embeddings"
+PRIVATE_CLIP_MAX_B64 = 4 * ((256 * 1024 + 2) // 3)
 _B64 = re.compile(r"^(?:data:image/[a-z0-9.+-]+;base64,)?[A-Za-z0-9+/=\s]+$", re.I)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def _embed_item_ok(t):
@@ -361,6 +371,8 @@ class Ai(Plugin):
     def __init__(self, opener=None, clock=time.monotonic, now=None, busy_probe=None):
         self.opener = opener or urllib.request.urlopen
         self.default_opener = self.opener
+        # Private CLIP always uses its own local socket, even if an environment proxy or another provider is configured.
+        self.private_clip_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect()).open
         self.clock = clock
         self.now = now or (lambda: datetime.datetime.now(datetime.timezone.utc))
         # Injected in tests: returns (busy, reason). In production this reads GPU use, heavy processes and input idle.
@@ -809,6 +821,8 @@ class Ai(Plugin):
             model = model[len("community/"):]
         if not isinstance(model, str) or not model or len(model) > 200:
             raise Fault("bad_value", "model is the name of a model this machine offers")
+        if model == PRIVATE_CLIP_ALIAS and (community or v.get("input") is None):
+            raise Fault("not_allowed", "private CLIP is a local embeddings model only")
         if community:
             if not self.offer["enabled"]:
                 raise Fault("not_allowed", "this machine is not offering its models to the network")
@@ -866,16 +880,21 @@ class Ai(Plugin):
         from the model server's OpenAI-compatible /v1/embeddings, one vector per text in the order given. The owner, 11-18:
         heavy work runs on the shared node via Link; embeddings were the last model on production."""
         texts = v.get("input")
+        private_clip = model == PRIVATE_CLIP_ALIAS
         if (not isinstance(texts, list) or not 0 < len(texts) <= MAX_EMBED_INPUTS or v.get("messages") is not None
                 or any(not _embed_item_ok(t) for t in texts)
                 or sum(1 for t in texts if isinstance(t, dict) and "image" in t) > MAX_EMBED_IMAGES):
             raise Fault("bad_value", "input is 1 to %d items (texts of at most %d characters, or {\"image\": base64} of at most 2 MB, %d images at most), without messages" % (MAX_EMBED_INPUTS, MAX_EMBED_CHARS, MAX_EMBED_IMAGES))
+        if private_clip and (len(texts) > 8 or any(
+                len(t.get("image", "").split(",", 1)[-1]) > PRIVATE_CLIP_MAX_B64 or len(t.get("text", "")) > 2000
+                if isinstance(t, dict) else len(t) > 2000 for t in texts)):
+            raise Fault("bad_value", "private CLIP accepts at most eight texts of 2000 characters or images of 256 KiB")
         own_server = model in getattr(self, "extra", {})
-        if not self.reachable and not own_server:
+        if not private_clip and not self.reachable and not own_server:
             self._configure_again()
-        if not self.reachable and not own_server:
+        if not private_clip and not self.reachable and not own_server:
             raise Fault("not_ready", "no model server answers on this machine (start Ollama, LM Studio or llama.cpp's server)")
-        if model not in self.models:
+        if not private_clip and model not in self.models:
             self._configure_again()
             if model not in self.models:
                 raise Fault("bad_value", "this machine does not offer %s (it offers: %s)" % (model, ", ".join(self.models[:20]) or "none"))
@@ -892,23 +911,32 @@ class Ai(Plugin):
         raise Deferred()
 
     def _embed_reply(self, cid, body, community=False):
+        private_clip = body.get("model") == PRIVATE_CLIP_ALIAS
         try:
-            req = urllib.request.Request((self._endpoint_for(body.get("model")) or "") + "/v1/embeddings", data=json.dumps(body).encode("utf-8"),
+            destination = PRIVATE_CLIP_URL if private_clip else (self._endpoint_for(body.get("model")) or "") + "/v1/embeddings"
+            payload = {**body, "model": PRIVATE_CLIP_MODEL} if private_clip else body
+            opener = self.private_clip_opener if private_clip else self.opener
+            req = urllib.request.Request(destination, data=json.dumps(payload).encode("utf-8"),
                                          headers={"Content-Type": "application/json", "Accept": "application/json"})
             started = self.clock()
-            with self.opener(req, timeout=self.timeout_s) as r:
-                doc = json.loads(r.read(16 * 1024 * 1024).decode("utf-8"))
+            with opener(req, timeout=min(self.timeout_s, 25) if private_clip else self.timeout_s) as r:
+                doc = json.loads(r.read(256 * 1024 if private_clip else 16 * 1024 * 1024).decode("utf-8"))
             rows = doc.get("data") if isinstance(doc, dict) else None
             if not isinstance(rows, list) or len(rows) != len(body["input"]):
                 return self.fail(cid, "hardware", "the model server gave no embeddings")
+            if private_clip and doc.get("model") != PRIVATE_CLIP_MODEL:
+                return self.fail(cid, "hardware", "private CLIP answered with an unexpected model")
             rows = sorted(rows, key=lambda x: x.get("index", 0) if isinstance(x, dict) else 0)
             vectors = []
             for row in rows:
                 vec = row.get("embedding") if isinstance(row, dict) else None
                 if not isinstance(vec, list) or not vec or any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in vec):
                     return self.fail(cid, "hardware", "the model server gave an embedding that is not numbers")
+                if private_clip and (len(vec) != 512 or not all(math.isfinite(x) for x in vec) or not any(vec)):
+                    return self.fail(cid, "hardware", "private CLIP gave an invalid embedding")
                 vectors.append([round(float(x), 6) for x in vec])
-            out = {"model": str(doc.get("model") or body["model"]), "embeddings": vectors, "ms": int((self.clock() - started) * 1000)}
+            out = {"model": PRIVATE_CLIP_ALIAS if private_clip else str(doc.get("model") or body["model"]),
+                   "embeddings": vectors, "ms": int((self.clock() - started) * 1000)}
             usage = doc.get("usage")
             if isinstance(usage, dict):
                 out["usage"] = {k: int(usage[k]) for k in ("prompt_tokens", "total_tokens") if isinstance(usage.get(k), (int, float))}
@@ -922,8 +950,9 @@ class Ai(Plugin):
             self.complete(cid, out)
         except urllib.error.HTTPError as e:
             self.fail(cid, "hardware", "the model server answered %d" % e.code)
-        except (OSError, ValueError, urllib.error.URLError) as e:
-            self.fail(cid, "hardware", "the model server did not answer: %s" % (getattr(e, "reason", None) or e))
+        except (OSError, ValueError, OverflowError, urllib.error.URLError) as e:
+            self.fail(cid, "hardware", "private CLIP did not answer" if private_clip
+                      else "the model server did not answer: %s" % (getattr(e, "reason", None) or e))
         finally:
             self._release()
 
