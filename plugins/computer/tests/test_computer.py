@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -78,14 +79,14 @@ def reply(out, cid):
 
 
 class ComputerTest(unittest.TestCase):
-    def boot(self, level="observe", **config):
+    def boot(self, level="observe", *, plugin_platform="linux", **config):
         self.dir = tempfile.mkdtemp(prefix="ov-computer-")
         self.addCleanup(lambda: __import__("shutil").rmtree(self.dir, ignore_errors=True))
         with open(os.path.join(self.dir, "notes.txt"), "w", newline="\n") as f:   # the same bytes on Windows
             f.write("hello computer\n")
         os.mkdir(os.path.join(self.dir, "sub"))
         self.out = Out()
-        self.plugin = Computer(env={}, platform="linux")
+        self.plugin = Computer(env={}, platform=plugin_platform)
         self.rt = Runtime(self.plugin, infile=io.StringIO(""), outfile=self.out)
         cfg = {"level": level, "roots": [self.dir], **config}
         self.rt.dispatch({"op": "hello", "config": cfg})
@@ -340,6 +341,49 @@ class ComputerTest(unittest.TestCase):
         self.rt.dispatch({"op": "command", "id": "h", "kind": "halt"})
         r = reply(self.out, cid)
         self.assertNotEqual(r["data"]["exit_code"], 0)
+
+    def test_console_exec_needs_approval_and_local_stop_ends_it(self):
+        # Exercise the real command, approval, Popen and local-stop entry points without an interactive desktop.
+        self.boot("ask", timeout_s=30, plugin_platform=sys.platform)
+        self.addCleanup(self.plugin.stop)
+        ready = os.path.join(self.dir, "console-ready")
+        argv = [sys.executable, "-c",
+                "import pathlib, sys, time; print('console-ready', flush=True);"
+                " pathlib.Path(sys.argv[1]).touch(); time.sleep(30)", ready]
+        launches = []
+        popen = self.plugin.popen
+
+        def record_popen(args, **kwargs):
+            child = popen(args, **kwargs)
+            launches.append((args, kwargs, child))
+            return child
+
+        self.plugin.popen = record_popen
+        cid = self.cmd("exec", {"argv": argv}, deadline_ms=40000)
+        approval = self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
+        self.assertIn("console-ready", approval["summary"])
+        self.assertFalse(launches, "an unapproved command must not start")
+        self.rt.dispatch({"op": "approval", "id": cid, "approved": True})
+        deadline = time.monotonic() + 10
+        while not os.path.exists(ready) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(os.path.exists(ready), "the approved fixture reached its running state")
+        self.assertEqual(len(launches), 1)
+        args, options, child = launches[0]
+        self.assertEqual(args, argv)
+        if os.name == "nt":
+            self.assertTrue(options["creationflags"] & subprocess.CREATE_NEW_PROCESS_GROUP)
+            self.assertNotIn("preexec_fn", options)
+        else:
+            self.assertEqual(os.getpgid(child.pid), child.pid)
+
+        self.rt.local_stop("test fixture stop")
+        result = reply(self.out, cid)
+        self.assertEqual(result["op"], "ack", result)
+        self.assertEqual(result["data"]["stdout"].strip(), "console-ready")
+        self.assertFalse(result["data"]["timed_out"], "the local stop, not the command timeout, ended it")
+        self.assertNotEqual(child.wait(timeout=2), 0)
+        self.assertEqual(self.plugin.effective_level(), "observe")
 
     def test_full_reaches_outside_the_roots(self):
         self.boot("full")
