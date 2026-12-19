@@ -327,7 +327,12 @@ text and keys are passed to the tool as arguments, never through a shell, and `k
 
 An agent can work on a desk of its own instead of your screen (plan track K: Vibe's agent mode):
 - **What it is.** An Xvfb display on your machine with a window manager (metacity, openbox, xfwm4 or fluxbox, whichever
-  is installed) and a D-Bus session of its own, so apps opened there open there, not on your screen.
+  is installed) and a D-Bus session of its own, so apps opened there open there, not on your screen. Linux named
+  desks give their child programs a private, per-start runtime directory instead of inheriting the signed-in
+  desktop's Wayland, accessibility or audio endpoints. A whole desk uses only the D-Bus socket it started; when
+  the bus is unavailable it doesn't look for another. The Linux headless browser desk does not start a bus.
+  This keeps ordinary child programs from discovering the signed-in desktop by default. It is not a filesystem
+  or same-user process sandbox, and it does not enable a Wayland or AT-SPI desk.
 - **Using it.** `desk` `{"action": "start", "width"?, "height"?}` (1280×800 by default), `stop` or `status`. Then
   `screen`, `screen_stream`, `input` and `browser` take `"desk": "private"`: screenshots and the live screen of the desk,
   the mouse and keyboard on the desk (points scale to the desk's own size), and the agent's browser shown on the desk
