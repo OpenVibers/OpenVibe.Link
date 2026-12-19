@@ -65,6 +65,10 @@ jobs:
           sudo apt-get install -y -qq nasm
           export NASM=/usr/bin/nasm
           cargo test --quiet --locked --manifest-path desk/Cargo.toml
+          # Assert fresh pixels on the native helper's two existing Linux capture paths, not a wall-time budget.
+          freshness=$(XAUTHORITY=/dev/null cargo test --quiet --locked --manifest-path desk/Cargo.toml display::tests::synthetic_xvfb_frames_are_current -- --exact --ignored --nocapture)
+          printf '%s\n' "$freshness"
+          grep -q 'synthetic capture: current pixels confirmed over SHM and socket' <<<"$freshness"
           cargo build --quiet --release --locked --manifest-path desk/Cargo.toml
           Xvfb :93 -screen 0 1024x768x24 -nolisten tcp & sleep 1
           desk/target/release/ov-desk bench -display :93 -seconds 2 -moves 100 | tee /tmp/ov-desk.json

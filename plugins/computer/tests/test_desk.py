@@ -7,11 +7,14 @@ import io
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
+from urllib.parse import unquote
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -19,9 +22,27 @@ sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 
 from openvibe_computer import Computer  # noqa: E402
-from openvibe_computer.desk import Desks, PrivateDesk, default_max_desks  # noqa: E402
+from openvibe_computer.desk import BrowserDesk, Desks, PrivateDesk, default_max_desks  # noqa: E402
 from openvibe_plugin import Fault, Runtime  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
+
+
+HOST_SESSION = {
+    "DISPLAY": ":0", "XAUTHORITY": "/fixture/owner/Xauthority", "HOME": "/fixture/owner",
+    "WAYLAND_DISPLAY": "/fixture/owner/wayland", "WAYLAND_SOCKET": "5", "XDG_RUNTIME_DIR": "/fixture/owner/runtime",
+    "SESSION_MANAGER": "local/fixture-only.invalid:@/fixture/owner/ice", "ICEAUTHORITY": "/fixture/owner/ICEauthority",
+    "SWAYSOCK": "/fixture/owner/sway", "I3SOCK": "/fixture/owner/i3", "NIRI_SOCKET": "/fixture/owner/niri",
+    "HYPRLAND_INSTANCE_SIGNATURE": "owner-session", "WAYFIRE_SOCKET": "/fixture/owner/wayfire",
+    "DBUS_SESSION_BUS_ADDRESS": "unix:path=/fixture/owner/bus", "DBUS_STARTER_ADDRESS": "unix:path=/fixture/owner/bus",
+    "DBUS_STARTER_BUS_TYPE": "session", "AT_SPI_BUS_ADDRESS": "unix:path=/fixture/owner/atk",
+    "ATSPI_BUS_ADDRESS": "unix:path=/fixture/owner/atk", "PIPEWIRE_RUNTIME_DIR": "/fixture/owner/pipewire",
+    "PIPEWIRE_REMOTE": "/fixture/owner/pipewire-0", "OPENVIBE_PIPEWIRE_NODE": "42",
+    "PULSE_SERVER": "tcp:fixture-only.invalid", "PULSE_RUNTIME_PATH": "/fixture/owner/pulse",
+    "PULSE_COOKIE": "/fixture/owner/pulse-cookie", "PULSE_CLIENTCONFIG": "/fixture/owner/pulse.conf",
+    "GDK_BACKEND": "wayland", "QT_QPA_PLATFORM": "wayland", "SDL_VIDEODRIVER": "wayland", "XDG_SESSION_TYPE": "wayland",
+}
+OWNED_OVERRIDE = {"DISPLAY", "HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+                  "PIPEWIRE_RUNTIME_DIR", "PULSE_RUNTIME_PATH", "PULSE_SERVER", "XDG_SESSION_TYPE"}
 
 
 class FakeProc:
@@ -29,7 +50,8 @@ class FakeProc:
         self.argv, self.kw = argv, kw
         self.pid = 4242
         self.code = None
-        self.stdout = io.StringIO("unix:path=/tmp/dbus-desk,guid=1\n")
+        address = next((arg[len("--address="):] for arg in argv if arg.startswith("--address=")), "")
+        self.stdout = io.StringIO(address + ",guid=" + "a" * 32 + "\n")
 
     def poll(self):
         return self.code
@@ -45,19 +67,25 @@ class FakeProc:
 
 
 class DeskModuleTest(unittest.TestCase):
-    def make(self, have=("Xvfb", "dbus-daemon", "metacity")):
+    def make(self, have=("Xvfb", "dbus-daemon", "metacity"), displays=range(90, 100), bus_address=None, break_wm=False):
         self.started = []
         sockets = set()
 
         def popen(argv, **kw):
+            if break_wm and argv[0] == "metacity":
+                raise OSError("fixture window manager failed")
             p = FakeProc(argv, kw)
             self.started.append(p)
             if argv[0] == "Xvfb":
                 sockets.add("/tmp/.X11-unix/X%s" % argv[1][1:])
+            if os.path.basename(argv[0]) == "dbus-daemon" and bus_address is not None:
+                address = next(arg[len("--address="):] for arg in argv if arg.startswith("--address="))
+                p.stdout = io.StringIO(bus_address(address) + "\n")
             return p
         desk = PrivateDesk(which=lambda n: "/usr/bin/" + n if n in have else None, popen=popen, sleep=lambda s: None,
-                           exists=lambda path: path in sockets, base_env={"WAYLAND_DISPLAY": "wayland-0", "DISPLAY": ":0", "HOME": "/home/a"})
+                           exists=lambda path: path in sockets, base_env=HOST_SESSION, displays=displays)
         desk._kill = lambda proc: setattr(proc, "code", -15)
+        self.addCleanup(desk.stop)
         return desk
 
     def test_start_status_env_stop(self):
@@ -68,15 +96,21 @@ class DeskModuleTest(unittest.TestCase):
         xvfb = self.started[0]
         self.assertEqual(xvfb.argv, ["Xvfb", ":90", "-screen", "0", "1024x768x24", "-nolisten", "tcp", "-noreset"])
         self.assertTrue(xvfb.kw["start_new_session"], "its own process group")
-        self.assertEqual([p.argv[0] for p in self.started], ["Xvfb", "dbus-daemon", "metacity"])
+        self.assertEqual([os.path.basename(p.argv[0]) for p in self.started], ["Xvfb", "dbus-daemon", "metacity"])
         env = desk.env()
-        self.assertEqual((env["DISPLAY"], env["DBUS_SESSION_BUS_ADDRESS"]), (":90", "unix:path=/tmp/dbus-desk,guid=1"))
+        runtime = env["XDG_RUNTIME_DIR"]
+        address = next(arg[len("--address="):] for arg in self.started[1].argv if arg.startswith("--address="))
+        self.assertEqual((env["DISPLAY"], env["DBUS_SESSION_BUS_ADDRESS"]), (":90", address + ",guid=" + "a" * 32))
+        self.assertEqual(xvfb.kw["env"]["DBUS_SESSION_BUS_ADDRESS"], "disabled:")
+        self.assertEqual(xvfb.kw["env"]["XDG_RUNTIME_DIR"], runtime)
+        self.assertEqual(self.started[2].kw["env"]["DBUS_SESSION_BUS_ADDRESS"], env["DBUS_SESSION_BUS_ADDRESS"])
         self.assertNotIn("WAYLAND_DISPLAY", env, "nothing goes to the owner's session")
         self.assertEqual(self.started[2].kw["env"]["DISPLAY"], ":90", "the window manager runs on the desk")
         self.assertEqual(desk.start(1024, 768)["display"], ":90", "starting again keeps the running desk")
         self.assertEqual(len(self.started), 3)
         self.assertEqual(desk.stop(), {"running": False, "stopped": True})
         self.assertTrue(all(p.code is not None for p in self.started), "every process it started has ended")
+        self.assertFalse(os.path.exists(runtime), "stopping the desk owns and removes its own runtime directory")
         self.assertEqual(desk.status(), {"running": False, "available": True})
         with self.assertRaises(Fault) as e:
             desk.env()
@@ -89,7 +123,104 @@ class DeskModuleTest(unittest.TestCase):
         desk = self.make(have=("Xvfb",))
         st = desk.start()
         self.assertIsNone(st["window_manager"])
-        self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", desk.env())
+        self.assertEqual(desk.env()["DBUS_SESSION_BUS_ADDRESS"], "disabled:", "no host discovery when the desk has no bus")
+
+    def test_rejects_foreign_bus_and_cleans_up_start_failure(self):
+        for publish in (lambda _: "tcp:host=fixture-only.invalid", lambda _: "unix:path=/fixture/host/bus",
+                        lambda wanted: wanted + ";unix:path=/fixture/host/bus"):
+            desk = self.make(bus_address=publish)
+            desk.start()
+            self.assertEqual(desk.env()["DBUS_SESSION_BUS_ADDRESS"], "disabled:")
+            self.assertIsNotNone(self.started[1].code, "only the rejected child bus is stopped")
+            desk.stop()
+        failing = self.make(break_wm=True)
+        with self.assertRaisesRegex(OSError, "fixture window manager"):
+            failing.start()
+        self.assertFalse(os.path.exists(self.started[0].kw["env"]["XDG_RUNTIME_DIR"]))
+        self.assertTrue(all(p.code is not None for p in self.started))
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("dbus-daemon") and shutil.which("dbus-send"),
+                         "needs the Linux D-Bus test tools (not a host display)")
+    def test_real_bus_answers_only_at_its_own_test_socket(self):
+        # No X server, desktop session or app is opened. Only the new daemon is real.
+        # Some executors forbid Unix sockets even in a fixture-owned temporary directory.
+        with tempfile.TemporaryDirectory(prefix="ov-bus-probe-", dir="/tmp") as probe:
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                    sock.bind(os.path.join(probe, "socket"))
+            except PermissionError:
+                self.skipTest("this executor disallows a fixture-owned Unix socket")
+        started = []
+        ready = set()
+        bus_procs = []
+        daemon = shutil.which("dbus-daemon")
+
+        def popen(argv, **kw):
+            if argv[0] == daemon:
+                proc = subprocess.Popen(argv, **dict(kw, stderr=subprocess.PIPE))
+                bus_procs.append(proc)
+                self.addCleanup(proc.stderr.close)
+                return proc
+            self.assertEqual(argv[0], "Xvfb")
+            ready.add("/tmp/.X11-unix/X91")
+            proc = FakeProc(argv, kw)
+            started.append(proc)
+            return proc
+
+        desk = PrivateDesk(which=lambda n: n if n == "Xvfb" else daemon if n == "dbus-daemon" else None,
+                           popen=popen, exists=lambda f: f in ready, base_env=HOST_SESSION, displays=(91,))
+        real_kill = desk._kill
+        desk._kill = lambda proc: setattr(proc, "code", -15) if proc in started else real_kill(proc)
+        self.addCleanup(desk.stop)
+        desk.start()
+        env = desk.env()
+        runtime = env["XDG_RUNTIME_DIR"]
+        if not os.path.exists(os.path.join(runtime, "bus")):
+            detail = bus_procs[0].stderr.read().strip() if bus_procs and bus_procs[0].poll() is not None else ""
+            self.fail("the expected desk-owned Unix socket is missing: " + detail)
+        endpoint = env["DBUS_SESSION_BUS_ADDRESS"].split(",", 1)[0]
+        self.assertEqual(unquote(endpoint), "unix:path=" + os.path.join(runtime, "bus"))
+        got = subprocess.run([shutil.which("dbus-send"), "--bus=" + env["DBUS_SESSION_BUS_ADDRESS"], "--print-reply",
+                              "--dest=org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus.GetId"],
+                             env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, check=True)
+        self.assertIn('string "', got.stdout, "the existing D-Bus capability works only on the new test bus")
+        desk.stop()
+        self.assertFalse(os.path.exists(runtime))
+
+    def test_five_named_desk_profiles_never_inherit_host_endpoints(self):
+        n = iter(range(90, 93))
+        desks = Desks(lambda: self.make(displays=(next(n),)), max_desks=5,
+                      browser_factory=lambda: BrowserDesk(base_env=HOST_SESSION))
+        with mock.patch("openvibe_computer.desk.sys.platform", "linux"):
+            self.addCleanup(desks.stop_all)
+            names = ["desk-x0", "desk-x1", "desk-x2", "desk-b0", "desk-b1"]
+            for i, name in enumerate(names):
+                desks.start(name, kind="desktop" if i < 3 else "browser")
+            envs = [desks.env(name) for name in names]
+            runtimes = [e["XDG_RUNTIME_DIR"] for e in envs]
+            self.assertEqual(len(set(runtimes)), 5)
+            self.assertEqual(len({e["TMPDIR"] for e in envs}), 5)
+            self.assertEqual([e.get("DISPLAY") for e in envs], [":90", ":91", ":92", None, None])
+            for i, (e, runtime) in enumerate(zip(envs, runtimes)):
+                self.assertTrue(os.path.isdir(runtime))
+                if os.name != "nt":
+                    self.assertEqual(os.stat(runtime).st_mode & 0o777, 0o700)
+                self.assertTrue((set(HOST_SESSION) - OWNED_OVERRIDE).isdisjoint(e), "inherited host transports")
+                self.assertEqual(e["NO_AT_BRIDGE"], "1")
+                self.assertEqual(e["PIPEWIRE_RUNTIME_DIR"], runtime)
+                self.assertEqual(e["PULSE_SERVER"], "unix:" + os.path.join(runtime, "pulse", "native"))
+                self.assertEqual(e["HOME"], HOST_SESSION["HOME"], "personal desk is not a filesystem sandbox")
+                if i < 3:
+                    endpoint = e["DBUS_SESSION_BUS_ADDRESS"].split(",", 1)[0]
+                    self.assertEqual(unquote(endpoint), "unix:path=" + os.path.join(runtime, "bus"))
+                else:
+                    self.assertEqual(e["DBUS_SESSION_BUS_ADDRESS"], "disabled:")
+            desks.stop(names[0])
+            self.assertFalse(os.path.exists(runtimes[0]))
+            self.assertTrue(all(os.path.isdir(runtime) for runtime in runtimes[1:]))
+            desks.stop(names[-1])
+            desks.start(names[-1], kind="browser")
+            self.assertNotIn(desks.env(names[-1])["XDG_RUNTIME_DIR"], runtimes, "restart gets fresh endpoints")
 
 
 class FakeDesk:
