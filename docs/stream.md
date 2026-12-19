@@ -50,7 +50,9 @@ screen), `private`, or `desk-<name>`; a browser desk is captured from its own pa
 
 Capture is `x11grab` or (ffmpeg 7.1+) `pipewire` on Linux, `ddagrab` on Windows, `avfoundation` on macOS, and
 `-f image2pipe` for a browser desk's page (the plugin writes JPEGs into a 0600 FIFO at about 5 fps, the floor of the
-VFR range). A browser desk has no display to grab.
+VFR range). These JPEGs are not decimated a second time. On a 30 fps desktop, the encoder may drop up to five
+consecutive duplicate frames; the sixth is kept so an unchanged screen still sends keyframes. A browser desk has no
+display to grab.
 
 A silent Opus track is always negotiated (a 20 ms silence frame every 20 ms), so S4's voice needs no renegotiation.
 
