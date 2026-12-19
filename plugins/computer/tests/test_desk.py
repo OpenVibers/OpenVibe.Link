@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 
 from openvibe_computer import Computer  # noqa: E402
+from openvibe_computer.browser import BrowserError  # noqa: E402
 from openvibe_computer.desk import BrowserDesk, Desks, PrivateDesk, default_max_desks  # noqa: E402
 from openvibe_plugin import Fault, Runtime  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
@@ -717,6 +718,98 @@ class DeskPluginTest(unittest.TestCase):
         self.assertEqual(command("stop", "desk-b")["op"], "ack")
         self.assertEqual(command("start", "desk-c")["op"], "ack")
         self.assertEqual(command("stop", "desk-c")["op"], "ack")
+
+    def test_only_kept_profiles_require_the_direct_pipe(self):
+        for platform in ("linux", "darwin", "win32"):
+            with self.subTest(platform=platform):
+                self.boot("trusted", max_desks=2)
+                self.plugin.platform = platform
+                self.plugin._browser_relay = lambda: "/fixture/ov-desk"
+                caps = self.plugin.describe({"level": "trusted", "roots": [self.desk_dir], "desk_dir": self.desk_dir})
+                self.assertEqual(caps.get("desk", {}).get("profiles", False), platform != "win32")
+
+                def start(desk, profile=None):
+                    spec = {"action": "start", "desk": desk, "kind": "browser"}
+                    if profile:
+                        spec["profile"] = profile
+                    return reply(self.out, self.cmd("desk", spec))
+
+                kept = start("desk-kept", "fixture")
+                try:
+                    if platform == "win32":
+                        self.assertEqual(kept["fault_code"], "unsupported")
+                    else:
+                        self.assertEqual(kept["op"], "ack")
+                        self.assertIsNone(self.plugin._desk_browser("desk-kept").relay)
+                        self.assertEqual(start("desk-other")["op"], "ack")
+                        self.assertEqual(self.plugin._desk_browser("desk-other").relay, "/fixture/ov-desk")
+                finally:
+                    self.plugin.stop()
+
+    def test_unconfirmed_browser_exit_keeps_the_writer_until_stop_can_finish(self):
+        home = tempfile.TemporaryDirectory(prefix="ov-writer-exit-")
+        self.addCleanup(home.cleanup)
+        self.boot("trusted", max_desks=2, browser_profile=os.path.join(home.name, "browser"))
+        self.plugin.browser_factory = ProfileBrowser
+
+        def desk(action, name):
+            value = {"action": action, "desk": name}
+            if action == "start":
+                value.update(kind="browser", profile="fixture")
+            return reply(self.out, self.cmd("desk", value))
+
+        self.assertEqual(desk("start", "desk-a")["op"], "ack")
+        self.assertEqual(reply(self.out, self.cmd("browser", {
+            "action": "open", "url": "https://example.org/", "desk": "desk-a",
+        }))["op"], "ack")
+        b = self.plugin.desk_browsers["desk-a"]
+        b.sign_in("not-yet-saved")
+        with mock.patch.object(b, "retire", side_effect=BrowserError("hardware", "browser exit could not be confirmed"),
+                               create=True):
+            failed = desk("stop", "desk-a")
+            self.assertEqual((failed["op"], failed["fault_code"]), ("nack", "hardware"))
+            self.assertIs(self.plugin.desk_browsers["desk-a"], b)
+            self.assertIn("fixture", self.plugin.profile_writers)
+            self.assertFalse(os.path.exists(self.plugin._kept_profile_dir("fixture")))
+            self.assertEqual(desk("start", "desk-b")["fault_code"], "not_ready")
+        self.assertTrue(desk("stop", "desk-a")["data"]["profile_saved"])
+        self.assertNotIn("desk-a", self.plugin.desk_browsers)
+        self.assertEqual(self.plugin.profile_writers, {})
+        self.assertEqual(desk("start", "desk-b")["op"], "ack")
+        desk("stop", "desk-b")
+
+    def test_named_idle_and_emergency_stop_end_only_their_matching_capture(self):
+        for how in ("explicit", "idle", "emergency"):
+            with self.subTest(how=how):
+                self.boot("trusted", max_desks=2)
+                self.plugin.browser_factory = FakePageBrowser
+                self.plugin._desk_stream_detectors = lambda *args: {}
+                for desk in ("desk-a", "desk-b"):
+                    started = self.cmd("desk", {"action": "start", "desk": desk, "kind": "browser"})
+                    self.assertEqual(reply(self.out, started)["op"], "ack")
+                with mock.patch("openvibe_computer.PageScreencast") as screencast:
+                    cast = screencast.return_value.start.return_value
+                    cast.fifo = "/tmp/fixture-only"
+                    started = self.cmd("desk.stream", {"action": "start", "desk": "desk-a"})
+                    self.assertEqual(reply(self.out, started)["op"], "ack")
+                    st = self.plugin.desk_stream
+                    other = self.cmd("desk", {"action": "stop", "desk": "desk-b"})
+                    self.assertEqual(reply(self.out, other)["op"], "ack")
+                    self.assertIs(self.plugin.desk_stream, st)
+                    cast.stop.assert_not_called()
+                    if how == "explicit":
+                        stopped = self.cmd("desk", {"action": "stop", "desk": "desk-a"})
+                        self.assertEqual(reply(self.out, stopped)["op"], "ack")
+                    elif how == "idle":
+                        self.plugin.desk_used["desk-a"] = self.plugin.clock() - self.plugin.desk_idle_s - 1
+                        self.plugin.poll()
+                    else:
+                        self.rt.dispatch({"op": "estop"})
+                    cast.stop.assert_called_once()
+                    self.assertIsNone(self.plugin.desk_stream)
+                    self.assertTrue(st["heartbeat"].is_set())
+                    self.assertFalse(st["heartbeat_thread"].is_alive())
+                    self.assertFalse(self.plugin.desks.status("desk-a")["running"])
 
     def test_profile_claim_survives_save_and_stopped_generation_cannot_publish(self):
         home = tempfile.TemporaryDirectory(prefix="ov-writer-")

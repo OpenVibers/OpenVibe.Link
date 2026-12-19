@@ -4,10 +4,12 @@ import json
 import os
 import shutil
 import socketserver
+import subprocess
 import sys
 import threading
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -32,6 +34,72 @@ class BrowserRetirementTests(unittest.TestCase):
             with self.assertRaises(BrowserError) as fault:
                 ensure()
             self.assertEqual(fault.exception.code, "not_ready")
+
+
+    def test_retirement_reports_uncertain_exit_and_can_retry(self):
+        b = Browser("unused", "/unused")
+        process = mock.Mock(pid=1, stderr=None)
+        process.poll.return_value = None
+        process.wait.side_effect = subprocess.TimeoutExpired("fixture", 5)
+        b.proc = process
+        with mock.patch("openvibe_computer.browser.os.killpg", create=True):
+            with self.assertRaisesRegex(BrowserError, "exit could not be confirmed"):
+                b.retire()
+        self.assertIs(b.proc, process, "the owner can retry the same process")
+        process.poll.return_value = 0
+        self.assertTrue(b.retire()["closed"])
+        self.assertIsNone(b.proc)
+
+    def test_overlapping_close_calls_share_confirmed_exit(self):
+        b = Browser("unused", "/unused")
+        process = mock.Mock(pid=1, stderr=None)
+        kill_waiting, graceful_waiting, exit_allowed = (threading.Event() for _ in range(3))
+        observed_exit, graceful_done = threading.Event(), threading.Event()
+        result, errors = [], []
+
+        def wait(timeout=None):
+            if threading.current_thread().name == "force-close":
+                kill_waiting.set()
+                if not exit_allowed.wait(3):
+                    raise AssertionError("the test did not allow the synthetic process to exit")
+                observed_exit.set()
+                return 0
+            graceful_waiting.set()
+            raise subprocess.TimeoutExpired("fixture", timeout)
+
+        process.poll.side_effect = lambda: 0 if observed_exit.is_set() else None
+        process.wait.side_effect = wait
+        b.proc = process
+        b.call = mock.Mock(return_value={})
+
+        def stop(graceful=False):
+            try:
+                result.append(b.retire(graceful=graceful))
+            except Exception as error:
+                errors.append(error)
+            finally:
+                if graceful:
+                    graceful_done.set()
+
+        force = threading.Thread(target=stop, name="force-close")
+        graceful = threading.Thread(target=stop, args=(True,))
+        with mock.patch("openvibe_computer.browser.os.killpg", create=True):
+            force.start()
+            try:
+                self.assertTrue(kill_waiting.wait(2))
+                graceful.start()
+                self.assertTrue(graceful_waiting.wait(2))
+                self.assertFalse(graceful_done.wait(0.05), "close cannot finish before the actual exit")
+                self.assertIs(b.proc, process)
+            finally:
+                exit_allowed.set()
+                force.join(2)
+                if graceful.ident is not None:
+                    graceful.join(2)
+        self.assertFalse(errors)
+        self.assertTrue(graceful_done.is_set())
+        self.assertEqual(sum(r["closed"] for r in result), 1)
+        self.assertIsNone(b.proc)
 
 
 class ActorProfileTests(unittest.TestCase):

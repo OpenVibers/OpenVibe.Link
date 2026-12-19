@@ -317,6 +317,7 @@ class Browser:
         self.write_mu = threading.Lock()   # one message at a time on the pipe: actions and the live view share it
         self.start_mu = threading.Lock()
         self.spawn_mu = threading.Lock()  # Stop fences process creation without waiting for CDP to become ready
+        self.exit_mu = threading.Lock()   # one owner confirms exit before any caller can finish teardown
         self.retired = False
         self.target = None         # the page in front: the agent reads and acts on it, a browser desk shows it
         self.behind = []           # (target, session) of the pages it was opened from, newest last
@@ -331,7 +332,8 @@ class Browser:
 
     # ---- the process and the pipe ------------------------------------------------------------------------------------
     def alive(self):
-        return self.proc is not None and self.proc.poll() is None
+        proc = self.proc
+        return proc is not None and proc.poll() is None
 
     def start(self):
         # One start at a time: an action and a browser desk's live view may both find the browser closed at once.
@@ -342,7 +344,7 @@ class Browser:
                 self._start()
 
     def _start(self):
-        with self.spawn_mu:
+        with self.exit_mu, self.spawn_mu:
             if self.retired:
                 raise BrowserError("not_ready", "this browser was stopped")
             self._spawn_and_attach_pipes()
@@ -531,13 +533,19 @@ class Browser:
         if sid:
             msg["sessionId"] = sid
         try:
-            with self.write_mu:
-                self.out.write(json.dumps(msg).encode("utf-8") + b"\0")
-        except (OSError, ValueError, AttributeError):
-            raise BrowserError("hardware", "the browser is not running")
-        ok = slot[0].wait(timeout_s or self.timeout_s)
-        with self.mu:
-            self.waiting.pop(mid, None)
+            try:
+                with self.write_mu:
+                    if self.retired and method != "Browser.close":
+                        raise BrowserError("not_ready", "this browser was stopped")
+                    self.out.write(json.dumps(msg).encode("utf-8") + b"\0")
+            except (OSError, ValueError, AttributeError):
+                raise BrowserError("hardware", "the browser is not running")
+            ok = slot[0].wait(timeout_s or self.timeout_s)
+        finally:
+            with self.mu:
+                self.waiting.pop(mid, None)
+        if self.retired and method != "Browser.close":
+            raise BrowserError("not_ready", "this browser was stopped")
         if not ok:
             raise BrowserError("expired", "the browser did not answer %s in time" % method)
         if slot[1] is None:
@@ -849,7 +857,7 @@ class Browser:
         return {"format": "jpeg", "width": width, "height": height, "content_b64": base64.b64encode(data).decode("ascii")}
 
     def _need(self):
-        if not self.alive() or not self.session:
+        if self.retired or not self.alive() or not self.session:
             raise BrowserError("not_ready", "no page is open: open a URL first")
         self._follow()
 
@@ -1040,52 +1048,60 @@ class Browser:
     def close(self, graceful=False):
         """End the browser. graceful: ask it to quit first (a few seconds), so it writes its cookies and storage to the
         profile (a desk's profile is kept, Node v0.24.0); else, and when it does not quit, it is killed."""
-        if graceful and self.alive():
+        proc = self.proc
+        if graceful and proc is not None and proc.poll() is None:
+            # A local stop may force the process down during a graceful flush. Do not make it
+            # wait on the DevTools pipe or hold the final-exit lock while waiting for Chrome.
             try:
                 self.call("Browser.close", session=False, timeout_s=5.0)
             except BrowserError:
                 pass
             try:
-                self.proc.wait(timeout=5)
-            except Exception:
-                pass
-        with self.spawn_mu:
-            proc, self.proc, self.session = self.proc, None, None
-            self.target, self.behind = None, []
-            files = (self.out, self.inp)
-            self.out = self.inp = None
-            egress, self.task_egress = self.task_egress, None
-        for f in files:
-            try:
-                if f:
-                    f.close()
-            except OSError:
-                pass
-        if proc is not None and self.sandbox and proc.poll() is None:
-            # The sandbox ends its desk and removes its cgroup, network and root on SIGTERM; killed, it would leave them.
-            try:
-                proc.terminate()
                 proc.wait(timeout=5)
-            except Exception:
+            except (OSError, subprocess.TimeoutExpired):
                 pass
-        if proc is not None and proc.poll() is None:
-            try:
-                if hasattr(os, "killpg"):
-                    os.killpg(proc.pid, 9)
-                else:
-                    proc.kill()
-            except (OSError, ProcessLookupError):
-                pass
-        if proc is not None:
-            try:
-                proc.wait(timeout=5)
-            except Exception:
-                pass
-            if proc.stderr:
+        with self.exit_mu:
+            with self.spawn_mu:
+                proc = self.proc
+                self.session, self.target, self.behind = None, None, []
+                files = (self.out, self.inp)
+                self.out = self.inp = None
+            for f in files:
+                try:
+                    if f:
+                        f.close()
+                except OSError:
+                    pass
+            if proc is not None and self.sandbox and proc.poll() is None:
+                # Give the sandbox launcher time to clean its cgroup, network and root on SIGTERM.
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            if proc is not None and proc.poll() is None:
+                try:
+                    if hasattr(os, "killpg"):
+                        os.killpg(proc.pid, 9)
+                    else:
+                        proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                if proc.poll() is None:
+                    # Keep the process handle for the next stop. Never give its profile to another desk.
+                    raise BrowserError("hardware", "browser exit could not be confirmed")
+            with self.spawn_mu:
+                self.proc = None
+                egress, self.task_egress = self.task_egress, None
+            if proc is not None and proc.stderr:
                 try:
                     proc.stderr.close()
                 except OSError:
                     pass
-        if egress is not None:
-            egress.stop()
-        return {"done": True, "closed": proc is not None}
+            if egress is not None:
+                egress.stop()
+            return {"done": True, "closed": proc is not None}

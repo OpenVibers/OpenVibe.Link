@@ -616,8 +616,12 @@ class Computer(Plugin):
             caps["desk"] = {"level": self.level, "window_manager": self.desks.window_manager() if whole else None,
                             "input": page or (whole and bool(self.which("xdotool"))),
                             "screen": page or (whole and bool(self._x11_tool())),
-                            "named": True, "max_desks": self.desks.max_desks, "kinds": kinds, "profiles": True}
+                            "named": True, "max_desks": self.desks.max_desks, "kinds": kinds,
+                            "profiles": self._kept_profiles_supported()}
         return caps
+
+    def _kept_profiles_supported(self):
+        return self.platform.startswith("linux") or self.platform == "darwin"
 
     def _desk_kinds(self):
         """The kinds of desk this machine runs: desktop (Linux with Xvfb) and browser (a Chromium-family browser)."""
@@ -677,9 +681,14 @@ class Computer(Plugin):
             self._kill(p)
         for pid in groups:
             self._kill_group(pid)
-        self._close_browser()
+        errors = []
+        try:
+            self._close_browser()
+        except Fault as error:
+            errors.append(error.message)
         self._end_stream("stopped on the machine")
-        self._close_desk_browsers()
+        errors.extend(self._close_desk_browsers())
+        self._stop_desk_stream("stopped on the machine")
         self._end_desk_programs()
         self.desks.stop_all()
         self._drop_desk_profiles()
@@ -697,6 +706,8 @@ class Computer(Plugin):
         for cid, _ in proposals:
             if cid not in waiting:   # still being prepared: it was never shown, so only its command is answered
                 self.fail(cid, "local_stop", "stopped on the machine before it ran")
+        if errors:
+            raise Fault("hardware", "; ".join(errors))
 
     def _kill(self, proc):
         """End a program and its process group/session. Falls back to the handle when the group is gone (Windows)."""
@@ -1399,6 +1410,8 @@ class Computer(Plugin):
                 raise Fault("bad_value", "profile is a name: lower-case letters, digits and dashes, at most 24 characters")
             if profile is not None and name == "private":
                 raise Fault("bad_value", "the private desk keeps its own profile: name a desk desk-<name> to start one from a kept profile")
+            if profile is not None and not self._kept_profiles_supported():
+                raise Fault("unsupported", "kept profiles require a direct browser pipe (Linux or macOS)")
             if kind == "browser":
                 what = "a browser desk" if name == "private" else "browser desk %s" % name
 
@@ -1408,6 +1421,8 @@ class Computer(Plugin):
                     # A running desk must never be rebound to a different kept profile.
                     active = self.desks.status(name).get("running")
                     old = self.desk_profiles.get(name)
+                    if getattr(self.desk_browsers.get(name), "retired", False):
+                        raise Fault("not_ready", "stop this desk again before restarting its browser")
                     if (active or old) and profile is not None and profile != old:
                         raise Fault("not_ready", "stop this desk before changing its kept profile")
                     with self.mu:
@@ -1446,7 +1461,7 @@ class Computer(Plugin):
 
     def _desk_lifecycle_lock(self, desk):
         with self.mu:
-            return self.desk_lifecycle_locks.setdefault(desk, threading.Lock())
+            return self.desk_lifecycle_locks.setdefault(desk, threading.RLock())
 
     def _release_writer(self, profile, desk):
         with self.mu:
@@ -1457,6 +1472,9 @@ class Computer(Plugin):
     def _stop_named_desk(self, name):
         # Same-desk start/stop is serialized. Keep the writer claimed through promotion and teardown.
         profile = self.desk_profiles.get(name)
+        self._stop_desk_stream("desk stopped", desk=name)
+        # Its page capture may be waiting on this very desk lock. Signal it, never join it here.
+        self._end_stream("desk stopped", desk=name, join=False)
         saved = self._end_desk_browser(name)
         self._end_desk_programs(name)
         out = self.desks.stop(name)
@@ -1484,6 +1502,8 @@ class Computer(Plugin):
                 raise Fault("not_ready", "start the desk first")
             self._check_desk_instance(desk, env)
             b = self.desk_browsers.get(desk)
+            if getattr(b, "retired", False):
+                raise Fault("not_ready", "stop this desk again before restarting its browser")
             if b is not None and b.alive() and (origins is None or b.allowed_origins == tuple(origins)):
                 self._set_downloads(b, desk)
                 return b
@@ -1503,6 +1523,10 @@ class Computer(Plugin):
                 profile = self._desk_profile_dir(desk)
                 self._restore_profile(desk)
                 b = self.browser_factory(binary, profile, page, env=env)
+                # The optional relay can exit as its pipe closes before it has joined Chrome.
+                # A kept writer must own an actual Chromium process handle, not the relay's.
+                if desk in self.desk_profiles and isinstance(b, Browser):
+                    b.relay = None
                 kept = self._take_session_cookies(desk)
                 if kept:
                     b.after_start = lambda: self._put_cookies(desk, b, kept)
@@ -1549,7 +1573,7 @@ class Computer(Plugin):
         try:
             with self._desk_lock(desk):
                 b.page()
-                return act(b)
+                return self._browser_result(b, act(b))
         except BrowserError as e:
             raise Fault(e.code, e.message)
 
@@ -1558,7 +1582,7 @@ class Computer(Plugin):
         b = self._desk_browser(desk, env=env)
         try:
             b.page()
-            return b.screenshot(width)
+            return self._browser_result(b, b.screenshot(width))
         except BrowserError as e:
             raise Fault(e.code, e.message)
 
@@ -1626,8 +1650,7 @@ class Computer(Plugin):
             except (BrowserError, OSError) as e:
                 self.log("desk %s: its session cookies were not kept: %s", desk, getattr(e, "message", e))
         if b is not None:
-            self._retire_browser(b, graceful=True)
-            self.desk_browsers.pop(desk, None)
+            self._close_desk_browser(desk, graceful=True)
         used = desk in self.desk_restored
         self.desk_restored.discard(desk)
         if not profile:
@@ -1682,29 +1705,48 @@ class Computer(Plugin):
         for profile, (desk, gen) in claims:
             with self._desk_lifecycle_lock(desk):
                 with self.mu:
-                    if self.profile_writers.get(profile) != (desk, gen) or gen == self.generation:
-                        continue
+                    if (self.profile_writers.get(profile) != (desk, gen) or gen == self.generation
+                            or desk in self.desk_browsers):
+                        continue  # shutdown without confirmed browser exit keeps this profile quarantined
                     self.profile_writers.pop(profile, None)
                 self.desk_profiles.pop(desk, None)
                 self.desk_restored.discard(desk)
                 shutil.rmtree(self._desk_profile_dir(desk), ignore_errors=True)
 
     @staticmethod
+    def _browser_result(b, value):
+        # A receipt or picture already fetched by Chrome can still be in local post-processing.
+        if getattr(b, "retired", False):
+            raise Fault("not_ready", "this browser was stopped")
+        return value
+
+    @staticmethod
     def _retire_browser(b, graceful=False):
         retire = getattr(b, "retire", None)
-        if retire is not None:
-            return retire(graceful=graceful)
-        # Injected test browsers may only implement the original close interface.
-        return b.close(graceful=True) if graceful else b.close()
+        try:
+            if retire is not None:
+                return retire(graceful=graceful)
+            # Injected test browsers may only implement the original close interface.
+            return b.close(graceful=True) if graceful else b.close()
+        except BrowserError as error:
+            raise Fault(error.code, error.message) from error
 
-    def _close_desk_browser(self, name):
-        b = self.desk_browsers.pop(name, None)
+    def _close_desk_browser(self, name, graceful=False):
+        b = self.desk_browsers.get(name)
         if b is not None:
-            self._retire_browser(b)
+            self._retire_browser(b, graceful=graceful)
+            with self.mu:
+                if self.desk_browsers.get(name) is b:
+                    self.desk_browsers.pop(name, None)
 
     def _close_desk_browsers(self):
+        errors = []
         for name in list(self.desk_browsers):
-            self._close_desk_browser(name)
+            try:
+                self._close_desk_browser(name)
+            except Fault as error:
+                errors.append("%s: %s" % (name, error.message))
+        return errors
 
     def _x11_tool(self):
         """An X11 capture tool for the private desk (it is always X11, whatever the owner's session is)."""
@@ -2648,9 +2690,12 @@ class Computer(Plugin):
 
     def _close_browser(self):
         # Never waits for an action in flight: closing kills the process, and the action fails at once.
-        b, self.browser = self.browser, None
+        b = self.browser
         if b is not None:
             self._retire_browser(b)
+            with self.mu:
+                if self.browser is b:
+                    self.browser = None
 
     def _local_host(self, host):
         """Does `host` name (or resolve to) an address on the machine's own network?"""
@@ -2749,6 +2794,8 @@ class Computer(Plugin):
             if env:   # on a desk: its own browser (shown on a whole desk, headless on a browser desk)
                 return self._desk_browser(desk, binary, env, origins)
             with self.browser_mu:
+                if getattr(self.browser, "retired", False):
+                    raise Fault("not_ready", "close this browser again before reopening it")
                 if self.browser is not None and self.browser.alive() and origins is not None and self.browser.allowed_origins != tuple(origins):
                     self._close_browser()
                 if self.browser is None or not self.browser.alive():
@@ -2818,6 +2865,7 @@ class Computer(Plugin):
                         out = b.press(key)
                     else:
                         out = b.back()
+                    self._browser_result(b, out)
                     if isinstance(out, dict):
                         self._desk_stream_saw_url(out.get("url"))
                         current = out.get("url")
@@ -3268,10 +3316,18 @@ class Computer(Plugin):
         if self._shared():
             raise Fault("not_allowed", "a desk host for other people shows a desk as pictures, never live")
         desk = v.get("desk") or "main"
-        if desk != "main":
-            self.desks.check(desk)
-            if not self.desks.status(desk).get("running"):
-                raise Fault("not_ready", "start the desk first (desk start, desk %s)" % desk)
+        if desk == "main":
+            return self._start_desk_stream(v, desk, None)
+        env = self._desk_env({"desk": desk})
+        with self._desk_lifecycle_lock(desk):
+            self._check_desk_instance(desk, env)
+            return self._start_desk_stream(v, desk, env)
+
+    def _start_desk_stream(self, v, desk, env):
+        with self.mu:
+            generation = self.generation
+            if self.runtime is not None and self.runtime.estopped:
+                raise Fault("local_stop", "stopped on the machine")
         allow_sites = v.get("allow_sites")
         if not isinstance(allow_sites, list):
             allow_sites = self.desk_stream_allow_sites
@@ -3282,7 +3338,7 @@ class Computer(Plugin):
         if browser_desk:
             status = self.desks.status(desk)
             width, height = status.get("width") or 1280, status.get("height") or 800
-            browser = self._desk_browser(desk)
+            browser = self._desk_browser(desk, env=env)
             try:
                 screencast = PageScreencast(browser, width=width, height=height).start()
             except ValueError as e:
@@ -3298,7 +3354,6 @@ class Computer(Plugin):
                 width, height = self._display_size(env)
             else:
                 status = self.desks.status(desk)
-                env = self.desks.env(desk)
                 width, height = status.get("width") or 1280, status.get("height") or 800
             try:
                 capture = desktop_capture(self.platform, env, width, height,
@@ -3320,9 +3375,15 @@ class Computer(Plugin):
         stop = threading.Event()
         st["heartbeat"], st["heartbeat_thread"] = stop, threading.Thread(
             target=self._desk_stream_heartbeat, args=(st, stop), name="computer-curtain-beat", daemon=True)
-        with self.desk_stream_mu:
-            self.desk_stream = st
-        st["heartbeat_thread"].start()
+        with self.mu:
+            stopped = generation != self.generation or (self.runtime is not None and self.runtime.estopped)
+            if not stopped:
+                with self.desk_stream_mu:
+                    self.desk_stream = st
+                    st["heartbeat_thread"].start()
+        if stopped:
+            self._dispose_desk_stream(st, "stopped on the machine")
+            raise Fault("local_stop", "stopped on the machine")
         return {"streaming": True, "sid": st["sid"], "capture": capture, "curtain": curtain.snapshot(),
                 "detectors": sorted(detectors), "hotkey": self.desk_stream_hotkey}
 
@@ -3349,17 +3410,22 @@ class Computer(Plugin):
             out["page"] = cast.status()
         return out
 
-    def _stop_desk_stream(self, reason):
+    def _stop_desk_stream(self, reason, desk=None):
         with self.desk_stream_mu:
-            st, self.desk_stream = self.desk_stream, None
-        if st is None:
-            return False
-        cast = st.get("screencast")
-        if cast is not None:
-            cast.stop()
+            st = self.desk_stream
+            if st is None or (desk is not None and st["desk"] != desk):
+                return False
+            self.desk_stream = None
+        self._dispose_desk_stream(st, reason)
+        return True
+
+    def _dispose_desk_stream(self, st, reason):
         beat = st.get("heartbeat")
         if beat is not None:
             beat.set()
+        cast = st.get("screencast")
+        if cast is not None:
+            cast.stop()
         thread = st.get("heartbeat_thread")
         if thread is not None and thread is not threading.current_thread() and thread.is_alive():
             thread.join(1.0)
@@ -3372,7 +3438,6 @@ class Computer(Plugin):
                 pass
             self._sigusr1_old = None
         self.log("desk stream ended (%s)", reason)
-        return True
 
     def _desk_stream_detectors(self, allow_sites, env=None, current_url=None):
         wanted = self.desk_stream_detectors or ("password_field", "secret_file", "env_print", "site")
@@ -3517,20 +3582,20 @@ class Computer(Plugin):
                     self.stream = None
             self.emit_event("screen_stream_ended", sid=stream["sid"], reason=stream.get("reason") or reason, frames=0)
 
-    def _end_stream(self, reason):
-        """End the live screen, if one runs → whether one did. A capture in flight is killed and its thread joined, so
-        no frame can be emitted after this returns."""
+    def _end_stream(self, reason, desk=None, join=True):
+        """End the matching live screen, if one runs; do not join a page capture while holding its lifecycle lock."""
         with self.stream_mu:
-            stream, self.stream = self.stream, None
-        if stream is None:
-            return False
-        stream["stop"].set()
-        stream["reason"] = reason
+            stream = self.stream
+            if stream is None or (desk is not None and stream["desk"] != desk):
+                return False
+            self.stream = None
+            stream["reason"] = reason
+            stream["stop"].set()
         capture = stream.get("capture")
         if capture is not None:
             self._kill(capture)
         thread = stream.get("thread")
-        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+        if join and thread is not None and thread is not threading.current_thread() and thread.is_alive():
             thread.join(CAPTURE_JOIN_S)
         return True
 
@@ -3545,6 +3610,8 @@ class Computer(Plugin):
                 path = os.path.join(stream["dir"], "frame-%d.jpg" % (n % 3))  # the core reads each one at once
                 try:
                     self._stream_frame(stream["tool"], path, env=stream.get("env"), desk=stream.get("desk"), stream=stream)
+                    if stream["stop"].is_set():
+                        break
                     n += 1
                     failures = 0
                     self.emit_video(path, stream="screen")
@@ -3568,7 +3635,8 @@ class Computer(Plugin):
         if tool[0] == "page":
             # Not under the desk's action lock: the live view keeps moving while an action waits for a page to load.
             try:
-                self._desk_browser(desk, env=env).frame(path, STREAM_WIDTH, STREAM_QUALITY)
+                b = self._desk_browser(desk, env=env)
+                self._browser_result(b, b.frame(path, STREAM_WIDTH, STREAM_QUALITY))
             except BrowserError as e:
                 raise Fault(e.code, e.message)
             return

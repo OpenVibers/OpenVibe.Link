@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import errno
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -90,6 +91,7 @@ class PageScreencast:
         self.fps = max(1, min(10, fps))
         self.clock = clock
         self.stop_event = threading.Event()
+        self.publish_mu = threading.Lock()   # only nonblocking FIFO writes, never a browser call
         self.thread = None
         self.dir = tempfile.mkdtemp(prefix="openvibe-page-stream-")
         self.fifo = os.path.join(self.dir, FIFO_NAME)
@@ -127,15 +129,18 @@ class PageScreencast:
                     self.browser.frame(frame, self.width, PAGE_STREAM_QUALITY)
                     with open(frame, "rb") as f:
                         data = f.read()
-                    view = memoryview(data)
-                    while view:
-                        try:
-                            n = os.write(fd, view)
-                        except BlockingIOError:
-                            # ffmpeg is behind: drop this frame rather than grow a queue.
-                            n = len(view)
-                        view = view[n:]
-                    self.frames += 1
+                    with self.publish_mu:
+                        if self.stop_event.is_set():
+                            break
+                        view = memoryview(data)
+                        while view:
+                            try:
+                                n = os.write(fd, view)
+                            except BlockingIOError:
+                                # ffmpeg is behind: drop this frame rather than grow a queue.
+                                n = len(view)
+                            view = view[n:]
+                        self.frames += 1
                     failures = 0
                 except OSError as e:
                     if e.errno == errno.EPIPE:
@@ -157,21 +162,15 @@ class PageScreencast:
             self._cleanup()
 
     def _cleanup(self):
-        try:
-            os.unlink(self.fifo)
-        except OSError:
-            pass
-        try:
-            os.rmdir(self.dir)
-        except OSError:
-            pass
+        shutil.rmtree(self.dir, ignore_errors=True)
 
     def status(self):
         return {"fifo": self.fifo, "width": self.width, "height": self.height, "fps": self.fps,
                 "frames": self.frames, "error": self.error}
 
     def stop(self):
-        self.stop_event.set()
+        with self.publish_mu:
+            self.stop_event.set()
         thread, self.thread = self.thread, None
         if thread is not None and thread is not threading.current_thread() and thread.is_alive():
             thread.join(2.0)
