@@ -757,7 +757,9 @@ class Browser:
         if not self._eval(FOCUS_JS % json.dumps(selector)):
             raise BrowserError("bad_value", "nothing on the page matches %s" % selector)
         self.call("Input.insertText", {"text": text})
-        return {"done": True, "selector": selector, "chars": len(text)}
+        # Report dispatch, not whether the page accepted or saved the value. Do not read back even visible content:
+        # script on the page may echo the filled value or update the active field with private information.
+        return {"done": True, "selector": selector, "chars": len(text), "receipt": {"outcome": "input_sent"}}
 
     def press(self, key):
         self._need()
