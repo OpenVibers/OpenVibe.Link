@@ -196,6 +196,10 @@ jobs:
       - name: plugin process tree (verbose)
         if: runner.os == 'Windows'
         run: go test -count=1 -v -run TestPluginKillEndsTheWholeTree ./internal/plugins
+      # The owner's console command uses a Windows group but is stopped by the direct process handle.
+      - name: computer console approval and local stop
+        if: runner.os == 'Windows'
+        run: python -B plugins/computer/tests/test_computer.py -v ComputerTest.test_console_exec_needs_approval_and_local_stop_ends_it
       # Code tools on this OS (plan §AD.13 (2)): the skill runner's job in the OS sandbox (an AppContainer and a Job
       # Object on Windows, sandbox-exec on macOS), required here so a sandbox that does not hold fails instead of skipping.
       - uses: actions/setup-node@v4
