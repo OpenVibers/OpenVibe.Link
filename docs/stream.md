@@ -41,18 +41,16 @@ screen), `private`, or `desk-<name>`; a browser desk is captured from its own pa
 `internal/stream/encode.go` builds the ffmpeg command line from the design:
 
 * H.264 **main**, `-preset ultrafast`, `-tune zerolatency,stillimage`, `-bf 0`;
-* a keyframe every 2 s of wall clock (`-force_key_frames expr:gte(t,n_forced*2)`, `-g 60` at 30 fps);
-* variable rate: `mpdecimate` drops unchanged frames and `-fps_mode vfr` keeps the capture's timestamps (about 5 fps on
-  a still screen, up to 30 when it moves);
+* keyframes targeted every 2 s of capture time (`-force_key_frames expr:gte(t,n_forced*2)`, `-g 60` at 30 fps);
+* desktop variable rate: `-fps_mode vfr` keeps capture timestamps. On a 30 fps desktop, `mpdecimate` may drop at most
+  five consecutive duplicates, preserving about 5 fps on still screens and up to 30 when moving;
 * 1080p30 (or the desk's size), with a 720p rung: after two WHIP retries the core restarts the capture at 720p
   (`EncodeOptions.LowBandwidth`);
 * CBR capped at 4 Mb/s (`-b:v 4000k -maxrate 4000k -bufsize 4000k -x264-params nal-hrd=cbr`).
 
 Capture is `x11grab` or (ffmpeg 7.1+) `pipewire` on Linux, `ddagrab` on Windows, `avfoundation` on macOS, and
-`-f image2pipe` for a browser desk's page (the plugin writes JPEGs into a 0600 FIFO at about 5 fps, the floor of the
-VFR range). These JPEGs are not decimated a second time. On a 30 fps desktop, the encoder may drop up to five
-consecutive duplicate frames; the sixth is kept so an unchanged screen still sends keyframes. A browser desk has no
-display to grab.
+`-f image2pipe` for a browser desk's page (the plugin writes JPEGs into a 0600 FIFO at about 5 fps). A browser desk
+has no display to grab. Its encoder recipe and lifecycle are unchanged.
 
 A silent Opus track is always negotiated (a 20 ms silence frame every 20 ms), so S4's voice needs no renegotiation.
 

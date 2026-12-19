@@ -133,23 +133,23 @@ func Args(ffmpeg string, c Capture, o EncodeOptions) ([]string, error) {
 		if c.Pipe == "" {
 			return nil, errors.New("stream: a browser desk needs its screencast pipe")
 		}
-		// The plugin's FIFO currently takes independent JPEGs at five frames per second.
-		// Use that source clock, not the desktop's 30 fps cap, for wall-time keyframes.
-		// A FIFO has no .jpg extension for image2pipe to infer the input codec.
-		args = append(args, "-f", "image2pipe", "-c:v", "mjpeg", "-framerate", "5", "-i", c.Pipe)
+		args = append(args, "-f", "image2pipe", "-framerate", strconv.Itoa(o.FPS), "-i", c.Pipe)
 	case CaptureTest:
 		args = append(args, "-f", "lavfi", "-i", fmt.Sprintf("testsrc2=size=%dx%d:rate=%d", o.Width, o.Height, o.FPS))
 	default:
 		return nil, fmt.Errorf("stream: unknown capture %q", c.Kind)
 	}
 
-	// Variable rate: drop frames that did not change. -fps_mode vfr keeps the capture's timestamps, so a still screen
-	// costs about 5 frames a second and a moving one up to 30. The source's timing is the only clock; nothing is
-	// duplicated to a fixed rate.
-	// Unbounded mpdecimate discards every duplicate forever, including frames needed for
-	// periodic keyframes on a still desk. The browser FIFO already emits at the floor.
-	if maxDrop := o.FPS/5 - 1; !o.NoDecimate && c.Kind != CaptureBrowser && maxDrop > 0 {
-		filter = append(filter, fmt.Sprintf("mpdecimate=hi=64*12:lo=64*5:frac=0.33:max=%d", maxDrop))
+	// -fps_mode vfr keeps capture timestamps; nothing is duplicated to a fixed rate.
+	// Bound duplicate drops on a desktop so a still screen retains frames for periodic keyframes.
+	// The browser FIFO uses a separate capture clock; leave that recipe unchanged.
+	if !o.NoDecimate {
+		const decimate = "mpdecimate=hi=64*12:lo=64*5:frac=0.33"
+		if c.Kind == CaptureBrowser {
+			filter = append(filter, decimate)
+		} else if maxDrop := o.FPS/5 - 1; maxDrop > 0 {
+			filter = append(filter, fmt.Sprintf("%s:max=%d", decimate, maxDrop))
+		}
 	}
 	if len(filter) > 0 {
 		args = append(args, "-vf", strings.Join(filter, ","))
