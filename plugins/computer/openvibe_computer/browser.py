@@ -1022,15 +1022,18 @@ class Browser:
             session_stores.append({"origin": origin, "entries": sentries})
         out = {"cookies": [{k: c[k] for k in COOKIE_FIELDS if k in c} for c in cookies], "origins": stores,
                "session_origins": session_stores}
-        if len(json.dumps(out).encode()) > 47000 and any(s["entries"] for s in session_stores):
-            # A large session draft must not block the cookie/local sign-in save: retain those, omit
-            # session storage, and report what was left out.
-            omitted.extend(s["origin"] for s in session_stores if s["entries"])
-            out["session_origins"] = []
-        if len(json.dumps(out).encode()) > 47000:
-            raise BrowserError("profile_too_large", "Saved sign-ins exceed this computer's limit")
+        # One final budget, applied to the final form: the omission report is attached BEFORE the check,
+        # so what Run seals is exactly what this size check measured (and what a reopen accepts).
         if omitted:
             out["omitted_origins"] = omitted
+        if len(json.dumps(out).encode()) > 47000 and session_stores:
+            # Session storage — a large draft, or even empty per-origin metadata — must not block the
+            # cookie/local sign-in save: retain those, omit session storage, and report what was left out.
+            omitted.extend(s["origin"] for s in session_stores if s["entries"])
+            out["session_origins"] = []
+            out["omitted_origins"] = omitted
+        if len(json.dumps(out).encode()) > 47000:
+            raise BrowserError("profile_too_large", "Saved sign-ins exceed this computer's limit")
         return out
 
     def profile_import(self, profile):
@@ -1077,12 +1080,25 @@ class Browser:
         for origin in list(self.storage_origins):
             if under(urlparse(origin).hostname):
                 self.call("Storage.clearDataForOrigin", {"origin": origin, "storageTypes": "local_storage,indexeddb,cache_storage,service_workers"})
-                # Session storage is not one of clearDataForOrigin's types: remove its items explicitly,
-                # or a sessionStorage sign-in survives a sign-out that cleared everything else.
+                # Session storage is not one of clearDataForOrigin's types, and Chromium has no bulk
+                # remove for it: remove per key in the live tab, then verify empty — a sign-out that left
+                # session state behind would be resurrected by the next save, so anything remaining fails
+                # loudly instead of being acknowledged. A frame that is already gone has no session
+                # storage to clear (it dies with its tab), so an unreadable origin is genuinely gone.
+                sid = {"securityOrigin": origin, "isLocalStorage": False}
                 try:
-                    self.call("DOMStorage.removeDOMStorageItems", {"storageId": {"securityOrigin": origin, "isLocalStorage": False}})
+                    items = self.call("DOMStorage.getDOMStorageItems", {"storageId": sid}).get("entries", [])
                 except BrowserError:
-                    pass  # already gone with its frame; sign-out must not fail on it
+                    items = None
+                if items is not None:
+                    for key, _value in items:
+                        self.call("DOMStorage.removeDOMStorageItem", {"storageId": sid, "key": key})
+                    try:
+                        remaining = self.call("DOMStorage.getDOMStorageItems", {"storageId": sid}).get("entries", [])
+                    except BrowserError:
+                        remaining = []
+                    if remaining:
+                        raise BrowserError("hardware", "session storage for %s could not be cleared" % origin)
                 self.storage_origins.discard(origin)
         return {"done": True}
 

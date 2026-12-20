@@ -124,7 +124,14 @@ class ActorProfileTests(unittest.TestCase):
                     raise BrowserError("hardware", "origin not found")
                 state["origins" if params["storageId"]["isLocalStorage"] else "session_origins"].setdefault(params["storageId"]["securityOrigin"], []).append([params["key"], params["value"]])
             if method == "DOMStorage.removeDOMStorageItems":
-                state["origins" if params["storageId"]["isLocalStorage"] else "session_origins"].pop(params["storageId"]["securityOrigin"], None)
+                raise BrowserError("hardware", "'DOMStorage.removeDOMStorageItems' wasn't found")   # Chromium has no bulk remove
+            if method == "DOMStorage.removeDOMStorageItem":
+                store = state["origins" if params["storageId"]["isLocalStorage"] else "session_origins"]
+                origin = params["storageId"]["securityOrigin"]
+                if origin in store:
+                    store[origin] = [e for e in store[origin] if e[0] != params["key"]]
+                    if not store[origin]:
+                        del store[origin]
             if method == "Network.deleteCookies": state["cookies"] = [c for c in state["cookies"] if c["domain"] != params["domain"]]
             if method == "Storage.clearDataForOrigin": state["origins"].pop(params["origin"], None)
             return {}
@@ -174,6 +181,29 @@ class ActorProfileTests(unittest.TestCase):
         self.assertEqual(restarted["origins"], {"https://a.example": [["theme", "dark"]]})
         self.assertEqual(restarted["session_origins"], {"https://a.example": [["tab", "open"]]})
         self.assertEqual(len(restarted["cookies"]), 1)
+
+    def test_active_signout_clears_live_session_and_export_does_not_resurrect_it(self):
+        state = {"cookies": [{"name": "login", "value": "fixture-a", "domain": ".a.example", "path": "/"}],
+                 "origins": {"https://a.example": [["theme", "dark"]]},
+                 "session_origins": {"https://a.example": [["tab", "open"], ["draft", "hello"]]}}
+        b = self._fake_browser(state)
+        b.storage_origins.add("https://a.example")
+        b.profile_sign_out("a.example")
+        self.assertEqual(state["session_origins"], {}, "the live tab's session storage is cleared per key")
+        saved = b.profile_export()
+        self.assertTrue(all(not s["entries"] for s in saved["session_origins"]), "a later save does not resurrect the forgotten session state")
+        self.assertEqual(saved["cookies"], [], "nor the forgotten cookie")
+
+    def test_empty_session_metadata_alone_can_bust_the_budget_and_is_omitted(self):
+        state = {"cookies": [{"name": "login", "value": "x" * 43000, "domain": ".a.example", "path": "/"}],
+                 "origins": {"https://a.example": [["theme", "dark"]]},
+                 "session_origins": {f"https://s{i}.example": [] for i in range(60)}}
+        b = self._fake_browser(state)
+        b.storage_origins.update(state["session_origins"])
+        saved = b.profile_export()
+        self.assertEqual(len(saved["cookies"]), 1, "the cookie save is retained")
+        self.assertEqual(saved["session_origins"], [], "empty session metadata is omitted to fit the final budget")
+        self.assertLessEqual(len(json.dumps(saved).encode()), 47000, "the measured final form fits the limit a reopen applies")
 
     def test_oversize_session_draft_is_omitted_not_fatal(self):
         state = {"cookies": [{"name": "login", "value": "fixture-a", "domain": ".a.example", "path": "/"}],
