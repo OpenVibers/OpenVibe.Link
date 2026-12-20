@@ -634,6 +634,7 @@ class Browser:
                 elements.append(line)
                 budget -= size
                 cut = cut or line_cut
+            self._note_origin(page.get("url"))
             parts = origin_of(page.get("url"))
             if parts:
                 scheme, host, port = parts
@@ -647,6 +648,18 @@ class Browser:
                         fence=nonce, origin=origin, truncated=bool(page.get("truncated") or cut or title_cut or url_cut))
         return page
 
+    def _note_origin(self, url):
+        """Remember a visited http(s) origin for profile export, in Chromium's serialization (default port omitted)."""
+        parts = origin_of(url)
+        if not parts:
+            return
+        scheme, host, port = parts
+        host = "[%s]" % host if ":" in host else host
+        if (scheme == "https" and port == 443) or (scheme == "http" and port == 80):
+            self.storage_origins.add("%s://%s" % (scheme, host))
+        else:
+            self.storage_origins.add("%s://%s:%d" % (scheme, host, port))
+
     def open(self, url):
         self.start()
         self._mark()
@@ -655,6 +668,7 @@ class Browser:
             raise BrowserError("hardware", "could not open %s: %s" % (url, r["errorText"]))
         self._wait_for(("Page.loadEventFired",), self.timeout_s)
         time.sleep(0.3)
+        self._note_origin(url)
         return self.summary()
 
     def read(self):
@@ -987,38 +1001,64 @@ class Browser:
         visit(frame)
         stores = []
         session_stores = []
+        omitted = []
         for origin in sorted(self.storage_origins):
-            entries = self.call("DOMStorage.getDOMStorageItems", {"storageId": {"securityOrigin": origin, "isLocalStorage": True}}).get("entries", [])
+            # One origin Chromium rejects (its frame is gone after switching sites, cold storage keys)
+            # must not fail the whole save: skip it and say so in omitted_origins.
+            try:
+                entries = self.call("DOMStorage.getDOMStorageItems", {"storageId": {"securityOrigin": origin, "isLocalStorage": True}}).get("entries", [])
+            except BrowserError:
+                omitted.append(origin)
+                continue
             stores.append({"origin": origin, "entries": entries})
             # Session storage too (II.7): a sign-in can live there as surely as in a cookie, and a profile
             # move that dropped it silently un-signed the person on the far side.
-            sentries = self.call("DOMStorage.getDOMStorageItems", {"storageId": {"securityOrigin": origin, "isLocalStorage": False}}).get("entries", [])
+            try:
+                sentries = self.call("DOMStorage.getDOMStorageItems", {"storageId": {"securityOrigin": origin, "isLocalStorage": False}}).get("entries", [])
+            except BrowserError:
+                sentries = []
+                if origin not in omitted:
+                    omitted.append(origin)
             session_stores.append({"origin": origin, "entries": sentries})
         out = {"cookies": [{k: c[k] for k in COOKIE_FIELDS if k in c} for c in cookies], "origins": stores,
                "session_origins": session_stores}
+        if len(json.dumps(out).encode()) > 47000 and any(s["entries"] for s in session_stores):
+            # A large session draft must not block the cookie/local sign-in save: retain those, omit
+            # session storage, and report what was left out.
+            omitted.extend(s["origin"] for s in session_stores if s["entries"])
+            out["session_origins"] = []
         if len(json.dumps(out).encode()) > 47000:
             raise BrowserError("profile_too_large", "Saved sign-ins exceed this computer's limit")
+        if omitted:
+            out["omitted_origins"] = omitted
         return out
 
     def profile_import(self, profile):
         self._need()
         self.restore_cookies(profile.get("cookies", []))
-        for store in profile.get("origins", []):
-            origin = store["origin"]
-            if not origin.startswith(("https://", "http://")):
-                raise BrowserError("bad_value", "Invalid saved site")
-            self.storage_origins.add(origin)
-            for key, value in store.get("entries", []):
-                self.call("DOMStorage.setDOMStorageItem", {"storageId": {"securityOrigin": origin, "isLocalStorage": True}, "key": key, "value": value})
+        omitted = []
+
+        def restore(stores, is_local):
+            for store in stores:
+                origin = store["origin"]
+                if not origin.startswith(("https://", "http://")):
+                    raise BrowserError("bad_value", "Invalid saved site")
+                self.storage_origins.add(origin)
+                try:
+                    for key, value in store.get("entries", []):
+                        self.call("DOMStorage.setDOMStorageItem", {"storageId": {"securityOrigin": origin, "isLocalStorage": is_local}, "key": key, "value": value})
+                except BrowserError:
+                    # Chromium rejects some origins cold (no frame/tab for them yet): skip that origin
+                    # and report it rather than failing the whole restore.
+                    if origin not in omitted:
+                        omitted.append(origin)
+
+        restore(profile.get("origins", []), True)
         # Session stores (II.7): absent in exports saved before they were carried — those imports simply
         # restore no session storage, exactly as they did before this key existed.
-        for store in profile.get("session_origins", []):
-            origin = store["origin"]
-            if not origin.startswith(("https://", "http://")):
-                raise BrowserError("bad_value", "Invalid saved site")
-            self.storage_origins.add(origin)
-            for key, value in store.get("entries", []):
-                self.call("DOMStorage.setDOMStorageItem", {"storageId": {"securityOrigin": origin, "isLocalStorage": False}, "key": key, "value": value})
+        restore(profile.get("session_origins", []), False)
+        if omitted:
+            return {"done": True, "omitted_origins": omitted}
         return {"done": True}
 
     def profile_sign_out(self, site):
@@ -1037,6 +1077,12 @@ class Browser:
         for origin in list(self.storage_origins):
             if under(urlparse(origin).hostname):
                 self.call("Storage.clearDataForOrigin", {"origin": origin, "storageTypes": "local_storage,indexeddb,cache_storage,service_workers"})
+                # Session storage is not one of clearDataForOrigin's types: remove its items explicitly,
+                # or a sessionStorage sign-in survives a sign-out that cleared everything else.
+                try:
+                    self.call("DOMStorage.removeDOMStorageItems", {"storageId": {"securityOrigin": origin, "isLocalStorage": False}})
+                except BrowserError:
+                    pass  # already gone with its frame; sign-out must not fail on it
                 self.storage_origins.discard(origin)
         return {"done": True}
 

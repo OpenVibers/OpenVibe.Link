@@ -103,32 +103,87 @@ class BrowserRetirementTests(unittest.TestCase):
 
 
 class ActorProfileTests(unittest.TestCase):
+    def _fake_browser(self, state, frame_origin="https://a.example"):
+        """A Browser over a dict state. Origins in state['reject'] make Chromium refuse DOMStorage calls
+        for them (frame gone after switching sites, cold storage key); clearDataForOrigin's type list does
+        not include session storage, exactly as in Chromium, so only removeDOMStorageItems clears it."""
+        b = Browser("unused", "/unused")
+        b._need = lambda: None
+
+        def call(method, params=None, **kw):
+            params = params or {}
+            if method == "Storage.getCookies": return {"cookies": state["cookies"]}
+            if method == "Storage.setCookies": state["cookies"].extend(params["cookies"])
+            if method == "Page.getFrameTree": return {"frameTree": {"frame": {"securityOrigin": frame_origin}}}
+            if method == "DOMStorage.getDOMStorageItems":
+                if params["storageId"]["securityOrigin"] in state.get("reject", set()):
+                    raise BrowserError("hardware", "origin not found")
+                return {"entries": state["origins" if params["storageId"]["isLocalStorage"] else "session_origins"].get(params["storageId"]["securityOrigin"], [])}
+            if method == "DOMStorage.setDOMStorageItem":
+                if params["storageId"]["securityOrigin"] in state.get("reject", set()):
+                    raise BrowserError("hardware", "origin not found")
+                state["origins" if params["storageId"]["isLocalStorage"] else "session_origins"].setdefault(params["storageId"]["securityOrigin"], []).append([params["key"], params["value"]])
+            if method == "DOMStorage.removeDOMStorageItems":
+                state["origins" if params["storageId"]["isLocalStorage"] else "session_origins"].pop(params["storageId"]["securityOrigin"], None)
+            if method == "Network.deleteCookies": state["cookies"] = [c for c in state["cookies"] if c["domain"] != params["domain"]]
+            if method == "Storage.clearDataForOrigin": state["origins"].pop(params["origin"], None)
+            return {}
+
+        b.call = call
+        return b
+
     def test_restart_and_site_only_signout(self):
-        state = {"cookies": [{"name": "login", "value": "fixture-a", "domain": ".a.example", "path": "/"}, {"name": "login", "value": "fixture-b", "domain": "b.example", "path": "/"}, {"name": "sso", "value": "fixture-c", "domain": "accounts.a.example", "path": "/"}], "origins": {"https://a.example": [["theme", "dark"]]}, "session_origins": {"https://a.example": [["tab", "open"]]}}
-        def browser(state):
-            b = Browser("unused", "/unused")
-            b._need = lambda: None
-            def call(method, params=None, **kw):
-                params = params or {}
-                if method == "Storage.getCookies": return {"cookies": state["cookies"]}
-                if method == "Storage.setCookies": state["cookies"].extend(params["cookies"])
-                if method == "Page.getFrameTree": return {"frameTree": {"frame": {"securityOrigin": "https://a.example"}}}
-                if method == "DOMStorage.getDOMStorageItems": return {"entries": state["origins" if params["storageId"]["isLocalStorage"] else "session_origins"].get(params["storageId"]["securityOrigin"], [])}
-                if method == "DOMStorage.setDOMStorageItem": state["origins" if params["storageId"]["isLocalStorage"] else "session_origins"].setdefault(params["storageId"]["securityOrigin"], []).append([params["key"], params["value"]])
-                if method == "Network.deleteCookies": state["cookies"] = [c for c in state["cookies"] if c["domain"] != params["domain"]]
-                if method == "Storage.clearDataForOrigin": state["origins"].pop(params["origin"], None); state["session_origins"].pop(params["origin"], None)
-                return {}
-            b.call = call
-            return b
-        saved = browser(state).profile_export()
+        state = {"cookies": [{"name": "login", "value": "fixture-a", "domain": ".a.example", "path": "/"}, {"name": "login", "value": "fixture-b", "domain": "b.example", "path": "/"}, {"name": "sso", "value": "fixture-c", "domain": "accounts.a.example", "path": "/"}], "origins": {"https://a.example": [["theme", "dark"]], "https://b.example": [["theme", "light"]]}, "session_origins": {"https://a.example": [["tab", "open"]], "https://b.example": [["tab", "b"]]}}
+        src = self._fake_browser(state)
+        src._note_origin("https://b.example/visited")
+        saved = src.profile_export()
         restarted = {"cookies": [], "origins": {}, "session_origins": {}}
-        b = browser(restarted)
+        b = self._fake_browser(restarted)
         b.profile_import(saved)
         self.assertEqual(restarted, state)
         b.profile_sign_out("a.example")
         self.assertEqual([c["domain"] for c in restarted["cookies"]], ["b.example"])
-        self.assertEqual(restarted["origins"], {})
-        self.assertEqual(restarted["session_origins"], {})
+        self.assertEqual(restarted["origins"], {"https://b.example": [["theme", "light"]]})
+        self.assertEqual(restarted["session_origins"], {"https://b.example": [["tab", "b"]]},
+                         "sign-out clears the site's session storage and leaves other sites' alone")
+
+    def test_export_after_switching_sites_keeps_visited_origins_and_omits_rejected(self):
+        state = {"cookies": [{"name": "login", "value": "fixture-a", "domain": ".a.example", "path": "/"}],
+                 "origins": {"https://a.example": [["theme", "dark"]], "https://b.example": [["theme", "light"]]},
+                 "session_origins": {"https://a.example": [["tab", "open"]]},
+                 "reject": {"https://gone.example"}}
+        b = self._fake_browser(state, frame_origin="https://b.example")   # the person has switched to b
+        b._note_origin("https://a.example/some/page?x=1")                  # visited earlier, then switched away
+        b._note_origin("https://a.example:8443/other")
+        b.storage_origins.add("https://gone.example")
+        self.assertIn("https://a.example", b.storage_origins)
+        self.assertIn("https://a.example:8443", b.storage_origins, "non-default ports keep their port")
+        saved = b.profile_export()
+        self.assertEqual([o["origin"] for o in saved["origins"]], ["https://a.example", "https://a.example:8443", "https://b.example"])
+        self.assertEqual(saved["omitted_origins"], ["https://gone.example"],
+                         "the origin Chromium rejects is omitted and reported, not fatal")
+        self.assertEqual(len(saved["cookies"]), 1)
+
+    def test_cold_import_isolates_a_rejected_origin(self):
+        profile = {"cookies": [{"name": "login", "value": "fixture-a", "domain": ".a.example", "path": "/"}],
+                   "origins": [{"origin": "https://a.example", "entries": [["theme", "dark"]]}, {"origin": "https://gone.example", "entries": [["k", "v"]]}],
+                   "session_origins": [{"origin": "https://a.example", "entries": [["tab", "open"]]}]}
+        restarted = {"cookies": [], "origins": {}, "session_origins": {}, "reject": {"https://gone.example"}}
+        out = self._fake_browser(restarted, frame_origin="about:blank").profile_import(profile)
+        self.assertEqual(out.get("omitted_origins"), ["https://gone.example"])
+        self.assertEqual(restarted["origins"], {"https://a.example": [["theme", "dark"]]})
+        self.assertEqual(restarted["session_origins"], {"https://a.example": [["tab", "open"]]})
+        self.assertEqual(len(restarted["cookies"]), 1)
+
+    def test_oversize_session_draft_is_omitted_not_fatal(self):
+        state = {"cookies": [{"name": "login", "value": "fixture-a", "domain": ".a.example", "path": "/"}],
+                 "origins": {"https://a.example": [["theme", "dark"]]},
+                 "session_origins": {"https://a.example": [["draft", "x" * 48000]]}}
+        saved = self._fake_browser(state).profile_export()
+        self.assertEqual(saved["origins"], [{"origin": "https://a.example", "entries": [["theme", "dark"]]}],
+                         "cookie/local sign-in data is retained")
+        self.assertEqual(saved["session_origins"], [], "the oversize session draft is omitted")
+        self.assertEqual(saved["omitted_origins"], ["https://a.example"], "the omission is reported")
 
 
 class FakeBrowser:
