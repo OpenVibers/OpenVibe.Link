@@ -194,6 +194,51 @@ class ComputerTest(unittest.TestCase):
         self.assertEqual((r["fault_code"], r["message"]), ("not_allowed", "the owner denied it on the machine"))
         self.assertFalse(os.path.exists(os.path.join(self.dir, "denied.txt")))
 
+    def test_shell_lines_are_marked_and_shown_verbatim_at_ask(self):
+        self.boot("ask")
+        # PowerShell -Command: the script shows verbatim, marked as a shell line.
+        cid = self.cmd("exec", {"argv": ["pwsh", "-Command", "Get-ChildItem; Remove-Item x"]})
+        ev = self.out.wait_for(lambda m: m.get("op") == "event" and m.get("name") == "approval" and m.get("id") == cid)
+        self.assertIn("PowerShell", ev["summary"])
+        self.assertIn("Get-ChildItem; Remove-Item x", ev["summary"])
+        self.rt.dispatch({"op": "approval", "id": cid, "approved": False})
+        self.assertEqual(reply(self.out, cid)["fault_code"], "not_allowed")
+        # POSIX sh -c: marked, verbatim, and approvable.
+        cid = self.cmd("exec", {"argv": ["bash", "-c", "echo hi"]})
+        ev = self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
+        self.assertIn("shell", ev["summary"])
+        self.assertIn("echo hi", ev["summary"])
+        self.rt.dispatch({"op": "approval", "id": cid, "approved": True})
+        self.assertEqual(reply(self.out, cid)["data"]["stdout"], "hi\n")
+        # cmd /c: marked as a shell line too (denied here: no cmd on this machine).
+        cid = self.cmd("exec", {"argv": ["cmd", "/c", "dir"]})
+        ev = self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
+        self.assertIn("shell", ev["summary"])
+        self.assertIn("dir", ev["summary"])
+        self.rt.dispatch({"op": "approval", "id": cid, "approved": False})
+        self.assertEqual(reply(self.out, cid)["fault_code"], "not_allowed")
+
+    def test_encoded_powershell_shows_decoded_at_ask_and_refuses_gibberish(self):
+        self.boot("ask")
+        enc = base64.b64encode("Remove-Item C:\\\\keep".encode("utf-16le")).decode()
+        cid = self.cmd("exec", {"argv": ["powershell", "-EncodedCommand", enc]})
+        ev = self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
+        self.assertIn("PowerShell", ev["summary"])
+        self.assertIn("Remove-Item", ev["summary"], "the approver reads the decoded script, not base64")
+        self.rt.dispatch({"op": "approval", "id": cid, "approved": False})
+        self.assertEqual(reply(self.out, cid)["fault_code"], "not_allowed")
+        self.boot("trusted")
+        r = reply(self.out, self.cmd("exec", {"argv": ["powershell", "-EncodedCommand", "!!!not-base64!!!"]}))
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), "an unreadable encoding never runs unshown")
+
+    def test_plain_argv_summary_stays_a_literal_program_line(self):
+        self.boot("ask")
+        cid = self.cmd("exec", {"argv": ["echo", "hi"]})
+        ev = self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
+        self.assertTrue(ev["summary"].startswith("run echo hi;"), ev["summary"])
+        self.rt.dispatch({"op": "approval", "id": cid, "approved": False})
+        reply(self.out, cid)
+
     def test_a_waiting_request_notifies_the_desktop(self):
         self.boot("ask")
         calls = []

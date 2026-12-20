@@ -2326,6 +2326,46 @@ class Computer(Plugin):
         threading.Thread(target=work, name="computer-%s" % cid, daemon=True).start()
 
     # ---- exec ------------------------------------------------------------------------------------------------------
+    @staticmethod
+    def _shell_line(argv, stdin):
+        """(shell name, shown script) when argv is a shell line in literal clothing, else None.
+
+        `powershell -Command <script>`, `-EncodedCommand <base64>`, `cmd /c <line>` and `sh -c <script>` pass the
+        argv shape check but are shell lines: the whole script is one argument, quoted as an ordinary string in
+        the summary. Shown verbatim (an encoded command decoded), so the approver reads what will run. An encoded
+        command that cannot be read is refused rather than run unshown."""
+        prog = argv[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if prog.endswith(".exe"):
+            prog = prog[:-4]
+        args = argv[1:]
+        if prog in ("powershell", "pwsh"):
+            for i, a in enumerate(args):
+                low = a.lower()
+                if not low.startswith("-") or low.startswith("--"):
+                    continue
+                name = low[1:]
+                if len(name) >= 3 and "encodedcommand".startswith(name):
+                    payload = args[i + 1] if i + 1 < len(args) else ""
+                    try:
+                        decoded = base64.b64decode(payload, validate=True).decode("utf-16le")
+                    except Exception:
+                        raise Fault("bad_value", "the encoded PowerShell command could not be read to show it for approval")
+                    return ("PowerShell", decoded)
+                if len(name) >= 3 and "command".startswith(name):
+                    script = " ".join(args[i + 1:]) if i + 1 < len(args) else ""
+                    if script == "-":
+                        script = "(script from stdin) " + (stdin or "")[:200]
+                    return ("PowerShell", script)
+            shown = _argv_text(args) if args else "(interactive shell)"
+            if stdin:
+                shown += " (script from stdin: %s)" % stdin[:200]
+            return ("PowerShell", shown)
+        if prog == "cmd" and args and args[0].lower() == "/c":
+            return ("cmd", " ".join(args[1:]))
+        if prog in ("sh", "bash", "zsh") and args and args[0] == "-c":
+            return (prog, args[1] if len(args) > 1 else "")
+        return None
+
     def _exec_summary(self, argv, cwd, stdin, desk, detached=False):
         """What the owner is asked to run: the full argv, the program it resolves to, the cwd, stdin and the fact that
         it runs with everything the account can reach, not only the folders."""
@@ -2338,10 +2378,12 @@ class Computer(Plugin):
             resolved = os.path.realpath(found) if found else "%s (not found on PATH)" % _plain(program)
         account = "%s with everything that account can reach, not only the folders %s" % (
             _account_name(), ", ".join(_plain(r) for r in self.roots) or "allowed")
+        shell = self._shell_line(argv, None if detached else stdin)
+        lead = "shell line (%s): %s" % (shell[0], _plain(shell[1])[:400]) if shell else _argv_text(argv)
         if detached:
             where = "the private desk" if desk == "private" else "desk %s" % desk
             return ("start %s on %s (it keeps running until the desk stops); executable %s; cwd %s; stdin none; "
-                    "runs as %s" % (_argv_text(argv), where, _plain(resolved), _plain(cwd or "none"), account))
+                    "runs as %s" % (lead, where, _plain(resolved), _plain(cwd or "none"), account))
         where = "" if desk == "main" else (" on the private desk" if desk == "private" else " on desk %s" % desk)
         if stdin is None:
             cinfo = "none"
@@ -2349,7 +2391,7 @@ class Computer(Plugin):
             data = stdin.encode("utf-8")
             cinfo = "%d bytes, sha256 %s" % (len(data), _digest(data))
         return ("run %s; executable %s; cwd %s%s; stdin %s; runs as %s"
-                % (_argv_text(argv), _plain(resolved), _plain(cwd or "none"), where, cinfo, account))
+                % (lead, _plain(resolved), _plain(cwd or "none"), where, cinfo, account))
 
     @staticmethod
     def _child_preexec(cwd_fd=None):
