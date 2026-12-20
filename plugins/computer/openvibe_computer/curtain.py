@@ -33,6 +33,11 @@ from urllib.parse import urlparse
 
 CURTAIN_CLEAR_HOLD_S = 2.0
 CURTAIN_POLL_S = 0.25
+# The accessibility walk's budget (plan 18.1#7: reading the screen can itself disturb, so every walk has a time
+# budget). Each AT-SPI node crosses into its app, and a browser's tree is thousands of nodes wide, so the walk
+# stops — unsure, which raises the curtain — rather than finishing at any cost. Well inside one poll tick.
+AT_WALK_BUDGET_S = 0.15
+AT_WALK_MAX_NODES = 1000
 # How long a one-off signal (a secret file read, an environment print) keeps the curtain up once it is seen.
 CURTAIN_EVENT_HOLD_S = 10.0
 
@@ -66,13 +71,24 @@ class Detector:
         return None
 
 
+class WalkBudgetExceeded(Exception):
+    """The accessibility walk ran out of its time or node budget. The caller cannot tell, so it must say so
+    (unsure) instead of answering clear for a tree it did not finish reading."""
+
+
 class PasswordFieldDetector(Detector):
     reason = "password_field"
 
-    def __init__(self, probe=None):
+    def __init__(self, probe=None, person_active=None):
         self.probe = probe or _password_field_focused
+        # person_active: a callable answering whether the person is using the keyboard/mouse right now. While
+        # they are, the walk does not run at all (18.1#7: a walk stops while the person types); not walking is
+        # unsure, and unsure raises the curtain.
+        self.person_active = person_active
 
     def poll(self):
+        if self.person_active is not None and self.person_active():
+            return self.reason
         v = self.probe()
         if v is None:
             # Unsure is not clear.
@@ -326,11 +342,12 @@ def _active_window(env=None):
     return title, klass
 
 
-def _password_field_focused():
+def _password_field_focused(budget_s=AT_WALK_BUDGET_S, max_nodes=AT_WALK_MAX_NODES, clock=time.monotonic):
     """True when the focused AT-SPI element is a password field, False when it is not, None when it cannot tell.
 
     On Windows and macOS the probe is the platform's accessibility API; this module's default is the Linux one. A
     missing accessibility stack is None (unsure), which raises the curtain: the stream is never shown blind.
+    A walk that runs out of its budget is unsure too.
     """
     if sys.platform == "win32":
         return _password_field_windows()
@@ -342,21 +359,33 @@ def _password_field_focused():
         return None
     try:
         desktop = pyatspi.Registry.getDesktop(0)
-        focused = _focused_accessible(desktop, pyatspi, 0)
+        focused = _focused_accessible(desktop, pyatspi, 0, budget_s=budget_s, max_nodes=max_nodes, clock=clock)
         if focused is None:
             return False
         return focused.getRole() == pyatspi.ROLE_PASSWORD_TEXT
+    except WalkBudgetExceeded:
+        return None
     except Exception:
         return None
 
 
-def _focused_accessible(node, pyatspi, depth):
-    """The accessible with STATE_FOCUSED, walking at most a dozen levels (accessibility trees can be huge)."""
+def _focused_accessible(node, pyatspi, depth=0, budget_s=AT_WALK_BUDGET_S, max_nodes=AT_WALK_MAX_NODES,
+                        clock=time.monotonic):
+    """The accessible with STATE_FOCUSED, walking at most a dozen levels (accessibility trees can be huge),
+    within a time and node budget: exhausting either raises WalkBudgetExceeded instead of finishing the walk."""
+    state = {"deadline": clock() + budget_s, "left": max_nodes, "clock": clock}
+    return _walk_focused(node, pyatspi, depth, state)
+
+
+def _walk_focused(node, pyatspi, depth, state):
     if depth > 12:
         return None
+    state["left"] -= 1
+    if state["left"] < 0 or state["clock"]() > state["deadline"]:
+        raise WalkBudgetExceeded("accessibility walk out of budget")
     try:
-        state = node.getState()
-        if state is not None and state.contains(pyatspi.STATE_FOCUSED):
+        node_state = node.getState()
+        if node_state is not None and node_state.contains(pyatspi.STATE_FOCUSED):
             return node
     except Exception:
         pass
@@ -366,9 +395,11 @@ def _focused_accessible(node, pyatspi, depth):
         return None
     try:
         for child in children:
-            got = _focused_accessible(child, pyatspi, depth + 1)
+            got = _walk_focused(child, pyatspi, depth + 1, state)
             if got is not None:
                 return got
+    except WalkBudgetExceeded:
+        raise
     except Exception:
         return None
     return None

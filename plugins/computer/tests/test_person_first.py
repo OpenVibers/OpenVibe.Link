@@ -67,5 +67,43 @@ class PersonFirstTest(unittest.TestCase):
             self.p._person_first()
 
 
+class PersonActiveNowTest(unittest.TestCase):
+    """Item 23 (18.1#7): the curtain's accessibility walk stops while the person types, by the same stillness
+    test _person_first uses; our own input is not the person's, and a machine that cannot tell answers False."""
+
+    def setUp(self):
+        self.p = Computer(env={"DISPLAY": ":0"}, platform="linux", which=lambda n: "/usr/bin/" + n)
+        self.clock = Clock()
+        self.p.clock = self.clock
+
+    def test_active_while_the_person_types(self):
+        with mock.patch.object(self.p, "_person_idle_ms", return_value=100):
+            self.assertTrue(self.p._person_active_now())
+
+    def test_still_is_not_active(self):
+        with mock.patch.object(self.p, "_person_idle_ms", return_value=60_000):
+            self.assertFalse(self.p._person_active_now())
+
+    def test_our_own_last_input_is_not_the_persons(self):
+        self.p.input_ended = self.clock.t - 0.2
+        with mock.patch.object(self.p, "_person_idle_ms", return_value=150):
+            self.assertFalse(self.p._person_active_now())
+
+    def test_cannot_tell_is_not_active(self):
+        with mock.patch.object(self.p, "_person_idle_ms", return_value=None):
+            self.assertFalse(self.p._person_active_now())
+
+    def test_off_is_not_active(self):
+        self.p.person_quiet_ms = 0
+        with mock.patch.object(self.p, "_person_idle_ms", side_effect=AssertionError("not asked")):
+            self.assertFalse(self.p._person_active_now())
+
+    def test_stream_detector_is_wired_to_the_guard(self):
+        detector = self.p._desk_stream_detectors([])["password_field"]
+        with mock.patch.object(self.p, "_person_idle_ms", return_value=100):
+            self.assertEqual(detector.poll(), "password_field",
+                             "while the person types the detector is unsure (curtain up) without walking")
+
+
 if __name__ == "__main__":
     unittest.main()
