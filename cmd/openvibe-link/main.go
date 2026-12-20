@@ -780,6 +780,9 @@ func cmdInstall(g *globals, user string, stdout io.Writer) error {
 	if err := service.Control(opt, "start"); err != nil {
 		return fmt.Errorf("installed, but could not start: %w", err)
 	}
+	if err := waitForVersion(g, version); err != nil {
+		return err
+	}
 	fmt.Fprintln(stdout, "Installed and started the openvibe-link service.")
 	// The guided first run's clock starts here. Best effort: a record that cannot be written never fails an install.
 	if r, rerr := firstrun.Load(g.paths.FirstRunFile()); rerr == nil && !r.Has(firstrun.StepInstalled) {
@@ -790,6 +793,36 @@ func cmdInstall(g *globals, user string, stdout io.Writer) error {
 		fmt.Fprintln(stdout, "Not paired yet: run `sudo openvibe-link first-run` to pair and finish the setup.")
 	}
 	return nil
+}
+
+// waitForVersion polls the new service's own status until it reports this binary's version. A start the
+// service manager accepted is not proof this version is the one answering: an old unit, or a node that
+// came up on a stale binary, must fail the install here rather than be trusted by version alone later.
+func waitForVersion(g *globals, want string) error {
+	return waitForVersionPoll(func() (string, error) {
+		resp, err := localctl.Call(g.paths.SocketPath(), localctl.Request{Cmd: localctl.CmdStatus}, 2*time.Second)
+		if err != nil {
+			return "", err
+		}
+		var s agent.Status
+		if err := json.Unmarshal(resp.Data, &s); err != nil {
+			return "", err
+		}
+		return s.Version, nil
+	}, want, 15*time.Second)
+}
+
+func waitForVersionPoll(status func() (string, error), want string, within time.Duration) error {
+	deadline := time.Now().Add(within)
+	for {
+		if got, err := status(); err == nil && got == want {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("installed, but the service did not come up running version %s", want)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
 }
 
 func cmdStop(g *globals, stdout io.Writer) error {

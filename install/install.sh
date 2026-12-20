@@ -1540,6 +1540,9 @@ fi
 # --no-auto-update (or OPENVIBE_LINK_AUTO_UPDATE=0) turns it off; /etc/openvibe-link/no-auto-update says so.
 if [ "$SERVICE" = 1 ] && [ -z "$LOCAL" ] && [ "$(uname -s)" = Linux ] && command -v systemctl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
 	$SUDO mkdir -p /etc/openvibe-link /usr/local/lib/openvibe-link
+	$SUDO mkdir -p /var/lib/openvibe-link-update
+	$SUDO chown root:root /var/lib/openvibe-link-update
+	$SUDO chmod 700 /var/lib/openvibe-link-update
 	if [ "$AUTO_UPDATE" = 0 ]; then
 		$SUDO touch /etc/openvibe-link/no-auto-update
 		$SUDO systemctl disable --now openvibe-link-update.timer >/dev/null 2>&1 || true
@@ -1559,8 +1562,14 @@ import hashlib, json, os, re, shlex, shutil, subprocess, sys, time, urllib.reque
 REPO = os.environ.get("OPENVIBE_LINK_REPO", "https://github.com/OpenVibers/OpenVibe.Link")
 ARGS = os.environ.get("OPENVIBE_LINK_INSTALL_ARGS", "/etc/openvibe-link/install-args")
 OFF = os.environ.get("OPENVIBE_LINK_NO_AUTO_UPDATE", "/etc/openvibe-link/no-auto-update")
-UPDATE_DIR = os.environ.get("OPENVIBE_LINK_UPDATE_DIR", "/var/lib/openvibe-link/update")
+# Stage and rollback data live in root-only storage: the service account owns STATE_DIR, so anything precious
+# under it would be writable by the very account the verified installer must never trust.
+UPDATE_DIR = os.environ.get("OPENVIBE_LINK_UPDATE_DIR", "/var/lib/openvibe-link-update")
 STATE_DIR = os.environ.get("OPENVIBE_LINK_STATE", "/var/lib/openvibe-link")
+CONF_DIR = os.environ.get("OPENVIBE_LINK_CONF", "/etc/openvibe-link")
+UNITS_DIR = os.environ.get("OPENVIBE_LINK_UNITS", "/etc/systemd/system")
+ACTIVATION_WAIT = float(os.environ.get("OPENVIBE_LINK_ACTIVATION_WAIT", "30"))
+UNITS = ("openvibe-link.service", "openvibe-link-update.service", "openvibe-link-update.timer")
 # A busy machine is watched for an idle moment instead of skipped (12-10: ov-node-01 runs ~400 CI jobs an hour, so it
 # was never idle at the one look every six hours and stayed on an old Link). Every STEP seconds for up to WAIT.
 WAIT = float(os.environ.get("OPENVIBE_LINK_UPDATE_WAIT", "5400"))
@@ -1628,11 +1637,11 @@ def read_phase():
         return None
 
 
-def write_phase(phase, tag, version):
+def write_phase(phase, tag, version, source=None):
     os.makedirs(UPDATE_DIR, exist_ok=True)
     tmp = phase_file() + ".tmp"
     with open(tmp, "w") as f:
-        json.dump({"phase": phase, "tag": tag, "version": list(version)}, f)
+        json.dump({"phase": phase, "tag": tag, "version": list(version), "from": list(source) if source else None}, f)
     os.replace(tmp, phase_file())
 
 
@@ -1651,20 +1660,70 @@ def backup():
         shutil.copy2(binary, os.path.join(bdir, "openvibe-link"))
     for path in db_files():
         shutil.copy2(path, os.path.join(bdir, "db", os.path.basename(path)))
+    plugins = os.path.join(STATE_DIR, "plugins")
+    if os.path.isdir(plugins):
+        shutil.copytree(plugins, os.path.join(bdir, "plugins"), dirs_exist_ok=True)
+    if os.path.isdir(CONF_DIR):
+        shutil.copytree(CONF_DIR, os.path.join(bdir, "conf"), dirs_exist_ok=True)
+    os.makedirs(os.path.join(bdir, "units"), exist_ok=True)
+    for name in UNITS:
+        src = os.path.join(UNITS_DIR, name)
+        if os.path.isfile(src):
+            shutil.copy2(src, os.path.join(bdir, "units", name))
 
 
 def restore():
+    """Put the backed-up set back: the binary (even if the swap deleted it), the databases, the plugins, the
+    config and the service units. False when anything could not be restored; the caller then keeps the
+    backup and the phase so the next look retries instead of forgetting."""
     bdir = os.path.join(UPDATE_DIR, "backup")
+    ok = True
     saved = os.path.join(bdir, "openvibe-link")
-    binary = binary_path()
-    if binary and os.path.isfile(saved):
-        shutil.copy2(saved, binary)
-        os.chmod(binary, 0o755)
-    dbdir = os.path.join(bdir, "db")
-    if os.path.isdir(dbdir):
-        os.makedirs(STATE_DIR, exist_ok=True)
-        for name in os.listdir(dbdir):
-            shutil.copy2(os.path.join(dbdir, name), os.path.join(STATE_DIR, name))
+    target = binary_path() or "/usr/local/bin/openvibe-link"
+    try:
+        if os.path.isfile(saved):
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            shutil.copy2(saved, target)
+            os.chmod(target, 0o755)
+        else:
+            ok = False
+    except OSError:
+        ok = False
+    try:
+        dbdir = os.path.join(bdir, "db")
+        if os.path.isdir(dbdir):
+            os.makedirs(STATE_DIR, exist_ok=True)
+            for name in os.listdir(dbdir):
+                shutil.copy2(os.path.join(dbdir, name), os.path.join(STATE_DIR, name))
+    except OSError:
+        ok = False
+    try:
+        plugins_saved = os.path.join(bdir, "plugins")
+        if os.path.isdir(plugins_saved):
+            dest = os.path.join(STATE_DIR, "plugins")
+            shutil.rmtree(dest, ignore_errors=True)
+            shutil.copytree(plugins_saved, dest)
+    except OSError:
+        ok = False
+    try:
+        conf_saved = os.path.join(bdir, "conf")
+        if os.path.isdir(conf_saved):
+            os.makedirs(CONF_DIR, exist_ok=True)
+            for name in os.listdir(conf_saved):
+                src = os.path.join(conf_saved, name)
+                if os.path.isfile(src):
+                    shutil.copy2(src, os.path.join(CONF_DIR, name))
+    except OSError:
+        ok = False
+    try:
+        units_saved = os.path.join(bdir, "units")
+        if os.path.isdir(units_saved):
+            os.makedirs(UNITS_DIR, exist_ok=True)
+            for name in os.listdir(units_saved):
+                shutil.copy2(os.path.join(units_saved, name), os.path.join(UNITS_DIR, name))
+    except OSError:
+        ok = False
+    return ok
 
 
 def clear_stage(tag):
@@ -1672,26 +1731,95 @@ def clear_stage(tag):
     shutil.rmtree(os.path.join(UPDATE_DIR, "backup"), ignore_errors=True)
 
 
+def fence():
+    """Stop new work and state writes before the snapshot: latch every actuator (stop), then end the node
+    and wait for it to exit (quit). False means the machine could not be quiesced, so nothing may be
+    snapshotted or swapped."""
+    for argv in (["openvibe-link", "stop"], ["openvibe-link", "quit"]):
+        try:
+            if run(argv, timeout=30).returncode != 0:
+                return False
+        except (subprocess.SubprocessError, OSError):
+            return False
+    return True
+
+
+def status_version():
+    try:
+        st = json.loads(run(["openvibe-link", "status", "--json"], timeout=10).stdout or "{}")
+    except (ValueError, subprocess.SubprocessError, OSError):
+        return None
+    m = SEMVER.search(str(st.get("version") or ""))
+    return tuple(map(int, m.groups())) if m else None
+
+
+def activated(target, wait_s=None):
+    """Version agreement, not installer exit: the PATH binary reports the target AND the answering service
+    reports the same version. Either alone proves nothing about what is running."""
+    end = time.time() + (ACTIVATION_WAIT if wait_s is None else wait_s)
+    while True:
+        if installed() == target and status_version() == target:
+            return True
+        if time.time() >= end:
+            return False
+        time.sleep(min(STEP, max(0.0, end - time.time())))
+
+
+def resume_quietly():
+    try:
+        run(["openvibe-link", "resume"], timeout=10)
+    except (subprocess.SubprocessError, OSError):
+        pass
+
+
+def restart_service():
+    """Bring the (restored) service back and release the fence latch. Best effort where there is no
+    service manager; the caller verifies agreement itself when one exists."""
+    if shutil.which("systemctl"):
+        try:
+            run(["systemctl", "restart", "openvibe-link"], timeout=60)
+        except (subprocess.SubprocessError, OSError):
+            pass
+    resume_quietly()
+
+
+def recover():
+    """A previous run stopped mid-swap. Runs even when automatic updates are off: an interrupted swap is
+    never left for the owner to find. Returns the exit code to use, or None when nothing needs recovery.
+    Backups and the phase survive an incomplete recovery so the next look retries it."""
+    ph = read_phase()
+    if not ph or ph.get("phase") not in ("staged", "swap"):
+        return None
+    target = tuple(ph.get("version") or ())
+    source = tuple(ph.get("from") or ())
+    tag = ph.get("tag")
+    if target and activated(target, wait_s=5):
+        write_phase("done", tag, target, source)
+        clear_stage(tag)
+        print("recovered: %s finished installing before the stop; confirmed" % tag)
+        return 0
+    if not restore():
+        print("recovery of %s is incomplete; the backup is kept for the next look" % tag)
+        return 1
+    restart_service()
+    if source and shutil.which("systemctl") and not activated(source):
+        print("recovery of %s restored the files but the old service did not come back; the backup is kept" % tag)
+        return 1
+    write_phase("rolled-back", tag, target, source)
+    clear_stage(tag)
+    print("recovered: %s never finished installing; rolled back" % tag)
+    return 1
+
+
 def main():
+    have = installed()
+    # Recovery first, even when automatic updates are off: an interrupted swap is never left to be found.
+    rec = recover()
+    if rec is not None:
+        return rec
     if os.path.exists(OFF):
         print("automatic updates are off")
         return 0
-    have = installed()
-    # Recovery first: a previous run stopped mid-swap. The phase was written to disk before the swap, so the
-    # next look either confirms the finished install or rolls the binary and databases back from the backup.
-    ph = read_phase()
-    if ph and ph.get("phase") in ("staged", "swap"):
-        target = tuple(ph.get("version") or ())
-        if have and target and have >= target:
-            write_phase("done", ph.get("tag"), target)
-            clear_stage(ph.get("tag"))
-            print("recovered: %s finished installing before the stop; confirmed" % ph.get("tag"))
-            return 0
-        restore()
-        write_phase("rolled-back", ph.get("tag"), target)
-        clear_stage(ph.get("tag"))
-        print("recovered: %s never finished installing; rolled back" % ph.get("tag"))
-        return 1
     want = latest()
     if not have or not want:
         print("could not tell the versions apart (have %s, latest %s)" % (have, want))
@@ -1720,22 +1848,44 @@ def main():
         print("refused %s: its install.sh does not match its SHA256SUMS" % tag)
         return 1
     args = shlex.split(open(ARGS).read()) if os.path.exists(ARGS) else []
-    backup()
-    write_phase("staged", tag, want)
+    # Fence before the snapshot: no new jobs and no state writes while the copy is taken or the swap runs.
+    # The bytes being executed are the verified ones: the stage lives in root-only storage (see UPDATE_DIR).
+    if not fence():
+        shutil.rmtree(stage, ignore_errors=True)
+        print("refused %s: the node would not stop for the update; nothing was touched" % tag)
+        return 1
+    try:
+        backup()
+    except (OSError, shutil.Error):
+        resume_quietly()
+        shutil.rmtree(stage, ignore_errors=True)
+        print("refused %s: the pre-update backup could not be taken; nothing was swapped" % tag)
+        return 1
+    write_phase("staged", tag, want, have)
     print("updating v%d.%d.%d to %s" % (have + (tag,)))
-    write_phase("swap", tag, want)
+    write_phase("swap", tag, want, have)
     try:
         rc = subprocess.run(["sh", script, "--version", tag] + args, timeout=3600).returncode
     except (subprocess.SubprocessError, OSError):
         rc = 1
-    if rc == 0:
-        write_phase("done", tag, want)
+    if rc == 0 and activated(want):
+        resume_quietly()
+        write_phase("done", tag, want, have)
         clear_stage(tag)
         return 0
-    restore()
-    write_phase("rolled-back", tag, want)
+    # The installer failed, or it exited cleanly but the new version never actually took over: neither a
+    # matching binary file nor a clean exit proves activation. Roll every piece back, verify the old
+    # version is the one answering again, and only then let the backups go.
+    if not restore():
+        print("rollback of %s is incomplete; the backup is kept for the next look" % tag)
+        return 1
+    restart_service()
+    if have and shutil.which("systemctl") and not activated(have):
+        print("rollback of %s restored the files but the old service did not come back; the backup is kept" % tag)
+        return 1
+    write_phase("rolled-back", tag, want, have)
     clear_stage(tag)
-    print("rolled back %s: the installer exited %s; the previous version and data were restored" % (tag, rc))
+    print("rolled back %s: the installer %s; the previous version and data were restored" % (tag, ("exited %s" % rc) if rc else "did not activate the new version"))
     return 1
 
 

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -346,5 +347,25 @@ func TestPairInAnotherHomeLeavesTheServiceAlone(t *testing.T) {
 	}
 	if !strings.Contains(out, "left alone") || strings.Contains(out, "has been restarted") {
 		t.Fatalf("the output does not say the service was left alone: %s", out)
+	}
+}
+
+func TestWaitForVersionPollRequiresTheRunningVersion(t *testing.T) {
+	calls := 0
+	err := waitForVersionPoll(func() (string, error) {
+		calls++
+		if calls < 3 {
+			return "0.76.0", nil
+		}
+		return "0.80.0", nil
+	}, "0.80.0", 5*time.Second)
+	if err != nil {
+		t.Fatalf("matching version after a few polls: %v", err)
+	}
+	if err := waitForVersionPoll(func() (string, error) { return "0.76.0", nil }, "0.80.0", 300*time.Millisecond); err == nil {
+		t.Fatal("an older running version must not satisfy activation")
+	}
+	if err := waitForVersionPoll(func() (string, error) { return "", errors.New("dial") }, "0.80.0", 300*time.Millisecond); err == nil {
+		t.Fatal("a service that never answers must not satisfy activation")
 	}
 }
