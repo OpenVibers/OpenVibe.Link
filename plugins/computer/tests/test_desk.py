@@ -393,6 +393,12 @@ class DeskPluginTest(unittest.TestCase):
                                         "method": {"rung": 1, "id": "own_space", "name": "Own space, own input",
                                                    "pointer": False, "focus": False, "clipboard": False,
                                                    "visible": False, "needs_screen": False},
+                                        "methods": {"desktop": {"rung": 1, "id": "own_space", "name": "Own space, own input",
+                                                                "pointer": False, "focus": False, "clipboard": False,
+                                                                "visible": False, "needs_screen": False},
+                                                    "browser": {"rung": 3, "id": "exact_browser", "name": "Exact browser route",
+                                                                "pointer": False, "focus": False, "clipboard": False,
+                                                                "visible": False, "needs_screen": False}},
                                         "profiles": True})
 
     def test_observe_reports_but_does_not_start(self):
@@ -1012,7 +1018,10 @@ class DeskPluginTest(unittest.TestCase):
         beta_before = command("browser", "desk-task-beta", action="read")
         text = "Alpha task input"
         acted = command("input", "desk-task-alpha", action="type", text=text)
-        self.assertEqual(acted["receipt"], {"url_changed": False, "appeared": [text], "gone": 0})
+        self.assertEqual(acted["receipt"], {"url_changed": False, "appeared": [text], "gone": 0,
+                                            "method": {"rung": 3, "id": "exact_browser", "name": "Exact browser route",
+                                                       "pointer": False, "focus": False, "clipboard": False,
+                                                       "visible": False, "needs_screen": False}})
         self.assertEqual(command("browser", "desk-task-alpha", action="read")["text"], "Alpha page\n" + text)
         self.assertEqual(command("browser", "desk-task-beta", action="read"), beta_before)
         self.assertEqual(self.plugin.desk_browsers["desk-task-beta"].inputs, [])

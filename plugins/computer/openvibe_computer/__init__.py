@@ -584,6 +584,7 @@ class Computer(Plugin):
             desk = {"level": self.level, "window_manager": None, "input": True, "screen": True, "named": True,
                     "max_desks": self.desks.max_desks, "kinds": kinds, "profiles": False, "agent_seat": False,
                     "method": method_for("page" if kinds == ["browser"] else None, own_display=True),
+                    "methods": {kind: method_for("page" if kind == "browser" else None, own_display=True) for kind in kinds},
                     "isolation": "sandbox", "limits": dict(self.desk_limits), "egress": self.desk_egress}
             if "desktop" in kinds:
                 desk["window_manager"] = self.sandbox_desktop_factory().window_manager()
@@ -621,6 +622,7 @@ class Computer(Plugin):
                             "screen": page or (whole and bool(self._x11_tool())),
                             "named": True, "max_desks": self.desks.max_desks, "kinds": kinds, "agent_seat": False,
                             "method": method_for("page" if kinds == ["browser"] else None, own_display=True),
+                            "methods": {kind: method_for("page" if kind == "browser" else None, own_display=True) for kind in kinds},
                             "profiles": self._kept_profiles_supported()}
         return caps
 
@@ -2970,7 +2972,16 @@ class Computer(Plugin):
             nonlocal point
             self._check_identity()
             if tool == "page":
-                return self._on_page(desk, lambda b: self._page_input(b, action, point, v), env=env)
+                out = self._on_page(desk, lambda b: self._page_input(b, action, point, v), env=env)
+                # The browser's own actions carry a receipt with them (browser.py), asked for or not; label every
+                # receipt that exists, and a requested one that does not, leaving plain acknowledgements untouched.
+                if isinstance(out, dict) and (receipt or "receipt" in out):
+                    if isinstance(out.get("receipt"), dict):
+                        out["receipt"] = {**out["receipt"], "method": method}
+                    elif "receipt" not in out:
+                        out["receipt"] = {"available": False, "method": method}
+                    out["method"] = method
+                return out
             if lent is None and (target is not None or receipt):
                 shot_tool = self._x11_tool() if env else self._screen_tool()
                 if target is not None:
@@ -2990,6 +3001,12 @@ class Computer(Plugin):
                     got = self._receipt(shot_tool, before, env) if before is not None else {"available": False}
                     got["method"] = method
                     out["receipt"] = got
+                    out["method"] = method
+                return out
+            if lent is not None:
+                out = run_point()
+                if receipt:
+                    out["receipt"] = {"available": False, "method": method}
                     out["method"] = method
                 return out
             return run_point()

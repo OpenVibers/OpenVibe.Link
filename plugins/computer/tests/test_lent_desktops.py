@@ -119,6 +119,8 @@ class LentDesktopTest(unittest.TestCase):
         self.assertEqual(list(caps), ["desk"], "still nothing of the machine itself")
         desk = caps["desk"]
         self.assertEqual((desk["kinds"], desk["isolation"], desk["window_manager"]), (["browser", "desktop"], "sandbox", "openbox"))
+        self.assertEqual((desk["methods"]["browser"]["rung"], desk["methods"]["desktop"]["rung"]), (3, 1),
+                         "each kind reports its own method: a browser desk's page is rung 3, a lent desktop rung 1")
         self.assertEqual(desk["desktop_limits"], {"memory_mb": 3072, "cpu_millis": 2000, "disk_mb": 1024, "pids": 1024})
         r = self.cmd("desk", {"action": "start", "desk": "desk-a", "kind": "desktop", "width": 1000, "height": 600})
         self.assertEqual(r["op"], "ack", r)
@@ -155,6 +157,7 @@ class LentDesktopTest(unittest.TestCase):
         # Without what a desktop needs, the host lends browsers only and says what is missing.
         caps = self.boot(missing=("Xvfb", "openbox"), desk_shared_kinds=["browser", "desktop"])[0]["capabilities"]
         self.assertEqual(caps["desk"]["kinds"], ["browser"])
+        self.assertEqual(caps["desk"]["method"]["rung"], 3, "a single-kind host keeps its single method label")
         r = self.cmd("desk", {"action": "start", "desk": "desk-a", "kind": "desktop"})
         self.assertEqual(r["fault_code"], "unsupported")
         self.assertIn("Xvfb, openbox", r["message"])
