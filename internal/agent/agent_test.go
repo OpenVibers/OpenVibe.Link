@@ -824,3 +824,24 @@ func TestHeadlightTwoPerSecond(t *testing.T) {
 		t.Fatalf("the next second was refused: %v", d)
 	}
 }
+
+func TestRedactApprovalEventSummary(t *testing.T) {
+	fields := map[string]any{"id": "c1", "kind": "exec", "summary": "shell line (PowerShell): deploy --token hunter2-sentinel"}
+	redactApprovalEvent("approval", fields)
+	if fields["summary"] != "[redacted]" {
+		t.Fatalf("approval summary must be redacted in shared records, got %v", fields["summary"])
+	}
+	if fields["id"] != "c1" || fields["kind"] != "exec" {
+		t.Fatalf("non-summary approval fields untouched: %v", fields)
+	}
+	done := map[string]any{"summary": "shell line (PowerShell): deploy --token hunter2-sentinel"}
+	redactApprovalEvent("approval_done", done)
+	if done["summary"] != "[redacted]" {
+		t.Fatalf("approval_done summary must be redacted too, got %v", done["summary"])
+	}
+	other := map[string]any{"summary": "keep me"}
+	redactApprovalEvent("screen_stream", other)
+	if other["summary"] != "keep me" {
+		t.Fatalf("non-approval events untouched, got %v", other["summary"])
+	}
+}

@@ -1793,9 +1793,11 @@ class Computer(Plugin):
             self.emit_event("approval", id=cmd.id, kind=cmd.kind, summary=summary,
                             expires_s=max(1, min(self.approval_timeout_s, int(round(expires - self.clock())))))
             self._notify(cmd.id, summary)
-            self.log("waiting for approval %s: %s", cmd.id, summary)
+            # The summary can carry a shell line or a stdin-fed script: full detail lives in the private
+            # approval view only, never in the (shared) plugin log — here and at the denied/approved lines.
+            self.log("waiting for approval %s (%s)", cmd.id, cmd.kind)
             raise Deferred()
-        self.log("%s %s: %s", cmd.kind, cmd.id, summary)
+        self.log("%s %s", cmd.kind, cmd.id)
         if threaded:
             return self._start(cmd, run, generation=generation)
         with self._slot():
@@ -2249,7 +2251,7 @@ class Computer(Plugin):
         run, threaded = work
         self.emit_event("approval_done", id=cid, approved=bool(approved))
         if not approved:
-            self.log("denied %s: %s", cid, summary)
+            self.log("denied %s", cid)
             self.fail(cid, "not_allowed", "the owner denied it on the machine")
             return
         try:
@@ -2271,7 +2273,7 @@ class Computer(Plugin):
             # no approved effect runs until the guard is clear.
             self.fail(cid, "not_ready", "the agent is driving the mouse or keyboard right now")
             return
-        self.log("approved %s: %s", cid, summary)
+        self.log("approved %s", cid)
         gated = self._authorized(run, expires, generation)
         if threaded:
             try:
@@ -2354,11 +2356,15 @@ class Computer(Plugin):
                 if len(name) >= 3 and "command".startswith(name):
                     script = " ".join(args[i + 1:]) if i + 1 < len(args) else ""
                     if script == "-":
-                        script = "(script from stdin) " + (stdin or "")[:200]
+                        if len(stdin or "") > 200:
+                            raise Fault("bad_value", "the PowerShell script from stdin is too long to show in full for approval")
+                        script = "(script from stdin) " + (stdin or "")
                     return ("PowerShell", script)
             shown = _argv_text(args) if args else "(interactive shell)"
             if stdin:
-                shown += " (script from stdin: %s)" % stdin[:200]
+                if len(stdin) > 200:
+                    raise Fault("bad_value", "the PowerShell script from stdin is too long to show in full for approval")
+                shown += " (script from stdin: %s)" % stdin
             return ("PowerShell", shown)
         if prog == "cmd" and args and args[0].lower() == "/c":
             return ("cmd", " ".join(args[1:]))
@@ -2379,6 +2385,10 @@ class Computer(Plugin):
         account = "%s with everything that account can reach, not only the folders %s" % (
             _account_name(), ", ".join(_plain(r) for r in self.roots) or "allowed")
         shell = self._shell_line(argv, None if detached else stdin)
+        if shell and len(_plain(shell[1])) > 400:
+            # Never approve from a cut view: the approver must read the whole script that will run — at
+            # the ask level and detached alike, both of which build their summary through here.
+            raise Fault("bad_value", "the shell line is too long to show in full for approval, so it will not run unshown")
         lead = "shell line (%s): %s" % (shell[0], _plain(shell[1])[:400]) if shell else _argv_text(argv)
         if detached:
             where = "the private desk" if desk == "private" else "desk %s" % desk

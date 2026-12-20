@@ -1397,6 +1397,7 @@ func (n *Agent) output(o plugins.Output) {
 		if len(fields) == 0 {
 			fields = nil
 		}
+		redactApprovalEvent(name, fields)
 		n.log.Info("plugin event", "plugin", o.Plugin, "event", name)
 		if name == "screen_stream_ended" {
 			sid, _ := o.Data["sid"].(string)
@@ -1814,6 +1815,18 @@ func (n *Agent) sendStatus() {
 }
 
 // trackApproval keeps the list `openvibe-link approvals` shows from the computer plugin's approval events.
+// redactApprovalEvent keeps approval detail (a shell line can quote stdin or a decoded command) out of the
+// shared telemetry records: the full summary lives only in the private approval view (Approvals, the person
+// on this machine), never in events sent onward.
+func redactApprovalEvent(name string, fields map[string]any) {
+	if name != "approval" && name != "approval_done" {
+		return
+	}
+	if _, ok := fields["summary"]; ok {
+		fields["summary"] = "[redacted]"
+	}
+}
+
 func (n *Agent) trackApproval(plugin, name string, data map[string]any, at time.Time, binding *plugins.ApprovalRequest) {
 	id, _ := data["id"].(string)
 	if id == "" || binding == nil || (name != "approval" && name != "approval_done") {

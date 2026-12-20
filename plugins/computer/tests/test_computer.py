@@ -203,13 +203,14 @@ class ComputerTest(unittest.TestCase):
         self.assertIn("Get-ChildItem; Remove-Item x", ev["summary"])
         self.rt.dispatch({"op": "approval", "id": cid, "approved": False})
         self.assertEqual(reply(self.out, cid)["fault_code"], "not_allowed")
-        # POSIX sh -c: marked, verbatim, and approvable.
+        # POSIX sh -c: marked and verbatim. Denied here like the others: approving would actually launch
+        # bash, a WSL shim on Windows CI runners; this test must stay inert on every platform.
         cid = self.cmd("exec", {"argv": ["bash", "-c", "echo hi"]})
         ev = self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
         self.assertIn("shell", ev["summary"])
         self.assertIn("echo hi", ev["summary"])
-        self.rt.dispatch({"op": "approval", "id": cid, "approved": True})
-        self.assertEqual(reply(self.out, cid)["data"]["stdout"], "hi\n")
+        self.rt.dispatch({"op": "approval", "id": cid, "approved": False})
+        self.assertEqual(reply(self.out, cid)["fault_code"], "not_allowed")
         # cmd /c: marked as a shell line too (denied here: no cmd on this machine).
         cid = self.cmd("exec", {"argv": ["cmd", "/c", "dir"]})
         ev = self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
@@ -230,6 +231,40 @@ class ComputerTest(unittest.TestCase):
         self.boot("trusted")
         r = reply(self.out, self.cmd("exec", {"argv": ["powershell", "-EncodedCommand", "!!!not-base64!!!"]}))
         self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), "an unreadable encoding never runs unshown")
+
+    def test_shell_line_too_long_to_show_in_full_is_refused(self):
+        self.boot("ask")
+        # A shell script the approval view cannot show in full is refused, never approved cut — normal,
+        # detached and stdin-fed alike (beyond the 400-char shown cap, or 200 chars of stdin script).
+        r = reply(self.out, self.cmd("exec", {"argv": ["pwsh", "-Command", "x" * 450]}))
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), "over-long PowerShell line refused unshown")
+        r = reply(self.out, self.cmd("exec", {"argv": ["bash", "-c", "y" * 450]}))
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), "over-long POSIX line refused unshown")
+        # Detached builds its summary through the same gate (a desk is needed to reach it end to end).
+        with self.assertRaises(Fault) as caught:
+            self.plugin._exec_summary(["pwsh", "-Command", "x" * 450], self.dir, None, "main", detached=True)
+        self.assertEqual(caught.exception.code, "bad_value", "detached over-long line refused unshown")
+        r = reply(self.out, self.cmd("exec", {"argv": ["pwsh"], "stdin": "z" * 250}))
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), "over-long stdin script refused unshown")
+
+    def test_shell_detail_stays_out_of_plugin_logs(self):
+        self.boot("ask")
+        logged = []
+        def capture(fmt, *a):
+            try:
+                logged.append(fmt % a if a else fmt)
+            except Exception:
+                logged.append(fmt + " " + " ".join(repr(x) for x in a))
+        original = self.plugin.log
+        self.plugin.log = capture
+        self.addCleanup(lambda: setattr(self.plugin, "log", original))
+        cid = self.cmd("exec", {"argv": ["pwsh", "-Command", "Get-ChildItem; S3CR3T-SCRIPT-TOKEN"]})
+        ev = self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
+        self.assertIn("S3CR3T-SCRIPT-TOKEN", ev["summary"], "the private approval view shows the full script")
+        self.rt.dispatch({"op": "approval", "id": cid, "approved": False})
+        reply(self.out, cid)
+        self.assertTrue(logged, "the ask was logged")
+        self.assertNotIn("S3CR3T-SCRIPT-TOKEN", "\n".join(logged), "plugin logs carry no shell detail")
 
     def test_plain_argv_summary_stays_a_literal_program_line(self):
         self.boot("ask")
