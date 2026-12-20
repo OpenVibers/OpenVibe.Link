@@ -258,7 +258,13 @@ class BrowserKindTest(unittest.TestCase):
         self.assertEqual(self.made, [], "nothing happens before the owner approves")
         self.plugin.on_approval(cid, True)
         self.assertEqual(reply(self.out, cid)["data"], {"done": True, "selector": "#q", "chars": 5,
-                                                   "receipt": {"outcome": "input_sent"}})
+                                                   "receipt": {"outcome": "input_sent",
+                                                               "method": {"rung": 3, "id": "exact_browser", "name": "Exact browser route",
+                                                                          "pointer": False, "focus": False, "clipboard": False,
+                                                                          "visible": False, "needs_screen": False}},
+                                                   "method": {"rung": 3, "id": "exact_browser", "name": "Exact browser route",
+                                                              "pointer": False, "focus": False, "clipboard": False,
+                                                              "visible": False, "needs_screen": False}})
         cid = self.cmd({"action": "click", "text": "Sign in"})
         ev = self.out.wait_for(lambda m: m.get("op") == "event" and m.get("name") == "approval" and m.get("id") == cid)
         self.assertEqual(ev["summary"], "click the 'Sign in' button or link in the browser")

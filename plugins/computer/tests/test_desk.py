@@ -401,6 +401,20 @@ class DeskPluginTest(unittest.TestCase):
                                                                 "visible": False, "needs_screen": False}},
                                         "profiles": True})
 
+    def test_describe_methods_follow_input_support(self):
+        # Input disabled: no method is advertised at all. Mixed kinds without xdotool for the desktop: only the
+        # browser kind's rung 3 is advertised (and labelled), the unusable desktop rung 1 is not.
+        caps = self.boot("trusted", allow_input=False)[0]["capabilities"]
+        self.assertEqual(caps["desk"]["methods"], {}, "no input, no usable method")
+        self.assertNotIn("method", caps["desk"])
+        self.boot("trusted")
+        real_which = self.plugin.which
+        self.plugin.which = lambda n: None if n == "xdotool" else real_which(n)
+        caps = self.plugin.describe({"level": "trusted"})["desk"]
+        self.assertEqual(list(caps["methods"]), ["browser"], caps["methods"])
+        self.assertEqual(caps["methods"]["browser"]["rung"], 3)
+        self.assertEqual(caps["method"]["rung"], 3, "the single usable kind keeps the single label")
+
     def test_observe_reports_but_does_not_start(self):
         self.boot("observe")
         self.assertEqual(reply(self.out, self.cmd("desk", {"action": "status"}))["data"], {"running": False, "available": True, "desk": "private", "kind": "desktop"})

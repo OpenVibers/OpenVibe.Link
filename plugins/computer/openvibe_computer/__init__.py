@@ -583,9 +583,11 @@ class Computer(Plugin):
                 return {}
             desk = {"level": self.level, "window_manager": None, "input": True, "screen": True, "named": True,
                     "max_desks": self.desks.max_desks, "kinds": kinds, "profiles": False, "agent_seat": False,
-                    "method": method_for("page" if kinds == ["browser"] else None, own_display=True),
-                    "methods": {kind: method_for("page" if kind == "browser" else None, own_display=True) for kind in kinds},
                     "isolation": "sandbox", "limits": dict(self.desk_limits), "egress": self.desk_egress}
+            methods = self._usable_desk_methods(kinds, shared=True)
+            desk["methods"] = methods
+            if methods:
+                desk["method"] = methods.get("desktop") or methods["browser"]
             if "desktop" in kinds:
                 desk["window_manager"] = self.sandbox_desktop_factory().window_manager()
                 desk["desktop_limits"] = dict(self.desktop_limits)
@@ -621,13 +623,30 @@ class Computer(Plugin):
                             "input": page or (whole and bool(self.which("xdotool"))),
                             "screen": page or (whole and bool(self._x11_tool())),
                             "named": True, "max_desks": self.desks.max_desks, "kinds": kinds, "agent_seat": False,
-                            "method": method_for("page" if kinds == ["browser"] else None, own_display=True),
-                            "methods": {kind: method_for("page" if kind == "browser" else None, own_display=True) for kind in kinds},
                             "profiles": self._kept_profiles_supported()}
+            methods = self._usable_desk_methods(kinds)
+            caps["desk"]["methods"] = methods
+            if methods:
+                caps["desk"]["method"] = methods.get("desktop") or methods["browser"]
         return caps
 
     def _kept_profiles_supported(self):
         return self.platform.startswith("linux") or self.platform == "darwin"
+
+    def _usable_desk_methods(self, kinds, shared=False):
+        """The ladder rung each advertised desk kind can actually act through right now; kinds that cannot are
+        absent, never advertised. Input disabled: none. A browser kind acts through its page pipe; a desktop
+        kind needs xdotool beside it (a lent desktop brings its own inside the sandbox, so shared hosts do not
+        check this machine's PATH)."""
+        if not self.allow_input:
+            return {}
+        methods = {}
+        for kind in kinds:
+            if kind == "browser":
+                methods[kind] = method_for("page")
+            elif shared or self.which("xdotool"):
+                methods[kind] = method_for(own_display=True)
+        return methods
 
     def _desk_kinds(self):
         """The kinds of desk this machine runs: desktop (Linux with Xvfb) and browser (a Chromium-family browser)."""
@@ -2886,6 +2905,16 @@ class Computer(Plugin):
                         current = out.get("url")
                         if origins is not None and isinstance(current, str) and current not in ("", "about:blank") and not origins_allow(current, origins):
                             raise Fault("not_allowed", "the browser left the task's origins")
+                        # Browser actions carry their receipt with them (browser.py); label it (and a requested
+                        # fallback, without taking any extra capture) rung 3 here too — the browser command kind
+                        # on a browser desk, a whole desk and the machine browser all return through this one run.
+                        if v.get("receipt") is True or "receipt" in out:
+                            method = method_for("page")
+                            if isinstance(out.get("receipt"), dict):
+                                out["receipt"] = {**out["receipt"], "method": method}
+                            elif "receipt" not in out:
+                                out["receipt"] = {"available": False, "method": method}
+                            out["method"] = method
                     return out
             except BrowserError as e:
                 raise Fault(e.code, e.message)

@@ -175,6 +175,9 @@ class LentDesktopTest(unittest.TestCase):
             Runtime(Computer(env={}, platform="linux"), infile=io.StringIO(""), outfile=out).dispatch(
                 {"op": "hello", "config": {"level": "trusted", "desk_isolation": "sandbox", "desk_shared_kinds": bad}})
             self.assertEqual(out.msgs()[-1]["op"], "fault", bad)
+        caps = self.boot(allow_input=False)[0]["capabilities"]
+        self.assertEqual(caps["desk"]["methods"], {}, "a lent host with input disabled advertises no usable method")
+        self.assertNotIn("method", caps["desk"])
 
     @unittest.skipIf(os.name == "nt", "paths of a Linux desk host")
     def test_the_desktop_sandbox_command(self):
