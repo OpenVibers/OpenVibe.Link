@@ -610,7 +610,8 @@ class Computer(Plugin):
         if binary:
             shell = self._headless_binary(binary, True)
             caps["browser"] = {"level": self.level, "browser": os.path.basename(binary), "headless": self.browser_headless,
-                               "egress": self.browser_egress, "headless_shell": shell != binary}
+                               "egress": self.browser_egress, "headless_shell": shell != binary,
+                               "method": method_for("page", browser_headless=self.browser_headless)}
         kinds = self._desk_kinds()
         if self.allow_desk_stream and (kinds or tool):
             caps["desk.stream"] = {"capture": capture_kinds(self.platform), "browser": "browser" in kinds,
@@ -2909,7 +2910,8 @@ class Computer(Plugin):
                         # fallback, without taking any extra capture) rung 3 here too — the browser command kind
                         # on a browser desk, a whole desk and the machine browser all return through this one run.
                         if v.get("receipt") is True or "receipt" in out:
-                            method = method_for("page")
+                            method = method_for("page", own_display=bool(env),
+                                                browser_headless=getattr(b, "headless", self.browser_headless))
                             if isinstance(out.get("receipt"), dict):
                                 out["receipt"] = {**out["receipt"], "method": method}
                             elif "receipt" not in out:

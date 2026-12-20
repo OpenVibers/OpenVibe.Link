@@ -10,7 +10,8 @@ questions, all about the person's desktop (never the desk's own display):
 - visible: does anything appear on their screen
 - needs_screen: does the method need a real monitor or logged-in visible desktop
 
-What Link reaches today: a browser desk's page is rung 3 (its own pipe, one page); a private or lent desk is rung 1
+What Link reaches today: a page addressed through the browser's own pipe is rung 3, including a headed host browser
+(which is visible and needs the person's display). A private or lent desk's native input is rung 1
 (its own display, the person is not there); input on the machine's own session is rung 6 (the person's screen, their
 pointer and focus: guarded by the person-first idle wait and, at level ask, their approval of that action). Rungs 2
 (semantic background), 4 (window-addressed input) and 5 (an agent seat: a second pointer and keyboard on the person's
@@ -41,11 +42,14 @@ def rung_dict(rung):
     return out
 
 
-def method_for(tool=None, *, own_display=False, lent=False):
-    """The rung one input goes through: a browser desk's page (tool "page") is the exact browser route; a desk's own
-    display or a lent desktop is own space; anything else drives the machine's own session, in the foreground."""
+def method_for(tool=None, *, own_display=False, lent=False, browser_headless=True):
+    """A page uses the exact browser route. A headed browser on the host is visible and needs its display, but still
+    doesn't move the person's pointer or keyboard focus. A browser inside a desk doesn't use the person's display."""
     if tool == "page":
-        return rung_dict(_BY_ID["exact_browser"])
+        method = rung_dict(_BY_ID["exact_browser"])
+        if not browser_headless and not (own_display or lent):
+            method.update(visible=True, needs_screen=True)
+        return method
     if lent or own_display:
         return rung_dict(_BY_ID["own_space"])
     return rung_dict(_BY_ID["foreground"])

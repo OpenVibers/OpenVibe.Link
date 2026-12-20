@@ -401,6 +401,29 @@ class DeskPluginTest(unittest.TestCase):
                                                                 "visible": False, "needs_screen": False}},
                                         "profiles": True})
 
+    def test_browser_receipt_keeps_both_isolated_desk_displays_off_the_host(self):
+        class ReceiptBrowser(FakePageBrowser):
+            def press(self, key):
+                self.calls.append(("press", key))
+                return {"done": True, "receipt": {"outcome": "input_sent"}}
+
+        self.boot("trusted", browser_headless=False)
+        self.plugin.browser_factory = ReceiptBrowser
+        expected = {"rung": 3, "id": "exact_browser", "name": "Exact browser route",
+                    "pointer": False, "focus": False, "clipboard": False,
+                    "visible": False, "needs_screen": False}
+        for kind, headless in (("desktop", False), ("browser", True)):
+            desk = "desk-method-" + kind
+            with self.subTest(kind=kind):
+                start = reply(self.out, self.cmd("desk", {"action": "start", "kind": kind, "desk": desk}))
+                self.assertEqual(start["op"], "ack", start)
+                got = reply(self.out, self.cmd("browser", {"action": "press", "key": "Enter", "desk": desk}))
+                self.assertEqual(got["op"], "ack", got)
+                self.assertEqual(got["data"], {"done": True, "method": expected,
+                                               "receipt": {"outcome": "input_sent", "method": expected}})
+                self.assertIs(self.plugin.desk_browsers[desk].headless, headless)
+        self.assertEqual(self.calls, [], "no native display commands ran")
+
     def test_describe_methods_follow_input_support(self):
         # Input disabled: no method is advertised at all. Mixed kinds without xdotool for the desktop: only the
         # browser kind's rung 3 is advertised (and labelled), the unusable desktop rung 1 is not.
