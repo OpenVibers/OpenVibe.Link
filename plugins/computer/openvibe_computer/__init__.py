@@ -25,8 +25,10 @@ Command kinds and their answers (the ack's ``data``):
   suite, a terminal) and answers at once ``{started, pid, desk}``; it is ended when its desk stops (at most
   MAX_DESK_PROGRAMS per desk).
 * ``fs`` ``{"op": "list"|"stat"|"read"|"write"|"mkdir", "path", …}``: ``read`` takes ``offset``/``length`` and answers
-  ``content_b64``; ``write`` takes ``content_b64`` and ``mode`` (``create``, ``overwrite`` or ``append``).
-* ``screen`` ``{"max_width"?}`` → ``{format, width, height, content_b64}`` (JPEG through Pillow when it is installed).
+  ``content_b64``; ``write`` takes ``content_b64`` and ``mode`` (``create``, ``overwrite`` or ``append``). The read
+  answers carry ``watching`` (``watching.py``): the file or folder, named for the Now card.
+* ``screen`` ``{"max_width"?}`` → ``{format, width, height, content_b64}`` (JPEG through Pillow when it is installed),
+  plus ``watching`` naming the active window when X11 can name it.
 * ``screen_stream`` ``{"action": "start", "seconds"?, "fps"?}`` → ``{streaming, seconds, fps, tool}``, or ``{"action":
   "stop"}``: the screen shown live to the machine's owner. The plugin captures a JPEG frame ``fps`` times a second (at
   most 5) with the same tools as ``screen`` and hands each to the core as video (``stream: "screen"``), which publishes
@@ -126,6 +128,7 @@ import urllib.parse
 
 from openvibe_plugin import Deferred, Fault, Plugin
 
+from . import watching
 from .browser import KEY_CODES, Browser, BrowserError, find_binary, find_headless_shell
 from .origins import OriginError, allowed as origins_allow, parse_origins
 from .curtain import (Curtain, EnvPrintDetector, Hotkey, PasswordFieldDetector, SecretFileDetector, SiteDetector,
@@ -2617,12 +2620,14 @@ class Computer(Plugin):
         st = target.stat()
         if op == "stat":
             return {"path": target.path, "type": self._kind(st.st_mode), "size": st.st_size, "mtime": int(st.st_mtime),
-                    "mode": oct(stat.S_IMODE(st.st_mode))}
+                    "mode": oct(stat.S_IMODE(st.st_mode)),
+                    "watching": watching.folder(target.path) if stat.S_ISDIR(st.st_mode) else watching.file(target.path)}
         if op == "list":
             if not stat.S_ISDIR(st.st_mode):
                 raise Fault("bad_value", "%s is not a folder" % target.path)
             entries, total = target.list(MAX_LIST)
-            return {"path": target.path, "entries": entries, "total": total, "truncated": total > len(entries)}
+            return {"path": target.path, "entries": entries, "total": total, "truncated": total > len(entries),
+                    "watching": watching.folder(target.path)}
         if not stat.S_ISREG(st.st_mode):
             raise Fault("bad_value", "%s is not a file" % target.path)
         offset = _int(v.get("offset"), "offset", 0, 2 ** 53, 0)
@@ -2630,7 +2635,8 @@ class Computer(Plugin):
         data, size = target.read(offset, length)
         self._desk_stream_saw_path(target.path)
         return {"path": target.path, "size": size, "offset": offset, "length": len(data),
-                "truncated": offset + len(data) < size, "content_b64": base64.b64encode(data).decode("ascii")}
+                "truncated": offset + len(data) < size, "content_b64": base64.b64encode(data).decode("ascii"),
+                "watching": watching.file(target.path)}
 
     def _fs_write_op(self, op, v, level):
         target = self._path(v.get("path"), level, create="any" if op == "mkdir" else "parent")
@@ -2875,6 +2881,10 @@ class Computer(Plugin):
                     else:
                         out = b.back()
                     self._browser_result(b, out)
+                    if isinstance(out, dict) and "text" in out and "url" in out and "watching" not in out:
+                        named = watching.page(out)   # the page, named for the Now card (a post is its title)
+                        if named:
+                            out["watching"] = named
                     if isinstance(out, dict):
                         self._desk_stream_saw_url(out.get("url"))
                         current = out.get("url")
@@ -3224,7 +3234,7 @@ class Computer(Plugin):
         # ov-desk (no `shot`) or any failure falls back to the tool.
         native = self._native_shot(tool, max_width, env)
         if native is not None:
-            return native
+            return self._with_window_watching(native, env)
         fd, out = tempfile.mkstemp(prefix="openvibe-screen-", suffix=".png")
         os.close(fd)
         proc = None
@@ -3238,12 +3248,23 @@ class Computer(Plugin):
                 raise Fault("hardware", "the screen capture did not finish in 15 s")
             if proc.returncode != 0 or not os.path.getsize(out):
                 raise Fault("hardware", "screen capture failed: %s" % (err or b"").decode("utf-8", "replace")[:200])
-            return self._encode(out, max_width)
+            return self._with_window_watching(self._encode(out, max_width), env)
         finally:
             if proc is not None:
                 self._forget(proc, "capture")
             if os.path.exists(out):
                 os.unlink(out)
+
+    def _with_window_watching(self, answer, env=None):
+        """Name the active window on a screen answer, when X11 can (curtain's reader); never fails the capture."""
+        if not isinstance(answer, dict):
+            return answer
+        try:
+            title, _klass = _active_window(env or self.env)
+        except Exception:  # noqa: BLE001 - a look at the screen must not fail for want of a window name
+            return answer
+        named = watching.window(title)
+        return dict(answer, watching=named) if named else answer
 
     def _native_shot(self, tool, max_width, env=None):
         """The screen as ov-desk takes it, or None (not X11, no ov-desk, OPENVIBE_SCREEN_SHOT=0, or it failed)."""

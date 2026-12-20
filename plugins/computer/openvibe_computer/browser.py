@@ -12,7 +12,8 @@ that setting at one.
 On a browser desk (Desks plan D2: a browser alone, no display) the page is also the desk's screen: ``mouse``,
 ``wheel``, ``insert`` and ``keys`` are its mouse and keyboard, and ``frame`` writes one picture of it for the live view.
 
-Every page answer is ``{url, title, text, links}``: the page's visible text (cut at ``MAX_TEXT``) and its first links.
+Every page answer is ``{url, title, text, links, watching}``: the page's visible text (cut at ``MAX_TEXT``), its
+first links, and ``watching`` naming the page for the Now card (``watching.py``).
 """
 
 import base64
@@ -26,6 +27,7 @@ import time
 
 from openvibe_computer.fence import cap_text, fence as fence_text, parse_fenced
 from openvibe_computer.origins import origin_of
+from openvibe_computer.watching import page as _watching_page
 
 MAX_TEXT = 20000
 MAX_PAGE_BYTES = 48 * 1024
@@ -645,6 +647,9 @@ class Browser:
             fenced, nonce = fence_text(capped, origin=origin)
             page = dict(page, url=url, title=title, text=fenced, links=links, elements=elements,
                         fence=nonce, origin=origin, truncated=bool(page.get("truncated") or cut or title_cut or url_cut))
+            named = _watching_page(page)
+            if named:
+                page["watching"] = named
         return page
 
     def open(self, url):
