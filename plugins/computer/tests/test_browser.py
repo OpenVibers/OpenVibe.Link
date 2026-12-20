@@ -106,7 +106,7 @@ class ActorProfileTests(unittest.TestCase):
     def _fake_browser(self, state, frame_origin="https://a.example"):
         """A Browser over a dict state. Origins in state['reject'] make Chromium refuse DOMStorage calls
         for them (frame gone after switching sites, cold storage key); clearDataForOrigin's type list does
-        not include session storage, exactly as in Chromium, so only removeDOMStorageItems clears it."""
+        not include session storage, exactly as in Chromium, so only per-key removeDOMStorageItem clears it."""
         b = Browser("unused", "/unused")
         b._need = lambda: None
         current = [state.get("current", frame_origin)]
@@ -117,9 +117,7 @@ class ActorProfileTests(unittest.TestCase):
             if method == "Storage.setCookies": state["cookies"].extend(params["cookies"])
             if method == "Page.getFrameTree": return {"frameTree": {"frame": {"securityOrigin": current[0]}}}
             if method == "Page.navigate":
-                url = params.get("url", "")
-                current[0] = url.split("?")[0].rstrip("/") if "://" in url else url
-                return {}
+                raise AssertionError("import must not visit any saved origin")
             if method == "DOMStorage.getDOMStorageItems":
                 if params["storageId"]["securityOrigin"] in state.get("reject", set()):
                     raise BrowserError("hardware", "origin not found")
@@ -150,16 +148,21 @@ class ActorProfileTests(unittest.TestCase):
         state = {"cookies": [{"name": "login", "value": "fixture-a", "domain": ".a.example", "path": "/"}, {"name": "login", "value": "fixture-b", "domain": "b.example", "path": "/"}, {"name": "sso", "value": "fixture-c", "domain": "accounts.a.example", "path": "/"}], "origins": {"https://a.example": [["theme", "dark"]], "https://b.example": [["theme", "light"]]}, "session_origins": {"https://a.example": [["tab", "open"]], "https://b.example": [["tab", "b"]]}}
         src = self._fake_browser(state)
         src._note_origin("https://b.example/visited")
-        saved = src.profile_export()
+        saved = src.profile_export(owner_profile=True)
         restarted = {"cookies": [], "origins": {}, "session_origins": {}}
         b = self._fake_browser(restarted)
-        b.profile_import(saved)
-        self.assertEqual(restarted, state)
-        b.profile_sign_out("a.example")
+        restored = b.profile_import(saved, owner_profile=True)
+        self.assertEqual(restored, {"done": False, "pending_origins": ["https://b.example"]})
+        self.assertEqual(restarted["origins"], {"https://a.example": [["theme", "dark"]]})
+        self.assertEqual(restarted["session_origins"], {"https://a.example": [["tab", "open"]]})
+        self.assertEqual(restarted["cookies"], state["cookies"])
+        b.profile_sign_out("a.example", owner_profile=True)
         self.assertEqual([c["domain"] for c in restarted["cookies"]], ["b.example"])
-        self.assertEqual(restarted["origins"], {"https://b.example": [["theme", "light"]]})
-        self.assertEqual(restarted["session_origins"], {"https://b.example": [["tab", "b"]]},
-                         "sign-out clears the site's session storage and leaves other sites' alone")
+        saved = b.profile_export(owner_profile=True)
+        self.assertEqual(restarted["session_origins"], {}, "sign-out clears this site's live session storage")
+        self.assertIn({"origin": "https://b.example", "entries": [["theme", "light"]]}, saved["origins"])
+        self.assertIn({"origin": "https://b.example", "entries": [["tab", "b"]]}, saved["session_origins"],
+                      "sign-out leaves another site's pending state alone")
 
     def test_export_after_switching_sites_keeps_visited_origins_and_omits_rejected(self):
         state = {"cookies": [{"name": "login", "value": "fixture-a", "domain": ".a.example", "path": "/"}],
@@ -170,34 +173,39 @@ class ActorProfileTests(unittest.TestCase):
         b._note_origin("https://a.example/some/page?x=1")                  # visited earlier, then switched away
         b._note_origin("https://a.example:8443/other")
         b.storage_origins.add("https://gone.example")
-        self.assertIn("https://a.example", b.storage_origins)
-        self.assertIn("https://a.example:8443", b.storage_origins, "non-default ports keep their port")
-        saved = b.profile_export()
+        self.assertIn("https://a.example", b._owner_profile_origins)
+        self.assertIn("https://a.example:8443", b._owner_profile_origins, "non-default ports keep their port")
+        saved = b.profile_export(owner_profile=True)
         self.assertEqual([o["origin"] for o in saved["origins"]], ["https://a.example", "https://a.example:8443", "https://b.example"])
         self.assertEqual(saved["omitted_origins"], ["https://gone.example"],
                          "the origin Chromium rejects is omitted and reported, not fatal")
         self.assertEqual(len(saved["cookies"]), 1)
 
-    def test_cold_import_isolates_a_rejected_origin(self):
+    def test_import_isolates_a_rejected_warm_origin(self):
         profile = {"cookies": [{"name": "login", "value": "fixture-a", "domain": ".a.example", "path": "/"}],
                    "origins": [{"origin": "https://a.example", "entries": [["theme", "dark"]]}, {"origin": "https://gone.example", "entries": [["k", "v"]]}],
                    "session_origins": [{"origin": "https://a.example", "entries": [["tab", "open"]]}]}
         restarted = {"cookies": [], "origins": {}, "session_origins": {}, "reject": {"https://gone.example"}}
-        out = self._fake_browser(restarted, frame_origin="about:blank").profile_import(profile)
-        self.assertEqual(out.get("omitted_origins"), ["https://gone.example"])
-        self.assertEqual(restarted["origins"], {"https://a.example": [["theme", "dark"]]})
-        self.assertEqual(restarted["session_origins"], {"https://a.example": [["tab", "open"]]})
+        b = self._fake_browser(restarted, frame_origin="https://gone.example")
+        out = b.profile_import(profile, owner_profile=True)
+        self.assertEqual(out, {"done": False, "omitted_origins": ["https://gone.example"], "pending_origins": ["https://a.example"]})
+        saved = b.profile_export(owner_profile=True)
+        self.assertIn({"origin": "https://a.example", "entries": [["theme", "dark"]]}, saved["origins"])
+        self.assertIn({"origin": "https://a.example", "entries": [["tab", "open"]]}, saved["session_origins"])
         self.assertEqual(len(restarted["cookies"]), 1)
 
-    def test_cold_reopen_restores_local_and_session_storage(self):
+    def test_cold_reopen_defers_both_stores_without_visiting_sites(self):
         profile = {"cookies": [{"name": "login", "value": "fixture-a", "domain": ".a.example", "path": "/"}],
                    "origins": [{"origin": "https://a.example", "entries": [["theme", "dark"]]}, {"origin": "https://b.example", "entries": [["theme", "light"]]}],
                    "session_origins": [{"origin": "https://a.example", "entries": [["tab", "open"]]}, {"origin": "https://b.example", "entries": [["tab", "b"]]}]}
         restarted = {"cookies": [], "origins": {}, "session_origins": {}, "current": "about:blank"}
-        out = self._fake_browser(restarted).profile_import(profile)
-        self.assertNotIn("omitted_origins", out, "cold reopen restores every origin by visiting it, not by reporting it lost")
-        self.assertEqual(restarted["origins"], {"https://a.example": [["theme", "dark"]], "https://b.example": [["theme", "light"]]})
-        self.assertEqual(restarted["session_origins"], {"https://a.example": [["tab", "open"]], "https://b.example": [["tab", "b"]]})
+        browser = self._fake_browser(restarted)
+        out = browser.profile_import(profile, owner_profile=True)
+        self.assertEqual(out, {"done": False, "pending_origins": ["https://a.example", "https://b.example"]})
+        self.assertEqual(restarted["origins"], {})
+        self.assertEqual(restarted["session_origins"], {})
+        self.assertEqual(browser.profile_export(owner_profile=True), profile,
+                         "deferred data is retained in a private save before the owner opens the site")
 
     def test_compact_measure_admits_a_valid_snapshot_spaced_json_would_refuse(self):
         # A snapshot whose compact form fits the 47,000 budget but whose spaced form does not: the old
@@ -209,7 +217,7 @@ class ActorProfileTests(unittest.TestCase):
             state = {"cookies": cookies, "origins": {"https://a.example": [["theme", "dark"]]}, "session_origins": {}}
             probe = {"cookies": cookies, "origins": [{"origin": "https://a.example", "entries": [["theme", "dark"]]}], "session_origins": [{"origin": "https://a.example", "entries": []}]}
             if len(json.dumps(probe, separators=(",", ":")).encode()) <= 47000 < len(json.dumps(probe).encode()):
-                saved = self._fake_browser(state).profile_export()
+                saved = self._fake_browser(state).profile_export(owner_profile=True)
                 break
         self.assertIsNotNone(saved, "fixture calibrated: compact fits, spaced does not")
         self.assertLessEqual(len(json.dumps(saved, separators=(",", ":")).encode()), 47000)
@@ -222,10 +230,10 @@ class ActorProfileTests(unittest.TestCase):
                  "session_origins": {"https://a.example": [["tab", "open"], ["draft", "hello"]]}}
         b = self._fake_browser(state)
         b.storage_origins.add("https://a.example")
-        b.profile_sign_out("a.example")
+        b.profile_sign_out("a.example", owner_profile=True)
         self.assertEqual(state["session_origins"], {}, "the live tab's session storage is cleared per key")
-        saved = b.profile_export()
-        self.assertTrue(all(not s["entries"] for s in saved["session_origins"]), "a later save does not resurrect the forgotten session state")
+        saved = b.profile_export(owner_profile=True)
+        self.assertTrue(all(not s["entries"] for s in saved.get("session_origins", [])), "a later save does not resurrect the forgotten session state")
         self.assertEqual(saved["cookies"], [], "nor the forgotten cookie")
 
     def test_empty_session_metadata_alone_can_bust_the_budget_and_is_omitted(self):
@@ -234,7 +242,7 @@ class ActorProfileTests(unittest.TestCase):
                  "session_origins": {f"https://s{i}.example": [] for i in range(60)}}
         b = self._fake_browser(state)
         b.storage_origins.update(state["session_origins"])
-        saved = b.profile_export()
+        saved = b.profile_export(owner_profile=True)
         self.assertEqual(len(saved["cookies"]), 1, "the cookie save is retained")
         self.assertEqual(saved["session_origins"], [], "empty session metadata is omitted to fit the final budget")
         self.assertLessEqual(len(json.dumps(saved).encode()), 47000, "the measured final form fits the limit a reopen applies")
@@ -243,7 +251,7 @@ class ActorProfileTests(unittest.TestCase):
         state = {"cookies": [{"name": "login", "value": "fixture-a", "domain": ".a.example", "path": "/"}],
                  "origins": {"https://a.example": [["theme", "dark"]]},
                  "session_origins": {"https://a.example": [["draft", "x" * 48000]]}}
-        saved = self._fake_browser(state).profile_export()
+        saved = self._fake_browser(state).profile_export(owner_profile=True)
         self.assertEqual(saved["origins"], [{"origin": "https://a.example", "entries": [["theme", "dark"]]}],
                          "cookie/local sign-in data is retained")
         self.assertEqual(saved["session_origins"], [], "the oversize session draft is omitted")
