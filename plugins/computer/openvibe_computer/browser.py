@@ -55,6 +55,12 @@ EXACT_HTTPS_ORIGIN = re.compile(r"^https://[a-z0-9.-]+(:[0-9]{1,5})?$")
 _blind_fill_lock = threading.Lock()
 _blind_fill_ids = {}
 # What Storage.setCookies takes back of what Storage.getCookies gives.
+def _profile_bytes(profile):
+    """The budget both sides apply: compact JSON bytes (Run seals compact JSON), so a valid
+    46,995-47,000-byte cookie/local snapshot is measured the same way here and there."""
+    return len(json.dumps(profile, separators=(",", ":")).encode())
+
+
 COOKIE_FIELDS = ("name", "value", "domain", "path", "secure", "httpOnly", "sameSite", "priority", "sourceScheme",
                  "sourcePort", "partitionKey")   # pages opened from pages (a sign-in popup, a new tab) followed at most this deep
 KEY_CODES = {
@@ -1026,13 +1032,13 @@ class Browser:
         # so what Run seals is exactly what this size check measured (and what a reopen accepts).
         if omitted:
             out["omitted_origins"] = omitted
-        if len(json.dumps(out).encode()) > 47000 and session_stores:
+        if _profile_bytes(out) > 47000 and session_stores:
             # Session storage — a large draft, or even empty per-origin metadata — must not block the
             # cookie/local sign-in save: retain those, omit session storage, and report what was left out.
             omitted.extend(s["origin"] for s in session_stores if s["entries"])
             out["session_origins"] = []
             out["omitted_origins"] = omitted
-        if len(json.dumps(out).encode()) > 47000:
+        if _profile_bytes(out) > 47000:
             raise BrowserError("profile_too_large", "Saved sign-ins exceed this computer's limit")
         return out
 
@@ -1041,18 +1047,38 @@ class Browser:
         self.restore_cookies(profile.get("cookies", []))
         omitted = []
 
+        def current_origin():
+            try:
+                return self.call("Page.getFrameTree", {}).get("frameTree", {}).get("frame", {}).get("securityOrigin")
+            except BrowserError:
+                return None
+
         def restore(stores, is_local):
             for store in stores:
                 origin = store["origin"]
                 if not origin.startswith(("https://", "http://")):
                     raise BrowserError("bad_value", "Invalid saved site")
                 self.storage_origins.add(origin)
+                entries = store.get("entries", [])
+                if not entries:
+                    continue
                 try:
-                    for key, value in store.get("entries", []):
+                    # Chromium rejects DOMStorage writes for an origin with no live frame (cold reopen):
+                    # bring the tab to the origin first (its session storage then persists in this tab),
+                    # exactly as a warm restore already finds it. A failure omits only this origin.
+                    if current_origin() != origin:
+                        r = self.call("Page.navigate", {"url": origin + "/"})
+                        if r.get("errorText"):
+                            raise BrowserError("hardware", "could not open %s for profile restore: %s" % (origin, r["errorText"]))
+                        for _ in range(40):
+                            if current_origin() == origin:
+                                break
+                            time.sleep(0.05)
+                        else:
+                            raise BrowserError("hardware", "could not open %s for profile restore" % origin)
+                    for key, value in entries:
                         self.call("DOMStorage.setDOMStorageItem", {"storageId": {"securityOrigin": origin, "isLocalStorage": is_local}, "key": key, "value": value})
                 except BrowserError:
-                    # Chromium rejects some origins cold (no frame/tab for them yet): skip that origin
-                    # and report it rather than failing the whole restore.
                     if origin not in omitted:
                         omitted.append(origin)
 

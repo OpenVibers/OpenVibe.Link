@@ -109,17 +109,24 @@ class ActorProfileTests(unittest.TestCase):
         not include session storage, exactly as in Chromium, so only removeDOMStorageItems clears it."""
         b = Browser("unused", "/unused")
         b._need = lambda: None
+        current = [state.get("current", frame_origin)]
 
         def call(method, params=None, **kw):
             params = params or {}
             if method == "Storage.getCookies": return {"cookies": state["cookies"]}
             if method == "Storage.setCookies": state["cookies"].extend(params["cookies"])
-            if method == "Page.getFrameTree": return {"frameTree": {"frame": {"securityOrigin": frame_origin}}}
+            if method == "Page.getFrameTree": return {"frameTree": {"frame": {"securityOrigin": current[0]}}}
+            if method == "Page.navigate":
+                url = params.get("url", "")
+                current[0] = url.split("?")[0].rstrip("/") if "://" in url else url
+                return {}
             if method == "DOMStorage.getDOMStorageItems":
                 if params["storageId"]["securityOrigin"] in state.get("reject", set()):
                     raise BrowserError("hardware", "origin not found")
                 return {"entries": state["origins" if params["storageId"]["isLocalStorage"] else "session_origins"].get(params["storageId"]["securityOrigin"], [])}
             if method == "DOMStorage.setDOMStorageItem":
+                if params["storageId"]["securityOrigin"] != current[0]:
+                    raise BrowserError("hardware", "origin not found")   # Chromium rejects writes with no live frame
                 if params["storageId"]["securityOrigin"] in state.get("reject", set()):
                     raise BrowserError("hardware", "origin not found")
                 state["origins" if params["storageId"]["isLocalStorage"] else "session_origins"].setdefault(params["storageId"]["securityOrigin"], []).append([params["key"], params["value"]])
@@ -181,6 +188,33 @@ class ActorProfileTests(unittest.TestCase):
         self.assertEqual(restarted["origins"], {"https://a.example": [["theme", "dark"]]})
         self.assertEqual(restarted["session_origins"], {"https://a.example": [["tab", "open"]]})
         self.assertEqual(len(restarted["cookies"]), 1)
+
+    def test_cold_reopen_restores_local_and_session_storage(self):
+        profile = {"cookies": [{"name": "login", "value": "fixture-a", "domain": ".a.example", "path": "/"}],
+                   "origins": [{"origin": "https://a.example", "entries": [["theme", "dark"]]}, {"origin": "https://b.example", "entries": [["theme", "light"]]}],
+                   "session_origins": [{"origin": "https://a.example", "entries": [["tab", "open"]]}, {"origin": "https://b.example", "entries": [["tab", "b"]]}]}
+        restarted = {"cookies": [], "origins": {}, "session_origins": {}, "current": "about:blank"}
+        out = self._fake_browser(restarted).profile_import(profile)
+        self.assertNotIn("omitted_origins", out, "cold reopen restores every origin by visiting it, not by reporting it lost")
+        self.assertEqual(restarted["origins"], {"https://a.example": [["theme", "dark"]], "https://b.example": [["theme", "light"]]})
+        self.assertEqual(restarted["session_origins"], {"https://a.example": [["tab", "open"]], "https://b.example": [["tab", "b"]]})
+
+    def test_compact_measure_admits_a_valid_snapshot_spaced_json_would_refuse(self):
+        # A snapshot whose compact form fits the 47,000 budget but whose spaced form does not: the old
+        # spaced measure refused it, the shared compact measure (Run's) admits it. Sizes are calibrated
+        # here so the premise (compact <= limit < spaced) holds by construction.
+        saved = None
+        for vlen in range(220, 40, -4):
+            cookies = [{"name": f"n{i}", "value": "v" * vlen, "domain": ".a.example", "path": "/"} for i in range(280)]
+            state = {"cookies": cookies, "origins": {"https://a.example": [["theme", "dark"]]}, "session_origins": {}}
+            probe = {"cookies": cookies, "origins": [{"origin": "https://a.example", "entries": [["theme", "dark"]]}], "session_origins": [{"origin": "https://a.example", "entries": []}]}
+            if len(json.dumps(probe, separators=(",", ":")).encode()) <= 47000 < len(json.dumps(probe).encode()):
+                saved = self._fake_browser(state).profile_export()
+                break
+        self.assertIsNotNone(saved, "fixture calibrated: compact fits, spaced does not")
+        self.assertLessEqual(len(json.dumps(saved, separators=(",", ":")).encode()), 47000)
+        self.assertGreater(len(json.dumps(saved).encode()), 47000,
+                           "…although spaced JSON would measure over it (the old refusal)")
 
     def test_active_signout_clears_live_session_and_export_does_not_resurrect_it(self):
         state = {"cookies": [{"name": "login", "value": "fixture-a", "domain": ".a.example", "path": "/"}],

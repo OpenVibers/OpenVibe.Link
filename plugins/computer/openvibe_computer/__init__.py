@@ -2754,7 +2754,7 @@ class Computer(Plugin):
         if action.startswith("profile_"):
             if not desk or desk == "main":
                 raise Fault("not_allowed", "Saved sign-ins belong to a private desk")
-            if action == "profile_import" and (not isinstance(v.get("profile"), dict) or len(json.dumps(v["profile"])) > 47000):
+            if action == "profile_import" and (not isinstance(v.get("profile"), dict) or len(json.dumps(v["profile"], separators=(",", ":"))) > 47000):
                 raise Fault("bad_value", "Invalid saved sign-ins")
             if action == "profile_sign_out" and (not isinstance(v.get("site"), str) or not re.fullmatch(r"[a-z0-9.-]{1,253}", v["site"])):
                 raise Fault("bad_value", "Invalid site")
