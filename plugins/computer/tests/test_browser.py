@@ -104,7 +104,7 @@ class BrowserRetirementTests(unittest.TestCase):
 
 class ActorProfileTests(unittest.TestCase):
     def test_restart_and_site_only_signout(self):
-        state = {"cookies": [{"name": "login", "value": "fixture-a", "domain": ".a.example", "path": "/"}, {"name": "login", "value": "fixture-b", "domain": "b.example", "path": "/"}, {"name": "sso", "value": "fixture-c", "domain": "accounts.a.example", "path": "/"}], "origins": {"https://a.example": [["theme", "dark"]]}}
+        state = {"cookies": [{"name": "login", "value": "fixture-a", "domain": ".a.example", "path": "/"}, {"name": "login", "value": "fixture-b", "domain": "b.example", "path": "/"}, {"name": "sso", "value": "fixture-c", "domain": "accounts.a.example", "path": "/"}], "origins": {"https://a.example": [["theme", "dark"]]}, "session_origins": {"https://a.example": [["tab", "open"]]}}
         def browser(state):
             b = Browser("unused", "/unused")
             b._need = lambda: None
@@ -113,21 +113,22 @@ class ActorProfileTests(unittest.TestCase):
                 if method == "Storage.getCookies": return {"cookies": state["cookies"]}
                 if method == "Storage.setCookies": state["cookies"].extend(params["cookies"])
                 if method == "Page.getFrameTree": return {"frameTree": {"frame": {"securityOrigin": "https://a.example"}}}
-                if method == "DOMStorage.getDOMStorageItems": return {"entries": state["origins"].get(params["storageId"]["securityOrigin"], [])}
-                if method == "DOMStorage.setDOMStorageItem": state["origins"].setdefault(params["storageId"]["securityOrigin"], []).append([params["key"], params["value"]])
+                if method == "DOMStorage.getDOMStorageItems": return {"entries": state["origins" if params["storageId"]["isLocalStorage"] else "session_origins"].get(params["storageId"]["securityOrigin"], [])}
+                if method == "DOMStorage.setDOMStorageItem": state["origins" if params["storageId"]["isLocalStorage"] else "session_origins"].setdefault(params["storageId"]["securityOrigin"], []).append([params["key"], params["value"]])
                 if method == "Network.deleteCookies": state["cookies"] = [c for c in state["cookies"] if c["domain"] != params["domain"]]
-                if method == "Storage.clearDataForOrigin": state["origins"].pop(params["origin"], None)
+                if method == "Storage.clearDataForOrigin": state["origins"].pop(params["origin"], None); state["session_origins"].pop(params["origin"], None)
                 return {}
             b.call = call
             return b
         saved = browser(state).profile_export()
-        restarted = {"cookies": [], "origins": {}}
+        restarted = {"cookies": [], "origins": {}, "session_origins": {}}
         b = browser(restarted)
         b.profile_import(saved)
         self.assertEqual(restarted, state)
         b.profile_sign_out("a.example")
         self.assertEqual([c["domain"] for c in restarted["cookies"]], ["b.example"])
         self.assertEqual(restarted["origins"], {})
+        self.assertEqual(restarted["session_origins"], {})
 
 
 class FakeBrowser:

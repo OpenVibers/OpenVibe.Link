@@ -986,10 +986,16 @@ class Browser:
                 visit(child)
         visit(frame)
         stores = []
+        session_stores = []
         for origin in sorted(self.storage_origins):
             entries = self.call("DOMStorage.getDOMStorageItems", {"storageId": {"securityOrigin": origin, "isLocalStorage": True}}).get("entries", [])
             stores.append({"origin": origin, "entries": entries})
-        out = {"cookies": [{k: c[k] for k in COOKIE_FIELDS if k in c} for c in cookies], "origins": stores}
+            # Session storage too (II.7): a sign-in can live there as surely as in a cookie, and a profile
+            # move that dropped it silently un-signed the person on the far side.
+            sentries = self.call("DOMStorage.getDOMStorageItems", {"storageId": {"securityOrigin": origin, "isLocalStorage": False}}).get("entries", [])
+            session_stores.append({"origin": origin, "entries": sentries})
+        out = {"cookies": [{k: c[k] for k in COOKIE_FIELDS if k in c} for c in cookies], "origins": stores,
+               "session_origins": session_stores}
         if len(json.dumps(out).encode()) > 47000:
             raise BrowserError("profile_too_large", "Saved sign-ins exceed this computer's limit")
         return out
@@ -1004,6 +1010,15 @@ class Browser:
             self.storage_origins.add(origin)
             for key, value in store.get("entries", []):
                 self.call("DOMStorage.setDOMStorageItem", {"storageId": {"securityOrigin": origin, "isLocalStorage": True}, "key": key, "value": value})
+        # Session stores (II.7): absent in exports saved before they were carried — those imports simply
+        # restore no session storage, exactly as they did before this key existed.
+        for store in profile.get("session_origins", []):
+            origin = store["origin"]
+            if not origin.startswith(("https://", "http://")):
+                raise BrowserError("bad_value", "Invalid saved site")
+            self.storage_origins.add(origin)
+            for key, value in store.get("entries", []):
+                self.call("DOMStorage.setDOMStorageItem", {"storageId": {"securityOrigin": origin, "isLocalStorage": False}, "key": key, "value": value})
         return {"done": True}
 
     def profile_sign_out(self, site):
