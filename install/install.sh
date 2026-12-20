@@ -1551,12 +1551,16 @@ if [ "$SERVICE" = 1 ] && [ -z "$LOCAL" ] && [ "$(uname -s)" = Linux ] && command
 #!/usr/bin/env python3
 """OpenVibe Link, kept current (Link v0.78). When the latest release is newer than this machine's Link and nothing is
 running here, that release's install.sh is checked against its SHA256SUMS and run with the flags the machine was
-installed with (/etc/openvibe-link/install-args), which keeps its pairing. Prints one line saying what it did."""
-import hashlib, json, os, re, shlex, subprocess, sys, tempfile, time, urllib.request
+installed with (/etc/openvibe-link/install-args), which keeps its pairing. The swap is staged: the release is
+downloaded beside a phase file written to disk, the binary and databases are copied first, and a failed or
+interrupted install rolls both back on the next look. Prints one line saying what it did."""
+import hashlib, json, os, re, shlex, shutil, subprocess, sys, time, urllib.request
 
 REPO = os.environ.get("OPENVIBE_LINK_REPO", "https://github.com/OpenVibers/OpenVibe.Link")
 ARGS = os.environ.get("OPENVIBE_LINK_INSTALL_ARGS", "/etc/openvibe-link/install-args")
 OFF = os.environ.get("OPENVIBE_LINK_NO_AUTO_UPDATE", "/etc/openvibe-link/no-auto-update")
+UPDATE_DIR = os.environ.get("OPENVIBE_LINK_UPDATE_DIR", "/var/lib/openvibe-link/update")
+STATE_DIR = os.environ.get("OPENVIBE_LINK_STATE", "/var/lib/openvibe-link")
 # A busy machine is watched for an idle moment instead of skipped (12-10: ov-node-01 runs ~400 CI jobs an hour, so it
 # was never idle at the one look every six hours and stayed on an old Link). Every STEP seconds for up to WAIT.
 WAIT = float(os.environ.get("OPENVIBE_LINK_UPDATE_WAIT", "5400"))
@@ -1569,7 +1573,11 @@ def run(argv, timeout=30):
 
 
 def installed():
-    m = SEMVER.search(run(["openvibe-link", "--version"]).stdout or "")
+    try:
+        out = run(["openvibe-link", "--version"]).stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        return None   # a binary broken mid-swap cannot answer; recovery below treats that as not installed
+    m = SEMVER.search(out)
     return tuple(map(int, m.groups())) if m else None
 
 
@@ -1601,11 +1609,90 @@ def get(url, path):
         f.write(r.read())
 
 
+def binary_path():
+    found = os.environ.get("OPENVIBE_LINK_BINARY") or shutil.which("openvibe-link")
+    if found:
+        return found
+    fallback = "/usr/local/bin/openvibe-link"
+    return fallback if os.path.isfile(fallback) else None
+
+
+def phase_file():
+    return os.path.join(UPDATE_DIR, "phase.json")
+
+
+def read_phase():
+    try:
+        return json.load(open(phase_file()))
+    except (OSError, ValueError):
+        return None
+
+
+def write_phase(phase, tag, version):
+    os.makedirs(UPDATE_DIR, exist_ok=True)
+    tmp = phase_file() + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"phase": phase, "tag": tag, "version": list(version)}, f)
+    os.replace(tmp, phase_file())
+
+
+def db_files():
+    if not os.path.isdir(STATE_DIR):
+        return []
+    return [os.path.join(STATE_DIR, n) for n in sorted(os.listdir(STATE_DIR))
+            if n.endswith((".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3")) and os.path.isfile(os.path.join(STATE_DIR, n))]
+
+
+def backup():
+    bdir = os.path.join(UPDATE_DIR, "backup")
+    os.makedirs(os.path.join(bdir, "db"), exist_ok=True)
+    binary = binary_path()
+    if binary and os.path.isfile(binary):
+        shutil.copy2(binary, os.path.join(bdir, "openvibe-link"))
+    for path in db_files():
+        shutil.copy2(path, os.path.join(bdir, "db", os.path.basename(path)))
+
+
+def restore():
+    bdir = os.path.join(UPDATE_DIR, "backup")
+    saved = os.path.join(bdir, "openvibe-link")
+    binary = binary_path()
+    if binary and os.path.isfile(saved):
+        shutil.copy2(saved, binary)
+        os.chmod(binary, 0o755)
+    dbdir = os.path.join(bdir, "db")
+    if os.path.isdir(dbdir):
+        os.makedirs(STATE_DIR, exist_ok=True)
+        for name in os.listdir(dbdir):
+            shutil.copy2(os.path.join(dbdir, name), os.path.join(STATE_DIR, name))
+
+
+def clear_stage(tag):
+    shutil.rmtree(os.path.join(UPDATE_DIR, "stage-" + str(tag)), ignore_errors=True)
+    shutil.rmtree(os.path.join(UPDATE_DIR, "backup"), ignore_errors=True)
+
+
 def main():
     if os.path.exists(OFF):
         print("automatic updates are off")
         return 0
-    have, want = installed(), latest()
+    have = installed()
+    # Recovery first: a previous run stopped mid-swap. The phase was written to disk before the swap, so the
+    # next look either confirms the finished install or rolls the binary and databases back from the backup.
+    ph = read_phase()
+    if ph and ph.get("phase") in ("staged", "swap"):
+        target = tuple(ph.get("version") or ())
+        if have and target and have >= target:
+            write_phase("done", ph.get("tag"), target)
+            clear_stage(ph.get("tag"))
+            print("recovered: %s finished installing before the stop; confirmed" % ph.get("tag"))
+            return 0
+        restore()
+        write_phase("rolled-back", ph.get("tag"), target)
+        clear_stage(ph.get("tag"))
+        print("recovered: %s never finished installing; rolled back" % ph.get("tag"))
+        return 1
+    want = latest()
     if not have or not want:
         print("could not tell the versions apart (have %s, latest %s)" % (have, want))
         return 0
@@ -1621,19 +1708,35 @@ def main():
         print("v%d.%d.%d is out; waiting: %s" % (want + (why,)))
         return 0
     tag = "v%d.%d.%d" % want
-    with tempfile.TemporaryDirectory() as d:
-        script, sums = os.path.join(d, "install.sh"), os.path.join(d, "SHA256SUMS")
-        get("%s/releases/download/%s/install.sh" % (REPO, tag), script)
-        get("%s/releases/download/%s/SHA256SUMS" % (REPO, tag), sums)
-        digest = hashlib.sha256(open(script, "rb").read()).hexdigest()
-        listed = [line.split()[0] for line in open(sums) if line.strip().endswith(" install.sh") or line.strip().endswith("*install.sh")]
-        if listed != [digest]:
-            print("refused %s: its install.sh does not match its SHA256SUMS" % tag)
-            return 1
-        args = shlex.split(open(ARGS).read()) if os.path.exists(ARGS) else []
-        print("updating v%d.%d.%d to %s" % (have + (tag,)))
-        r = subprocess.run(["sh", script, "--version", tag] + args, timeout=3600)
-        return r.returncode
+    stage = os.path.join(UPDATE_DIR, "stage-" + tag)
+    os.makedirs(stage, exist_ok=True)
+    script, sums = os.path.join(stage, "install.sh"), os.path.join(stage, "SHA256SUMS")
+    get("%s/releases/download/%s/install.sh" % (REPO, tag), script)
+    get("%s/releases/download/%s/SHA256SUMS" % (REPO, tag), sums)
+    digest = hashlib.sha256(open(script, "rb").read()).hexdigest()
+    listed = [line.split()[0] for line in open(sums) if line.strip().endswith(" install.sh") or line.strip().endswith("*install.sh")]
+    if listed != [digest]:
+        shutil.rmtree(stage, ignore_errors=True)
+        print("refused %s: its install.sh does not match its SHA256SUMS" % tag)
+        return 1
+    args = shlex.split(open(ARGS).read()) if os.path.exists(ARGS) else []
+    backup()
+    write_phase("staged", tag, want)
+    print("updating v%d.%d.%d to %s" % (have + (tag,)))
+    write_phase("swap", tag, want)
+    try:
+        rc = subprocess.run(["sh", script, "--version", tag] + args, timeout=3600).returncode
+    except (subprocess.SubprocessError, OSError):
+        rc = 1
+    if rc == 0:
+        write_phase("done", tag, want)
+        clear_stage(tag)
+        return 0
+    restore()
+    write_phase("rolled-back", tag, want)
+    clear_stage(tag)
+    print("rolled back %s: the installer exited %s; the previous version and data were restored" % (tag, rc))
+    return 1
 
 
 if __name__ == "__main__":

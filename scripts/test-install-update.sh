@@ -25,8 +25,17 @@ python3 - "$T" <<'PY'
 import hashlib, http.server, json, os, subprocess, sys, threading
 
 T = sys.argv[1]
-INSTALL = b"#!/bin/sh\necho \"$@\" > \"$MARK\"\n"
-state = {"sums": hashlib.sha256(INSTALL).hexdigest()}
+# The fake release's installer: records its flags, swaps the binary (via $OPENVIBE_LINK_BINARY) and migrates the db.
+SUCCESS_INSTALL = (b"#!/bin/sh\necho \"$@\" > \"$MARK\"\n"
+                   b"printf '#!/bin/sh\\ncase \"$1\" in --version) echo \"openvibe-link 0.80.0\";; esac\\n' > \"$OPENVIBE_LINK_BINARY\"\n"
+                   b"chmod 0755 \"$OPENVIBE_LINK_BINARY\"\n"
+                   b"echo migrated >> \"$OPENVIBE_LINK_STATE/link.db\"\n")
+FAIL_INSTALL = (b"#!/bin/sh\necho \"$@\" > \"$MARK\"\n"
+                b"printf 'broken-binary\\n' > \"$OPENVIBE_LINK_BINARY\"\n"
+                b"echo corrupt >> \"$OPENVIBE_LINK_STATE/link.db\"\n"
+                b"exit 3\n")
+state = {"install": SUCCESS_INSTALL}
+state["sums"] = hashlib.sha256(state["install"]).hexdigest()
 
 
 class Site(http.server.BaseHTTPRequestHandler):
@@ -44,7 +53,7 @@ class Site(http.server.BaseHTTPRequestHandler):
         elif self.path == "/releases/download/v0.80.0/install.sh":
             self.send_response(200)
             self.end_headers()
-            self.wfile.write(INSTALL)
+            self.wfile.write(state["install"])
         elif self.path == "/releases/download/v0.80.0/SHA256SUMS":
             self.send_response(200)
             self.end_headers()
@@ -59,15 +68,27 @@ threading.Thread(target=srv.serve_forever, daemon=True).start()
 bin_dir = os.path.join(T, "bin")
 os.makedirs(bin_dir)
 status = os.path.join(T, "status.json")
-with open(os.path.join(bin_dir, "openvibe-link"), "w") as f:
-    f.write('#!/bin/sh\ncase "$1" in --version) echo "openvibe-link $HAVE";; status) cat "%s";; esac\n' % status)
-os.chmod(os.path.join(bin_dir, "openvibe-link"), 0o755)
+BIN = os.path.join(bin_dir, "openvibe-link")
+ORIGINAL_BIN = ('#!/bin/sh\ncase "$1" in --version) echo "openvibe-link $HAVE";; status) cat "%s";; esac\n' % status).encode()
+state_dir = os.path.join(T, "state")
+os.makedirs(state_dir)
+DB = os.path.join(state_dir, "link.db")
+ORIGINAL_DB = b"db-v0.76\n"
+UPDATE_DIR = os.path.join(T, "update")
+PHASE = os.path.join(UPDATE_DIR, "phase.json")
+def reset_fixtures():
+    open(BIN, "wb").write(ORIGINAL_BIN)
+    os.chmod(BIN, 0o755)
+    open(DB, "wb").write(ORIGINAL_DB)
+reset_fixtures()
 args = os.path.join(T, "install-args")
 open(args, "w").write(" '--worker' '--name' 'Ada'\\''s box'\n")
 mark = os.path.join(T, "ran")
 
 
-def run(have, st, off=False, wait="0", step="0.1", idle_after=None):
+def run(have, st, off=False, wait="0", step="0.1", idle_after=None, preset=False):
+    if not preset:
+        reset_fixtures()
     open(status, "w").write(json.dumps(st))
     flip = None
     if idle_after is not None:
@@ -78,14 +99,15 @@ def run(have, st, off=False, wait="0", step="0.1", idle_after=None):
     env = dict(os.environ, PATH=bin_dir + os.pathsep + os.environ["PATH"], HAVE=have, MARK=mark,
                OPENVIBE_LINK_REPO="http://127.0.0.1:%d" % srv.server_address[1], OPENVIBE_LINK_INSTALL_ARGS=args,
                OPENVIBE_LINK_NO_AUTO_UPDATE=os.path.join(T, "off" if off else "absent"),
-               OPENVIBE_LINK_UPDATE_WAIT=wait, OPENVIBE_LINK_UPDATE_STEP=step)
+               OPENVIBE_LINK_UPDATE_WAIT=wait, OPENVIBE_LINK_UPDATE_STEP=step,
+               OPENVIBE_LINK_UPDATE_DIR=UPDATE_DIR, OPENVIBE_LINK_STATE=state_dir, OPENVIBE_LINK_BINARY=BIN)
     if off:
         open(os.path.join(T, "off"), "w").close()
     r = subprocess.run([sys.executable, "-I", os.path.join(T, "update-link.py")], env=env, capture_output=True, text=True, timeout=60)
     if flip:
         flip.cancel()
     ran = open(mark).read().strip() if os.path.exists(mark) else None
-    return r.returncode, r.stdout.strip(), ran
+    return r.returncode, (r.stdout + r.stderr).strip(), ran
 
 
 idle = {"jobs": [], "screen": {"state": "off"}}
@@ -109,6 +131,38 @@ os.remove(os.path.join(T, "off"))
 state["sums"] = "f" * 64
 code, out, ran = run("0.76.0", idle)
 assert code == 1 and ran is None and "does not match" in out, (code, out, ran)
-print("update-link: installs a newer release only when idle and checked, with the saved flags; current and off do nothing")
+# Staged swap: a successful install keeps its migrated db, records phase done and clears the stage+backup.
+state["sums"] = hashlib.sha256(SUCCESS_INSTALL).hexdigest()
+code, out, ran = run("0.76.0", idle)
+assert code == 0 and ran == "--version v0.80.0 --worker --name Ada's box", (code, out, ran)
+assert open(DB, "rb").read() == b"db-v0.76\nmigrated\n", "the migrated db survives a successful swap"
+phase = json.load(open(PHASE))
+assert phase["phase"] == "done" and phase["tag"] == "v0.80.0", phase
+assert not os.path.exists(os.path.join(UPDATE_DIR, "stage-v0.80.0")), "staging is cleared on success"
+assert not os.path.exists(os.path.join(UPDATE_DIR, "backup")), "the backup is cleared on success"
+# A failing installer rolls the binary and the db back to their pre-swap bytes.
+state["install"] = FAIL_INSTALL
+state["sums"] = hashlib.sha256(FAIL_INSTALL).hexdigest()
+code, out, ran = run("0.76.0", idle)
+assert code == 1 and "rolled back" in out, (code, out, ran)
+assert open(BIN, "rb").read() == ORIGINAL_BIN, "the binary is restored byte for byte"
+assert open(DB, "rb").read() == ORIGINAL_DB, "the db is restored byte for byte"
+assert json.load(open(PHASE))["phase"] == "rolled-back"
+state["install"] = SUCCESS_INSTALL
+state["sums"] = hashlib.sha256(SUCCESS_INSTALL).hexdigest()
+# A crash mid-swap (phase staged, backup present, live files damaged) recovers on the next run without installing.
+backup_dir = os.path.join(UPDATE_DIR, "backup")
+os.makedirs(os.path.join(backup_dir, "db"), exist_ok=True)
+open(os.path.join(backup_dir, "openvibe-link"), "wb").write(ORIGINAL_BIN)
+open(os.path.join(backup_dir, "db", "link.db"), "wb").write(ORIGINAL_DB)
+json.dump({"phase": "staged", "tag": "v0.80.0", "version": [0, 80, 0]}, open(PHASE, "w"))
+open(BIN, "wb").write(b"broken-binary\n")
+open(DB, "wb").write(b"corrupt\n")
+code, out, ran = run("0.76.0", idle, preset=True)
+assert code == 1 and "rolled back" in out and ran is None, (code, out, ran)
+assert open(BIN, "rb").read() == ORIGINAL_BIN, "recovery restores the binary"
+assert open(DB, "rb").read() == ORIGINAL_DB, "recovery restores the db"
+assert json.load(open(PHASE))["phase"] == "rolled-back"
+print("update-link: installs a newer release only when idle and checked, with the saved flags; current and off do nothing; staged swaps roll back")
 PY
 echo "test-install-update: ok"
