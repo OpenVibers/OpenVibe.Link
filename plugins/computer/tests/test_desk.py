@@ -388,7 +388,12 @@ class DeskPluginTest(unittest.TestCase):
     def test_describe_offers_the_desk(self):
         caps = self.boot("trusted")[0]["capabilities"]
         self.assertEqual(caps["desk"], {"level": "trusted", "window_manager": "metacity", "input": True, "screen": True,
-                                        "named": True, "max_desks": default_max_desks(), "kinds": ["desktop", "browser"], "profiles": True})
+                                        "named": True, "max_desks": default_max_desks(), "kinds": ["desktop", "browser"],
+                                        "agent_seat": False,
+                                        "method": {"rung": 1, "id": "own_space", "name": "Own space, own input",
+                                                   "pointer": False, "focus": False, "clipboard": False,
+                                                   "visible": False, "needs_screen": False},
+                                        "profiles": True})
 
     def test_observe_reports_but_does_not_start(self):
         self.boot("observe")

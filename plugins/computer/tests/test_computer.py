@@ -607,7 +607,10 @@ class ComputerTest(unittest.TestCase):
         self.assertIsNone(Computer(which=xdo, env={}, platform="linux")._input_tool(), "no session")
         self.assertEqual(Computer(which=lambda n: "/opt/homebrew/bin/cliclick" if n == "cliclick" else None, env={}, platform="darwin")._input_tool(), "cliclick")
         caps = self.boot_input("trusted")[0]["capabilities"]
-        self.assertEqual(caps["input"], {"level": "trusted", "tool": "xdotool", "scroll": True})
+        self.assertEqual(caps["input"], {"level": "trusted", "tool": "xdotool", "scroll": True, "agent_seat": False,
+                                         "method": {"rung": 6, "id": "foreground", "name": "Foreground with consent",
+                                                    "pointer": True, "focus": True, "clipboard": False,
+                                                    "visible": True, "needs_screen": True}})
 
     def test_input_is_an_acting_command(self):
         self.boot_input("observe")
@@ -648,6 +651,66 @@ class ComputerTest(unittest.TestCase):
             r = reply(self.out, self.cmd("input", value))
             self.assertEqual((r["op"], r["fault_code"]), ("nack", code), value)
         self.assertEqual(len(self.argvs), before)
+
+    def test_method_ladder_names_every_rung(self):
+        from openvibe_computer.method import ANSWERS, RUNGS, method_for, rung_dict
+        self.assertEqual([r for r, _i, _n, _a in RUNGS], [1, 2, 3, 4, 5, 6])
+        for rung in (1, 2, 3, 4, 5, 6):
+            m = rung_dict(rung)
+            self.assertEqual(m["rung"], rung)
+            self.assertEqual([k for k in m if k in ANSWERS], list(ANSWERS))
+        six = method_for("xdotool")
+        self.assertEqual((six["id"], six["pointer"], six["focus"], six["clipboard"], six["visible"], six["needs_screen"]),
+                         ("foreground", True, True, False, True, True))
+        self.assertEqual(method_for("cliclick")["rung"], 6)
+        self.assertEqual(method_for("page")["rung"], 3)
+        self.assertEqual(method_for("xdotool", own_display=True)["rung"], 1)
+        self.assertEqual(method_for("xdotool", lent=True)["rung"], 1)
+        self.assertFalse(any(rung_dict(1)[a] for a in ANSWERS), "own space never touches the person's desktop")
+        six["rung"] = 99
+        self.assertEqual(method_for("xdotool")["rung"], 6, "a returned method is a copy, not the table")
+
+    def test_input_receipt_names_the_foreground_method(self):
+        self.boot_input("trusted")
+        r = reply(self.out, self.cmd("input", {"action": "click", "x": 10, "y": 10, "receipt": True}))
+        self.assertEqual(r["op"], "ack", r)
+        method = r["data"]["method"]
+        self.assertEqual((method["rung"], method["id"], method["pointer"], method["focus"], method["visible"]),
+                         (6, "foreground", True, True, True))
+        self.assertEqual(r["data"]["receipt"]["method"], method, "the answers travel inside the receipt")
+
+    def test_input_on_its_own_display_receipt_names_rung_one(self):
+        argvs = []
+
+        class Proc:
+            returncode = 0
+            pid = 1
+
+            def communicate(self_, timeout=None):
+                return b"", b""
+
+        def popen(argv, **kw):
+            argvs.append(argv)
+            return Proc()
+
+        p = Computer(which=lambda n: "/usr/bin/xdotool" if n == "xdotool" else None, popen=popen, env={},
+                       platform="linux", screen_size=lambda t: (1280, 800))
+        run, _summary = p._input_op("xdotool", {"action": "click", "x": 10, "y": 10, "receipt": True},
+                                      env={"DISPLAY": ":99"}, desk="private")
+        out = run()
+        self.assertEqual(out["method"]["rung"], 1, out)
+        self.assertEqual(out["method"]["id"], "own_space")
+        self.assertFalse(any(out["method"][a] for a in ("pointer", "focus", "clipboard", "visible", "needs_screen")))
+        self.assertEqual(out["receipt"]["method"], out["method"])
+        self.assertEqual(argvs[-1][:2], ["xdotool", "mousemove"])
+
+    def test_observe_input_with_receipt_is_refused_without_a_method(self):
+        self.boot_input("observe")
+        before = len(self.argvs)
+        r = reply(self.out, self.cmd("input", {"action": "click", "x": 10, "y": 10, "receipt": True}))
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_allowed"), r)
+        self.assertNotIn("method", r.get("data") or {})
+        self.assertEqual(len(self.argvs), before, "nothing was sent")
 
     def test_input_on_macos_uses_cliclick(self):
         self.boot_input("trusted", platform="darwin", tool="cliclick", size=(1440, 900))

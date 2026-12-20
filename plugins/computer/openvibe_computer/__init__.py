@@ -132,6 +132,7 @@ from .curtain import (Curtain, EnvPrintDetector, Hotkey, PasswordFieldDetector, 
                       _active_window, install_sigusr1)
 from .desk import MAX_DESKS_CAP, BrowserDesk, Desks, PrivateDesk, default_max_desks
 from .sandbox_desk import SandboxDesktop
+from .method import method_for
 from .egress import EgressProxy, not_public
 from .stream import PageScreencast, capture_kinds, desktop_capture
 from .files import Files, Handles
@@ -581,7 +582,8 @@ class Computer(Plugin):
             if not kinds:
                 return {}
             desk = {"level": self.level, "window_manager": None, "input": True, "screen": True, "named": True,
-                    "max_desks": self.desks.max_desks, "kinds": kinds, "profiles": False,
+                    "max_desks": self.desks.max_desks, "kinds": kinds, "profiles": False, "agent_seat": False,
+                    "method": method_for("page" if kinds == ["browser"] else None, own_display=True),
                     "isolation": "sandbox", "limits": dict(self.desk_limits), "egress": self.desk_egress}
             if "desktop" in kinds:
                 desk["window_manager"] = self.sandbox_desktop_factory().window_manager()
@@ -599,7 +601,8 @@ class Computer(Plugin):
             caps["probe"] = {"lan_only": True, "schemes": ["http", "https", "tcp"]}
         itool = self._input_tool() if self.allow_input else None
         if itool:
-            caps["input"] = {"level": self.level, "tool": itool, "scroll": itool == "xdotool"}
+            caps["input"] = {"level": self.level, "tool": itool, "scroll": itool == "xdotool", "agent_seat": False,
+                             "method": method_for(itool)}
         binary = self._browser_binary()
         if binary:
             shell = self._headless_binary(binary, True)
@@ -616,7 +619,8 @@ class Computer(Plugin):
             caps["desk"] = {"level": self.level, "window_manager": self.desks.window_manager() if whole else None,
                             "input": page or (whole and bool(self.which("xdotool"))),
                             "screen": page or (whole and bool(self._x11_tool())),
-                            "named": True, "max_desks": self.desks.max_desks, "kinds": kinds,
+                            "named": True, "max_desks": self.desks.max_desks, "kinds": kinds, "agent_seat": False,
+                            "method": method_for("page" if kinds == ["browser"] else None, own_display=True),
                             "profiles": self._kept_profiles_supported()}
         return caps
 
@@ -2934,6 +2938,7 @@ class Computer(Plugin):
                 raise Fault("unsupported", "target works on this machine's screen and its desks")
             target = self._find_query(v.get("target"))
         receipt = v.get("receipt") is True
+        method = method_for(tool, own_display=env is not None, lent=lent is not None)
         if target is not None:
             pass
         elif action in POINT_ACTIONS or (action == "scroll" and v.get("x") is not None):
@@ -2982,7 +2987,10 @@ class Computer(Plugin):
                     out["target"] = {"text": best["text"], "box": [best["x"], best["y"], best["w"], best["h"]],
                                      "width": found["width"], "height": found["height"]}
                 if receipt:
-                    out["receipt"] = self._receipt(shot_tool, before, env) if before is not None else {"available": False}
+                    got = self._receipt(shot_tool, before, env) if before is not None else {"available": False}
+                    got["method"] = method
+                    out["receipt"] = got
+                    out["method"] = method
                 return out
             return run_point()
 
