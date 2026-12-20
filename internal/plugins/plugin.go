@@ -75,6 +75,7 @@ type Reply struct {
 	FaultCode string
 	Message   string
 	Data      json.RawMessage // an ack's data (a computer command's answer), as the plugin sent it
+	DeskCast  *DeskCast       // local receipt of a desk start; never sent over the wire
 }
 
 // Output kinds carried by Output.Kind.
@@ -113,13 +114,15 @@ type Plugin struct {
 	// The stop's cause and reason, sent again (replayed) to a restarted process while the stop is latched.
 	estopCause, estopReason string
 	// The newest turn_epoch a halt carried: hello tells a restarted process, so a stale turn stays refused there too.
-	haltEpoch int64
-	pending   map[string]chan Reply
-	requests  map[string]*ApprovalRequest
-	queue     chan line // to the current process's stdin; nil while down
-	kill      func()
-	restarts  int
-	pid       int
+	haltEpoch  int64
+	pending    map[string]chan Reply
+	requests   map[string]*ApprovalRequest
+	deskStarts map[string]*deskStartReply
+	deskCast   *DeskCast
+	queue      chan line // to the current process's stdin; nil while down
+	kill       func()
+	restarts   int
+	pid        int
 }
 
 func newPlugin(spec Spec, log *slog.Logger, out chan<- Output) *Plugin {
@@ -450,8 +453,8 @@ func (p *Plugin) Command(ctx context.Context, id, kind string, value json.RawMes
 }
 
 // Begin queues a command for the plugin at once (so commands reach it in arrival order) and returns a function that
-// waits for its ack or nack. A plugin that does not answer in max(deadline, MinReplyTimeout) is told to stop and the
-// command fails with plugin_timeout.
+// waits for its ack or nack. A command that gets no answer in max(deadline, MinReplyTimeout) fails with
+// plugin_timeout. The normal hardware stop still runs, except for desk-stream work (only its own cast may stop).
 func (p *Plugin) Begin(ctx context.Context, id, kind string, value json.RawMessage, deadlineMS int) func() Reply {
 	return p.BeginAs(ctx, id, kind, value, deadlineMS, nil)
 }
@@ -501,6 +504,16 @@ func (p *Plugin) BeginWithCap(ctx context.Context, id, kind string, value json.R
 // begin queues a command: with deadline_ms as given when expires is zero, else timed (BeginWith).
 func (p *Plugin) begin(ctx context.Context, id, kind string, value json.RawMessage, deadlineMS int, expires mono.Instant, op *protocol.Operator, turnEpoch int64, prov *Provenance) func() Reply {
 	now := func(r Reply) func() Reply { return func() Reply { return r } }
+	var deskStart *deskStartReply
+	if kind == protocol.KindDeskStream {
+		var v struct {
+			Action string `json:"action"`
+			SID    string `json:"sid"`
+		}
+		if json.Unmarshal(value, &v) == nil && v.Action == "start" && v.SID != "" {
+			deskStart = &deskStartReply{sid: v.SID}
+		}
+	}
 	p.mu.Lock()
 	if p.state != StateReady && kind != protocol.KindHalt {
 		st, fault := p.state, p.fault
@@ -513,7 +526,7 @@ func (p *Plugin) begin(ctx context.Context, id, kind string, value json.RawMessa
 		}
 		return now(Reply{FaultCode: protocol.FaultNotReady})
 	}
-	if _, exists := p.pending[id]; exists {
+	if _, exists := p.pending[id]; exists || p.deskStarts[id] != nil {
 		p.mu.Unlock()
 		return now(Reply{FaultCode: protocol.FaultNotAllowed, Message: "command ID is already pending"})
 	}
@@ -580,16 +593,35 @@ func (p *Plugin) begin(ctx context.Context, id, kind string, value json.RawMessa
 		done()
 		return now(Reply{FaultCode: protocol.FaultPluginDown})
 	}
+	if deskStart != nil {
+		// Requests that time out keep just their small receipt until the worker answers.
+		// The same bound as the plugin's stdin queue avoids retaining unlimited lost replies.
+		if len(p.deskStarts) >= cap(p.queue) {
+			p.mu.Unlock()
+			done()
+			return now(Reply{FaultCode: protocol.FaultNotReady, Message: "too many unresolved desk starts"})
+		}
+		if p.deskStarts == nil {
+			p.deskStarts = make(map[string]*deskStartReply)
+		}
+		deskStart.queue = p.queue
+		p.deskStarts[id] = deskStart
+	}
 	p.requests[id] = binding
 	pushed := true
 	select {
 	case p.queue <- queued:
 	default:
 		pushed = false
+		delete(p.deskStarts, id)
 	}
 	kill := p.kill
 	p.mu.Unlock()
 	if !pushed {
+		if kind == protocol.KindDeskStream {
+			done()
+			return now(Reply{FaultCode: protocol.FaultNotReady, Message: "desk stream command queue is busy"})
+		}
 		// The plugin is not reading its input: it can no longer be told to stop, so we end it.
 		p.log.Error("plugin is not reading its input; killing it")
 		if kill != nil {
@@ -613,7 +645,11 @@ func (p *Plugin) begin(ctx context.Context, id, kind string, value json.RawMessa
 		case r := <-ch:
 			return r
 		case <-t.C:
-			p.Stop(StopTimeout)
+			if kind != protocol.KindDeskStream {
+				p.Stop(StopTimeout)
+			} else if deskStart != nil {
+				p.abandonDeskStart(id, deskStart)
+			}
 			return Reply{FaultCode: protocol.FaultPluginTimeout}
 		case <-ctx.Done():
 			p.Stop(StopShutdown)
@@ -625,6 +661,7 @@ func (p *Plugin) begin(ctx context.Context, id, kind string, value json.RawMessa
 func (p *Plugin) failPending(code string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.deskStarts, p.deskCast = nil, nil
 	for id, ch := range p.pending {
 		select {
 		case ch <- Reply{FaultCode: code}:
@@ -903,11 +940,12 @@ func (p *Plugin) readStdout(r io.Reader, described chan struct{}) {
 			}
 			p.mu.Lock()
 			ch := p.pending[id]
+			cast := p.deskStartAckLocked(id, op == "ack", data)
 			delete(p.requests, id) // completion invalidates any queued approval event
 			p.mu.Unlock()
 			if ch != nil {
 				select {
-				case ch <- Reply{OK: op == "ack", FaultCode: code, Message: msg, Data: data}:
+				case ch <- Reply{OK: op == "ack", FaultCode: code, Message: msg, Data: data, DeskCast: cast}:
 				default:
 				}
 			}
@@ -929,6 +967,10 @@ func (p *Plugin) readStdout(r io.Reader, described chan struct{}) {
 			}
 			p.emit(Output{Kind: OutTelemetry, Data: m}, false)
 		case "event":
+			if m["name"] == "desk_stream_ended" {
+				sid, _ := m["sid"].(string)
+				p.observeDeskEnd(sid)
+			}
 			var approval *ApprovalRequest
 			if name, _ := m["name"].(string); name == "approval" || name == "approval_done" {
 				id, _ := m["id"].(string)

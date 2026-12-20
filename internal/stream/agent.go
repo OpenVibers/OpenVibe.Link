@@ -87,6 +87,7 @@ type Agent struct {
 	reason      string
 	viewers     int
 	ended       bool
+	stopped     bool
 	revoked     bool
 	expiresAt   time.Time
 	retries     int
@@ -158,10 +159,11 @@ func (a *Agent) Run(parent context.Context) error {
 	ctx, cancel := context.WithCancel(parent)
 	a.mu.Lock()
 	a.ctx, a.cancel = ctx, cancel
-	revoked := a.revoked
+	revoked, stopped := a.revoked, a.stopped
 	a.mu.Unlock()
-	if revoked {
+	if revoked || stopped {
 		cancel()
+		a.finish()
 		return nil
 	}
 	if len(a.opt.CurtainFrames) == 0 || len(a.opt.CurtainJPEG) == 0 {
@@ -482,6 +484,7 @@ func (a *Agent) applyCurtain(up bool, reason string) {
 // Stop ends an ordinary stream: Live keeps the card, with its last frame and worked time.
 func (a *Agent) Stop() {
 	a.mu.Lock()
+	a.stopped = true // a capture-ended event can beat the publishing goroutine to Run()
 	cancel := a.cancel
 	a.mu.Unlock()
 	if cancel != nil {

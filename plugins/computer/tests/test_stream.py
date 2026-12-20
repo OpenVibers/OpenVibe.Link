@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -202,6 +203,63 @@ class CaptureTest(unittest.TestCase):
         reader.join(2)
         self.assertTrue(got and got[0][:2] == b"\xff\xd8", "a JPEG frame reached the FIFO")
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "the browser FIFO is Linux/macOS only")
+    def test_browser_fifo_resumes_after_the_encoder_reader_pauses(self):
+        class FakeBrowser:
+            def frame(self, path, width, quality):
+                with open(path, "wb") as handle:
+                    handle.write(b"JPEG")
+
+        cast = PageScreencast(FakeBrowser(), width=64, height=48, fps=10)
+        self.addCleanup(cast.stop)
+        write, reader_left = os.write, threading.Event()
+
+        def observed_write(fd, data):
+            try:
+                return write(fd, data)
+            except BrokenPipeError:
+                reader_left.set()
+                raise
+
+        def frame():
+            fd = os.open(cast.fifo, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                until = time.monotonic() + 3
+                while time.monotonic() < until:
+                    try:
+                        data = os.read(fd, 4)
+                    except BlockingIOError:
+                        data = b""
+                    if data:
+                        return data
+                    time.sleep(0.01)
+                self.fail("the encoder reader did not get a frame")
+            finally:
+                os.close(fd)
+
+        with mock.patch("openvibe_computer.stream.os.write", side_effect=observed_write):
+            cast.start()
+            self.assertEqual(frame(), b"JPEG")
+            self.assertTrue(reader_left.wait(2), "ffmpeg reader really departed")
+            self.assertFalse(cast.finished.is_set(), "a no-viewer pause is not a terminal capture exit")
+            self.assertEqual(frame(), b"JPEG", "the same FIFO accepts the replacement reader")
+            cast.stop()
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "the browser FIFO is Linux/macOS only")
+    def test_browser_io_failure_is_terminal_not_an_encoder_pause(self):
+        def frame(*args):
+            raise BrokenPipeError("the fixture browser pipe ended")
+
+        cast = PageScreencast(SimpleNamespace(frame=frame))
+        self.addCleanup(cast.stop)
+        reader = os.open(cast.fifo, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            cast.start()
+            self.assertTrue(cast.finished.wait(2))
+            self.assertIn("fixture browser pipe", cast.error)
+        finally:
+            os.close(reader)
+
     def test_capture_kinds(self):
         from openvibe_computer.stream import capture_kinds
         self.assertEqual(capture_kinds("win32"), ["ddagrab"])
@@ -241,10 +299,42 @@ class PluginTest(unittest.TestCase):
         self.assertEqual(started["capture"]["display"], ":90.0")
         self.assertTrue(started["curtain"]["up"], "the curtain starts up (fail closed)")
         self.assertTrue(p.handle(self.cmd({"action": "status"}))["streaming"])
+        self.assertFalse(p.handle(self.cmd({"action": "stop", "sid": "previous"}))["stopped"])
+        self.assertTrue(p.handle(self.cmd({"action": "status"}))["streaming"], "an old stop cannot stop this cast")
         p.handle(self.cmd({"action": "curtain", "up": False}))
         self.assertFalse(p.handle(self.cmd({"action": "status"}))["curtain"]["up"])
         self.assertTrue(p.handle(self.cmd({"action": "stop"}))["stopped"])
         self.assertFalse(p.handle(self.cmd({"action": "status"}))["streaming"])
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "the browser FIFO is Linux/macOS only")
+    def test_terminal_browser_fifo_exit_clears_status_and_never_beats_again(self):
+        p = self.make()
+        self.addCleanup(p._stop_desk_stream, "test cleanup")
+        p.desks.desks["private"].kind = "browser"
+        p._desk_browser = lambda *args, **kwargs: SimpleNamespace(last_navigation=None)
+        beats, first_beat, ended = [], threading.Event(), threading.Event()
+
+        def event(name, **fields):
+            if name == "curtain" and fields.get("heartbeat"):
+                beats.append(fields["sid"])
+                first_beat.set()
+            if name == "desk_stream_ended" and fields["sid"] == "cast-fixture":
+                ended.set()
+
+        p.emit_event = event
+        with mock.patch.object(openvibe_computer, "DESK_STREAM_HEARTBEAT_S", 0.02):
+            p.handle(self.cmd({"action": "start", "desk": "private", "sid": "cast-fixture"}))
+            st = p.desk_stream
+            cast = st["screencast"]
+            self.assertTrue(first_beat.wait(2))
+            os.unlink(cast.fifo)  # terminal I/O error of this test's own FIFO, not an ordinary reader close
+            self.assertTrue(cast.finished.wait(2))
+            self.assertTrue(ended.wait(2), "heartbeat worker notices the local capture has ended")
+            st["heartbeat_thread"].join(2)
+            self.assertFalse(st["heartbeat_thread"].is_alive())
+            self.assertFalse(p.handle(self.cmd({"action": "status"}))["streaming"])
+            self.assertTrue(beats and all(sid == "cast-fixture" for sid in beats))
+            self.assertFalse(p.handle(self.cmd({"action": "stop"}))["stopped"], "lifecycle event already consumed")
 
     def test_start_is_refused_when_off(self):
         p = self.make(allow_desk_stream=False)
