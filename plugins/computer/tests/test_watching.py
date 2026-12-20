@@ -111,7 +111,8 @@ class WatchingAnswersTest(unittest.TestCase):
         d = self.cmd("browser", {"action": "read"})
         self.assertEqual(d["watching"]["label"], "Example")
         d = self.cmd("browser", {"action": "screenshot"})
-        self.assertNotIn("watching", d, "a screenshot answer is a picture, not a page")
+        self.assertEqual(d["watching"], {"surface": "page", "label": "Example", "detail": "example.org"},
+                         "a screenshot labels the page it captured")
 
     def test_screen_answer_names_the_active_window(self):
         self.boot()
@@ -133,6 +134,47 @@ class WatchingAnswersTest(unittest.TestCase):
         with mock.patch("openvibe_computer.subprocess.run", fake_run):
             d = self.cmd("screen", {})
         self.assertEqual(d["watching"], {"surface": "window", "label": "Editor — notes.txt", "detail": ""})
+
+    def test_page_watching_names_the_captured_page_and_omits_unknowns(self):
+        from test_browser import FakeBrowser
+        plugin = Computer(env={}, platform="linux")
+        self.assertEqual(plugin._page_watching(FakeBrowser("x", "y", True)),
+                         {"surface": "page", "label": "Example", "detail": "example.org"})
+
+        class Broken:
+            def summary(self):
+                raise RuntimeError("page gone")
+
+        self.assertIsNone(plugin._page_watching(Broken()), "an unnamed capture omits watching")
+        self.assertIsNone(plugin._page_watching(object()))
+
+    def _screen_with_title(self, title, extra_env=None):
+        self.boot()
+        src = os.path.join(self.dir, "frame.png")
+        if not _png_frame(src):
+            self.skipTest("pillow not installed")
+        tool = ("fake", lambda out: [sys.executable, "-c", "import shutil,sys; shutil.copy(sys.argv[1], sys.argv[2])", src, out])
+        self.plugin._screen_tool = lambda: tool
+        self.plugin.which = lambda n: "/usr/bin/xdotool" if n == "xdotool" else None
+        self.plugin.env = {"DISPLAY": ":0", **(extra_env or {})}
+
+        def fake_run(argv, **kw):
+            class R:
+                returncode = 0
+            r = R()
+            r.stdout = "12345\n" if argv[1:] == ["getactivewindow"] else title + "\n"
+            return r
+
+        with mock.patch("openvibe_computer.subprocess.run", fake_run):
+            return self.cmd("screen", {})
+
+    def test_secret_window_title_is_never_labelled(self):
+        d = self._screen_with_title("Bitwarden — vault")
+        self.assertNotIn("watching", d, "a secret-classified title stays out of the metadata")
+
+    def test_wayland_screen_is_not_labelled_with_an_x11_title(self):
+        d = self._screen_with_title("Editor — notes.txt", {"WAYLAND_DISPLAY": "wayland-1"})
+        self.assertNotIn("watching", d, "unknown surface: omit")
 
     def test_screen_answer_without_a_window_tool_stays_unchanged(self):
         self.boot()
