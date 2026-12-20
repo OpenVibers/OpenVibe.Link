@@ -317,6 +317,31 @@ func (e *Endpoint) socks(ctx context.Context, c net.Conn, br *bufio.Reader, sess
 	return up, nil
 }
 
+func normalizeHost(host string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+}
+
+// hostMatches reports whether host is site itself or a subdomain of it.
+func hostMatches(host, site string) bool {
+	host, site = normalizeHost(host), normalizeHost(site)
+	return site != "" && (host == site || strings.HasSuffix(host, "."+site))
+}
+
+// matchRoute returns the longest route whose site covers host, or nil when no route applies.
+func matchRoute(routes []Route, host string) *Route {
+	var best *Route
+	for i := range routes {
+		route := &routes[i]
+		if route.Mode != "link" && route.Mode != "direct" && route.Mode != "wait" {
+			continue
+		}
+		if hostMatches(host, route.Site) && (best == nil || len(normalizeHost(route.Site)) > len(normalizeHost(best.Site))) {
+			best = route
+		}
+	}
+	return best
+}
+
 // Bridge is bound to one isolated desk. It speaks an ordinary HTTP proxy to Chrome and the authenticated
 // WebSocket byte pipe to Link. It never changes to a direct route after Link accepted a connection.
 func statusOf(resp *http.Response) int {
@@ -337,22 +362,38 @@ func Bridge(ctx context.Context, listener net.Listener, p Plan, testDial ...Dial
 		if r.Method == "CONNECT" {
 			host, _, _ = net.SplitHostPort(r.Host)
 		}
+		session, credential, relay := p.Session, p.Credential, p.Relay
 		direct := p.Mode == "direct"
+		excluded := false
 		for _, s := range p.Excluded {
-			if strings.EqualFold(host, s) || strings.HasSuffix(strings.ToLower(host), "."+s) {
+			if hostMatches(host, s) {
+				excluded = true
+			}
+		}
+		// Excluded sites still win; otherwise the longest matching route decides, even over the main mode.
+		if excluded {
+			direct = true
+		} else if route := matchRoute(p.Routes, host); route != nil {
+			switch route.Mode {
+			case "link":
+				direct, session, credential, relay = false, route.Session, route.Credential, route.Relay
+			case "direct":
 				direct = true
+			case "wait":
+				http.Error(w, "Your computer is unavailable.", 503)
+				return
 			}
 		}
 		if !direct {
-			ws, resp, err := (&websocket.Dialer{HandshakeTimeout: 10 * time.Second}).DialContext(r.Context(), p.Relay, http.Header{"X-OV-Session": {p.Session}, "X-OV-Egress": {p.Credential}})
+			ws, resp, err := (&websocket.Dialer{HandshakeTimeout: 10 * time.Second}).DialContext(r.Context(), relay, http.Header{"X-OV-Session": {session}, "X-OV-Egress": {credential}})
 			if err == nil {
 				remote = &wsConn{Conn: ws}
 			} else if p.Offline == "openvibe" && (resp == nil || resp.StatusCode == 503) {
-				slog.Info("browsing: your computer is not reachable, using OpenVibe's address", "session", p.Session, "host", host, "status", statusOf(resp))
+				slog.Info("browsing: your computer is not reachable, using OpenVibe's address", "session", session, "host", host, "status", statusOf(resp))
 				direct = true
 			} else {
 				// 12-13: the reason a page failed with ERR_TUNNEL_CONNECTION_FAILED, on the desk's side.
-				slog.Warn("browsing: the relay to your computer refused", "session", p.Session, "host", host, "status", statusOf(resp), "err", err)
+				slog.Warn("browsing: the relay to your computer refused", "session", session, "host", host, "status", statusOf(resp), "err", err)
 				http.Error(w, "Your computer is unavailable.", 503)
 				return
 			}
@@ -371,7 +412,7 @@ func Bridge(ctx context.Context, listener net.Listener, p Plan, testDial ...Dial
 		}
 		defer remote.Close()
 		if !direct {
-			r.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(p.Session+":"+p.Credential)))
+			r.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(session+":"+credential)))
 			if err := r.WriteProxy(remote); err != nil {
 				return
 			}

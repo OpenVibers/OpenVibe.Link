@@ -35,6 +35,19 @@ type Plan struct {
 	Offline    string   `json:"offline_choice"`
 	Cap        int64    `json:"monthly_bytes"`
 	Excluded   []string `json:"excluded_sites"`
+	Routes     []Route  `json:"routes"`
+}
+
+// Route sends one site (and its subdomains) through a chosen device, whatever the plan's main mode says.
+type Route struct {
+	Site       string `json:"site"`
+	Via        string `json:"via"`
+	Mode       string `json:"mode"`
+	Device     string `json:"device"`
+	DeviceName string `json:"device_name"`
+	Relay      string `json:"relay_url"`
+	Session    string `json:"session_id"`
+	Credential string `json:"credential"`
 }
 type Grant struct {
 	Session string `json:"session_id"`
@@ -93,6 +106,11 @@ func (c *Client) Open(ctx context.Context, session, credential, node string) (Gr
 	}
 	return grant, err
 }
+func validRelay(relay, credential string) bool {
+	u, err := url.Parse(relay)
+	return err == nil && u.Scheme == "wss" && strings.HasSuffix(u.Hostname(), ".openvibe.link") && u.Port() == "" && u.User == nil && u.Path == "/__ov_egress" && u.RawQuery == "" && len(credential) == 43
+}
+
 func (c *Client) Desk(ctx context.Context, desk string) (Plan, error) {
 	var p Plan
 	err := c.Call(ctx, "GET", "/api/v1/link/self/egress/desks/"+url.PathEscape(desk), nil, &p, true)
@@ -102,11 +120,15 @@ func (c *Client) Desk(ctx context.Context, desk string) (Plan, error) {
 	if p.Mode == "wait" {
 		return p, errors.New("waiting for your computer")
 	}
+	for _, route := range p.Routes {
+		if route.Mode == "link" && !validRelay(route.Relay, route.Credential) {
+			return p, errors.New("invalid browsing connection")
+		}
+	}
 	if p.Mode == "direct" {
 		return p, nil
 	}
-	u, err := url.Parse(p.Relay)
-	if err != nil || p.Mode != "link" || u.Scheme != "wss" || !strings.HasSuffix(u.Hostname(), ".openvibe.link") || u.Port() != "" || u.User != nil || u.Path != "/__ov_egress" || u.RawQuery != "" || len(p.Credential) != 43 {
+	if p.Mode != "link" || !validRelay(p.Relay, p.Credential) {
 		return p, errors.New("invalid browsing connection")
 	}
 	return p, nil
