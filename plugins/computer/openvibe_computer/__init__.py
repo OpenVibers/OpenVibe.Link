@@ -126,7 +126,7 @@ import urllib.parse
 
 from openvibe_plugin import Deferred, Fault, Plugin
 
-from .browser import KEY_CODES, Browser, BrowserError, find_binary, find_headless_shell
+from .browser import PROFILE_MAX_BYTES, KEY_CODES, Browser, BrowserError, find_binary, find_headless_shell, profile_bytes
 from .origins import OriginError, allowed as origins_allow, parse_origins
 from .curtain import (Curtain, EnvPrintDetector, Hotkey, PasswordFieldDetector, SecretFileDetector, SiteDetector,
                       _active_window, install_sigusr1)
@@ -2754,7 +2754,7 @@ class Computer(Plugin):
         if action.startswith("profile_"):
             if not desk or desk == "main":
                 raise Fault("not_allowed", "Saved sign-ins belong to a private desk")
-            if action == "profile_import" and (not isinstance(v.get("profile"), dict) or len(json.dumps(v["profile"])) > 47000):
+            if action == "profile_import" and (not isinstance(v.get("profile"), dict) or profile_bytes(v["profile"]) > PROFILE_MAX_BYTES):
                 raise Fault("bad_value", "Invalid saved sign-ins")
             if action == "profile_sign_out" and (not isinstance(v.get("site"), str) or not re.fullmatch(r"[a-z0-9.-]{1,253}", v["site"])):
                 raise Fault("bad_value", "Invalid site")
@@ -2846,6 +2846,8 @@ class Computer(Plugin):
                         out = b.page_check(url, check_widths, check_themes, check_shots)
                     elif action == "read":
                         out = b.read()
+                    # This Browser command has no attested owner-profile transport. Never pass the
+                    # private snapshot switch from command data, even for a named desk.
                     elif action == "profile_export":
                         out = b.profile_export()
                     elif action == "profile_import":
