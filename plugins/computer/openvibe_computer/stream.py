@@ -99,6 +99,7 @@ class PageScreencast:
         os.mkfifo(self.fifo, 0o600)
         self.error = None
         self.frames = 0
+        self.frames_dropped = 0
 
     def start(self):
         self.thread = threading.Thread(target=self._loop, name="computer-page-stream", daemon=True)
@@ -129,7 +130,12 @@ class PageScreencast:
                     with self.publish_mu:
                         if self.stop_event.is_set():
                             break
+                        # Newest-frame-only (5.4): a frame counts only when every byte landed. When ffmpeg
+                        # falls behind mid-frame the rest is dropped rather than queued stale pictures; the
+                        # partial prefix already in the pipe is torn (the mjpeg parser resyncs at the next
+                        # frame's start marker), so the frame is counted dropped, never published.
                         view = memoryview(data)
+                        complete = True
                         while view:
                             try:
                                 n = os.write(fd, view)
@@ -138,13 +144,20 @@ class PageScreencast:
                                 # change resolution. Only a FIFO reader's departure permits reconnect.
                                 os.close(fd)
                                 fd = None
+                                complete = False
                                 break
                             except BlockingIOError:
-                                # ffmpeg is behind: drop this frame rather than grow a queue.
-                                n = len(view)
+                                complete = False
+                                break
+                            if n <= 0:
+                                complete = False
+                                break
                             view = view[n:]
                         if fd is not None:
-                            self.frames += 1
+                            if complete:
+                                self.frames += 1
+                            else:
+                                self.frames_dropped += 1
                     failures = 0
                 except OSError as e:
                     self.error = str(e)
@@ -169,7 +182,7 @@ class PageScreencast:
 
     def status(self):
         return {"fifo": self.fifo, "width": self.width, "height": self.height, "fps": self.fps,
-                "frames": self.frames, "error": self.error}
+                "frames": self.frames, "frames_dropped": self.frames_dropped, "error": self.error}
 
     def stop(self):
         with self.publish_mu:
