@@ -83,7 +83,55 @@ def _profile_origin(parts):
 
 # What Storage.setCookies takes back of what Storage.getCookies gives.
 COOKIE_FIELDS = ("name", "value", "domain", "path", "secure", "httpOnly", "sameSite", "priority", "sourceScheme",
-                 "sourcePort", "partitionKey")   # pages opened from pages (a sign-in popup, a new tab) followed at most this deep
+                 "sourcePort", "partitionKey")
+
+
+def _profile_cookies(cookies, *, code, message):
+    """Project the complete cookie list, never silently filter or truncate a profile."""
+    if not isinstance(cookies, list) or len(cookies) > MAX_SESSION_COOKIES:
+        raise BrowserError(code, message)
+    out = []
+    for cookie in cookies:
+        if (not isinstance(cookie, dict)
+                or not all(isinstance(cookie.get(key), str) for key in ("name", "value", "domain"))
+                or not cookie["domain"].strip() or cookie.get("partitionKeyOpaque", False)
+                or ("path" in cookie and not isinstance(cookie["path"], str))
+                or any(key in cookie and type(cookie[key]) is not bool for key in ("secure", "httpOnly"))
+                or any(key in cookie and cookie[key] not in values for key, values in (
+                    ("sameSite", ("Strict", "Lax", "None")), ("priority", ("Low", "Medium", "High")),
+                    ("sourceScheme", ("Unset", "NonSecure", "Secure"))))):
+            raise BrowserError(code, message)
+        if "sourcePort" in cookie:
+            port = cookie["sourcePort"]
+            if type(port) is not int or (port != -1 and not 1 <= port <= 65535):
+                raise BrowserError(code, message)
+        if "partitionKey" in cookie:
+            partition = cookie["partitionKey"]
+            if (not isinstance(partition, dict) or not isinstance(partition.get("topLevelSite"), str)
+                    or not partition["topLevelSite"] or type(partition.get("hasCrossSiteAncestor")) is not bool):
+                raise BrowserError(code, message)
+        out.append({key: cookie[key] for key in COOKIE_FIELDS if key in cookie})
+    return out
+
+
+def _profile_frame_origins(reply):
+    """An opaque/blank page is valid; a missing parent or child result is not."""
+    def visit(tree):
+        frame = tree.get("frame") if isinstance(tree, dict) else None
+        origin = frame.get("securityOrigin") if isinstance(frame, dict) else None
+        children = tree.get("childFrames", []) if isinstance(tree, dict) else None
+        if not isinstance(origin, str) or not isinstance(children, list):
+            raise BrowserError("hardware", "Saved browser frame tree is unavailable")
+        if origin.startswith(("https://", "http://")):
+            if split_origin(origin) is None:
+                raise BrowserError("hardware", "Saved browser frame origin is invalid")
+            yield origin
+        for child in children:
+            yield from visit(child)
+
+    return set(visit(reply.get("frameTree") if isinstance(reply, dict) else None))
+
+
 KEY_CODES = {
     "Enter": (13, "\r"), "Tab": (9, "\t"), "Escape": (27, ""), "Backspace": (8, ""), "Delete": (46, ""),
     "ArrowUp": (38, ""), "ArrowDown": (40, ""), "ArrowLeft": (37, ""), "ArrowRight": (39, ""),
@@ -1085,15 +1133,10 @@ class Browser:
     def profile_export(self, *, owner_profile=False):
         """Session storage is local to the trusted owner snapshot primitive; never trust a wire option."""
         self._need()
-        cookies = self.call("Storage.getCookies", {}, session=False).get("cookies") or []
-        frame = self.call("Page.getFrameTree").get("frameTree", {})
-        def visit(tree):
-            origin = tree.get("frame", {}).get("securityOrigin", "")
-            if origin.startswith(("https://", "http://")):
-                self.storage_origins.add(origin)
-            for child in tree.get("childFrames", []):
-                visit(child)
-        visit(frame)
+        got = self.call("Storage.getCookies", {}, session=False)
+        cookies = _profile_cookies(got.get("cookies") if isinstance(got, dict) else None,
+                                   code="hardware", message="Saved browser cookies are unavailable")
+        self.storage_origins.update(_profile_frame_origins(self.call("Page.getFrameTree")))
         origins = self.storage_origins
         if owner_profile:
             origins = origins | self._owner_profile_origins | self._owner_profile_pending.keys()
@@ -1122,7 +1165,7 @@ class Browser:
                     omitted.add(origin)
                     continue
                 target.append({"origin": origin, "entries": entries})
-        out = {"cookies": [{k: c[k] for k in COOKIE_FIELDS if k in c} for c in cookies], "origins": stores}
+        out = {"cookies": cookies, "origins": stores}
         if owner_profile and session_stores:
             out["session_origins"] = session_stores
         if omitted:
@@ -1144,29 +1187,37 @@ class Browser:
         self._need()
         if not isinstance(profile, dict) or profile_bytes(profile) > PROFILE_MAX_BYTES:
             raise BrowserError("bad_value", "Invalid saved sign-ins")
-        if not owner_profile and any(profile.get(field) for field in
-                ("session_origins", "omitted_origins", "pending_origins")):
+        optional = ("session_origins", "omitted_origins", "pending_origins")
+        if any(not isinstance(profile.get(field, []), list) for field in optional):
+            raise BrowserError("bad_value", "Invalid saved browser storage")
+        if not owner_profile and any(profile.get(field) for field in optional):
             # Do not apply an explicitly partial or private-only profile and then ACK it.
             raise BrowserError("bad_value", "Saved browser storage is incomplete or requires the private transport")
+        cookies = _profile_cookies(profile.get("cookies"), code="bad_value", message="Invalid saved browser cookies")
         stores = {}
         for name, area in (("origins", "localStorage"), ("session_origins", "sessionStorage")):
             if name == "session_origins" and not owner_profile:
                 continue
-            rows = profile.get(name, [])
+            rows = profile.get(name) if name == "origins" else profile.get(name, [])
             if not isinstance(rows, list):
                 raise BrowserError("bad_value", "Invalid saved browser storage")
             for row in rows:
                 parts = split_origin(row.get("origin")) if isinstance(row, dict) else None
                 if not parts:
                     raise BrowserError("bad_value", "Invalid saved site")
-                entries = row.get("entries", [])
+                entries = row.get("entries")
                 if not _valid_storage_entries(entries):
                     raise BrowserError("bad_value", "Invalid saved browser storage")
                 if not owner_profile and self.allowed_origins is not None and parts not in self.allowed_origins:
                     raise BrowserError("bad_value", "Saved site is not allowed in this browser")
                 origin = _profile_origin(parts)
-                stores.setdefault(origin, {})[area] = entries
-        self.restore_cookies(profile.get("cookies", []))
+                areas = stores.setdefault(origin, {})
+                if area in areas:
+                    raise BrowserError("bad_value", "Duplicate saved site in the same browser storage")
+                areas[area] = entries
+        # The whole snapshot is known-valid before the first write, including cookies.
+        if cookies:
+            self.call("Storage.setCookies", {"cookies": cookies}, session=False)
         active = None
         omitted = set()
         if owner_profile:

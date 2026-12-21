@@ -99,6 +99,118 @@ class ProfileStoresTest(unittest.TestCase):
             browser._stage_owner_profile_open(a)
         self.assertEqual(closed, [True])
 
+    def test_export_distinguishes_empty_from_unavailable_browser_results(self):
+        a = "https://a.example"
+        frame = {"frame": {"securityOrigin": a}}
+        for owner_profile in (False, True):
+            for method, replies in {
+                "Storage.getCookies": (None, {}, {"cookies": None}, {"cookies": {}},
+                                       {"cookies": [{"name": "theme", "domain": "a.example"}]}),
+                "Page.getFrameTree": (None, {}, {"frameTree": None}, {"frameTree": {}},
+                                      {"frameTree": {"frame": {}}},
+                                      {"frameTree": {"frame": {"securityOrigin": "https://"}}},
+                                      {"frameTree": {**frame, "childFrames": None}},
+                                      {"frameTree": {**frame, "childFrames": [frame, {}]}}),
+            }.items():
+                for reply in replies:
+                    with self.subTest(owner_profile=owner_profile, method=method, reply=reply):
+                        state = {"cookies": [], "local": {a: [["theme", "paper"]]}, "session": {}}
+                        browser = fake_browser(state)
+                        base_call = browser.call
+                        browser.call = lambda step, params=None, **kw: (
+                            reply if step == method else base_call(step, params, **kw))
+                        with self.assertRaises(BrowserError) as raised:
+                            browser.profile_export(owner_profile=owner_profile)
+                        self.assertEqual(raised.exception.code, "hardware")
+                        self.assertFalse(browser.storage_origins, "not even a partial tree is kept")
+                        browser.call = base_call
+                        actual = browser.profile_export(owner_profile=owner_profile)
+                        self.assertEqual(actual["cookies"], [])
+                        self.assertEqual(actual["origins"], [{"origin": a, "entries": [["theme", "paper"]]}])
+                        if owner_profile:
+                            self.assertEqual(actual["session_origins"], [{"origin": a, "entries": []}])
+
+        browser = fake_browser({"cookies": [], "local": {}, "session": {}})
+        base_call = browser.call
+        browser.call = lambda method, params=None, **kw: (
+            {"frameTree": {"frame": {"securityOrigin": "://"}, "childFrames": []}}
+            if method == "Page.getFrameTree" else base_call(method, params, **kw))
+        self.assertEqual(browser.profile_export(), {"cookies": [], "origins": []})
+
+    def test_import_validates_the_whole_snapshot_before_a_browser_write(self):
+        a = "https://a.example"
+        valid_cookie = {"name": "appearance", "value": "compact", "domain": "a.example", "path": "/",
+                        "secure": True, "httpOnly": False, "sameSite": "Lax", "sourcePort": 443,
+                        "partitionKey": {"topLevelSite": a, "hasCrossSiteAncestor": False}}
+        valid_row = {"origin": a, "entries": [["theme", "paper"]]}
+        good = {"cookies": [valid_cookie], "origins": [valid_row]}
+        invalid = [
+            {},
+            {"cookies": []},
+            {"origins": []},
+            {**good, "cookies": None},
+            {**good, "cookies": {}},
+            {**good, "origins": None},
+            {**good, "origins": {}},
+            {**good, "origins": [valid_row, {"origin": "https://b.example"}]},
+            {**good, "origins": [valid_row, {"origin": "https://b.example", "entries": [["broken"]]}]},
+            {**good, "cookies": [valid_cookie, {"name": "layout", "domain": "b.example"}]},
+            {**good, "cookies": [valid_cookie, {**valid_cookie, "secure": "true"}]},
+            {**good, "cookies": [valid_cookie, {**valid_cookie, "sameSite": "Unknown"}]},
+            {**good, "cookies": [valid_cookie, {**valid_cookie, "sourcePort": False}]},
+            {**good, "cookies": [valid_cookie, {**valid_cookie, "partitionKey": {"topLevelSite": a}}]},
+        ]
+        for owner_profile in (False, True):
+            candidates = invalid + ([{**good, "session_origins": [valid_row, {"origin": "https://b.example"}]}]
+                                    if owner_profile else [{**good, "session_origins": ""}])
+            for snapshot in candidates:
+                with self.subTest(owner_profile=owner_profile, snapshot=snapshot):
+                    state = {"cookies": [], "local": {}, "session": {}}
+                    browser = fake_browser(state)
+                    calls, base_call = [], browser.call
+                    def call(method, params=None, **kw):
+                        calls.append(method)
+                        return base_call(method, params, **kw)
+                    browser.call = call
+                    browser._owner_profile_pending[a] = {"sessionStorage": [["scratch", "fixture"]]}
+                    with self.assertRaises(BrowserError) as raised:
+                        browser.profile_import(snapshot, owner_profile=owner_profile)
+                    self.assertEqual(raised.exception.code, "bad_value")
+                    self.assertNotIn("Storage.setCookies", calls)
+                    self.assertNotIn("DOMStorage.setDOMStorageItem", calls)
+                    self.assertEqual(state, {"cookies": [], "local": {}, "session": {}})
+                    self.assertEqual(browser._owner_profile_pending[a], {"sessionStorage": [["scratch", "fixture"]]})
+                    self.assertEqual(browser.profile_import(good, owner_profile=owner_profile), {"done": True})
+                    self.assertEqual(state["cookies"], [valid_cookie])
+                    self.assertEqual(state["local"], {a: [["theme", "paper"]]})
+                    self.assertEqual(state["session"], {})
+
+    def test_import_refuses_duplicate_canonical_origins_in_each_store_only(self):
+        a = "https://a.example"
+        first = {"origin": a, "entries": [["theme", "paper"]]}
+        for field, owner_profile in (("origins", False), ("origins", True), ("session_origins", True)):
+            for alias in (a, "HTTPS://A.EXAMPLE:443/"):
+                for entries in ([], [["pane", "wide"]]):
+                    with self.subTest(field=field, alias=alias, entries=entries, owner_profile=owner_profile):
+                        state = {"cookies": [], "local": {}, "session": {}}
+                        browser = fake_browser(state)
+                        snapshot = {"cookies": [{"name": "appearance", "value": "", "domain": "a.example"}],
+                                    "origins": [first],
+                                    field: [first, {"origin": alias, "entries": entries}]}
+                        with self.assertRaises(BrowserError) as raised:
+                            browser.profile_import(snapshot, owner_profile=owner_profile)
+                        self.assertEqual(raised.exception.code, "bad_value")
+                        self.assertEqual(state, {"cookies": [], "local": {}, "session": {}})
+
+        state = {"cookies": [], "local": {}, "session": {}}
+        browser = fake_browser(state)
+        self.assertEqual(browser.profile_import({"cookies": [], "origins": []}), {"done": True})
+        profile = {"cookies": [], "origins": [first],
+                   "session_origins": [{"origin": "HTTPS://A.EXAMPLE:443/", "entries": [["tab", "open"]]}]}
+        self.assertEqual(browser.profile_import(profile, owner_profile=True), {"done": True})
+        self.assertEqual(state["local"], {a: [["theme", "paper"]]})
+        self.assertEqual(state["session"], {a: [["tab", "open"]]})
+
     def test_core_limit_and_optional_fields(self):
         serial = lambda value: len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
         a = "https://a.example"
