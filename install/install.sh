@@ -1772,6 +1772,18 @@ def resume_quietly():
         pass
 
 
+def stop_service():
+    """End the service before a restore puts files back. The installer may have started the service (its
+    cmdInstall does) and only then failed activation, leaving it running over the new files: copying the
+    snapshot underneath it races live writes and can corrupt or lose state. Best effort where there is no
+    service manager; where one exists the stop completes before any byte is restored."""
+    if shutil.which("systemctl"):
+        try:
+            run(["systemctl", "stop", "openvibe-link"], timeout=60)
+        except (subprocess.SubprocessError, OSError):
+            pass
+
+
 def restart_service():
     """Bring the (restored) service back and release the fence latch. Best effort where there is no
     service manager; the caller verifies agreement itself when one exists."""
@@ -1798,6 +1810,7 @@ def recover():
         clear_stage(tag)
         print("recovered: %s finished installing before the stop; confirmed" % tag)
         return 0
+    stop_service()
     if not restore():
         print("recovery of %s is incomplete; the backup is kept for the next look" % tag)
         return 1
@@ -1876,6 +1889,7 @@ def main():
     # The installer failed, or it exited cleanly but the new version never actually took over: neither a
     # matching binary file nor a clean exit proves activation. Roll every piece back, verify the old
     # version is the one answering again, and only then let the backups go.
+    stop_service()
     if not restore():
         print("rollback of %s is incomplete; the backup is kept for the next look" % tag)
         return 1

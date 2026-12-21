@@ -53,6 +53,13 @@ FAIL_INSTALL = (b"#!/bin/sh\necho \"$@\" > \"$MARK\"\n"
                 b"printf 'broken-binary\\n' > \"$OPENVIBE_LINK_BINARY\"\n"
                 b"echo corrupt >> \"$OPENVIBE_LINK_STATE/link.db\"\n"
                 b"exit 3\n")
+# Starts the service (as cmdInstall does), keeps writing through it, then fails activation (status still old):
+# rollback must stop that running service BEFORE putting the snapshot back, never copy over a live writer.
+RUNNING_INSTALL = (b"#!/bin/sh\necho \"$@\" > \"$MARK\"\n" + NEW_BIN +
+                   b"chmod 0755 \"$OPENVIBE_LINK_BINARY\"\n"
+                   b"echo migrated >> \"$OPENVIBE_LINK_STATE/link.db\"\n"
+                   b"systemctl restart openvibe-link\n"
+                   b"echo live-write >> \"$OPENVIBE_LINK_STATE/link.db\"\n")
 state = {"install": SUCCESS_INSTALL}
 state["sums"] = hashlib.sha256(state["install"]).hexdigest()
 
@@ -97,7 +104,7 @@ state_dir = os.path.join(T, "state")
 CONF = os.path.join(T, "conf")
 UNITS = os.path.join(T, "units")
 LOG = os.path.join(T, "argv.log")
-open(os.path.join(bin_dir, "systemctl"), "w").write('#!/bin/sh\necho "systemctl $@" >> "$OPENVIBE_LINK_LOG"\nexit 0\n')
+open(os.path.join(bin_dir, "systemctl"), "w").write('#!/bin/sh\necho "systemctl $@" >> "$OPENVIBE_LINK_LOG"\nif [ "$1" = stop ]; then cp "$OPENVIBE_LINK_STATE/link.db" "$OPENVIBE_LINK_LOG.db-at-stop" 2>/dev/null || true; fi\nexit 0\n')
 os.chmod(os.path.join(bin_dir, "systemctl"), 0o755)
 os.makedirs(state_dir)
 DB = os.path.join(state_dir, "link.db")
@@ -252,6 +259,40 @@ code, out, ran = run("0.76.0", idle, preset=True)
 assert code == 1 and "incomplete" in out and ran is None, (code, out, ran)
 assert os.path.isdir(backup_dir), "the backup is kept when restoration is incomplete"
 assert json.load(open(PHASE))["phase"] == "staged", "the phase is kept for the next look"
+if os.path.isfile(os.path.join(state_dir, "plugins")):
+    os.remove(os.path.join(state_dir, "plugins"))
+for stale in (PHASE, os.path.join(UPDATE_DIR, "backup"), os.path.join(UPDATE_DIR, "stage-v0.80.0")):
+    if os.path.isdir(stale):
+        shutil.rmtree(stale, ignore_errors=True)
+    elif os.path.exists(stale):
+        os.remove(stale)
+# Failed activation with the service still running (the installer started it): rollback stops it BEFORE
+# restoring, so the snapshot never lands under a live writer. The fake systemctl records the db at stop time:
+# it must still hold the installer's live write, and the final db is the snapshot again.
+state["install"] = RUNNING_INSTALL
+state["sums"] = hashlib.sha256(RUNNING_INSTALL).hexdigest()
+code, out, ran = run("0.76.0", idle)
+assert code == 1 and "rolled back" in out, (code, out, ran)
+at_stop = open(LOG + ".db-at-stop", "rb").read()
+assert b"live-write" in at_stop, "the service was stopped before the restore: db at stop still has the live write: %r" % at_stop
+assert open(DB, "rb").read() == ORIGINAL_DB, "the db is the snapshot again after the stopped rollback"
+assert "systemctl stop openvibe-link" in open(LOG).read(), "rollback stops the service the installer started"
+state["install"] = SUCCESS_INSTALL
+state["sums"] = hashlib.sha256(SUCCESS_INSTALL).hexdigest()
+# Recovery of an interrupted swap whose service is running: same fence before the restore.
+os.makedirs(os.path.join(backup_dir, "db"), exist_ok=True)
+open(os.path.join(backup_dir, "openvibe-link"), "wb").write(ORIGINAL_BIN)
+open(os.path.join(backup_dir, "db", "link.db"), "wb").write(ORIGINAL_DB)
+json.dump({"phase": "swap", "tag": "v0.80.0", "version": [0, 80, 0], "from": [0, 76, 0]}, open(PHASE, "w"))
+open(BIN, "wb").write(b"broken-binary\n")
+open(DB, "wb").write(b"db-v0.76\nmigrated\nlive-write\n")
+if os.path.exists(LOG + ".db-at-stop"):
+    os.remove(LOG + ".db-at-stop")
+code, out, ran = run("0.76.0", idle, preset=True)
+assert code == 1 and "rolled back" in out and ran is None, (code, out, ran)
+at_stop = open(LOG + ".db-at-stop", "rb").read()
+assert b"live-write" in at_stop, "recovery stops the running service before restoring: %r" % at_stop
+assert open(DB, "rb").read() == ORIGINAL_DB
 print("update-link: installs a newer release only when idle and checked, with the saved flags; current and off do nothing; staged swaps roll back")
 PY
 # The stage and rollback data live in root-only storage, never under the service account's state dir.
