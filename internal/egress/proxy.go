@@ -138,6 +138,33 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if dial == nil {
 		dial = PublicDial
 	}
+	// The exit enforces the current site scope itself, so a stale or bypassing desk cannot send an
+	// excluded site through this computer, and a per-site route session (main switch off) can only
+	// reach the sites its rule still covers. Network re-checks the same rules on every re-open.
+	baseDial := dial
+	dial = func(ctx context.Context, address string) (net.Conn, error) {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			host = address
+		}
+		for _, s := range grant.Excluded {
+			if hostMatches(host, s) {
+				return nil, errors.New("site excluded from this exit")
+			}
+		}
+		if !grant.Enabled {
+			allowed := false
+			for _, rule := range grant.SiteRoutes {
+				if (rule.Via == "home" || rule.Via == e.Link) && hostMatches(host, rule.Site) {
+					allowed = true
+				}
+			}
+			if !allowed {
+				return nil, errors.New("site outside this session's routes")
+			}
+		}
+		return baseDial(ctx, address)
+	}
 	var upstream net.Conn
 	if first[0] == 5 {
 		upstream, err = e.socks(ctx, conn, br, session, credential, dial)
@@ -351,12 +378,51 @@ func statusOf(resp *http.Response) int {
 	return resp.StatusCode
 }
 
+// planHolder is the Bridge's current desk plan; a refresh swaps it whole so route edits and
+// removals reach a running desk instead of only the next launch.
+type planHolder struct {
+	mu       sync.RWMutex
+	plan     Plan
+	lastTry  time.Time
+	refresh  func() (Plan, error)
+	refreshM sync.Mutex
+}
+
+func (h *planHolder) get(ctx context.Context) Plan {
+	if h.refresh != nil {
+		h.refreshM.Lock()
+		if time.Since(h.lastTry) > 5*time.Second {
+			h.lastTry = time.Now()
+			if fresh, err := h.refresh(); err == nil || fresh.Mode != "" {
+				h.mu.Lock()
+				h.plan = fresh
+				h.mu.Unlock()
+			}
+		}
+		h.refreshM.Unlock()
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.plan
+}
+
 func Bridge(ctx context.Context, listener net.Listener, p Plan, testDial ...DialFunc) *http.Server {
+	return bridge(ctx, listener, &planHolder{plan: p}, testDial...)
+}
+
+// BridgeWithRefresh is Bridge with a live plan source (the desk client), consulted at most every
+// five seconds so a removed or reassigned route stops applying to a desk that is already running.
+func BridgeWithRefresh(ctx context.Context, listener net.Listener, p Plan, refresh func() (Plan, error), testDial ...DialFunc) *http.Server {
+	return bridge(ctx, listener, &planHolder{plan: p, refresh: refresh}, testDial...)
+}
+
+func bridge(ctx context.Context, listener net.Listener, holder *planHolder, testDial ...DialFunc) *http.Server {
 	directDial := PublicDial
-	if len(testDial) > 0 {
+	if len(testDial) > 0 && testDial[0] != nil {
 		directDial = testDial[0]
 	}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := holder.get(r.Context())
 		var remote net.Conn
 		host := r.URL.Hostname()
 		if r.Method == "CONNECT" {

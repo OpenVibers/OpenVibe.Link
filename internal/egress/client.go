@@ -52,9 +52,27 @@ type Route struct {
 type Grant struct {
 	Session string `json:"session_id"`
 	Link    string `json:"link_id"`
-	Expires int64  `json:"expires_at"`
-	Cap     int64  `json:"monthly_bytes"`
-	Enabled bool   `json:"egress_via_link"`
+	// Node is the name Network's open reply has always used; Link is accepted for older replies.
+	Node       string      `json:"node_id"`
+	Expires    int64       `json:"expires_at"`
+	Cap        int64       `json:"monthly_bytes"`
+	Enabled    bool        `json:"egress_via_link"`
+	Excluded   []string    `json:"excluded_sites"`
+	SiteRoutes []SiteRoute `json:"site_routes"`
+}
+
+// SiteRoute is one stored per-site rule, as Network returns it in settings and grant replies.
+type SiteRoute struct {
+	Site string `json:"site"`
+	Via  string `json:"via"`
+}
+
+// Device returns the exit node this grant was opened for, under either reply spelling.
+func (g Grant) Device() string {
+	if g.Node != "" {
+		return g.Node
+	}
+	return g.Link
 }
 
 func NewClient(c *credentials.Credentials) *Client {
@@ -96,12 +114,17 @@ func (c *Client) Call(ctx context.Context, method, path string, body, out any, a
 	if out == nil {
 		return nil
 	}
-	return json.NewDecoder(io.LimitReader(resp.Body, 32<<10)).Decode(out)
+	// A full plan carries up to 100 site routes with relay URLs and credentials (a valid one is ~40 KiB);
+	// the cap stays finite so a hostile reply cannot grow without bound.
+	return json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(out)
 }
 func (c *Client) Open(ctx context.Context, session, credential, node string) (Grant, error) {
 	var grant Grant
 	err := c.Call(ctx, "POST", "/api/v1/link-egress/open", map[string]string{"session_id": session, "credential": credential, "link_id": node}, &grant, false)
-	if err == nil && (grant.Session != session || grant.Link != node || !grant.Enabled || grant.Expires <= time.Now().UnixMilli()) {
+	// Network refuses a disabled main session itself; a per-site route session opens while the main
+	// switch is off, so Enabled is not re-checked here. The session, the exit node (under either
+	// reply spelling) and the expiry must still be exactly what was asked for.
+	if err == nil && (grant.Session != session || grant.Device() != node || grant.Expires <= time.Now().UnixMilli()) {
 		err = errors.New("browsing connection refused")
 	}
 	return grant, err
@@ -118,14 +141,25 @@ func (c *Client) Desk(ctx context.Context, desk string) (Plan, error) {
 		return p, err
 	}
 	if p.Mode == "wait" {
-		return p, errors.New("waiting for your computer")
+		// Waiting must not abort the desk when an explicit direct path can still load: an excluded
+		// site or a direct route is served by the Bridge without any computer. Only a plan with no
+		// direct coverage at all is still "waiting for your computer".
+		servable := len(p.Excluded) > 0
+		for _, route := range p.Routes {
+			if route.Mode == "direct" {
+				servable = true
+			}
+		}
+		if !servable {
+			return p, errors.New("waiting for your computer")
+		}
 	}
 	for _, route := range p.Routes {
 		if route.Mode == "link" && !validRelay(route.Relay, route.Credential) {
 			return p, errors.New("invalid browsing connection")
 		}
 	}
-	if p.Mode == "direct" {
+	if p.Mode == "direct" || p.Mode == "wait" {
 		return p, nil
 	}
 	if p.Mode != "link" || !validRelay(p.Relay, p.Credential) {

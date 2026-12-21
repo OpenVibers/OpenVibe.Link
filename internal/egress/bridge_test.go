@@ -4,15 +4,19 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/OpenVibers/OpenVibe.Link/internal/credentials"
 )
 
 func echoDial(_ context.Context, _ string) (net.Conn, error) {
@@ -208,6 +212,194 @@ func TestBridgeRouteWaitAnswers503(t *testing.T) {
 	}
 	if direct.Load() {
 		t.Fatal("wait route dialed directly")
+	}
+}
+
+type fakeTokens struct{}
+
+func (fakeTokens) Token(context.Context) (credentials.Secret, error) {
+	return credentials.NewSecret("t"), nil
+}
+
+func TestOpenAcceptsRealGrantReply(t *testing.T) {
+	// Network's real reply: node_id (never link_id), and a per-site route session opens while the
+	// main switch is off (egress_via_link false) because its site rule is the explicit choice.
+	network := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"session_id": "route-session", "node_id": "lnk_node", "expires_at": time.Now().Add(time.Minute).UnixMilli(), "egress_via_link": false, "monthly_bytes": 1000, "site_routes": []map[string]string{{"site": "web.example", "via": "home"}}})
+	}))
+	defer network.Close()
+	client := &Client{Base: network.URL}
+	if _, err := client.Open(context.Background(), "route-session", strings.Repeat("c", 43), "lnk_node"); err != nil {
+		t.Fatalf("real grant reply refused: %v", err)
+	}
+	if _, err := client.Open(context.Background(), "route-session", strings.Repeat("c", 43), "lnk_other"); err == nil {
+		t.Fatal("grant for a different node accepted")
+	}
+}
+
+func deskClient(t *testing.T, plan Plan) *Client {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _ = json.NewEncoder(w).Encode(plan) }))
+	t.Cleanup(server.Close)
+	return &Client{Base: server.URL, Tokens: fakeTokens{}}
+}
+
+func TestDeskWaitKeepsDirectCoverage(t *testing.T) {
+	credential := strings.Repeat("r", 43)
+	relay := "wss://relay.openvibe.link/__ov_egress"
+	if _, err := deskClient(t, Plan{Mode: "wait", Excluded: []string{"web.example"}}).Desk(context.Background(), "desk-1"); err != nil {
+		t.Fatalf("wait with an excluded site aborted the desk: %v", err)
+	}
+	if _, err := deskClient(t, Plan{Mode: "wait", Routes: []Route{{Site: "web.example", Mode: "direct"}}}).Desk(context.Background(), "desk-1"); err != nil {
+		t.Fatalf("wait with a direct route aborted the desk: %v", err)
+	}
+	if _, err := deskClient(t, Plan{Mode: "wait"}).Desk(context.Background(), "desk-1"); err == nil {
+		t.Fatal("wait with no direct coverage launched a desk")
+	}
+	// The main switch off (direct) must not hide a per-site link route to an online machine.
+	plan, err := deskClient(t, Plan{Mode: "direct", Routes: []Route{{Site: "web.example", Mode: "link", Relay: relay, Session: "s", Credential: credential}}}).Desk(context.Background(), "desk-1")
+	if err != nil || len(plan.Routes) != 1 {
+		t.Fatalf("direct plan with a link route: %v %+v", err, plan)
+	}
+}
+
+func TestDeskDecodesMaximumPlan(t *testing.T) {
+	credential := strings.Repeat("r", 43)
+	plan := Plan{Mode: "direct"}
+	for i := 0; i < 100; i++ {
+		plan.Routes = append(plan.Routes, Route{Site: fmt.Sprintf("site-%03d.example", i), Mode: "link", Relay: "wss://relay.openvibe.link/__ov_egress", Session: fmt.Sprintf("session-%03d-padding-padding", i), Credential: credential, Device: fmt.Sprintf("lnk_device-%03d", i), DeviceName: "A very long device name for rule padding, with the person's full machine label"})
+	}
+	raw, _ := json.Marshal(plan)
+	if len(raw) <= 32<<10 {
+		t.Fatalf("maximum plan is only %d bytes; test no longer covers the old cap", len(raw))
+	}
+	got, err := deskClient(t, plan).Desk(context.Background(), "desk-1")
+	if err != nil || len(got.Routes) != 100 {
+		t.Fatalf("maximum plan: err %v routes %d", err, len(got.Routes))
+	}
+}
+
+func httpDial(_ context.Context, _ string) (net.Conn, error) {
+	a, b := net.Pipe()
+	go func() {
+		defer b.Close()
+		_, _ = http.ReadRequest(bufio.NewReader(b))
+		_, _ = io.WriteString(b, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+	}()
+	return a, nil
+}
+
+func proxyHTTP(t *testing.T, address string) (int, string) {
+	t.Helper()
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(mustURL(address))}, Timeout: 3 * time.Second}
+	resp, err := client.Get("http://web.example/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(body)
+}
+
+func mustURL(address string) *url.URL {
+	u, err := url.Parse("http://" + address)
+	if err != nil {
+		panic(err)
+	}
+	return u
+}
+
+func TestBridgeHTTPDirectRoute(t *testing.T) {
+	address, closeBridge := bridgeListener(t, Plan{Mode: "wait", Offline: "wait", Routes: []Route{{Site: "web.example", Mode: "direct"}}}, httpDial)
+	defer closeBridge()
+	status, body := proxyHTTP(t, address)
+	if status != 200 || body != "ok" {
+		t.Fatalf("plain HTTP via direct route: %d %q", status, body)
+	}
+}
+
+func TestBridgeRefreshOverridesRunningPlan(t *testing.T) {
+	credential := strings.Repeat("r", 43)
+	relay, targets := fakeRelay(t, "route-session", credential)
+	var direct atomic.Bool
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	initial := Plan{Mode: "direct", Offline: "wait", Routes: []Route{{Site: "web.example", Mode: "link", Relay: relay, Session: "route-session", Credential: credential}}}
+	// The route was removed after launch: the refreshed plan is plain direct, and the running
+	// desk must follow it instead of retaining the removed route.
+	server := BridgeWithRefresh(ctx, listener, initial, func() (Plan, error) { return Plan{Mode: "direct", Offline: "wait"}, nil }, func(ctx context.Context, s string) (net.Conn, error) { direct.Store(true); return echoDial(ctx, s) })
+	defer server.Close()
+	conn, _, response := proxyConnect(t, listener.Addr().String())
+	defer conn.Close()
+	if response.StatusCode != 200 || !direct.Load() {
+		t.Fatalf("refreshed plan not applied: status %d direct %v", response.StatusCode, direct.Load())
+	}
+	select {
+	case got := <-targets:
+		t.Fatalf("removed route still reached the relay for %s", got)
+	default:
+	}
+}
+
+func fakeScopeRelay(t *testing.T, grant Grant) (string, chan string) {
+	t.Helper()
+	network := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(grant)
+	}))
+	t.Cleanup(network.Close)
+	budget, _ := NewBudget(filepath.Join(t.TempDir(), "usage"))
+	targets := make(chan string, 4)
+	endpoint := httptest.NewServer(&Endpoint{Client: &Client{Base: network.URL}, Link: "n", Budget: budget, Pause: func() bool { return false }, Dial: func(ctx context.Context, s string) (net.Conn, error) { targets <- s; return echoDial(ctx, s) }})
+	t.Cleanup(endpoint.Close)
+	return "ws" + strings.TrimPrefix(endpoint.URL, "http") + "/__ov_egress", targets
+}
+
+func TestExitEnforcesCurrentSiteScope(t *testing.T) {
+	credential := strings.Repeat("c", 43)
+	base := Grant{Session: "s", Node: "n", Enabled: false, Cap: 100000, Expires: time.Now().Add(time.Minute).UnixMilli(), SiteRoutes: []SiteRoute{{Site: "web.example", Via: "home"}}}
+	// In scope: the route session may reach its ruled site.
+	relay, targets := fakeScopeRelay(t, base)
+	address, closeBridge := bridgeListener(t, Plan{Mode: "link", Relay: relay, Session: "s", Credential: credential, Offline: "wait"}, nil)
+	conn, _, response := proxyConnect(t, address)
+	conn.Close()
+	closeBridge()
+	if response.StatusCode != 200 {
+		t.Fatalf("in-scope site refused at the exit: %d", response.StatusCode)
+	}
+	<-targets
+	// Excluded: even with a matching route, an excluded site never goes through the exit.
+	excluded := base
+	excluded.Excluded = []string{"web.example"}
+	relay2, targets2 := fakeScopeRelay(t, excluded)
+	address2, closeBridge2 := bridgeListener(t, Plan{Mode: "link", Relay: relay2, Session: "s", Credential: credential, Offline: "wait"}, nil)
+	defer closeBridge2()
+	conn2, _, response2 := proxyConnect(t, address2)
+	defer conn2.Close()
+	if response2.StatusCode == 200 {
+		t.Fatal("excluded site went through the exit")
+	}
+	select {
+	case got := <-targets2:
+		t.Fatalf("excluded site dialed at the exit: %s", got)
+	default:
+	}
+	// Out of scope: a route session cannot reach an unruled site through the exit.
+	relay3, targets3 := fakeScopeRelay(t, base)
+	address3, closeBridge3 := bridgeListener(t, Plan{Mode: "link", Relay: relay3, Session: "s", Credential: credential, Offline: "wait"}, nil)
+	defer closeBridge3()
+	conn3, _, response3 := proxyConnectHost(t, address3, "other.example:443")
+	defer conn3.Close()
+	if response3.StatusCode == 200 {
+		t.Fatal("unruled site went through a route session's exit")
+	}
+	select {
+	case got := <-targets3:
+		t.Fatalf("unruled site dialed at the exit: %s", got)
+	default:
 	}
 }
 
