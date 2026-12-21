@@ -136,6 +136,23 @@ class ProfileStoresTest(unittest.TestCase):
             {"frameTree": {"frame": {"securityOrigin": "://"}, "childFrames": []}}
             if method == "Page.getFrameTree" else base_call(method, params, **kw))
         self.assertEqual(browser.profile_export(), {"cookies": [], "origins": []})
+        self.assertEqual(browser.profile_export(owner_profile=True),
+                         {"cookies": [], "origins": [], "session_origins": []})
+
+        for missing_local in (True, False):
+            with self.subTest(missing_local=missing_local):
+                browser = fake_browser({"cookies": [], "local": {}, "session": {}})
+                base_call = browser.call
+                browser.call = lambda method, params=None, **kw: (
+                    {"entries": None} if method == "DOMStorage.getDOMStorageItems"
+                    and params["storageId"]["isLocalStorage"] == missing_local
+                    else base_call(method, params, **kw))
+                snapshot = browser.profile_export(owner_profile=True)
+                self.assertEqual(snapshot["omitted_origins"], [a])
+                self.assertEqual(snapshot["origins"], [] if missing_local else [{"origin": a, "entries": []}])
+                self.assertEqual(snapshot["session_origins"], [{"origin": a, "entries": []}] if missing_local else [])
+                receipt = fake_browser({"cookies": [], "local": {}, "session": {}}).profile_import(snapshot, owner_profile=True)
+                self.assertEqual(receipt, {"done": False, "omitted_origins": [a]})
 
     def test_import_validates_the_whole_snapshot_before_a_browser_write(self):
         a = "https://a.example"
@@ -180,7 +197,8 @@ class ProfileStoresTest(unittest.TestCase):
                     self.assertNotIn("DOMStorage.setDOMStorageItem", calls)
                     self.assertEqual(state, {"cookies": [], "local": {}, "session": {}})
                     self.assertEqual(browser._owner_profile_pending[a], {"sessionStorage": [["scratch", "fixture"]]})
-                    self.assertEqual(browser.profile_import(good, owner_profile=owner_profile), {"done": True})
+                    complete = {**good, "session_origins": [{"origin": a, "entries": []}]} if owner_profile else good
+                    self.assertEqual(browser.profile_import(complete, owner_profile=owner_profile), {"done": True})
                     self.assertEqual(state["cookies"], [valid_cookie])
                     self.assertEqual(state["local"], {a: [["theme", "paper"]]})
                     self.assertEqual(state["session"], {})
@@ -211,38 +229,116 @@ class ProfileStoresTest(unittest.TestCase):
         self.assertEqual(state["local"], {a: [["theme", "paper"]]})
         self.assertEqual(state["session"], {a: [["tab", "open"]]})
 
-    def test_core_limit_and_optional_fields(self):
-        serial = lambda value: len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+    def test_owner_import_distinguishes_empty_from_unavailable(self):
+        a, b = "https://a.example", "https://b.example"
+        empty = {"origin": a, "entries": []}
+        full = {"cookies": [], "origins": [empty], "session_origins": [empty]}
+        state = {"cookies": [], "local": {}, "session": {}}
+        self.assertEqual(fake_browser(state).profile_import(full, owner_profile=True), {"done": True})
+        for profile, omitted in (
+            ({**full, "omitted_origins": [b]}, [b]),
+            ({**full, "session_origins": []}, [a]),
+            ({**full, "origins": []}, [a]),
+            ({**full, "pending_origins": [b]}, [b]),
+        ):
+            with self.subTest(profile=profile):
+                browser = fake_browser({"cookies": [], "local": {}, "session": {}})
+                self.assertEqual(browser.profile_import(profile, owner_profile=True),
+                                 {"done": False, "omitted_origins": omitted})
+                self.assertEqual(browser.profile_export(owner_profile=True)["omitted_origins"], omitted,
+                                 "a later save must not promote an incomplete restore")
+                with self.assertRaises(BrowserError):
+                    fake_browser(state).profile_import({**full, "omitted_origins": omitted})
+        with self.assertRaises(BrowserError):
+            fake_browser(state).profile_import({"cookies": [], "origins": []}, owner_profile=True)
+        self.assertEqual(fake_browser(state).profile_import({"cookies": [], "origins": []}), {"done": True})
+
+    def test_failed_storage_write_cannot_ack_or_disappear_from_the_next_save(self):
         a = "https://a.example"
-        for n in (46975, 46995, 46999, 47000, 47001):
-            for draft, rejected in (("", False), ("x" * 250, False), ("", True), ("x" * 250, True)):
-                with self.subTest(core=n, draft=bool(draft), report=rejected):
-                    entries = [["label", "😀東"]]
-                    core = {"cookies": [], "origins": [{"origin": a, "entries": entries}]}
-                    entries[0][1] += "x" * (n - serial(core))
-                    self.assertEqual(serial(core), n)
-                    browser = fake_browser({"cookies": [], "local": {a: entries},
-                                            "session": {a: [["draft", draft]]} if draft else {}})
-                    if rejected:
-                        orig = browser.call
-                        def call(method, params=None, **kw):
-                            if method == "DOMStorage.getDOMStorageItems" and params["storageId"]["securityOrigin"] != a:
-                                raise BrowserError("bad_value", "fixture origin unavailable")
-                            return orig(method, params, **kw)
-                        browser.call = call
-                        browser._note_origin("https://omitted-long-fixture-name.example/")
-                    if n > PROFILE_MAX_BYTES:
-                        with self.assertRaisesRegex(BrowserError, "exceed"):
-                            browser.profile_export(owner_profile=True)
-                        continue
-                    saved = browser.profile_export(owner_profile=True)
-                    self.assertEqual(saved["origins"], core["origins"])
-                    self.assertEqual(saved["cookies"], [])
-                    self.assertLessEqual(profile_bytes(saved), PROFILE_MAX_BYTES)
-                    self.assertEqual(profile_bytes(saved), serial(saved))
-                    self.assertFalse(any(item["entries"] for item in saved.get("session_origins", [])))
-                    imported = fake_browser({"cookies": [], "local": {}, "session": {}}).profile_import(saved, owner_profile=True)
-                    self.assertEqual(imported, {"done": True})
+        entries = [{"origin": a, "entries": [["one", "paper"], ["two", "compact"]]}]
+        snapshot = {"cookies": [], "origins": entries, "session_origins": entries}
+        for fail_local in (True, False):
+            with self.subTest(fail_local=fail_local):
+                browser = fake_browser({"cookies": [], "local": {}, "session": {}})
+                original = browser.call
+                def call(method, params=None, **kw):
+                    if (method == "DOMStorage.setDOMStorageItem" and params["key"] == "two"
+                            and params["storageId"]["isLocalStorage"] == fail_local):
+                        raise BrowserError("hardware", "fixture store write failed")
+                    return original(method, params, **kw)
+                browser.call = call
+                self.assertEqual(browser.profile_import(snapshot, owner_profile=True),
+                                 {"done": False, "omitted_origins": [a]})
+                self.assertEqual(browser.profile_export(owner_profile=True)["omitted_origins"], [a])
+                browser.call = original
+                self.assertEqual(browser.profile_import(snapshot, owner_profile=True), {"done": True})
+                self.assertNotIn("omitted_origins", browser.profile_export(owner_profile=True))
+
+        browser = fake_browser({"cookies": [], "local": {}, "session": {}})
+        original = browser.call
+        def failed_cookies(method, params=None, **kw):
+            if method == "Storage.setCookies":
+                raise BrowserError("hardware", "fixture cookie write failed")
+            return original(method, params, **kw)
+        browser.call = failed_cookies
+        with self.assertRaises(BrowserError):
+            browser.profile_import({**snapshot, "cookies": [{"name": "ui", "value": "paper", "domain": "a.example"}]},
+                                   owner_profile=True)
+
+    def test_budget_applies_to_the_final_explicit_owner_snapshot(self):
+        a, missing = "https://a.example", "https://long-unavailable-fixture.example"
+        for n in (PROFILE_MAX_BYTES - 1, PROFILE_MAX_BYTES, PROFILE_MAX_BYTES + 1):
+            for have_session in (False, True):
+                for unavailable in (False, True):
+                    with self.subTest(size=n, have_session=have_session, unavailable=unavailable):
+                        local = [["label", "😀東"]]
+                        session = [["draft", "x" * 250]] if have_session else []
+                        expected = {"cookies": [], "origins": [{"origin": a, "entries": local}],
+                                    "session_origins": [{"origin": a, "entries": session}]}
+                        if unavailable:
+                            expected["omitted_origins"] = [missing]
+                        local[0][1] += "x" * (n - profile_bytes(expected))
+                        self.assertEqual(profile_bytes(expected), n)
+                        browser = fake_browser({"cookies": [], "local": {a: local}, "session": {a: session}})
+                        if unavailable:
+                            original = browser.call
+                            def call(method, params=None, **kw):
+                                if (method == "DOMStorage.getDOMStorageItems"
+                                        and params["storageId"]["securityOrigin"] == missing):
+                                    raise BrowserError("hardware", "fixture store unavailable")
+                                return original(method, params, **kw)
+                            browser.call = call
+                            browser._note_origin(missing)
+                        saved = browser.profile_export(owner_profile=True)
+                        self.assertLessEqual(profile_bytes(saved), PROFILE_MAX_BYTES)
+                        if n <= PROFILE_MAX_BYTES:
+                            self.assertEqual(saved, expected)
+                        else:
+                            omissions = sorted({a, *expected.get("omitted_origins", [])})
+                            self.assertEqual(saved, {**expected, "session_origins": [], "omitted_origins": omissions})
+                            never_wrote = {"cookies": [], "local": {}, "session": {}}
+                            with self.assertRaises(BrowserError) as raised:
+                                fake_browser(never_wrote).profile_import(expected, owner_profile=True)
+                            self.assertEqual(raised.exception.code, "bad_value")
+                            self.assertEqual(never_wrote, {"cookies": [], "local": {}, "session": {}})
+                        restored = fake_browser({"cookies": [], "local": {}, "session": {}})
+                        receipt = restored.profile_import(saved, owner_profile=True)
+                        self.assertEqual(receipt["done"], not saved.get("omitted_origins"))
+                        self.assertEqual(receipt.get("omitted_origins"), saved.get("omitted_origins"))
+                        if saved.get("omitted_origins"):
+                            with self.assertRaises(BrowserError):
+                                restored.profile_import(saved)
+
+        core = {"cookies": [], "origins": [{"origin": a, "entries": [["label", "x"]]}]}
+        for n in (46995, 46999, 47000, 47001):
+            with self.subTest(core_size=n):
+                core["origins"][0]["entries"][0][1] += "x" * (n - profile_bytes(core))
+                self.assertEqual(profile_bytes(core), n)
+                browser = fake_browser({"cookies": [], "local": {a: core["origins"][0]["entries"]},
+                                        "session": {a: [["draft", "ordinary fixture"]]}})
+                with self.assertRaises(BrowserError) as raised:
+                    browser.profile_export(owner_profile=True)
+                self.assertEqual(raised.exception.code, "profile_too_large")
         self.assertEqual(profile_bytes({"surrogate": "\ud800"}), len(b'{"surrogate":"\\ud800"}'))
 
 

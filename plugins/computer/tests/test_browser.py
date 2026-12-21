@@ -295,16 +295,16 @@ class ActorProfileTests(unittest.TestCase):
         self.assertTrue(all(not s["entries"] for s in saved.get("session_origins", [])), "a later save does not resurrect the forgotten session state")
         self.assertEqual(saved["cookies"], [], "nor the forgotten cookie")
 
-    def test_empty_session_metadata_alone_can_bust_the_budget_and_is_omitted(self):
+    def test_empty_session_metadata_cannot_erase_the_omission_report(self):
         state = {"cookies": [{"name": "login", "value": "x" * 43000, "domain": ".a.example", "path": "/"}],
                  "origins": {"https://a.example": [["theme", "dark"]]},
                  "session_origins": {f"https://s{i}.example": [] for i in range(60)}}
         b = self._fake_browser(state)
         b.storage_origins.update(state["session_origins"])
-        saved = b.profile_export(owner_profile=True)
-        self.assertEqual(len(saved["cookies"]), 1, "the cookie save is retained")
-        self.assertEqual(saved["session_origins"], [], "empty session metadata is omitted to fit the final budget")
-        self.assertLessEqual(len(json.dumps(saved).encode()), 47000, "the measured final form fits the limit a reopen applies")
+        with self.assertRaises(BrowserError) as raised:
+            b.profile_export(owner_profile=True)
+        self.assertEqual(raised.exception.code, "profile_too_large")
+        self.assertEqual(len(state["cookies"]), 1, "a refused snapshot does not erase the live browser state")
 
     def test_oversize_session_draft_is_omitted_not_fatal(self):
         state = {"cookies": [{"name": "login", "value": "fixture-a", "domain": ".a.example", "path": "/"}],

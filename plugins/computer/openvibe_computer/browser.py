@@ -403,6 +403,7 @@ class Browser:
         self.storage_origins = set()
         self._owner_profile_origins = set()
         self._owner_profile_pending = {}
+        self._owner_profile_omitted = set()
         self.after_start = None    # called once the browser runs (a kept profile's session cookies go back in)
         self.allowed_origins = None  # fixed for this browser process; a new task gets a new proxy and process
         self.task_egress = None
@@ -1140,7 +1141,9 @@ class Browser:
         origins = self.storage_origins
         if owner_profile:
             origins = origins | self._owner_profile_origins | self._owner_profile_pending.keys()
-        stores, session_stores, omitted = [], [], set()
+        stores, session_stores = [], []
+        # Reading the destination after a partial restore cannot recover omitted source values.
+        omitted = set(self._owner_profile_omitted) if owner_profile else set()
         for origin in sorted(origins):
             if owner_profile and self.allowed_origins is not None and split_origin(origin) not in self.allowed_origins:
                 continue
@@ -1166,19 +1169,16 @@ class Browser:
                     continue
                 target.append({"origin": origin, "entries": entries})
         out = {"cookies": cookies, "origins": stores}
-        if owner_profile and session_stores:
-            out["session_origins"] = session_stores
+        if owner_profile:
+            out["session_origins"] = session_stores  # An explicit empty store set is not a missing one.
         if omitted:
             out["omitted_origins"] = sorted(omitted)
-        if profile_bytes(out) > PROFILE_MAX_BYTES and "session_origins" in out:
-            omitted.update(store["origin"] for store in session_stores if store["entries"])
+        if profile_bytes(out) > PROFILE_MAX_BYTES and owner_profile and session_stores:
+            # Keep the usable core only if the complete omission report also fits.
+            # Dropping even empty rows loses evidence that those stores were inspected.
+            omitted.update(store["origin"] for store in session_stores)
             out["session_origins"] = []
-            if omitted:
-                out["omitted_origins"] = sorted(omitted)
-        if profile_bytes(out) > PROFILE_MAX_BYTES:
-            out.pop("omitted_origins", None)
-        if profile_bytes(out) > PROFILE_MAX_BYTES:
-            out.pop("session_origins", None)
+            out["omitted_origins"] = sorted(omitted)
         if profile_bytes(out) > PROFILE_MAX_BYTES:
             raise BrowserError("profile_too_large", "Saved sign-ins exceed this computer's limit")
         return out
@@ -1193,6 +1193,17 @@ class Browser:
         if not owner_profile and any(profile.get(field) for field in optional):
             # Do not apply an explicitly partial or private-only profile and then ACK it.
             raise BrowserError("bad_value", "Saved browser storage is incomplete or requires the private transport")
+        omitted = set()
+        if owner_profile:
+            if "session_origins" not in profile:
+                raise BrowserError("bad_value", "Saved browser session storage is unavailable")
+            # Pending without a confirmed restore is just as incomplete as an explicit omission.
+            for name in ("omitted_origins", "pending_origins"):
+                for value in profile.get(name, []):
+                    parts = split_origin(value)
+                    if not parts:
+                        raise BrowserError("bad_value", "Invalid saved site")
+                    omitted.add(_profile_origin(parts))
         cookies = _profile_cookies(profile.get("cookies"), code="bad_value", message="Invalid saved browser cookies")
         stores = {}
         for name, area in (("origins", "localStorage"), ("session_origins", "sessionStorage")):
@@ -1215,11 +1226,12 @@ class Browser:
                 if area in areas:
                     raise BrowserError("bad_value", "Duplicate saved site in the same browser storage")
                 areas[area] = entries
-        # The whole snapshot is known-valid before the first write, including cookies.
+        if owner_profile:
+            omitted.update(origin for origin, areas in stores.items() if len(areas) != 2)
+        # Validate the whole snapshot before the first write, including cookies.
         if cookies:
             self.call("Storage.setCookies", {"cookies": cookies}, session=False)
         active = None
-        omitted = set()
         if owner_profile:
             self._owner_profile_pending = {}
             try:
@@ -1249,6 +1261,8 @@ class Browser:
                     if not owner_profile:
                         raise
                     omitted.add(origin)
+        if owner_profile:
+            self._owner_profile_omitted = omitted
         pending = sorted(self._owner_profile_pending) if owner_profile else []
         out = {"done": not (omitted or pending)}
         if omitted:
@@ -1292,9 +1306,11 @@ class Browser:
                     try:
                         remaining = self.call("DOMStorage.getDOMStorageItems", {"storageId": sid}).get("entries", [])
                     except BrowserError:
-                        remaining = []
+                        remaining = None
                     if remaining:
                         raise BrowserError("hardware", "session storage for %s could not be cleared" % origin)
+                    if remaining is not None:
+                        self._owner_profile_omitted.discard(origin)
                 self.storage_origins.discard(origin)
                 self._owner_profile_origins.discard(origin)
                 self._owner_profile_pending.pop(origin, None)
@@ -1375,6 +1391,7 @@ class Browser:
                 self.proc = None
                 self._owner_profile_origins.clear()
                 self._owner_profile_pending.clear()
+                self._owner_profile_omitted.clear()
                 egress, self.task_egress = self.task_egress, None
             if proc is not None and proc.stderr:
                 try:
