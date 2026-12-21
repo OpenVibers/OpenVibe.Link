@@ -66,6 +66,14 @@ def profile_bytes(profile):
     return len(text.encode("utf-8"))
 
 
+def _valid_storage_entries(entries):
+    return isinstance(entries, list) and all(
+        isinstance(pair, (list, tuple)) and len(pair) == 2
+        and all(isinstance(item, str) for item in pair)
+        for pair in entries
+    )
+
+
 def _profile_origin(parts):
     scheme, host, port = parts
     host = "[%s]" % host if ":" in host else host
@@ -1098,9 +1106,19 @@ class Browser:
                 if not local and not owner_profile:
                     continue
                 try:
-                    entries = pending[area] if area in pending else self.call("DOMStorage.getDOMStorageItems",
-                        {"storageId": {"securityOrigin": origin, "isLocalStorage": local}}).get("entries", [])
+                    if area in pending:
+                        entries = pending[area]
+                    else:
+                        got = self.call("DOMStorage.getDOMStorageItems",
+                            {"storageId": {"securityOrigin": origin, "isLocalStorage": local}})
+                        entries = got.get("entries") if isinstance(got, dict) else None
+                    if not _valid_storage_entries(entries):
+                        raise BrowserError("hardware", "Saved browser storage is unavailable")
                 except BrowserError:
+                    # Legacy Run persists ACKs as complete; omitting an inaccessible store
+                    # would replace its last good copy with a partial/empty snapshot.
+                    if not owner_profile:
+                        raise
                     omitted.add(origin)
                     continue
                 target.append({"origin": origin, "entries": entries})
@@ -1126,6 +1144,10 @@ class Browser:
         self._need()
         if not isinstance(profile, dict) or profile_bytes(profile) > PROFILE_MAX_BYTES:
             raise BrowserError("bad_value", "Invalid saved sign-ins")
+        if not owner_profile and any(profile.get(field) for field in
+                ("session_origins", "omitted_origins", "pending_origins")):
+            # Do not apply an explicitly partial or private-only profile and then ACK it.
+            raise BrowserError("bad_value", "Saved browser storage is incomplete or requires the private transport")
         stores = {}
         for name, area in (("origins", "localStorage"), ("session_origins", "sessionStorage")):
             if name == "session_origins" and not owner_profile:
@@ -1138,19 +1160,21 @@ class Browser:
                 if not parts:
                     raise BrowserError("bad_value", "Invalid saved site")
                 entries = row.get("entries", [])
-                if not isinstance(entries, list) or any(not isinstance(pair, (list, tuple)) or len(pair) != 2 or
-                        not all(isinstance(item, str) for item in pair) for pair in entries):
+                if not _valid_storage_entries(entries):
                     raise BrowserError("bad_value", "Invalid saved browser storage")
+                if not owner_profile and self.allowed_origins is not None and parts not in self.allowed_origins:
+                    raise BrowserError("bad_value", "Saved site is not allowed in this browser")
                 origin = _profile_origin(parts)
                 stores.setdefault(origin, {})[area] = entries
         self.restore_cookies(profile.get("cookies", []))
+        active = None
+        omitted = set()
         if owner_profile:
             self._owner_profile_pending = {}
-        omitted = set()
-        try:
-            active = self.call("Page.getFrameTree").get("frameTree", {}).get("frame", {}).get("securityOrigin")
-        except BrowserError:
-            active = None
+            try:
+                active = self.call("Page.getFrameTree").get("frameTree", {}).get("frame", {}).get("securityOrigin")
+            except BrowserError:
+                pass
         for origin, areas in stores.items():
             if self.allowed_origins is not None and split_origin(origin) not in self.allowed_origins:
                 omitted.add(origin)
@@ -1170,6 +1194,9 @@ class Browser:
                     for key, value in entries:
                         self.call("DOMStorage.setDOMStorageItem", {"storageId": sid, "key": key, "value": value})
                 except BrowserError:
+                    # A failed write (even after an earlier successful one) must fail placement.
+                    if not owner_profile:
+                        raise
                     omitted.add(origin)
         pending = sorted(self._owner_profile_pending) if owner_profile else []
         out = {"done": not (omitted or pending)}
@@ -1177,8 +1204,6 @@ class Browser:
             out["omitted_origins"] = sorted(omitted)
         if pending:
             out["pending_origins"] = pending
-        if not owner_profile and profile.get("session_origins"):
-            out.update(done=False, session_storage="private_transport_required")
         return out
 
     def profile_sign_out(self, site, *, owner_profile=False):

@@ -84,9 +84,10 @@ class ProfileStoresTest(unittest.TestCase):
         self.assertEqual([row["origin"] for row in private["origins"]], [a, b])
         self.assertEqual(private["session_origins"][0]["entries"], [["draft", "local fixture"]])
         empty = {"cookies": [], "local": {}, "session": {}}
-        received = fake_browser(empty).profile_import(private)
-        self.assertEqual(received, {"done": False, "session_storage": "private_transport_required"})
-        self.assertEqual(empty["session"], {})
+        with self.assertRaisesRegex(BrowserError, "private transport"):
+            fake_browser(empty).profile_import(private)
+        self.assertEqual(empty, {"cookies": [], "local": {}, "session": {}},
+                         "an unsupported private snapshot fails before the legacy command writes anything")
 
     def test_unacknowledged_initializer_closes_the_dedicated_browser(self):
         a = "https://a.example"

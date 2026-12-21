@@ -164,6 +164,65 @@ class ActorProfileTests(unittest.TestCase):
         self.assertIn({"origin": "https://b.example", "entries": [["tab", "b"]]}, saved["session_origins"],
                       "sign-out leaves another site's pending state alone")
 
+    def test_legacy_export_accepts_empty_but_never_reports_unavailable_or_partial_stores(self):
+        first, missing = "https://a.example", "https://b.example"
+        state = {"cookies": [], "origins": {}, "session_origins": {}}
+        b = self._fake_browser(state)
+        self.assertEqual(b.profile_export(), {"cookies": [], "origins": [{"origin": first, "entries": []}]})
+        state["origins"][first] = [["appearance", "fixture"]]
+        b.storage_origins.add(missing)
+
+        base_call = b.call
+        for reply in (None, {}, {"entries": None}, {"entries": [["incomplete"]]}):
+            with self.subTest(reply=reply):
+                def call(method, params=None, **kw):
+                    if method == "DOMStorage.getDOMStorageItems" and params["storageId"]["securityOrigin"] == missing:
+                        if reply is None:
+                            raise BrowserError("hardware", "fixture storage is unavailable")
+                        return reply
+                    return base_call(method, params, **kw)
+                b.call = call
+                with self.assertRaises(BrowserError) as e:
+                    b.profile_export()
+                self.assertEqual(e.exception.code, "hardware")
+        b.call = base_call
+        self.assertEqual(b.profile_export(), {"cookies": [], "origins": [
+            {"origin": first, "entries": [["appearance", "fixture"]]}, {"origin": missing, "entries": []}]})
+
+    def test_legacy_import_refuses_failed_writes_before_and_after_a_valid_store(self):
+        first, missing = "https://a.example", "https://b.example"
+        for origins in ([{"origin": missing, "entries": [["layout", "wide"]]}],
+                        [{"origin": first, "entries": [["appearance", "fixture"]]},
+                         {"origin": missing, "entries": [["layout", "wide"]]}]):
+            with self.subTest(origins=len(origins)):
+                state = {"cookies": [], "origins": {}, "session_origins": {}}
+                b = self._fake_browser(state)
+                with self.assertRaises(BrowserError) as e:
+                    b.profile_import({"cookies": [], "origins": origins})
+                self.assertEqual(e.exception.code, "hardware")
+                self.assertEqual(state["origins"], {first: [["appearance", "fixture"]]} if len(origins) > 1 else {})
+        b = self._fake_browser({"cookies": [], "origins": {}, "session_origins": {}})
+        self.assertEqual(b.profile_import({"cookies": [], "origins": []}), {"done": True})
+        self.assertEqual(b.profile_import({"cookies": [], "origins": [{"origin": first, "entries": []}]}),
+                         {"done": True})
+
+    def test_legacy_import_refuses_explicitly_partial_and_out_of_scope_before_writing(self):
+        a, b = "https://a.example", "https://b.example"
+        from openvibe_computer.browser import split_origin
+        for profile in ({"omitted_origins": [a]}, {"pending_origins": [a]},
+                        {"session_origins": [{"origin": a, "entries": [["draft", "ordinary fixture"]]}]},
+                        {"origins": [{"origin": b, "entries": [["label", "ordinary fixture"]]}]}):
+            with self.subTest(profile=list(profile.keys())):
+                state = {"cookies": [], "origins": {}, "session_origins": {}}
+                browser = self._fake_browser(state)
+                browser.allowed_origins = {split_origin(a)}
+                fixture = {"cookies": [{"name": "layout", "value": "compact", "domain": "a.example", "path": "/"}],
+                           "origins": [{"origin": a, "entries": [["appearance", "fixture"]]}], **profile}
+                with self.assertRaises(BrowserError) as e:
+                    browser.profile_import(fixture)
+                self.assertEqual(e.exception.code, "bad_value")
+                self.assertEqual(state, {"cookies": [], "origins": {}, "session_origins": {}})
+
     def test_export_after_switching_sites_keeps_visited_origins_and_omits_rejected(self):
         state = {"cookies": [{"name": "login", "value": "fixture-a", "domain": ".a.example", "path": "/"}],
                  "origins": {"https://a.example": [["theme", "dark"]], "https://b.example": [["theme", "light"]]},
