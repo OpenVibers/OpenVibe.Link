@@ -134,10 +134,66 @@ func validRelay(relay, credential string) bool {
 	return err == nil && u.Scheme == "wss" && strings.HasSuffix(u.Hostname(), ".openvibe.link") && u.Port() == "" && u.User == nil && u.Path == "/__ov_egress" && u.RawQuery == "" && len(credential) == 43
 }
 
+// validatePlan refuses malformed desk plans whole (Link#257 FIX 3): unknown
+// modes, duplicate or malformed sites, link routes without a session/relay,
+// direct/wait routes still carrying relay credentials, empty excluded entries.
+func validatePlan(p *Plan) error {
+	invalid := errors.New("invalid browsing connection")
+	switch p.Mode {
+	case "", "link", "direct", "wait":
+	default:
+		return invalid
+	}
+	if p.Cap < 0 {
+		return invalid
+	}
+	if p.Mode == "link" && (p.Session == "" || !validRelay(p.Relay, p.Credential)) {
+		return invalid
+	}
+	switch p.Offline {
+	case "", "openvibe", "wait", "direct":
+	default:
+		return invalid
+	}
+	validSite := func(site string) bool {
+		s := normalizeHost(site)
+		return s != "" && !strings.ContainsAny(s, " \t\r\n/:?#@") && !strings.HasPrefix(s, ".")
+	}
+	for _, s := range p.Excluded {
+		if !validSite(s) {
+			return invalid
+		}
+	}
+	seen := map[string]bool{}
+	for _, route := range p.Routes {
+		site := normalizeHost(route.Site)
+		if !validSite(route.Site) || seen[site] {
+			return invalid
+		}
+		seen[site] = true
+		switch route.Mode {
+		case "link":
+			if route.Session == "" || !validRelay(route.Relay, route.Credential) {
+				return invalid
+			}
+		case "direct", "wait":
+			if route.Session != "" || route.Credential != "" || route.Relay != "" {
+				return invalid
+			}
+		default:
+			return invalid
+		}
+	}
+	return nil
+}
+
 func (c *Client) Desk(ctx context.Context, desk string) (Plan, error) {
 	var p Plan
 	err := c.Call(ctx, "GET", "/api/v1/link/self/egress/desks/"+url.PathEscape(desk), nil, &p, true)
 	if err != nil {
+		return p, err
+	}
+	if err := validatePlan(&p); err != nil {
 		return p, err
 	}
 	if p.Mode == "wait" {

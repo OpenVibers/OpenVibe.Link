@@ -3,6 +3,7 @@ package egress
 import (
 	"bufio"
 	"context"
+	"errors"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -417,4 +418,108 @@ func TestMatchRoutePrefersLongestSite(t *testing.T) {
 	if got := matchRoute(routes, "unrelated.test"); got != nil {
 		t.Fatalf("unrelated host matched %v", got)
 	}
+}
+
+// Link#257 FIX 2: the winning site rule decides at the exit even when the main
+// switch is on; excluded beats every rule; removal falls back to the switch.
+func TestExitAllowedWinningRule(t *testing.T) {
+	base := Grant{Session: "s", Node: "n1", Enabled: true}
+	cases := []struct {
+		name  string
+		grant Grant
+		addr  string
+		want  bool
+	}{
+		{"global on, no rule", base, "web.example:443", true},
+		{"global on, openvibe winner refused", Grant{Enabled: true, SiteRoutes: []SiteRoute{{Site: "web.example", Via: "openvibe"}}}, "web.example:443", false},
+		{"global on, home winner allowed", Grant{Enabled: true, SiteRoutes: []SiteRoute{{Site: "web.example", Via: "home"}}}, "web.example:443", true},
+		{"global on, this-machine winner allowed", Grant{Enabled: true, Node: "n1", SiteRoutes: []SiteRoute{{Site: "web.example", Via: "n1"}}}, "sub.web.example:443", true},
+		{"global on, other-machine winner refused", Grant{Enabled: true, Node: "n1", SiteRoutes: []SiteRoute{{Site: "web.example", Via: "n2"}}}, "web.example:443", false},
+		{"more-specific openvibe beats parent home", Grant{Enabled: true, SiteRoutes: []SiteRoute{{Site: "example", Via: "home"}, {Site: "web.example", Via: "openvibe"}}}, "web.example:443", false},
+		{"excluded beats home winner", Grant{Enabled: true, Excluded: []string{"web.example"}, SiteRoutes: []SiteRoute{{Site: "web.example", Via: "home"}}}, "web.example:443", false},
+		{"global off, rule removed", Grant{Enabled: false}, "web.example:443", false},
+		{"global off, home winner kept", Grant{Enabled: false, SiteRoutes: []SiteRoute{{Site: "web.example", Via: "home"}}}, "web.example:443", true},
+	}
+	for _, tc := range cases {
+		if got := exitAllowed(tc.grant, "n1", tc.addr); got != tc.want {
+			t.Fatalf("%s: exitAllowed = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// Link#257 FIX 3: malformed desk plans are refused whole.
+func TestValidatePlanRejectsInvalid(t *testing.T) {
+	cred := strings.Repeat("r", 43)
+	valid := Plan{Mode: "link", Session: "s", Credential: cred, Relay: "wss://n.openvibe.link/__ov_egress", Routes: []Route{{Site: "a.example", Mode: "direct"}, {Site: "b.example", Mode: "wait"}}}
+	if err := validatePlan(&valid); err != nil {
+		t.Fatalf("valid plan refused: %v", err)
+	}
+	bads := map[string]Plan{
+		"unknown mode":            {Mode: "bogus"},
+		"negative cap":            {Mode: "direct", Cap: -1},
+		"unknown offline":         {Mode: "direct", Offline: "sideways"},
+		"empty excluded entry":    {Mode: "direct", Excluded: []string{""}},
+		"duplicate site":          {Mode: "direct", Routes: []Route{{Site: "a.example", Mode: "direct"}, {Site: "A.Example.", Mode: "wait"}}},
+		"direct route with relay": {Mode: "direct", Routes: []Route{{Site: "a.example", Mode: "direct", Relay: "wss://n.openvibe.link/__ov_egress", Credential: cred}}},
+		"link route no session":   {Mode: "direct", Routes: []Route{{Site: "a.example", Mode: "link", Relay: "wss://n.openvibe.link/__ov_egress", Credential: cred}}},
+		"link route bad relay":    {Mode: "direct", Routes: []Route{{Site: "a.example", Mode: "link", Session: "s", Relay: "https://n.openvibe.link/__ov_egress", Credential: cred}}},
+		"site with scheme":        {Mode: "direct", Routes: []Route{{Site: "https://a.example", Mode: "direct"}}},
+		"link main no session":    {Mode: "link", Relay: "wss://n.openvibe.link/__ov_egress", Credential: cred},
+	}
+	for name, p := range bads {
+		if err := validatePlan(&p); err == nil {
+			t.Fatalf("%s: invalid plan accepted", name)
+		}
+	}
+}
+
+// Link#257 FIX 3: a desk refusal strips direct coverage from the held plan.
+func TestBridgeRefreshErrorStripsDirectRoutes(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var direct atomic.Bool
+	initial := Plan{Mode: "direct", Offline: "wait", Routes: []Route{{Site: "web.example", Mode: "link", Session: "s", Credential: strings.Repeat("r", 43), Relay: "wss://127.0.0.1/__ov_egress"}}}
+	server := BridgeWithRefresh(ctx, listener, initial, func() (Plan, error) { return Plan{}, errors.New("desk refused") }, func(ctx context.Context, s string) (net.Conn, error) { direct.Store(true); return echoDial(ctx, s) })
+	defer server.Close()
+	conn, _, response := proxyConnect(t, listener.Addr().String())
+	defer conn.Close()
+	if direct.Load() {
+		t.Fatal("direct dial ran after a desk refusal stripped direct coverage")
+	}
+	if response.StatusCode == 200 {
+		t.Fatalf("refused desk still served the host: %d", response.StatusCode)
+	}
+}
+
+// Link#257 FIX 3: adopting a plan that stops covering a host closes its open
+// direct tunnel; hosts still covered keep theirs.
+func TestPlanAdoptionClosesStaleDirectTunnels(t *testing.T) {
+	holder := &planHolder{plan: Plan{Mode: "direct"}}
+	serverEnd, clientEnd := net.Pipe()
+	defer clientEnd.Close()
+	holder.trackDirect(serverEnd, "web.example")
+	holder.adopt(Plan{Mode: "wait"})
+	done := make(chan error, 1)
+	go func() { buf := make([]byte, 1); _, err := clientEnd.Read(buf); done <- err }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("stale direct tunnel still readable after adoption")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stale direct tunnel was not closed by adoption")
+	}
+	holder2 := &planHolder{plan: Plan{Mode: "direct"}}
+	s2, c2 := net.Pipe()
+	defer c2.Close()
+	holder2.trackDirect(s2, "web.example")
+	holder2.adopt(Plan{Mode: "direct"})
+	if _, ok := holder2.direct[s2]; !ok {
+		t.Fatal("still-covered direct tunnel was closed")
+	}
+	holder2.untrackDirect(s2)
 }

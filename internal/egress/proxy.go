@@ -108,6 +108,11 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	var currentCap atomic.Int64
 	currentCap.Store(grant.Cap)
+	// The scope consulted by dial is the CURRENT grant: each successful re-open
+	// replaces it whole, so edits, removals and reassignments apply to new dials
+	// on this already-open session (Link#257 FIX 2).
+	var current atomic.Value
+	current.Store(grant)
 	defer cancel()
 	// Revocation, a stop, opt-out and a newly reported battery state close existing streams too.
 	go func() {
@@ -119,6 +124,9 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			case <-ticker.C:
 				g, err := e.Client.Open(ctx, session, credential, e.Link)
+				if err == nil {
+					current.Store(g)
+				}
 				currentCap.Store(g.Cap)
 				if err != nil || e.Pause() || e.Budget.Reserve(0, g.Cap) != nil {
 					cancel()
@@ -143,25 +151,8 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// reach the sites its rule still covers. Network re-checks the same rules on every re-open.
 	baseDial := dial
 	dial = func(ctx context.Context, address string) (net.Conn, error) {
-		host, _, err := net.SplitHostPort(address)
-		if err != nil {
-			host = address
-		}
-		for _, s := range grant.Excluded {
-			if hostMatches(host, s) {
-				return nil, errors.New("site excluded from this exit")
-			}
-		}
-		if !grant.Enabled {
-			allowed := false
-			for _, rule := range grant.SiteRoutes {
-				if (rule.Via == "home" || rule.Via == e.Link) && hostMatches(host, rule.Site) {
-					allowed = true
-				}
-			}
-			if !allowed {
-				return nil, errors.New("site outside this session's routes")
-			}
+		if !exitAllowed(current.Load().(Grant), e.Link, address) {
+			return nil, errors.New("site outside this session's scope")
 		}
 		return baseDial(ctx, address)
 	}
@@ -354,6 +345,38 @@ func hostMatches(host, site string) bool {
 	return site != "" && (host == site || strings.HasSuffix(host, "."+site))
 }
 
+// winningSiteRoute returns the longest stored rule covering host, or nil.
+func winningSiteRoute(routes []SiteRoute, host string) *SiteRoute {
+	var best *SiteRoute
+	for i := range routes {
+		route := &routes[i]
+		if hostMatches(host, route.Site) && (best == nil || len(normalizeHost(route.Site)) > len(normalizeHost(best.Site))) {
+			best = route
+		}
+	}
+	return best
+}
+
+// exitAllowed is the exit's own scope check (Link#257 FIX 2): excluded sites never
+// exit here; otherwise the winning (most specific) site rule decides even when the
+// main switch is on — a direct/openvibe-routed or other-machine site is refused at
+// this exit — and with no winning rule the main switch alone decides.
+func exitAllowed(g Grant, link, address string) bool {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		host = address
+	}
+	for _, s := range g.Excluded {
+		if hostMatches(host, s) {
+			return false
+		}
+	}
+	if w := winningSiteRoute(g.SiteRoutes, host); w != nil {
+		return w.Via == "home" || w.Via == link || (g.Device() != "" && w.Via == g.Device())
+	}
+	return g.Enabled
+}
+
 // matchRoute returns the longest route whose site covers host, or nil when no route applies.
 func matchRoute(routes []Route, host string) *Route {
 	var best *Route
@@ -386,6 +409,71 @@ type planHolder struct {
 	lastTry  time.Time
 	refresh  func() (Plan, error)
 	refreshM sync.Mutex
+	// Open direct tunnels by connection, with the host they dialed, so a plan
+	// change that stops covering a host closes its tunnel (Link#257 FIX 3).
+	directMu sync.Mutex
+	direct   map[net.Conn]string
+}
+
+func (h *planHolder) trackDirect(c net.Conn, host string) {
+	h.directMu.Lock()
+	defer h.directMu.Unlock()
+	if h.direct == nil {
+		h.direct = map[net.Conn]string{}
+	}
+	h.direct[c] = host
+}
+
+func (h *planHolder) untrackDirect(c net.Conn) {
+	h.directMu.Lock()
+	defer h.directMu.Unlock()
+	delete(h.direct, c)
+}
+
+// directHost reports whether host is served direct under plan (excluded sites
+// stay direct; otherwise the winning route, else the main mode, decides).
+func directHost(p Plan, host string) bool {
+	for _, s := range p.Excluded {
+		if hostMatches(host, s) {
+			return true
+		}
+	}
+	if route := matchRoute(p.Routes, host); route != nil {
+		return route.Mode == "direct"
+	}
+	return p.Mode == "direct"
+}
+
+// adopt swaps the held plan whole and closes direct tunnels the new plan no
+// longer covers directly.
+func (h *planHolder) adopt(p Plan) {
+	h.mu.Lock()
+	h.plan = p
+	h.mu.Unlock()
+	h.directMu.Lock()
+	defer h.directMu.Unlock()
+	for c, host := range h.direct {
+		if !directHost(p, host) {
+			_ = c.Close()
+			delete(h.direct, c)
+		}
+	}
+}
+
+// stripDirectRoutes is the fail-closed plan held while the desk refuses or
+// cannot be reached: no direct coverage survives a refusal (Link#257 FIX 3).
+func stripDirectRoutes(p Plan) Plan {
+	if p.Mode == "direct" {
+		p.Mode = "link"
+	}
+	routes := p.Routes[:0]
+	for _, r := range p.Routes {
+		if r.Mode != "direct" {
+			routes = append(routes, r)
+		}
+	}
+	p.Routes = routes
+	return p
 }
 
 func (h *planHolder) get(ctx context.Context) Plan {
@@ -394,9 +482,9 @@ func (h *planHolder) get(ctx context.Context) Plan {
 		if time.Since(h.lastTry) > 5*time.Second {
 			h.lastTry = time.Now()
 			if fresh, err := h.refresh(); err == nil || fresh.Mode != "" {
-				h.mu.Lock()
-				h.plan = fresh
-				h.mu.Unlock()
+				h.adopt(fresh)
+			} else {
+				h.adopt(stripDirectRoutes(h.plan))
 			}
 		}
 		h.refreshM.Unlock()
@@ -508,6 +596,10 @@ func bridge(ctx context.Context, listener net.Listener, holder *planHolder, test
 			return
 		}
 		defer client.Close()
+		if direct {
+			holder.trackDirect(remote, host)
+			defer holder.untrackDirect(remote)
+		}
 		if direct {
 			_, _ = io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n")
 		}
