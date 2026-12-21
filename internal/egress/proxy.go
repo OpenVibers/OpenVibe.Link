@@ -113,6 +113,10 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// on this already-open session (Link#257 FIX 2).
 	var current atomic.Value
 	current.Store(grant)
+	// The address this connection dialed, so a grant change that stops
+	// covering it closes the existing stream too (Network#1572), not only
+	// future dials.
+	var dialed atomic.Value
 	defer cancel()
 	// Revocation, a stop, opt-out and a newly reported battery state close existing streams too.
 	go func() {
@@ -126,6 +130,11 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				g, err := e.Client.Open(ctx, session, credential, e.Link)
 				if err == nil {
 					current.Store(g)
+					if addr, ok := dialed.Load().(string); ok && addr != "" && !exitAllowed(g, e.Link, addr) {
+						cancel()
+						_ = conn.Close()
+						return
+					}
 				}
 				currentCap.Store(g.Cap)
 				if err != nil || e.Pause() || e.Budget.Reserve(0, g.Cap) != nil {
@@ -154,7 +163,11 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !exitAllowed(current.Load().(Grant), e.Link, address) {
 			return nil, errors.New("site outside this session's scope")
 		}
-		return baseDial(ctx, address)
+		c, err := baseDial(ctx, address)
+		if err == nil {
+			dialed.Store(address)
+		}
+		return c, err
 	}
 	var upstream net.Conn
 	if first[0] == 5 {
@@ -413,6 +426,47 @@ type planHolder struct {
 	// change that stops covering a host closes its tunnel (Link#257 FIX 3).
 	directMu sync.Mutex
 	direct   map[net.Conn]string
+	// Open link tunnels with the session/credential they were dialed under, so
+	// a changed or removed routing rule reapplies to existing connections too
+	// (Network#1572): a rule that no longer routes this host over this exact
+	// session closes the tunnel and the reconnect follows the new plan.
+	linkMu sync.Mutex
+	link   map[net.Conn]linkTunnel
+}
+
+type linkTunnel struct {
+	host       string
+	session    string
+	credential string
+}
+
+func (h *planHolder) trackLink(c net.Conn, host, session, credential string) {
+	h.linkMu.Lock()
+	defer h.linkMu.Unlock()
+	if h.link == nil {
+		h.link = map[net.Conn]linkTunnel{}
+	}
+	h.link[c] = linkTunnel{host: host, session: session, credential: credential}
+}
+
+func (h *planHolder) untrackLink(c net.Conn) {
+	h.linkMu.Lock()
+	defer h.linkMu.Unlock()
+	delete(h.link, c)
+}
+
+// linkStillRouted reports whether plan p still routes host over the exact
+// session/credential this tunnel was dialed with.
+func linkStillRouted(p Plan, host, session, credential string) bool {
+	for _, s := range p.Excluded {
+		if hostMatches(host, s) {
+			return false
+		}
+	}
+	if route := matchRoute(p.Routes, host); route != nil {
+		return route.Mode == "link" && route.Session == session && route.Credential == credential
+	}
+	return p.Mode == "link" && p.Session == session && p.Credential == credential
 }
 
 func (h *planHolder) trackDirect(c net.Conn, host string) {
@@ -444,18 +498,27 @@ func directHost(p Plan, host string) bool {
 	return p.Mode == "direct"
 }
 
-// adopt swaps the held plan whole and closes direct tunnels the new plan no
-// longer covers directly.
+// adopt swaps the held plan whole and closes tunnels the new plan no longer
+// covers the way they were dialed: direct tunnels whose host lost direct
+// coverage, and link tunnels whose rule changed or was removed.
 func (h *planHolder) adopt(p Plan) {
 	h.mu.Lock()
 	h.plan = p
 	h.mu.Unlock()
 	h.directMu.Lock()
-	defer h.directMu.Unlock()
 	for c, host := range h.direct {
 		if !directHost(p, host) {
 			_ = c.Close()
 			delete(h.direct, c)
+		}
+	}
+	h.directMu.Unlock()
+	h.linkMu.Lock()
+	defer h.linkMu.Unlock()
+	for c, t := range h.link {
+		if !linkStillRouted(p, t.host, t.session, t.credential) {
+			_ = c.Close()
+			delete(h.link, c)
 		}
 	}
 }
@@ -599,6 +662,9 @@ func bridge(ctx context.Context, listener net.Listener, holder *planHolder, test
 		if direct {
 			holder.trackDirect(remote, host)
 			defer holder.untrackDirect(remote)
+		} else {
+			holder.trackLink(remote, host, session, credential)
+			defer holder.untrackLink(remote)
 		}
 		if direct {
 			_, _ = io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n")

@@ -523,3 +523,76 @@ func TestPlanAdoptionClosesStaleDirectTunnels(t *testing.T) {
 	}
 	holder2.untrackDirect(s2)
 }
+
+// Network#1572: adopting a plan whose rules changed or were removed reapplies
+// to existing link tunnels: a tunnel survives only while the new plan still
+// routes its host over the exact session/credential it was dialed with.
+func TestPlanAdoptionReappliesLinkTunnels(t *testing.T) {
+	cred := strings.Repeat("c", 43)
+	routePlan := Plan{Mode: "direct", Routes: []Route{{Site: "web.example", Mode: "link", Relay: "ws://relay", Session: "route-session", Credential: cred}}}
+	cases := []struct {
+		name string
+		plan Plan
+		keep bool
+	}{
+		{"rule unchanged", routePlan, true},
+		{"rule removed, main direct", Plan{Mode: "direct"}, false},
+		{"rule changed to direct", Plan{Mode: "direct", Routes: []Route{{Site: "web.example", Mode: "direct"}}}, false},
+		{"rule changed credential", Plan{Mode: "direct", Routes: []Route{{Site: "web.example", Mode: "link", Relay: "ws://relay", Session: "route-session", Credential: strings.Repeat("d", 43)}}}, false},
+		{"rule changed to other session", Plan{Mode: "direct", Routes: []Route{{Site: "web.example", Mode: "link", Relay: "ws://relay", Session: "other-session", Credential: cred}}}, false},
+		{"site excluded now", Plan{Mode: "direct", Excluded: []string{"web.example"}, Routes: routePlan.Routes}, false},
+		{"rule removed, main link is the dialed session", Plan{Mode: "link", Session: "route-session", Credential: cred}, true},
+	}
+	for _, tc := range cases {
+		holder := &planHolder{plan: routePlan}
+		serverEnd, clientEnd := net.Pipe()
+		holder.trackLink(serverEnd, "web.example", "route-session", cred)
+		holder.adopt(tc.plan)
+		if tc.keep {
+			if _, ok := holder.link[serverEnd]; !ok {
+				t.Fatalf("%s: tunnel closed though still routed the same way", tc.name)
+			}
+			holder.untrackLink(serverEnd)
+			_ = serverEnd.Close()
+		} else {
+			if _, ok := holder.link[serverEnd]; ok {
+				t.Fatalf("%s: tunnel kept though the rule changed/removed", tc.name)
+			}
+		}
+		_ = clientEnd.Close()
+	}
+}
+
+// Network#1572: when the grant stops covering the dialed host (rule removed
+// or site excluded), the exit closes the EXISTING connection at its next
+// re-open check, not only future dials.
+func TestExitClosesExistingConnectionWhenGrantRevokesHost(t *testing.T) {
+	credential := strings.Repeat("c", 43)
+	grant := &atomic.Pointer[Grant]{}
+	initial := Grant{Session: "s", Node: "n", Enabled: true, Cap: 100000, Expires: time.Now().Add(2 * time.Minute).UnixMilli()}
+	grant.Store(&initial)
+	network := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(grant.Load())
+	}))
+	defer network.Close()
+	budget, _ := NewBudget(filepath.Join(t.TempDir(), "usage"))
+	endpoint := httptest.NewServer(&Endpoint{Client: &Client{Base: network.URL}, Link: "n", Budget: budget, Pause: func() bool { return false }, Dial: func(ctx context.Context, s string) (net.Conn, error) { return echoDial(ctx, s) }})
+	defer endpoint.Close()
+	relay := "ws" + strings.TrimPrefix(endpoint.URL, "http") + "/__ov_egress"
+	address, closeBridge := bridgeListener(t, Plan{Mode: "link", Relay: relay, Session: "s", Credential: credential, Offline: "wait"}, nil)
+	defer closeBridge()
+	conn, _, response := proxyConnect(t, address)
+	defer conn.Close()
+	if response.StatusCode != 200 {
+		t.Fatalf("in-scope tunnel refused at the exit: %d", response.StatusCode)
+	}
+	// The site stops being covered (excluded): the open tunnel must die.
+	revoked := initial
+	revoked.Excluded = []string{"web.example"}
+	grant.Store(&revoked)
+	_ = conn.SetReadDeadline(time.Now().Add(12 * time.Second))
+	buf := make([]byte, 1)
+	if _, err := conn.Read(buf); err == nil {
+		t.Fatal("existing tunnel still readable after the grant excluded its host")
+	}
+}
