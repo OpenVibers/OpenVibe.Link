@@ -79,6 +79,21 @@ func TestEventAndSend(t *testing.T) {
 	}
 }
 
+func TestNewEventRejectsInvalidTargets(t *testing.T) {
+	at := time.Date(2026, 12, 19, 3, 0, 0, 0, time.UTC)
+	for _, tc := range []struct{ site, route string }{
+		{"openvibe", "/app"},
+		{"OpenVibe.link", "/app"},
+		{"openvibe.link", ""},
+		{"openvibe.link", "//evil"},
+		{"openvibe.link", "/a b"},
+	} {
+		if _, err := NewEvent(tc.site, tc.route, at); err == nil {
+			t.Errorf("NewEvent(%q, %q) must be refused", tc.site, tc.route)
+		}
+	}
+}
+
 func TestValidation(t *testing.T) {
 	event, _ := NewEvent("openvibe.link", "/app", time.Date(2026, 12, 19, 3, 0, 0, 0, time.UTC))
 	bad := []struct {

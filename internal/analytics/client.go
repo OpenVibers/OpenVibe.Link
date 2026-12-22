@@ -111,6 +111,12 @@ func newUUID() (string, error) {
 
 // NewEvent builds a Link page event for the site and route at the given time.
 func NewEvent(site, route string, at time.Time) (Event, error) {
+	if !validHost(site) {
+		return Event{}, errors.New("analytics: invalid site")
+	}
+	if !validRoute(route) {
+		return Event{}, errors.New("analytics: invalid route")
+	}
 	id, err := newUUID()
 	if err != nil {
 		return Event{}, err
