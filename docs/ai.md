@@ -168,8 +168,11 @@ When the machine is off or its model server is down, the request fails and says 
   how fast the last model answered here (`ai_model`, `ai_tokens_per_s`): the reply's tokens over the whole answer's
   time, averaged with the earlier answers, the latest counting most. openvibe.link/machines shows it beside the models.
   Only a current measurement is shown (ai plugin, AW-03): a speed goes after 15 minutes without a new answer, when its
-  model is no longer offered, when the model server stops answering or an answer fails, and an answer that started
-  before the server or the offered models changed is not counted. With no current speed, nothing is shown.
+  model is no longer offered, when the model server stops answering or an answer fails, and when another server now
+  answers the model (a new server's first answer is its own speed, never averaged with the old one's). An answer that
+  started before the server or the offered models changed is not counted, and answers count in the order they began:
+  a reply or a failure of one that began before the last counted answer or failure changes nothing. With no current
+  speed, nothing is shown; the core and Bot take each telemetry frame whole, so a speed left out is gone there too.
 - It never acts on the machine, so it also runs while the machine's stop is latched.
 
 **Embeddings (v0.82.0, contracts 0.448.0).** `ai` `{"model", "input": ["text", …]}` → `{model, embeddings: [[number]],

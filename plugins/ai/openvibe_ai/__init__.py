@@ -382,14 +382,18 @@ class Ai(Plugin):
         self.cfg = {}
         self.reachable = False
         # How fast each model answers here, in tokens a second of its reply (an average that favours the latest
-        # answers), when it was last measured (self.clock), and the model that answered last: the telemetry Bot shows
-        # beside the machine's models. Only current observations are shown: a speed goes when it is older than
-        # SPEED_FRESH_S, when its model is no longer offered or its server stops answering, and an answer that started
-        # before the server or the offered models changed is not counted (speed_generation).
+        # answers), when it was last measured (self.clock), the server that answered it, and the model that answered
+        # last: the telemetry Bot shows beside the machine's models. Only current observations are shown: a speed goes
+        # when it is older than SPEED_FRESH_S, when its model is no longer offered, its server stops answering or another
+        # server answers it now, and an answer that started before the server or the offered models changed is not
+        # counted (speed_generation). Answers are ordered by when they began (speed_seq): one that began before the
+        # model's last counted answer or failure is late and changes nothing (speed_seen).
         self.speed = {}
         self.last_model = None
         self.speed_generation = 0
         self.speed_state = None
+        self.speed_seq = 0
+        self.speed_seen = {}
         # What this machine served to the network, as sensors and for the /sell view: tokens counted by the local
         # server's usage, never the prompt or the answer.
         self.community = {"requests": 0, "tokens_in": 0, "tokens_out": 0}
@@ -431,25 +435,47 @@ class Ai(Plugin):
         self._settle_speed()
 
     def _settle_speed(self):
-        """After a (re)configure: a change of server, reachability or offered models starts a new generation (an
-        answer begun before it is late and not measured), and speeds of models that are not answerable now go."""
+        """After a (re)configure: a change of server, reachability, offered models or the server any model is answered
+        by starts a new generation (an answer begun before it is late and not measured), and speeds of models that are
+        not answerable now, or were measured on another server than the one that answers them now, go."""
         extra = getattr(self, "extra", {})
-        live = [m for m in self.models if self.reachable or m in extra]
-        state = (self.endpoint, self.reachable, tuple(self.models))
+        sources = {m: self._source_for(m) for m in self.models}
+        live = {m for m in self.models if self.reachable or m in extra}
+        state = (self.endpoint, self.reachable, tuple(sorted(sources.items())))
         with self.lock:
             if state != self.speed_state:
                 self.speed_state = state
                 self.speed_generation += 1
-            self.speed = {m: v for m, v in self.speed.items() if m in live}
+            self.speed = {m: v for m, v in self.speed.items() if m in live and v[2] == sources[m]}
+            self.speed_seen = {m: n for m, n in self.speed_seen.items() if m in sources}
             if self.last_model not in self.speed:
                 self.last_model = None
+
+    def _source_for(self, model):
+        """The server that answers this model now: a model this machine runs itself (its file and port), a pool's head,
+        or an http(s) server's base. A speed belongs to the server that measured it."""
+        running = self.served.get(model)
+        if running is not None and running.ready:
+            return ("served", str(running.spec.get("sha256")), str(running.endpoint))
+        if self.cfg.get("pool_directory"):
+            runtime = self.pool_runtime
+            return ("pool", str(runtime.doc.get("id")) if runtime else "", str(runtime.doc.get("head")) if runtime else "")
+        return ("server", str(self._endpoint_for(model) or ""))
+
+    def _begin_answer(self, model):
+        """What an answer is measured against: the generation, the server answering the model and the answer's place in
+        the order answers began."""
+        source = self._source_for(model)
+        with self.lock:
+            self.speed_seq += 1
+            return {"generation": self.speed_generation, "source": source, "seq": self.speed_seq}
 
     def _current_speed(self):
         """{model: tokens a second} measured within SPEED_FRESH_S; call with self.lock held."""
         if not self.speed:
             return {}
         now = self.clock()
-        return {m: rate for m, (rate, at) in self.speed.items() if 0 <= now - at <= SPEED_FRESH_S}
+        return {m: v[0] for m, v in self.speed.items() if 0 <= now - v[1] <= SPEED_FRESH_S}
 
     def _configure_mode(self, config):
         cfg = config or {}
@@ -963,25 +989,38 @@ class Ai(Plugin):
         with self.lock:
             return self._current_speed()
 
-    def _measure(self, model, tokens, ms, at, generation):
+    def _current_answer(self, model, answer):
+        """Whether an answer's result may change the model's speed; call with self.lock held. Not when it began before
+        the server or the offered models changed, when another server answers the model now, or when an answer that
+        began after it was already counted or failed (it is late: the newer observation stands)."""
+        return (answer["generation"] == self.speed_generation and model in self.models
+                and answer["source"] == self._source_for(model) and answer["seq"] > self.speed_seen.get(model, 0))
+
+    def _measure(self, model, tokens, ms, at, answer):
         """Keeps how fast this model answered: the reply's tokens over the whole answer's time (reading the prompt
-        included, so it is what a person waits), averaged with the earlier current answers, the latest counting most.
-        An answer that started before the server or the offered models changed is late and not counted."""
+        included, so it is what a person waits), averaged with the earlier current answers of the same server, the
+        latest counting most. A late answer (see _current_answer) is not counted."""
         if not isinstance(tokens, int) or tokens < 1 or not ms or ms < 1:
             return
         rate = tokens / (ms / 1000.0)
         with self.lock:
-            if generation != self.speed_generation or model not in self.models:
+            if not self._current_answer(model, answer):
                 return
+            self.speed_seen[model] = answer["seq"]
             before = self.speed.get(model)
-            if before is not None and not 0 <= at - before[1] <= SPEED_FRESH_S:
-                before = None   # an old average is not mixed into a new observation
-            self.speed[model] = (rate if before is None else before[0] * 0.7 + rate * 0.3, at)
+            if before is not None and (before[2] != answer["source"] or at - before[1] > SPEED_FRESH_S):
+                before = None   # an old average, or another server's, is not mixed into a new observation
+            self.speed[model] = (rate if before is None else before[0] * 0.7 + rate * 0.3,
+                                 at if before is None else max(at, before[1]), answer["source"])
             self.last_model = model
 
-    def _forget_speed(self, model):
-        """The model's answer failed: its earlier speed is no longer what this machine does now."""
+    def _forget_speed(self, model, answer):
+        """The model's answer failed: its earlier speed is no longer what this machine does now, unless the failure is
+        late (see _current_answer): an answer begun after it, or on the server that answers now, stands."""
         with self.lock:
+            if not self._current_answer(model, answer):
+                return
+            self.speed_seen[model] = answer["seq"]
             self.speed.pop(model, None)
             if self.last_model == model:
                 self.last_model = None
@@ -1015,8 +1054,7 @@ class Ai(Plugin):
             pass
 
     def _reply(self, cid, body, community=False):
-        with self.lock:
-            generation = self.speed_generation
+        answer = self._begin_answer(body["model"])
         try:
             req = urllib.request.Request((self._endpoint_for(body.get("model")) or "") + "/v1/chat/completions", data=json.dumps(body).encode("utf-8"),
                                          headers={"Content-Type": "application/json", "Accept": "application/json"})
@@ -1035,7 +1073,7 @@ class Ai(Plugin):
                         calls.append(made)
             if not isinstance(content, str):
                 if not calls:
-                    self._forget_speed(body["model"])
+                    self._forget_speed(body["model"], answer)
                     return self.fail(cid, "hardware", "the model server gave no reply")
                 content = ""
             ended = self.clock()
@@ -1050,7 +1088,7 @@ class Ai(Plugin):
             if isinstance(usage, dict):
                 out["usage"] = {k: int(usage[k]) for k in ("prompt_tokens", "completion_tokens", "total_tokens")
                                 if isinstance(usage.get(k), (int, float))}
-            self._measure(body["model"], (out.get("usage") or {}).get("completion_tokens"), out["ms"], ended, generation)
+            self._measure(body["model"], (out.get("usage") or {}).get("completion_tokens"), out["ms"], ended, answer)
             if community:
                 usage = out.get("usage") or {}
                 with self.lock:
@@ -1060,10 +1098,10 @@ class Ai(Plugin):
                 out["community"] = True
             self.complete(cid, out)
         except urllib.error.HTTPError as e:
-            self._forget_speed(body["model"])
+            self._forget_speed(body["model"], answer)
             self.fail(cid, "hardware", "the model server answered %d" % e.code)
         except (OSError, ValueError, urllib.error.URLError) as e:
-            self._forget_speed(body["model"])
+            self._forget_speed(body["model"], answer)
             self.fail(cid, "hardware", "the model server did not answer: %s" % (getattr(e, "reason", None) or e))
         finally:
             self._release()

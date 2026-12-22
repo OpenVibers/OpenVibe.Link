@@ -35,6 +35,7 @@ class FakeServer(http.server.BaseHTTPRequestHandler):
     """An OpenAI-compatible model server (as Ollama, LM Studio and llama.cpp's server answer)."""
     seen = []
     hold = threading.Event()
+    held = threading.Event()   # an answer is being held (model slow, or a message "hold…")
 
     def _send(self, status, doc):
         body = json.dumps(doc).encode()
@@ -52,7 +53,9 @@ class FakeServer(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
         FakeServer.seen.append((self.path, body))
-        if body.get("model") == "slow":
+        last = body["messages"][-1].get("content") if body.get("messages") else None
+        if body.get("model") == "slow" or (isinstance(last, str) and last.startswith("hold")):
+            FakeServer.held.set()
             FakeServer.hold.wait(5)
         if self.path == "/v1/embeddings":
             # One vector per text, given back out of order (the plugin puts them in the order of input).
@@ -72,13 +75,22 @@ class FakeServer(http.server.BaseHTTPRequestHandler):
                      {"type": "function", "function": {"name": "clock", "arguments": {"tz": "UTC"}}}]
             return self._send(200, {"model": body["model"], "choices": [{"index": 0, "finish_reason": "tool_calls",
                                                                         "message": {"role": "assistant", "content": None, "tool_calls": calls}}]})
-        last = body["messages"][-1]["content"]
+        if last in ("blank", "hold-blank"):   # a reply without text: the model server gave nothing
+            return self._send(200, {"model": body["model"], "choices": [{"index": 0, "message": {"role": "assistant", "content": None}}]})
         self._send(200, {"model": body["model"], "choices": [{"index": 0, "finish_reason": "stop",
                                                                 "message": {"role": "assistant", "content": "You said: " + last}}],
                          "usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16}})
 
     def log_message(self, *a):
         pass
+
+
+class MistralServer(FakeServer):
+    """Another model server on the same machine, listing a model the first one does not have."""
+    def do_GET(self):
+        if self.path == "/v1/models":
+            return self._send(200, {"object": "list", "data": [{"id": "mistral:7b"}]})
+        self._send(404, {"error": "not found"})
 
 
 class ClipServer(http.server.BaseHTTPRequestHandler):
@@ -130,6 +142,7 @@ class AiPluginTest(unittest.TestCase):
         self.endpoint = "http://127.0.0.1:%d" % self.srv.server_address[1]
         FakeServer.seen = []
         FakeServer.hold.clear()
+        FakeServer.held.clear()
 
     def tearDown(self):
         FakeServer.hold.set()
@@ -143,6 +156,21 @@ class AiPluginTest(unittest.TestCase):
         self.rt.feed_line(json.dumps({"op": "hello", "config": {"endpoint": self.endpoint, **config}}))
         self.n = 0
         return self.out.msgs()
+
+    def serve(self, handler=FakeServer):
+        """One more model server for this test; it stops with the test."""
+        srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), handler)
+        srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return "http://127.0.0.1:%d" % srv.server_address[1]
+
+    def start_held(self, cid, content):
+        """Sends an answer the model server holds until FakeServer.hold is set, and returns once the server has it."""
+        self.rt.feed_line(json.dumps({"op": "command", "id": cid, "kind": "ai",
+                                      "value": {"model": "llama3.1:8b", "messages": [{"role": "user", "content": content}]}, "deadline_ms": 30000}))
+        self.assertTrue(FakeServer.held.wait(5), "the model server got the held answer")
 
     def ask(self, value):
         self.n += 1
@@ -310,9 +338,7 @@ class AiPluginTest(unittest.TestCase):
         self.boot()
         self.rt.feed_line(json.dumps({"op": "command", "id": "late", "kind": "ai",
                                       "value": {"model": "slow", "messages": [{"role": "user", "content": "x"}]}, "deadline_ms": 30000}))
-        deadline = time.monotonic() + 5
-        while not FakeServer.seen and time.monotonic() < deadline:
-            time.sleep(0.02)
+        self.assertTrue(FakeServer.held.wait(5), "the model server got it")
         self.assertEqual(self.p.poll()["sensors"]["ai_busy"], 1, "busy while the model answers")
         self.p.describe({"endpoint": "http://127.0.0.1:9"})   # the server went away meanwhile ...
         self.p.describe({"endpoint": self.endpoint})           # ... and came back
@@ -321,6 +347,83 @@ class AiPluginTest(unittest.TestCase):
         self.assertEqual(r["op"], "ack", "the person still gets the answer")
         self.assertEqual(self.p.poll(), {"sensors": {"ai_busy": 0}}, "but its timing is from before the change, not current")
         self.assertEqual(self.p.describe({"endpoint": self.endpoint})["ai"]["speed"], {})
+
+    def test_a_speed_belongs_to_the_server_that_measured_it(self):
+        # source-switch: another server now answers the same model name; the old one's speed is not this one's.
+        self.boot()
+        self.p.clock = StepClock(10.0, 10.5)
+        self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(self.p.poll()["sensors"]["ai_tokens_per_s"], 8.0)
+        other = self.serve()
+        caps = self.p.describe({"endpoint": other})["ai"]
+        self.assertEqual((caps["ready"], caps["speed"]), (True, {}), "the new server has not answered yet")
+        self.assertEqual(self.p.poll(), {"sensors": {"ai_busy": 0}}, "nor is the old server's speed shown as this one's")
+        self.p.clock = StepClock(20.0, 21.0)
+        self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "again"}]})
+        self.assertEqual(self.p.poll()["sensors"]["ai_tokens_per_s"], 4.0, "its first answer is its own speed, not mixed with the old server's")
+
+    def test_a_speed_goes_when_a_second_server_is_replaced(self):
+        # source-switch on extra_endpoints: the main server and the offered models stay the same.
+        first, second = self.serve(MistralServer), self.serve(MistralServer)
+        self.boot(extra_endpoints=[first])
+        self.p.clock = StepClock(10.0, 10.5)
+        self.ask({"model": "mistral:7b", "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(self.p.poll()["sensors"], {"ai_busy": 0, "ai_model": "mistral:7b", "ai_tokens_per_s": 8.0})
+        caps = self.p.describe({"endpoint": self.endpoint, "extra_endpoints": [second]})["ai"]
+        self.assertIn("mistral:7b", caps["models"])
+        self.assertEqual((caps["speed"], self.p.poll()), ({}, {"sensors": {"ai_busy": 0}}), "mistral is answered by another server now")
+        self.p.clock = StepClock(20.0, 21.0)
+        self.ask({"model": "mistral:7b", "messages": [{"role": "user", "content": "again"}]})
+        self.assertEqual(self.p.poll()["sensors"]["ai_tokens_per_s"], 4.0, "a fresh speed, the replaced server's not averaged in")
+
+    def boot_two_at_once(self):
+        """Two answers may run at once (the owner's offer, concurrency 2), and the clock is the test's."""
+        self.boot(offer={"enabled": True, "concurrency": 2, "idle_only": False})
+        clock = self.p.clock = StepClock(0.0)
+        return clock
+
+    def test_a_late_answer_does_not_replace_a_newer_speed(self):
+        # settlement-orders: an answer that began before the last counted one is late and changes nothing.
+        clock = self.boot_two_at_once()
+        self.start_held("late", "hold")                       # began at 0.0
+        clock.ticks = [10.0, 11.0]
+        self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "now"}]})   # 4 tokens in 1 s
+        self.assertEqual(self.p.poll()["sensors"]["ai_tokens_per_s"], 4.0)
+        clock.ticks = [30.0]
+        FakeServer.hold.set()
+        r = self.out.wait_for(lambda m: m.get("id") == "late" and m.get("op") in ("ack", "nack"))
+        self.assertEqual(r["op"], "ack", "the person still gets the late answer")
+        self.assertEqual(self.p.poll()["sensors"]["ai_tokens_per_s"], 4.0, "its 30 s are older than the 1 s measured since")
+        self.assertEqual(self.p.describe({"endpoint": self.endpoint, "offer": {"enabled": True, "concurrency": 2, "idle_only": False}})["ai"]["speed"],
+                         {"llama3.1:8b": 4.0})
+
+    def test_a_late_failure_does_not_clear_a_newer_speed(self):
+        # settlement-orders: a blank reply to an answer begun before the last counted one leaves that speed.
+        clock = self.boot_two_at_once()
+        self.start_held("late", "hold-blank")
+        clock.ticks = [10.0, 11.0]
+        self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "now"}]})
+        FakeServer.hold.set()
+        r = self.out.wait_for(lambda m: m.get("id") == "late" and m.get("op") in ("ack", "nack"))
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "hardware"), "the blank reply is still a failure for its asker")
+        self.assertEqual(self.p.poll()["sensors"], {"ai_busy": 0, "ai_model": "llama3.1:8b", "ai_tokens_per_s": 4.0},
+                         "the answer that began after it and succeeded is the current measurement")
+
+    def test_a_late_answer_does_not_bring_back_a_speed_a_newer_failure_removed(self):
+        # settlement-orders: a failure is an observation too; an answer begun before it does not undo it.
+        clock = self.boot_two_at_once()
+        clock.ticks = [0.0, 1.0]
+        self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "first"}]})
+        self.assertEqual(self.p.poll()["sensors"]["ai_tokens_per_s"], 4.0)
+        clock.ticks = [2.0]
+        self.start_held("late", "hold")
+        r = self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "blank"}]})
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "hardware"))
+        self.assertEqual(self.p.poll(), {"sensors": {"ai_busy": 1}}, "the newest answer failed: no speed")
+        clock.ticks = [3.0]
+        FakeServer.hold.set()
+        self.assertEqual(self.out.wait_for(lambda m: m.get("id") == "late" and m.get("op") in ("ack", "nack"))["op"], "ack")
+        self.assertEqual(self.p.poll(), {"sensors": {"ai_busy": 0}}, "the late answer began before the failure: still no speed")
 
     def test_a_config_can_offer_fewer_models_and_cap_the_reply(self):
         caps = self.boot(models=["qwen2.5:7b"], max_tokens=100)[0]["capabilities"]["ai"]
