@@ -175,9 +175,39 @@ class LentDesktopTest(unittest.TestCase):
             Runtime(Computer(env={}, platform="linux"), infile=io.StringIO(""), outfile=out).dispatch(
                 {"op": "hello", "config": {"level": "trusted", "desk_isolation": "sandbox", "desk_shared_kinds": bad}})
             self.assertEqual(out.msgs()[-1]["op"], "fault", bad)
-        caps = self.boot(allow_input=False)[0]["capabilities"]
-        self.assertEqual(caps["desk"]["methods"], {}, "a lent host with input disabled advertises no usable method")
-        self.assertNotIn("method", caps["desk"])
+
+    def test_methods_with_native_input_off_match_receipts(self):
+        # Native input off: a lent browser desk still acts through the browser command (rung 3, as its receipt says);
+        # a lent desktop takes native input only, so it advertises nothing and its input stays refused.
+        class ReceiptBrowser(FakePageBrowser):
+            def press(self, key):
+                self.calls.append(("press", key))
+                return {"done": True, "receipt": {"outcome": "input_sent"}}
+
+        page = {"rung": 3, "id": "exact_browser", "name": "Exact browser route", "pointer": False, "focus": False,
+                "clipboard": False, "visible": False, "needs_screen": False}
+        for kinds in (None, ["browser", "desktop"]):
+            with self.subTest(kinds=kinds):
+                config = {"allow_input": False}
+                if kinds:
+                    config["desk_shared_kinds"] = kinds
+                desk = self.boot(**config)[0]["capabilities"]["desk"]
+                self.assertEqual(desk["kinds"], kinds or ["browser"])
+                self.assertEqual(desk["methods"], {"browser": page}, "the browser desk only: no lent native input")
+                self.assertEqual(desk["method"], page)
+                self.plugin.browser_factory = lambda b, p, h, env=None: ReceiptBrowser(b, p, h, env)
+                self.assertEqual(self.cmd("desk", {"action": "start", "desk": "desk-b", "kind": "browser"})["op"], "ack")
+                got = self.cmd("browser", {"action": "press", "key": "Enter", "desk": "desk-b"})
+                self.assertEqual(got["op"], "ack", got)
+                self.assertEqual(got["data"]["receipt"]["method"], desk["methods"]["browser"])
+                if kinds:
+                    self.assertEqual(self.cmd("desk", {"action": "start", "desk": "desk-a", "kind": "desktop"})["op"], "ack")
+                    r = self.cmd("input", {"action": "click", "x": 1, "y": 1, "desk": "desk-a"})
+                    self.assertEqual((r["op"], r["fault_code"]), ("nack", "unsupported"), "native input stays off")
+                    r = self.cmd("browser", {"action": "open", "url": "https://example.org/", "desk": "desk-a"})
+                    self.assertEqual((r["op"], r["fault_code"]), ("nack", "unsupported"), "still no browser command there")
+                    [d] = self.started()
+                    self.assertEqual(d.calls, [])
 
     @unittest.skipIf(os.name == "nt", "paths of a Linux desk host")
     def test_the_desktop_sandbox_command(self):

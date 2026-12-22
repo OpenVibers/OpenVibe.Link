@@ -638,18 +638,20 @@ class Computer(Plugin):
         return self.platform.startswith("linux") or self.platform == "darwin"
 
     def _usable_desk_methods(self, kinds, shared=False):
-        """The ladder rung each advertised desk kind can actually act through right now; kinds that cannot are
-        absent, never advertised. Input disabled: none. A browser kind acts through its page pipe; a desktop
-        kind needs xdotool beside it (a lent desktop brings its own inside the sandbox, so shared hosts do not
-        check this machine's PATH)."""
-        if not self.allow_input:
-            return {}
+        """The ladder rung each advertised desk kind can actually act through right now, the same rung its receipts
+        carry; kinds that cannot act are absent, never advertised. A browser desk acts through its page pipe (rung 3:
+        the browser command, which needs no native input, and input on its page). A private desktop acts through
+        native input on its own display (rung 1) when input is allowed and xdotool is here, else through the browser
+        command on its own browser (rung 3). A lent desktop takes native input only, never the browser command
+        (_lent_desktop_cmd): rung 1 when input is allowed (it brings its own xdotool inside the sandbox, so this
+        machine's PATH is not checked), else nothing."""
+        browser = bool(self._browser_binary())
         methods = {}
         for kind in kinds:
-            if kind == "browser":
-                methods[kind] = method_for("page")
-            elif shared or self.which("xdotool"):
+            if kind == "desktop" and self.allow_input and (shared or self.which("xdotool")):
                 methods[kind] = method_for(own_display=True)
+            elif browser and (kind == "browser" or (kind == "desktop" and not shared)):
+                methods[kind] = method_for("page", own_display=True)
         return methods
 
     def _desk_kinds(self):

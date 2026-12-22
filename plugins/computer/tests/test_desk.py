@@ -425,18 +425,55 @@ class DeskPluginTest(unittest.TestCase):
         self.assertEqual(self.calls, [], "no native display commands ran")
 
     def test_describe_methods_follow_input_support(self):
-        # Input disabled: no method is advertised at all. Mixed kinds without xdotool for the desktop: only the
-        # browser kind's rung 3 is advertised (and labelled), the unusable desktop rung 1 is not.
+        # Each advertised rung is the one that kind's receipts carry. Native input disabled: both private kinds still
+        # act through the browser command (rung 3) and say so; native input stays refused and unadvertised.
+        # No xdotool for the desktop: the same browser command, rung 3, not an unusable rung 1.
+        class ReceiptBrowser(FakePageBrowser):
+            def press(self, key):
+                self.calls.append(("press", key))
+                return {"done": True, "receipt": {"outcome": "input_sent"}}
+
+        page = {"rung": 3, "id": "exact_browser", "name": "Exact browser route", "pointer": False, "focus": False,
+                "clipboard": False, "visible": False, "needs_screen": False}
+
+        def receipts_match(caps, tag):
+            for kind in ("desktop", "browser"):
+                desk = "desk-%s-%s" % (tag, kind)
+                start = reply(self.out, self.cmd("desk", {"action": "start", "kind": kind, "desk": desk}))
+                self.assertEqual(start["op"], "ack", start)
+                got = reply(self.out, self.cmd("browser", {"action": "press", "key": "Enter", "desk": desk}))
+                self.assertEqual(got["op"], "ack", got)
+                self.assertEqual(got["data"]["receipt"]["method"], caps["methods"][kind], (tag, kind))
+                self.assertEqual(got["data"]["method"], caps["methods"][kind], (tag, kind))
+
         caps = self.boot("trusted", allow_input=False)[0]["capabilities"]
-        self.assertEqual(caps["desk"]["methods"], {}, "no input, no usable method")
-        self.assertNotIn("method", caps["desk"])
+        self.assertNotIn("input", caps, "native input is off")
+        self.assertEqual(caps["desk"]["methods"], {"desktop": page, "browser": page},
+                         "the browser command still acts on both kinds")
+        self.assertEqual(caps["desk"]["method"], page)
+        self.plugin.browser_factory = ReceiptBrowser
+        receipts_match(caps["desk"], "noinput")
+        r = reply(self.out, self.cmd("input", {"action": "click", "x": 1, "y": 1, "desk": "desk-noinput-desktop"}))
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "unsupported"), "native input stays off")
+
         self.boot("trusted")
         real_which = self.plugin.which
         self.plugin.which = lambda n: None if n == "xdotool" else real_which(n)
         caps = self.plugin.describe({"level": "trusted"})["desk"]
-        self.assertEqual(list(caps["methods"]), ["browser"], caps["methods"])
-        self.assertEqual(caps["methods"]["browser"]["rung"], 3)
-        self.assertEqual(caps["method"]["rung"], 3, "the single usable kind keeps the single label")
+        self.assertEqual(caps["methods"], {"desktop": page, "browser": page}, "no xdotool: no rung 1 for the desktop")
+        self.assertEqual(caps["method"], page)
+        self.plugin.browser_factory = ReceiptBrowser
+        receipts_match(caps, "noxdotool")
+
+        # The browser off and native input on: the desktop's native rung 1 only.
+        caps = self.boot("trusted", allow_browser=False)[0]["capabilities"]["desk"]
+        self.assertEqual(caps["kinds"], ["desktop"])
+        self.assertEqual(list(caps["methods"]), ["desktop"])
+        self.assertEqual(caps["methods"]["desktop"]["rung"], 1)
+        # Neither: nothing to act through, nothing advertised.
+        caps = self.boot("trusted", allow_browser=False, allow_input=False)[0]["capabilities"]["desk"]
+        self.assertEqual(caps["methods"], {})
+        self.assertNotIn("method", caps)
 
     def test_observe_reports_but_does_not_start(self):
         self.boot("observe")
