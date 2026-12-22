@@ -445,8 +445,13 @@ Each record also has these times, in milliseconds from the launch:
 - `app_drawn_ms`: the window's first Expose.
 - `first_frame_ms`: the first desk frame that shows the window. This includes the time the capture takes.
 
-`click_ms` runs from the `input` command to the click reaching a window. `teardown` is `clean` when the desk's stop
-ended every window. One passing state proves nothing about another. A covered or minimized window gets no click:
+`click_ms` runs from the `input` command to the click reaching a window. `landed_on: "nothing"` needs the desk to
+say the pointer is over a window that is not the fixture's (`xdotool getmouselocation`). When no window logs the click
+and the desk does not say where it landed, the record is `status: "unknown"` with `landed_on: "unknown"`, never
+`measured`. `teardown` is `clean` when the desk's stop ended every window, and `unknown` when a window's start gave no
+pid to check. The windows' logs are read as untrusted: a line that is not a whole record, or one from before this run's
+launch, is skipped, so it can't stop a record or give it a negative time. A state that can't be measured at all is an
+`unknown` record of its own and never costs the other states theirs. One passing state proves nothing about another. A covered or minimized window gets no click:
 the plugin never claims to control a window in the background on its own. Run it on a test machine, never on a
 person's desktop:
 

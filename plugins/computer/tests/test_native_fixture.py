@@ -15,7 +15,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 
-from native_fixture import STATES, measure  # noqa: E402
+from native_fixture import STATES, measure, measure_all  # noqa: E402
 
 
 def _pillow():
@@ -29,9 +29,12 @@ def _pillow():
 class FakeDesk:
     """Windows stacked in start order; a click goes to the top mapped window under it, as on X11."""
 
-    def __init__(self, wm="metacity", draws=True, survives=False):
-        self.wm, self.draws, self.survives = wm, draws, survives
-        self.now, self.windows, self.calls, self.running = 0, [], [], False
+    ROOT = 1271
+
+    def __init__(self, wm="metacity", draws=True, survives=False, deaf=False, pointer=True, pid=True, fails=None):
+        self.wm, self.draws, self.survives, self.deaf = wm, draws, survives, deaf
+        self.pointer, self.pid, self.fails = pointer, pid, fails
+        self.now, self.windows, self.calls, self.running, self.at = 10 ** 12, [], [], False, None
 
     def clock(self):
         self.now += 1_000_000
@@ -43,8 +46,12 @@ class FakeDesk:
 
     def command(self, kind, v):
         self.calls.append((kind, v.get("action") or v.get("argv", [""])[0]))
+        if self.fails and self.fails(kind, v):
+            raise RuntimeError("nack: %s" % kind)
         if kind == "desk":
             self.running = v["action"] == "start"
+            if self.running:
+                self.windows = []
             return {"running": self.running, "window_manager": self.wm}
         if kind == "exec" and v.get("detach"):
             a = dict(zip(v["argv"][3::2], v["argv"][4::2]))
@@ -54,7 +61,14 @@ class FakeDesk:
             self.windows.append(win)
             if self.draws:
                 self.note(win["log"], "drawn", window=len(self.windows), x=x, y=y, w=w, h=h)
-            return {"started": True, "pid": len(self.windows)}
+            return {"started": True, "pid": len(self.windows)} if self.pid else {"started": True}
+        if kind == "exec" and v["argv"][1] == "getmouselocation":
+            if not self.pointer:
+                return {"exit_code": 1, "stdout": ""}
+            under = next((i + 1 for i, win in reversed(list(enumerate(self.windows))) if win["mapped"] and
+                          win["box"][0] <= self.at[0] < win["box"][2] and win["box"][1] <= self.at[1] < win["box"][3]),
+                         self.ROOT)
+            return {"exit_code": 0, "stdout": "X=%d\nY=%d\nSCREEN=0\nWINDOW=%d\n" % (self.at + (under,))}
         if kind == "exec":
             win = self.windows[int(v["argv"][2]) - 1]
             if self.wm:
@@ -71,9 +85,10 @@ class FakeDesk:
             image.save(buf, "JPEG", quality=70)
             return {"content_b64": base64.b64encode(buf.getvalue()).decode(), "width": 800, "height": 600}
         if kind == "input":
+            self.at = (v["x"], v["y"])
             for win in reversed(self.windows):
                 x0, y0, x1, y1 = win["box"]
-                if win["mapped"] and x0 <= v["x"] < x1 and y0 <= v["y"] < y1:
+                if win["mapped"] and x0 <= v["x"] < x1 and y0 <= v["y"] < y1 and not self.deaf:
                     self.note(win["log"], "click", x=v["x"], y=v["y"])
                     break
             return {}
@@ -85,9 +100,12 @@ class FakeDesk:
 
 @unittest.skipUnless(_pillow(), "needs Pillow")
 class FixtureRecordTest(unittest.TestCase):
-    def run_state(self, state, **desk):
+    def run_state(self, state, logs=None, **desk):
         fake = FakeDesk(**desk)
         with tempfile.TemporaryDirectory() as tmp:
+            for name, lines in (logs or {}).items():   # what an earlier run (or a broken writer) left behind
+                with open(os.path.join(tmp, "%s-%s.jsonl" % (state, name)), "w") as f:
+                    f.writelines(lines)
             record = measure(state, fake.command, tmp, clock=fake.clock, sleep=lambda s: None, is_alive=fake.alive,
                              wait_s=0.5)
         self.assertEqual(fake.calls[0], ("desk", "start"))
@@ -127,6 +145,64 @@ class FixtureRecordTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             measure("occluded", None, "/nonexistent")
 
+    # C1: what nothing confirmed is "unknown", never "measured".
+
+    def test_a_click_no_window_confirms_is_unknown_not_measured(self):
+        for pointer in (True, False):   # the desk says the pointer is over the fixture, or says nothing
+            record, _ = self.run_state("foreground", deaf=True, pointer=pointer)
+            self.assertEqual((record["status"], record["landed_on"], record["click_ms"]), ("unknown", "unknown", None))
+            self.assertIn("confirmed", record["why"])
+            self.assertEqual((record["visible"], record["teardown"]), (True, "clean"), "what was seen stays reported")
+
+    def test_minimized_nothing_needs_the_desk_to_place_the_pointer_elsewhere(self):
+        record, fake = self.run_state("minimized")
+        self.assertEqual((record["status"], record["landed_on"]), ("measured", "nothing"))
+        self.assertIn(("exec", "xdotool"), fake.calls[-2:], "the desk was asked where the pointer is")
+        record, _ = self.run_state("minimized", pointer=False)
+        self.assertEqual((record["status"], record["landed_on"], record["visible"]), ("unknown", "unknown", False))
+
+    def test_a_window_without_a_pid_has_an_unknown_teardown(self):
+        record, _ = self.run_state("foreground", pid=False)
+        self.assertEqual((record["status"], record["landed_on"], record["teardown"]),
+                         ("measured", "fixture", "unknown"))
+
+    # C2: a malformed or obsolete log line neither stops the record nor gives it a negative time.
+
+    def test_an_earlier_runs_log_lines_are_not_this_runs_times(self):
+        old = ['{"event": "drawn", "window": 9, "x": 0, "y": 0, "w": 10, "h": 10, "t": 1}\n',
+               '{"event": "click", "x": 5, "y": 5, "t": 2}\n']
+        for state in STATES:
+            record, _ = self.run_state(state, logs={"fixture": old, "cover": old})
+            self.assertEqual(record["status"], "measured", record)
+            for key in ("app_drawn_ms", "first_frame_ms", "click_ms"):
+                self.assertTrue(record[key] is None or record[key] >= 0, (key, record))
+            self.assertGreater(record["app_drawn_ms"], 0, record)
+        record, _ = self.run_state("minimized", logs={"fixture": old})
+        self.assertEqual((record["landed_on"], record["click_ms"]), ("nothing", None), "an old click is not this one")
+
+    def test_malformed_log_lines_are_skipped(self):
+        bad = ["not json\n", "[1, 2]\n", '{"t": 5}\n', '{"event": "drawn"}\n', '{"event": "drawn", "t": "soon"}\n',
+               '{"event": "click", "t": true}\n', '{"event": 7, "t": 9}\n', b"\xff\xfe\n".decode("latin-1"),
+               '{"event": "drawn", "t": 3\n']
+        record, _ = self.run_state("foreground", logs={"fixture": bad})
+        self.assertEqual((record["status"], record["landed_on"], record["teardown"]), ("measured", "fixture", "clean"))
+        self.assertGreater(record["app_drawn_ms"], 0)
+        self.assertGreater(record["click_ms"], 0)
+
+    def test_one_state_that_cannot_be_measured_keeps_the_others_rows(self):
+        fake = FakeDesk(fails=lambda kind, v: kind == "exec" and "--color" in v.get("argv", []) and
+                        v["argv"][v["argv"].index("--color") + 1] == "c02090")   # the cover never starts
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "foreground-fixture.jsonl"), "w") as f:
+                f.write("{broken\n")
+            records = measure_all(fake.command, tmp, clock=fake.clock, sleep=lambda s: None, is_alive=fake.alive,
+                                  wait_s=0.5)
+        self.assertEqual(list(records), list(STATES))
+        self.assertEqual({s: r["status"] for s, r in records.items()},
+                         {"foreground": "measured", "covered": "unknown", "minimized": "measured"})
+        self.assertIn("RuntimeError", records["covered"]["why"])
+        self.assertEqual(records["foreground"]["landed_on"], "fixture")
+
 
 EXPECT = os.environ.get("OPENVIBE_EXPECT_X11") == "1"
 
@@ -161,7 +237,7 @@ class RealNativeFixtureTest(unittest.TestCase):
             self.assertEqual(r["op"], "ack", r)
             return r.get("data") or {}
 
-        records = {state: measure(state, command, work, python=sys.executable) for state in STATES}
+        records = measure_all(command, work, python=sys.executable)
         for record in records.values():
             print(json.dumps(record, sort_keys=True))
             self.assertEqual(record["teardown"], "clean", record)

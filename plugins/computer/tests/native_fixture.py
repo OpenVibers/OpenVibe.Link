@@ -3,7 +3,12 @@
 Each state is its own run on a fresh desk, and its own record: foreground, covered (another window on top of it) and
 minimized (the desk's window manager iconifies it). A record says what the desk's frame showed where the fixture is and
 where a click there landed. A passing foreground run says nothing about the covered or minimized one. Where nothing on
-the desk minimizes a window (no window manager), the minimized record is "unsupported", never a pass.
+the desk minimizes a window (no window manager), the minimized record is "unsupported", never a pass. What nothing
+confirmed is "unknown", never "measured": a click no window of the fixture's logged and the desk did not place
+elsewhere, or a window whose ending cannot be checked.
+
+The windows' logs are read as untrusted: a line that is not a whole record, or one older than this run's launch (a
+log left by an earlier run), is skipped, so it can neither stop the record nor give it a negative time.
 
 The window is native_fixture_app.py: one solid colour, no files, no network. It starts with `exec` (detach) on the desk,
 the frames come from `screen` and the click from `input`, as an agent's would; stopping the desk ends it.
@@ -34,12 +39,34 @@ def same(colour, want, slack=48):
     return all(abs(int(colour[i:i + 2], 16) - int(want[i:i + 2], 16)) <= slack for i in (0, 2, 4))
 
 
+def _record(line):
+    """One whole log line as a record, or None: not JSON, not an object, no event name or no whole-number time."""
+    try:
+        e = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(e, dict) or not isinstance(e.get("event"), str):
+        return None
+    t = e.get("t")
+    return e if isinstance(t, int) and not isinstance(t, bool) else None
+
+
 def events(path):
     try:
-        with open(path, encoding="utf-8") as f:
-            return [json.loads(line) for line in f if line.endswith("\n")]
+        with open(path, encoding="utf-8", errors="replace") as f:
+            found = [_record(line) for line in f if line.endswith("\n")]
     except FileNotFoundError:
         return []
+    return [e for e in found if e is not None]
+
+
+def pointer_window(answer):
+    """The window `xdotool getmouselocation --shell` names under the pointer, or None when it does not say."""
+    for line in str((answer or {}).get("stdout") or "").splitlines():
+        key, _, value = line.partition("=")
+        if key.strip() == "WINDOW" and value.strip().isdigit():
+            return int(value.strip())
+    return None
 
 
 def alive(pid):
@@ -62,7 +89,7 @@ def measure(state, command, workdir, *, desk="private", python=None, clock=time.
     pids = []
 
     def ms(start, end):
-        return round((end - start) / 1e6, 3)
+        return round((end - start) / 1e6, 3) if end >= start else None   # never a negative time
 
     def stop_here(status, why):
         record.update(status=status, why=why)
@@ -77,13 +104,20 @@ def measure(state, command, workdir, *, desk="private", python=None, clock=time.
             sleep(0.05)
         return check()
 
-    def first(name, event, since=0):
+    launched = {}
+
+    def first(name, event, since=None):
+        """This run's first such event: nothing logged before the window was launched (an earlier run's) counts."""
+        since = max(launched.get(name, 0), since or 0)
         return next((e for e in events(logs[name]) if e["event"] == event and e["t"] >= since), None)
 
     def launch(name, colour, at, size):
         argv = [python or "python3", "-I", APP, "--log", logs[name], "--color", colour, "--at", "%d,%d" % at,
                 "--size", "%dx%d" % size]
-        pids.append(command("exec", {"argv": argv, "desk": desk, "detach": True})["pid"])
+        launched[name] = clock()
+        pid = command("exec", {"argv": argv, "desk": desk, "detach": True}).get("pid")
+        pids.append(pid if isinstance(pid, int) and not isinstance(pid, bool) else None)
+        return launched[name]
 
     def shows(colour):
         return same(colour_at(command("screen", {"desk": desk, "max_width": WIDTH}), cx, cy), colour)
@@ -91,8 +125,7 @@ def measure(state, command, workdir, *, desk="private", python=None, clock=time.
     started = command("desk", {"action": "start", "desk": desk, "width": WIDTH, "height": HEIGHT})
     record["window_manager"] = started.get("window_manager")
     try:
-        t0 = clock()
-        launch("fixture", FIXTURE, AT, SIZE)
+        t0 = launch("fixture", FIXTURE, AT, SIZE)
         drawn = wait(lambda: first("fixture", "drawn"))
         if not drawn:
             return stop_here("failed", "the fixture never drew on the desk")
@@ -102,9 +135,11 @@ def measure(state, command, workdir, *, desk="private", python=None, clock=time.
             return stop_here("failed", "no frame of the desk showed the fixture")
         record["first_frame_ms"] = ms(t0, clock())
 
+        cover = None
         if state == "covered":
             launch("cover", COVER, (0, 0), (WIDTH, HEIGHT))
-            if not wait(lambda: first("cover", "drawn")) or not wait(lambda: shows(COVER)):
+            cover = wait(lambda: first("cover", "drawn"))
+            if not cover or not wait(lambda: shows(COVER)):
                 return stop_here("unsupported", "the cover window did not cover the fixture")
         elif state == "minimized":
             asked = clock()   # a window manager that adopts the window unmaps it once too: only what follows counts
@@ -116,12 +151,41 @@ def measure(state, command, workdir, *, desk="private", python=None, clock=time.
         record["visible"] = shows(FIXTURE)
         clicked = clock()
         command("input", {"action": "click", "x": cx, "y": cy, "desk": desk})
-        hit = wait(lambda: next((n for n in ("fixture", "cover") if first(n, "click")), None), seconds=2.0)
-        record["landed_on"] = hit or "nothing"   # "nothing": the desk's background, not a window of the fixture's
+        hit = wait(lambda: next((n for n in ("fixture", "cover") if first(n, "click", since=clicked)), None),
+                   seconds=2.0)
         if hit:
-            record["click_ms"] = ms(clicked, first(hit, "click")["t"])
+            record["landed_on"] = hit
+            record["click_ms"] = ms(clicked, first(hit, "click", since=clicked)["t"])
+            return record
+        # No window of the fixture's logged the click. "nothing" needs the desk to say the pointer is over a window
+        # that is not one of them (its background); a silence alone is not a result.
+        try:
+            under = pointer_window(command("exec", {"argv": ["xdotool", "getmouselocation", "--shell"],
+                                                    "desk": desk, "timeout_s": 5}))
+        except Exception:   # noqa: BLE001 - an unanswered question leaves the click unconfirmed
+            under = None
+        ours = {w.get("window") for w in (drawn, cover) if w}
+        if under is None or under in ours:
+            record["landed_on"] = "unknown"
+            return stop_here("unknown", "no window confirmed the click and the desk did not say where it landed")
+        record["landed_on"] = "nothing"   # the desk's background, not a window of the fixture's
         return record
     finally:
         command("desk", {"action": "stop", "desk": desk})
-        ended = wait(lambda: not any(is_alive(pid) for pid in pids), seconds=2.0)   # SIGKILL is not instant
-        record["teardown"] = "clean" if ended else "left_running"
+        if None in pids:   # a start without a pid: nothing here can check that it ended
+            record["teardown"] = "unknown"
+        else:
+            ended = wait(lambda: not any(is_alive(pid) for pid in pids), seconds=2.0)   # SIGKILL is not instant
+            record["teardown"] = "clean" if ended else "left_running"
+
+
+def measure_all(command, workdir, states=STATES, **kw):
+    """One record per state, each on its own desk: one state that cannot be measured never costs the others theirs."""
+    records = {}
+    for state in states:
+        try:
+            records[state] = measure(state, command, workdir, **kw)
+        except Exception as e:   # noqa: BLE001 - reported in that state's record, not raised over the others
+            records[state] = {"schema": SCHEMA, "state": state, "status": "unknown", "why": "%s: %s" % (
+                type(e).__name__, e)}
+    return records
