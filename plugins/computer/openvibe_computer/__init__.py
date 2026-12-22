@@ -1582,7 +1582,7 @@ class Computer(Plugin):
         try:
             with self._desk_lock(desk):
                 b.page()
-                return self._browser_result(b, act(b))
+                return self._tab_receipt(b, self._browser_result(b, act(b)))
         except BrowserError as e:
             raise Fault(e.code, e.message)
 
@@ -1721,6 +1721,17 @@ class Computer(Plugin):
                 self.desk_profiles.pop(desk, None)
                 self.desk_restored.discard(desk)
                 shutil.rmtree(self._desk_profile_dir(desk), ignore_errors=True)
+
+    @staticmethod
+    def _tab_receipt(b, out, action=None):
+        """Name on a browser answer the tab it worked on (and whether the window took the focus): see Browser.tab_receipt.
+        Not on saved sign-ins, which belong to the profile, not a tab."""
+        receipt = getattr(b, "tab_receipt", None)
+        if isinstance(out, dict) and receipt is not None and not (action or "").startswith("profile_"):
+            tab = receipt()
+            if tab:
+                out["tab"] = tab
+        return out
 
     @staticmethod
     def _browser_result(b, value):
@@ -2802,6 +2813,12 @@ class Computer(Plugin):
         if action == "press" and key not in KEY_CODES:
             raise Fault("bad_value", "key is one of %s" % ", ".join(sorted(KEY_CODES)))
         width = _int(v.get("max_width"), "max_width", 320, 2560, 1280)
+        # tab: the handle of the tab this command is meant for (from an earlier answer's "tab"); it runs only while that
+        # tab is the one in front, so a popup that came forward or a restarted browser never takes another tab's step.
+        want_tab = v.get("tab")
+        if want_tab is not None and (action == "close" or action.startswith("profile_")
+                                     or not isinstance(want_tab, str) or not re.fullmatch(r"tab-[0-9]{1,9}", want_tab)):
+            raise Fault("bad_value", "tab is a handle such as tab-1, from an earlier answer, on a page action")
 
         lock_key = desk if env else "main"
 
@@ -2842,6 +2859,8 @@ class Computer(Plugin):
             b = browser()
             try:
                 with lock():   # one action at a time in each browser; two desks' browsers act in parallel
+                    if want_tab is not None:
+                        b.check_tab(want_tab)
                     if origins is not None and action == "click":
                         href = b.click_href(selector=selector, text=None if selector else text)
                         if href and not origins_allow(href, origins):
@@ -2883,6 +2902,7 @@ class Computer(Plugin):
                     else:
                         out = b.back()
                     self._browser_result(b, out)
+                    self._tab_receipt(b, out, action)
                     if isinstance(out, dict) and "text" in out and "url" in out and "watching" not in out:
                         named = watching.page(out)   # the page, named for the Now card (a post is its title)
                         if named:

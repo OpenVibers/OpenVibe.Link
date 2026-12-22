@@ -400,6 +400,12 @@ class Browser:
         self.behind = []           # (target, session) of the pages it was opened from, newest last
         self.tab_events = []       # Target.targetCreated / targetDestroyed seen since the last _follow
         self.tab_change = None     # "opened" or "closed" since the last _mark: said in the action's receipt
+        # The tabs this browser's agent owns: target id -> {"id": "tab-N", "kind": "main" or "popup", "from": "tab-M"}.
+        # A tab is reserved here before it is attached, and only a reserved tab is ever attached: a tab the person opened
+        # in this browser is never driven. Numbers are never reused, so a handle from before a restart names nothing.
+        self.tabs = {}
+        self._tab_seq = 0
+        self._focus_before = None  # document.hasFocus() just before the last action (_mark), for its tab receipt
         self.last_navigation = None   # the URL of the last main-frame navigation (a desk stream's allow-list reads it)
         self.follow_mu = threading.Lock()
         self.storage_origins = set()
@@ -430,7 +436,8 @@ class Browser:
             self._spawn_and_attach_pipes()
         # Do not hold the spawn lock while waiting for Chrome's first reply. A local stop can close the pipes.
         target = self.call("Target.createTarget", {"url": "about:blank"}, session=False, timeout_s=max(self.timeout_s, STARTUP_S))["targetId"]
-        self.target, self.behind = target, []
+        self.target, self.behind, self.tabs = target, [], {}   # the last process's tabs are gone with it
+        self._reserve(target, "main")
         self._attach(target)
         # Pages this page opens (a sign-in popup, a link to a new tab) are followed: see _follow.
         self.call("Target.setDiscoverTargets", {"discover": True}, session=False)
@@ -487,8 +494,20 @@ class Browser:
             self.call("Browser.setDownloadBehavior", {"behavior": "default"}, session=False)
             self._downloads_state = None
 
+    def _reserve(self, target, kind, opener=None):
+        """Own a tab before attaching to it: a new handle, its kind, and for a popup the tab it came from."""
+        self._tab_seq += 1
+        tab = {"id": "tab-%d" % self._tab_seq, "kind": kind}
+        if opener in self.tabs:
+            tab["from"] = self.tabs[opener]["id"]
+        self.tabs[target] = tab
+        return tab
+
     def _attach(self, target):
-        """Drive that page: a session of its own, its events on, and a browser desk's exact size."""
+        """Drive that page: a session of its own, its events on, and a browser desk's exact size. Only a tab reserved
+        for this agent (_reserve) is attached."""
+        if target not in self.tabs:
+            raise BrowserError("not_allowed", "that tab is not this agent's")
         self.session = self.call("Target.attachToTarget", {"targetId": target, "flatten": True}, session=False)["sessionId"]
         self.call("Page.enable")
         self.call("Runtime.enable")
@@ -511,10 +530,12 @@ class Browser:
                     if len(self.behind) >= MAX_FOLLOWED:
                         continue
                     was = (self.target, self.session)
+                    self._reserve(info["targetId"], "popup", info.get("openerId"))
                     try:
                         self.target = info["targetId"]
                         self._attach(self.target)
                     except BrowserError:
+                        self.tabs.pop(info["targetId"], None)
                         self.target, self.session = was
                         continue
                     self.behind.append(was)
@@ -522,6 +543,7 @@ class Browser:
                     self._ready()
                 elif method == "Target.targetDestroyed":
                     gone = params.get("targetId")
+                    self.tabs.pop(gone, None)
                     if gone == self.target and self.behind:
                         self.target, self.session = self.behind.pop()
                         self.tab_change = "closed"
@@ -636,9 +658,43 @@ class Browser:
         return slot[1].get("result", {})
 
     def _mark(self):
+        self._focus_before = self._has_focus()
         with self.mu:
             self.events = []
         self.tab_change = None
+
+    def _has_focus(self):
+        """Whether the page in front has the document focus (its window is the active one), or None when unknown."""
+        if not self.session:
+            return None
+        try:
+            focus = self._eval("document.hasFocus()")
+        except BrowserError:
+            return None
+        return focus if isinstance(focus, bool) else None
+
+    def tab_receipt(self):
+        """Which tab the last action worked on (the tab in front now: a popup it opened is a tab of its own) and, for an
+        action, whether the browser's window took the document focus from where it was: "kept", "taken" or "unknown".
+        The browser is driven over DevTools, which never raises its window; a page that does so itself is said here."""
+        tab = self.tabs.get(self.target)
+        if tab is None:
+            return None
+        out = dict(tab)
+        before, self._focus_before = self._focus_before, None
+        if before is not None:
+            after = self._has_focus()
+            out["focus"] = "unknown" if after is None else ("taken" if after and not before else "kept")
+        return out
+
+    def check_tab(self, handle):
+        """Refuse to act unless the tab in front is the one the agent names: a popup that came to the front, or a
+        browser that restarted, is never acted on by a command meant for another tab."""
+        if self.session:
+            self._follow()
+        tab = self.tabs.get(self.target)
+        if tab is None or tab["id"] != handle:
+            raise BrowserError("not_ready", "%s is not the tab in front%s" % (handle, " (%s is)" % tab["id"] if tab else ""))
 
     def _wait_for(self, methods, timeout_s):
         end = time.monotonic() + timeout_s
@@ -1362,7 +1418,7 @@ class Browser:
         with self.exit_mu:
             with self.spawn_mu:
                 proc = self.proc
-                self.session, self.target, self.behind = None, None, []
+                self.session, self.target, self.behind, self.tabs = None, None, [], {}
                 files = (self.out, self.inp)
                 self.out = self.inp = None
             for f in files:
