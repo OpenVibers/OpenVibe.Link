@@ -129,7 +129,7 @@ import urllib.parse
 from openvibe_plugin import Deferred, Fault, Plugin
 
 from . import watching
-from .browser import PROFILE_MAX_BYTES, KEY_CODES, Browser, BrowserError, find_binary, find_headless_shell, profile_bytes
+from .browser import PROFILE_MAX_BYTES, KEY_CODES, TAB_HANDLE, Browser, BrowserError, find_binary, find_headless_shell, profile_bytes
 from .origins import OriginError, allowed as origins_allow, parse_origins
 from .curtain import (Curtain, EnvPrintDetector, Hotkey, PasswordFieldDetector, SecretFileDetector, SiteDetector,
                       _active_window, install_sigusr1)
@@ -1580,7 +1580,7 @@ class Computer(Plugin):
         """act(browser) on a browser desk's page, one action at a time on that desk; a browser error is a fault."""
         b = self._desk_browser(desk, env=env)
         try:
-            with self._desk_lock(desk):
+            with self._desk_lock(desk), self._browser_command(b):
                 b.page()
                 return self._tab_receipt(b, self._browser_result(b, act(b)))
         except BrowserError as e:
@@ -1723,14 +1723,31 @@ class Computer(Plugin):
                 shutil.rmtree(self._desk_profile_dir(desk), ignore_errors=True)
 
     @staticmethod
+    @contextlib.contextmanager
+    def _browser_command(b, tab=None):
+        """One command on that browser: bound to the tab it names (Browser.begin_command), and let go when it ends, answered
+        or failed. A browser that cannot name its tabs refuses a command that names one."""
+        begin, end = getattr(b, "begin_command", None), getattr(b, "end_command", None)
+        if begin is None:
+            if tab is not None:
+                raise Fault("unsupported", "this browser cannot name its tabs")
+            yield
+            return
+        try:
+            begin(tab)
+            yield
+        finally:
+            end()
+
+    @staticmethod
     def _tab_receipt(b, out, action=None):
-        """Name on a browser answer the tab it worked on (and whether the window took the focus): see Browser.tab_receipt.
-        Not on saved sign-ins, which belong to the profile, not a tab."""
+        """Name on a browser answer the tab it acted on (`tab`, with what happened to that window's focus) and the tab in
+        front when it answered (`front`): see Browser.tab_receipt. Not on saved sign-ins, which belong to the profile."""
         receipt = getattr(b, "tab_receipt", None)
         if isinstance(out, dict) and receipt is not None and not (action or "").startswith("profile_"):
-            tab = receipt()
-            if tab:
-                out["tab"] = tab
+            tabs = receipt()
+            if tabs:
+                out["tab"], out["front"] = tabs.get("tab"), tabs.get("front")
         return out
 
     @staticmethod
@@ -2813,12 +2830,13 @@ class Computer(Plugin):
         if action == "press" and key not in KEY_CODES:
             raise Fault("bad_value", "key is one of %s" % ", ".join(sorted(KEY_CODES)))
         width = _int(v.get("max_width"), "max_width", 320, 2560, 1280)
-        # tab: the handle of the tab this command is meant for (from an earlier answer's "tab"); it runs only while that
-        # tab is the one in front, so a popup that came forward or a restarted browser never takes another tab's step.
+        # tab: the handle of the tab this command is meant for (an earlier answer's "front" or "tab"); it runs only while
+        # that tab, of this browser process, is the one in front, so a popup that came forward, a restarted browser or
+        # another desk's tab never takes the step.
         want_tab = v.get("tab")
         if want_tab is not None and (action == "close" or action.startswith("profile_")
-                                     or not isinstance(want_tab, str) or not re.fullmatch(r"tab-[0-9]{1,9}", want_tab)):
-            raise Fault("bad_value", "tab is a handle such as tab-1, from an earlier answer, on a page action")
+                                     or not isinstance(want_tab, str) or not TAB_HANDLE.fullmatch(want_tab)):
+            raise Fault("bad_value", "tab is a handle from an earlier answer (tab-…), on a page action")
 
         lock_key = desk if env else "main"
 
@@ -2858,9 +2876,8 @@ class Computer(Plugin):
                 return {"done": True}
             b = browser()
             try:
-                with lock():   # one action at a time in each browser; two desks' browsers act in parallel
-                    if want_tab is not None:
-                        b.check_tab(want_tab)
+                # One action at a time in each browser; two desks' browsers act in parallel.
+                with lock(), self._browser_command(b, want_tab):
                     if origins is not None and action == "click":
                         href = b.click_href(selector=selector, text=None if selector else text)
                         if href and not origins_allow(href, origins):

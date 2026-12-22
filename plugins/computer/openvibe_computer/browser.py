@@ -17,6 +17,7 @@ first links, and ``watching`` naming the page for the Now card (``watching.py``)
 """
 
 import base64
+import itertools
 import json
 import os
 import re
@@ -29,6 +30,13 @@ import time
 from openvibe_computer.fence import cap_text, fence as fence_text, parse_fenced
 from openvibe_computer.origins import origin_of, split_origin
 from openvibe_computer.watching import page as _watching_page
+
+# A tab handle names one tab of one browser process in this plugin process: an epoch drawn when the plugin starts and a
+# count shared by every browser it runs (the main one and each desk's). So a handle never names a tab of another desk,
+# of a browser that was closed or restarted, or of a plugin that ran before this one.
+_TAB_EPOCH = secrets.token_hex(4)
+_TAB_COUNT = itertools.count(1)
+TAB_HANDLE = re.compile(r"tab-[0-9a-f]{8}-[0-9]{1,9}")
 
 MAX_TEXT = 20000
 MAX_PAGE_BYTES = 48 * 1024
@@ -400,12 +408,13 @@ class Browser:
         self.behind = []           # (target, session) of the pages it was opened from, newest last
         self.tab_events = []       # Target.targetCreated / targetDestroyed seen since the last _follow
         self.tab_change = None     # "opened" or "closed" since the last _mark: said in the action's receipt
-        # The tabs this browser's agent owns: target id -> {"id": "tab-N", "kind": "main" or "popup", "from": "tab-M"}.
-        # A tab is reserved here before it is attached, and only a reserved tab is ever attached: a tab the person opened
-        # in this browser is never driven. Numbers are never reused, so a handle from before a restart names nothing.
+        # The tabs this browser's agent owns: target id -> {"id": handle, "kind": "main" or "popup", "from": handle,
+        # "gen": the browser process it belongs to}. A tab is reserved here before it is attached, and only a tab reserved
+        # in the running process is ever attached: a tab the person opened in this browser is never driven. Handles are
+        # never reused (_TAB_COUNT), so a handle from before a restart, or from another desk, names nothing.
         self.tabs = {}
-        self._tab_seq = 0
-        self._focus_before = None  # document.hasFocus() just before the last action (_mark), for its tab receipt
+        self.generation = 0        # one more at each start and close: what was reserved or pinned in another is void
+        self._cmd = threading.local()   # the command in flight on this thread: its pinned tab and the tab it acted on
         self.last_navigation = None   # the URL of the last main-frame navigation (a desk stream's allow-list reads it)
         self.follow_mu = threading.Lock()
         self.storage_origins = set()
@@ -433,11 +442,14 @@ class Browser:
         with self.exit_mu, self.spawn_mu:
             if self.retired:
                 raise BrowserError("not_ready", "this browser was stopped")
+            self.generation += 1   # the last process's tabs, and any command pinned to one of them, are void
+            self.tabs, self.tab_events = {}, []
             self._spawn_and_attach_pipes()
+            generation = self.generation
         # Do not hold the spawn lock while waiting for Chrome's first reply. A local stop can close the pipes.
         target = self.call("Target.createTarget", {"url": "about:blank"}, session=False, timeout_s=max(self.timeout_s, STARTUP_S))["targetId"]
-        self.target, self.behind, self.tabs = target, [], {}   # the last process's tabs are gone with it
-        self._reserve(target, "main")
+        self.target, self.behind = target, []
+        self._reserve(target, "main", generation=generation)
         self._attach(target)
         # Pages this page opens (a sign-in popup, a link to a new tab) are followed: see _follow.
         self.call("Target.setDiscoverTargets", {"discover": True}, session=False)
@@ -494,10 +506,13 @@ class Browser:
             self.call("Browser.setDownloadBehavior", {"behavior": "default"}, session=False)
             self._downloads_state = None
 
-    def _reserve(self, target, kind, opener=None):
-        """Own a tab before attaching to it: a new handle, its kind, and for a popup the tab it came from."""
-        self._tab_seq += 1
-        tab = {"id": "tab-%d" % self._tab_seq, "kind": kind}
+    def _reserve(self, target, kind, opener=None, generation=None):
+        """Own a tab before attaching to it, in the browser process `generation` (the running one by default): a new
+        handle, its kind, and for a popup the tab it came from. Nothing is reserved for a process that already ended."""
+        generation = self.generation if generation is None else generation
+        if generation != self.generation:
+            raise BrowserError("not_ready", "the browser restarted")
+        tab = {"id": "tab-%s-%d" % (_TAB_EPOCH, next(_TAB_COUNT)), "kind": kind, "gen": generation}
         if opener in self.tabs:
             tab["from"] = self.tabs[opener]["id"]
         self.tabs[target] = tab
@@ -505,10 +520,14 @@ class Browser:
 
     def _attach(self, target):
         """Drive that page: a session of its own, its events on, and a browser desk's exact size. Only a tab reserved
-        for this agent (_reserve) is attached."""
-        if target not in self.tabs:
+        for this agent (_reserve) in the running browser process is attached."""
+        tab = self.tabs.get(target)
+        if tab is None or tab.get("gen") != self.generation:
             raise BrowserError("not_allowed", "that tab is not this agent's")
-        self.session = self.call("Target.attachToTarget", {"targetId": target, "flatten": True}, session=False)["sessionId"]
+        session = self.call("Target.attachToTarget", {"targetId": target, "flatten": True}, session=False)["sessionId"]
+        if tab.get("gen") != self.generation:
+            raise BrowserError("not_ready", "the browser restarted")   # a closed process's tab is never the page in front
+        self.session = session
         self.call("Page.enable")
         self.call("Runtime.enable")
         if self.page_size:
@@ -523,19 +542,24 @@ class Browser:
         with self.follow_mu:
             with self.mu:
                 events, self.tab_events = self.tab_events, []
+            generation = self.generation
             for method, params in events:
+                if self.generation != generation:
+                    return   # the browser closed or restarted meanwhile: these events were its last process's
                 info = params.get("targetInfo") or {}
                 ours = [self.target] + [t for t, _ in self.behind]
                 if method == "Target.targetCreated" and info.get("type") == "page" and info.get("openerId") in ours:
                     if len(self.behind) >= MAX_FOLLOWED:
                         continue
                     was = (self.target, self.session)
-                    self._reserve(info["targetId"], "popup", info.get("openerId"))
                     try:
+                        self._reserve(info["targetId"], "popup", info.get("openerId"), generation=generation)
                         self.target = info["targetId"]
                         self._attach(self.target)
                     except BrowserError:
                         self.tabs.pop(info["targetId"], None)
+                        if self.generation != generation:
+                            return   # closed or restarted meanwhile: the old page is not put back in front
                         self.target, self.session = was
                         continue
                     self.behind.append(was)
@@ -658,43 +682,105 @@ class Browser:
         return slot[1].get("result", {})
 
     def _mark(self):
-        self._focus_before = self._has_focus()
+        """Just before an action: check the tab its command named, record the tab it acts on (and whether that tab's
+        window had the focus), and start counting what follows. The session it returns is the one to act on."""
+        session = self._act(focus=True, fresh=True)
         with self.mu:
             self.events = []
         self.tab_change = None
+        return session
 
-    def _has_focus(self):
-        """Whether the page in front has the document focus (its window is the active one), or None when unknown."""
-        if not self.session:
+    # ---- which tab a command acts on (plan item 22) -------------------------------------------------------------------
+    def _command(self):
+        cmd = self.__dict__.get("_cmd")
+        if cmd is None:
+            cmd = self._cmd = threading.local()
+        return cmd
+
+    def begin_command(self, tab=None):
+        """Start one command on this thread. tab: the handle it is meant for. It then runs only while that tab, in this
+        browser process and on the session it was checked on, is the one in front, until it acts (_check_pin): a popup
+        that came to the front, a restarted browser or another desk's handle is refused with not_ready, before the page
+        is touched."""
+        cmd = self._command()
+        cmd.pin = cmd.acted = None
+        if tab is None:
+            return
+        if self.retired or not self.alive() or not self.session:
+            raise BrowserError("not_ready", "%s is not open: this browser has no page" % tab)
+        self._follow()
+        front = self.tabs.get(self.target)
+        if front is None or front["id"] != tab or front.get("gen") != self.generation:
+            raise BrowserError("not_ready", "%s is not the tab in front%s" % (tab, " (%s is)" % front["id"] if front else ""))
+        cmd.pin = (self.generation, self.target, self.session, tab)
+
+    def end_command(self):
+        """The command on this thread is over (answered or failed): nothing of it binds what this thread does next."""
+        cmd = self._command()
+        cmd.pin = cmd.acted = None
+
+    def _check_pin(self):
+        """Until the command has acted: refuse unless the tab it named is still in front, on the same session of the same
+        browser process. After it acted, what is in front is its result (a popup its click opened), not a fault."""
+        cmd = self._command()
+        pin = getattr(cmd, "pin", None)
+        if pin is not None and getattr(cmd, "acted", None) is None and (self.generation, self.target, self.session) != pin[:3]:
+            raise BrowserError("not_ready", "%s is no longer the tab in front: nothing was done" % pin[3])
+
+    def _act(self, focus=False, fresh=False):
+        """The command acts now, on the page in front: check its pin and record the tab it acts on (fresh: each action
+        does; else the tab an earlier step of the same command acted on stays, as page_check's measures the tab it opened).
+        Returns that tab's session, which the action addresses explicitly (a page followed meanwhile by another caller
+        never gets it)."""
+        self._check_pin()
+        cmd = self._command()
+        if fresh or getattr(cmd, "acted", None) is None:
+            tab = self.tabs.get(self.target)
+            cmd.acted = {"gen": self.generation, "target": self.target, "session": self.session,
+                         "tab": dict(tab) if tab and tab.get("gen") == self.generation else None,
+                         "focus": focus, "before": self._has_focus(self.session) if focus else None}
+        return cmd.acted["session"]
+
+    def _has_focus(self, session):
+        """Whether that page has the document focus (its window is the active one), or None when it cannot say. Asked of
+        that session only: never of another page that came to the front."""
+        if not session:
             return None
         try:
-            focus = self._eval("document.hasFocus()")
+            r = self.call("Runtime.evaluate", {"expression": "document.hasFocus()", "returnByValue": True},
+                          target_session=session)
         except BrowserError:
             return None
+        if not isinstance(r, dict) or r.get("exceptionDetails"):
+            return None
+        focus = (r.get("result") or {}).get("value")
         return focus if isinstance(focus, bool) else None
 
-    def tab_receipt(self):
-        """Which tab the last action worked on (the tab in front now: a popup it opened is a tab of its own) and, for an
-        action, whether the browser's window took the document focus from where it was: "kept", "taken" or "unknown".
-        The browser is driven over DevTools, which never raises its window; a page that does so itself is said here."""
-        tab = self.tabs.get(self.target)
-        if tab is None:
-            return None
-        out = dict(tab)
-        before, self._focus_before = self._focus_before, None
-        if before is not None:
-            after = self._has_focus()
-            out["focus"] = "unknown" if after is None else ("taken" if after and not before else "kept")
-        return out
+    @staticmethod
+    def _public(tab):
+        return {k: v for k, v in tab.items() if k != "gen"} if tab else None
 
-    def check_tab(self, handle):
-        """Refuse to act unless the tab in front is the one the agent names: a popup that came to the front, or a
-        browser that restarted, is never acted on by a command meant for another tab."""
-        if self.session:
-            self._follow()
-        tab = self.tabs.get(self.target)
-        if tab is None or tab["id"] != handle:
-            raise BrowserError("not_ready", "%s is not the tab in front%s" % (handle, " (%s is)" % tab["id"] if tab else ""))
+    def tab_receipt(self):
+        """The tabs of the command that just ran, and the end of it: {"tab": the tab it acted on (or read), "front": the
+        tab in front now}. They differ when its action opened a popup (now in front) or closed its own page. An action's
+        tab carries "focus", that tab's window measured before and after on that tab's own session: "kept", "taken" (it
+        took the focus: DevTools never raises a window, a page can), "lost", or "unknown" when either reading could not
+        be made (that tab closed, the browser restarted, the page would not say). A tab that closed says "closed": true."""
+        cmd = self._command()
+        acted, cmd.acted, cmd.pin = getattr(cmd, "acted", None), None, None
+        front = self.tabs.get(self.target) if self.session else None
+        front = self._public(front) if front and front.get("gen") == self.generation else None
+        if acted is None or acted["tab"] is None:
+            return {"tab": front, "front": front} if front else None   # a read: the tab it read is the one in front
+        tab = self._public(acted["tab"])
+        still = acted["gen"] == self.generation and acted["target"] in self.tabs
+        if not still:
+            tab["closed"] = True
+        if acted["focus"]:
+            before, after = acted["before"], self._has_focus(acted["session"]) if still else None
+            tab["focus"] = ("unknown" if before is None or after is None else
+                            "kept" if before == after else "taken" if after else "lost")
+        return {"tab": tab, "front": front}
 
     def _wait_for(self, methods, timeout_s):
         end = time.monotonic() + timeout_s
@@ -705,23 +791,27 @@ class Browser:
             time.sleep(0.05)
         return False
 
-    def _eval(self, expression, gesture=False, context_id=None, sanitize_errors=False):
+    def _eval(self, expression, gesture=False, context_id=None, sanitize_errors=False, session=None):
         # gesture: as a person's click (user activation), so a page may open its sign-in popup from the agent's click.
+        # session: the page an action acts on (_act); it runs there or fails, never on another page.
         params = {"expression": expression, "returnByValue": True, "awaitPromise": True}
         if gesture:
             params["userGesture"] = True
         if context_id is not None:
             params["contextId"] = context_id
-        session = self.session
+        bound = session is not None
+        session = session if bound else self.session
         try:
-            r = self.call("Runtime.evaluate", params)
+            r = self.call("Runtime.evaluate", params, target_session=session) if bound else self.call("Runtime.evaluate", params)
         except BrowserError as e:
             if sanitize_errors:
                 raise BrowserError("bad_value", "the browser refused the page script")
             # The page in front just closed (a popup closes itself after a sign-in) before the browser said so: wait for
-            # it to say so (a second at most), then once more on the page in front again.
-            if "session" not in e.message.lower() or not self._front_changed(session):
+            # it to say so (a second at most), then once more on the page in front again. Not for an action's own page,
+            # nor before a command that named its tab has acted: that would be another tab.
+            if bound or "session" not in e.message.lower() or not self._front_changed(session):
                 raise
+            self._check_pin()
             r = self.call("Runtime.evaluate", params)
         if r.get("exceptionDetails"):
             if sanitize_errors:
@@ -739,6 +829,7 @@ class Browser:
     def summary(self):
         self.used_at = time.monotonic()
         self._follow()
+        self._check_pin()   # a read for a named tab reads that tab or nothing
         page = self._eval(SUMMARY_JS)
         # The page is untrusted. Cap UTF-8 bytes after JS's character cap, then put the nonce markers outside
         # that cap. A multi-byte page can exceed MAX_TEXT bytes even when it has MAX_TEXT characters.
@@ -856,8 +947,8 @@ class Browser:
         self.start()
         staged = self._stage_owner_profile_open(url)
         try:
-            self._mark()
-            r = self.call("Page.navigate", {"url": url})
+            acting = self._mark()
+            r = self.call("Page.navigate", {"url": url}, target_session=acting)
             if r.get("errorText"):
                 raise BrowserError("hardware", "could not open %s: %s" % (url, r["errorText"]))
             self._wait_for(("Page.loadEventFired",), self.timeout_s)
@@ -884,7 +975,11 @@ class Browser:
         """Return the active target's top-level frame origin, never child-frame URLs."""
         self._need()
         self._follow()
-        tree = self.call("Page.getFrameTree").get("frameTree", {}).get("frame", {})
+        self._check_pin()
+        return self._top_origin(self.session)
+
+    def _top_origin(self, session):
+        tree = self.call("Page.getFrameTree", target_session=session).get("frameTree", {}).get("frame", {})
         raw = tree.get("url", "")
         from urllib.parse import urlsplit
         u = urlsplit(raw)
@@ -919,7 +1014,9 @@ class Browser:
             if request_id in _blind_fill_ids:
                 return {"outcome": "failed", "reason": "reused"}
             _blind_fill_ids[request_id] = now + 120
-        active = self.active_origin().get("origin")
+        # One page from here on: the origin is checked, and the fields filled, on the tab this fill acts on.
+        acting = self._mark()
+        active = self._top_origin(acting).get("origin")
         if active != origin:
             return {"outcome": "failed", "reason": "origin_changed"}
         script = """(() => {
@@ -937,16 +1034,16 @@ class Browser:
           if(%s) { const form=password.form; if(!form) return {ok:false,reason:'refused'}; const button=[...form.querySelectorAll('button[type=submit],input[type=submit]')].find(visible); form.requestSubmit(button || undefined); }
           return {ok:true};
         })()""" % (json.dumps(origin), json.dumps(username), json.dumps(password), json.dumps(code), "true" if submit else "false")
-        frame = self.call("Page.getFrameTree").get("frameTree", {}).get("frame", {})
+        frame = self.call("Page.getFrameTree", target_session=acting).get("frameTree", {}).get("frame", {})
         frame_id = frame.get("id")
         if not frame_id:
             return {"outcome": "failed", "reason": "origin_changed"}
-        world = self.call("Page.createIsolatedWorld", {"frameId": frame_id, "grantUniveralAccess": False})
+        world = self.call("Page.createIsolatedWorld", {"frameId": frame_id, "grantUniveralAccess": False}, target_session=acting)
         context_id = world.get("executionContextId")
         if not context_id:
             return {"outcome": "failed", "reason": "refused"}
         try:
-            result = self._eval(script, context_id=context_id, sanitize_errors=True)
+            result = self._eval(script, context_id=context_id, sanitize_errors=True, session=acting)
         finally:
             # Python strings cannot be zeroed; release the grant and generated script references promptly.
             del script, username, password, code
@@ -984,17 +1081,18 @@ class Browser:
     def click(self, selector=None, text=None):
         self._need()
         before = self._before()
-        self._mark()
-        if not self._eval(CLICK_JS % (json.dumps(selector), json.dumps(text or "")), gesture=True):
+        acting = self._mark()
+        if not self._eval(CLICK_JS % (json.dumps(selector), json.dumps(text or "")), gesture=True, session=acting):
             raise BrowserError("bad_value", "nothing on the page matches %s" % (selector or repr(text)))
         self._settle()
         return self._with_receipt(before)
 
     def fill(self, selector, text):
         self._need()
-        if not self._eval(FOCUS_JS % json.dumps(selector)):
+        acting = self._mark()
+        if not self._eval(FOCUS_JS % json.dumps(selector), session=acting):
             raise BrowserError("bad_value", "nothing on the page matches %s" % selector)
-        self.call("Input.insertText", {"text": text})
+        self.call("Input.insertText", {"text": text}, target_session=acting)
         # Report dispatch, not whether the page accepted or saved the value. Do not read back even visible content:
         # script on the page may echo the filled value or update the active field with private information.
         return {"done": True, "selector": selector, "chars": len(text), "receipt": {"outcome": "input_sent"}}
@@ -1003,18 +1101,18 @@ class Browser:
         self._need()
         code, text = KEY_CODES[key]
         before = self._before()
-        self._mark()
+        acting = self._mark()
         base = {"key": key, "code": key if key != "Space" else "Space", "windowsVirtualKeyCode": code, "nativeVirtualKeyCode": code}
-        self.call("Input.dispatchKeyEvent", dict(base, type="keyDown", **({"text": text} if text else {})))
-        self.call("Input.dispatchKeyEvent", dict(base, type="keyUp"))
+        self.call("Input.dispatchKeyEvent", dict(base, type="keyDown", **({"text": text} if text else {})), target_session=acting)
+        self.call("Input.dispatchKeyEvent", dict(base, type="keyUp"), target_session=acting)
         self._settle()
         return self._with_receipt(before)
 
     def back(self):
         self._need()
         before = self._before()
-        self._mark()
-        self._eval("history.back()")
+        acting = self._mark()
+        self._eval("history.back()", session=acting)
         self._settle()
         return self._with_receipt(before)
 
@@ -1023,45 +1121,50 @@ class Browser:
         faults (PAGE_CHECK_JS) and, with shots, a JPEG (a phone at its width, a desktop at most 900 px wide). The page is
         opened once; the emulation is cleared afterwards, whatever happened."""
         self.open(url)
+        checked = self._act()   # the tab it opened: measured, and its emulation cleared, there and nowhere else
         views = []
         try:
             for theme in themes:
-                self.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": theme}]})
+                self.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": theme}]}, target_session=checked)
                 for w in widths:
                     phone = w < 700
-                    self.call("Emulation.setDeviceMetricsOverride", {"width": int(w), "height": 844 if phone else 900, "deviceScaleFactor": 1, "mobile": phone})
-                    self.call("Emulation.setTouchEmulationEnabled", {"enabled": phone})
+                    self.call("Emulation.setDeviceMetricsOverride", {"width": int(w), "height": 844 if phone else 900, "deviceScaleFactor": 1, "mobile": phone}, target_session=checked)
+                    self.call("Emulation.setTouchEmulationEnabled", {"enabled": phone}, target_session=checked)
                     time.sleep(0.6)   # the layout settles at the new width
-                    raw = self._eval(PAGE_CHECK_JS.replace("__WIDTH__", str(int(w))), sanitize_errors=True)
+                    raw = self._eval(PAGE_CHECK_JS.replace("__WIDTH__", str(int(w))), sanitize_errors=True, session=checked)
                     try:
                         metrics = json.loads(raw) if isinstance(raw, str) else {}
                     except ValueError:
                         metrics = {}
                     view = {"width": int(w), "theme": theme, "metrics": metrics}
                     if shots:
-                        view["screenshot"] = self.screenshot(min(int(w), 900))
+                        view["screenshot"] = self.screenshot(min(int(w), 900), session=checked)
                     views.append(view)
         finally:
             for method, params in (("Emulation.clearDeviceMetricsOverride", {}), ("Emulation.setEmulatedMedia", {"features": []}),
                                    ("Emulation.setTouchEmulationEnabled", {"enabled": False})):
                 try:
-                    self.call(method, params)
+                    self.call(method, params, target_session=checked)
                 except Exception:
                     pass
         first = views[0]["metrics"] if views else {}
         return {"url": url, "title": str(first.get("title", ""))[:200], "views": views}
 
-    def screenshot(self, max_width=1280):
-        """Return the image alone. A separate title lookup can follow a navigation or a newly opened tab."""
-        self._need()
+    def screenshot(self, max_width=1280, session=None):
+        """Return the image alone. A separate title lookup can follow a navigation or a newly opened tab. session: that
+        page's picture (page_check's own tab), else the page in front's."""
+        if session is None:
+            self._need()
+            self._check_pin()
+        shown = session or self.session   # one page's picture and size, even if another caller follows a popup meanwhile
         self.used_at = time.monotonic()
         if self.relay:
             # ov-desk asks Chrome for it already scaled and hands back Chrome's own base64: nothing is decoded here.
-            r = self.call("OV.screenshot", {"max_width": max_width, "quality": 70})
+            r = self.call("OV.screenshot", {"max_width": max_width, "quality": 70}, target_session=shown)
             return {"format": "jpeg", "width": int(r["width"]), "height": int(r["height"]), "content_b64": r["data"]}
-        r = self.call("Page.captureScreenshot", {"format": "jpeg", "quality": 70})
+        r = self.call("Page.captureScreenshot", {"format": "jpeg", "quality": 70}, target_session=shown)
         data = base64.b64decode(r["data"])
-        metrics = self.call("Page.getLayoutMetrics")
+        metrics = self.call("Page.getLayoutMetrics", target_session=shown)
         view = metrics.get("cssVisualViewport") or metrics.get("visualViewport") or {}
         width, height = int(view.get("clientWidth", 1280)), int(view.get("clientHeight", 900))
         if width > max_width:
@@ -1082,6 +1185,7 @@ class Browser:
         if self.retired or not self.alive() or not self.session:
             raise BrowserError("not_ready", "no page is open: open a URL first")
         self._follow()
+        self._check_pin()   # a command for a tab no longer in front stops here, before the page is read or touched
 
     # ---- a browser desk: the page is the screen ---------------------------------------------------------------------
     def page(self):
@@ -1100,28 +1204,30 @@ class Browser:
         """move, click, double_click or right_click at (x, y) on the page, with what it changed (a receipt) for a click."""
         self.page()
         before = self._before() if action != "move" else None
-        self._mark()
-        self.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+        acting = self._mark()
+        self.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, target_session=acting)
         if action == "move":
             return {"done": True}
         button = "right" if action == "right_click" else "left"
         for n in range(1, (2 if action == "double_click" else 1) + 1):
-            self.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x, "y": y, "button": button, "clickCount": n})
-            self.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x, "y": y, "button": button, "clickCount": n})
+            self.call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x, "y": y, "button": button, "clickCount": n}, target_session=acting)
+            self.call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x, "y": y, "button": button, "clickCount": n}, target_session=acting)
         self._settle(1.0)
         return self._receipt_only(before)
 
     def wheel(self, x, y, dy):
         """Scroll at (x, y): dy clicks of the wheel (negative is up), about 100 pixels each."""
         self.page()
-        self.call("Input.dispatchMouseEvent", {"type": "mouseWheel", "x": x, "y": y, "deltaX": 0, "deltaY": dy * 100})
+        acting = self._mark()
+        self.call("Input.dispatchMouseEvent", {"type": "mouseWheel", "x": x, "y": y, "deltaX": 0, "deltaY": dy * 100}, target_session=acting)
         time.sleep(0.2)
         return {"done": True}
 
     def insert(self, text):
         """Type text where the page's focus is."""
         self.page()
-        self.call("Input.insertText", {"text": text})
+        acting = self._mark()
+        self.call("Input.insertText", {"text": text}, target_session=acting)
         return {"done": True}
 
     def keys(self, chord):
@@ -1136,11 +1242,11 @@ class Browser:
             raise BrowserError("unsupported", "the key %s is not supported on a browser desk" % parts[-1])
         self.page()
         before = self._before()
-        self._mark()
+        acting = self._mark()
         held = 0
         for bit, (k, code, vk) in mods:
             held |= bit
-            self.call("Input.dispatchKeyEvent", {"type": "rawKeyDown", "key": k, "code": code, "windowsVirtualKeyCode": vk, "modifiers": held})
+            self.call("Input.dispatchKeyEvent", {"type": "rawKeyDown", "key": k, "code": code, "windowsVirtualKeyCode": vk, "modifiers": held}, target_session=acting)
         k, code, vk, text = key
         typed = text if text and not bits & 7 else ""   # with ctrl, alt or meta held a key types nothing
         down = {"type": "keyDown" if typed else "rawKeyDown", "key": k, "code": code, "windowsVirtualKeyCode": vk, "modifiers": bits}
@@ -1149,11 +1255,11 @@ class Browser:
         command = mac_edit_command(bits, parts[-1], getattr(self, "platform", None))
         if command:
             down["commands"] = [command]
-        self.call("Input.dispatchKeyEvent", down)
-        self.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": k, "code": code, "windowsVirtualKeyCode": vk, "modifiers": bits})
+        self.call("Input.dispatchKeyEvent", down, target_session=acting)
+        self.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": k, "code": code, "windowsVirtualKeyCode": vk, "modifiers": bits}, target_session=acting)
         for bit, (mk, mcode, mvk) in reversed(mods):
             held &= ~bit
-            self.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": mk, "code": mcode, "windowsVirtualKeyCode": mvk, "modifiers": held})
+            self.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": mk, "code": mcode, "windowsVirtualKeyCode": mvk, "modifiers": held}, target_session=acting)
         self._settle(1.0)
         return self._receipt_only(before)
 
@@ -1418,7 +1524,8 @@ class Browser:
         with self.exit_mu:
             with self.spawn_mu:
                 proc = self.proc
-                self.session, self.target, self.behind, self.tabs = None, None, [], {}
+                self.session, self.target, self.behind, self.tabs, self.tab_events = None, None, [], {}, []
+                self.generation += 1   # what was reserved, or pinned by a command, in that process names nothing now
                 files = (self.out, self.inp)
                 self.out = self.inp = None
             for f in files:
