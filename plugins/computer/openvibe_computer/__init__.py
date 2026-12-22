@@ -157,6 +157,9 @@ MAX_WAITING = 8
 # An approval from the desktop (the notification's button or the macOS dialog) is not taken while the agent drives the
 # mouse or keyboard, nor this many seconds after: an approved click must not land on another request's Approve button.
 INPUT_GUARD_S = 2.0
+# The person's last input counts as our own only when it was at most this long after our last input on their screen
+# ended (the display may register our final key a moment after the input tool exits). Anything later is theirs.
+OWN_INPUT_SLACK_MS = 50
 # A desktop surface that cannot show the whole request offers no Approve button on cut text (notify-send's body, a
 # macOS dialog); the owner answers it in full with `openvibe-link approvals`.
 NOTIFY_SUMMARY_MAX = 300
@@ -383,6 +386,9 @@ class Computer(Plugin):
         self.tray_until = 0.0  # the Node's tray shows the approvals until then (op "tray")
         self.input_busy = 0
         self.input_ended = None
+        # When our last input on the person's own screen ended (not a desk's or a lent desktop's display: input there
+        # does not touch the person's idle time, so it must never excuse it).
+        self.screen_input_ended = None
         self.approval_timeout_s = 120
         self.pending = {}  # command id -> ((run, threaded), expires_at, summary)
         # Copilot (Link automations step 2): every input and browser step is a proposal the person accepts, edits or
@@ -1971,26 +1977,35 @@ class Computer(Plugin):
             idle = self._person_idle_ms()
             if idle is None:
                 return   # this machine cannot tell: the approval and the tray stay the guard
-            since_ours = (self.clock() - self.input_ended) * 1000 if self.input_ended else None
-            if idle >= self.person_quiet_ms or (since_ours is not None and since_ours <= idle + 250):
+            if not self._person_moved(idle):
                 return
             if self.clock() >= deadline:
                 raise Fault("not_ready", "the person is using the computer right now; try again when they stop")
             time.sleep(0.25)
 
+    def _person_moved(self, idle):
+        """The stillness test _person_first and _person_active_now share: the last input was under person_quiet_ms
+        ago and was not our own. Ours is only our input on the person's screen (screen_input_ended), and only when the
+        last input came no later than OWN_INPUT_SLACK_MS after it ended: a key the person pressed after our input is
+        theirs however recent ours was. The clock is read after idle, so the read's own time counts against ours."""
+        if idle >= self.person_quiet_ms:
+            return False
+        ended = self.screen_input_ended
+        if ended is None:
+            return True
+        since_ours = (self.clock() - ended) * 1000
+        return since_ours > idle + OWN_INPUT_SLACK_MS
+
     def _person_active_now(self):
         """Whether the person is using their keyboard or mouse right now, by the same stillness test as
-        _person_first: idle under person_quiet_ms, and the last input was not our own. A machine that cannot
-        tell (or person_quiet_ms off) answers False: the observation's own budget stays the guard there."""
+        _person_first. A machine that cannot tell (or person_quiet_ms off) answers False: the observation's own
+        budget stays the guard there."""
         if not self.person_quiet_ms:
             return False
         idle = self._person_idle_ms()
         if idle is None:
             return False
-        since_ours = (self.clock() - self.input_ended) * 1000 if self.input_ended else None
-        if since_ours is not None and since_ours <= idle + 250:
-            return False
-        return idle < self.person_quiet_ms
+        return self._person_moved(idle)
 
     def _driving(self, run):
         """An input command, counted while it runs so desktop approvals wait it out (INPUT_GUARD_S)."""
@@ -3047,6 +3062,8 @@ class Computer(Plugin):
                 self._forget(proc, "input")
                 with self.mu:
                     self.input_ended = self.clock()
+                    if not env:
+                        self.screen_input_ended = self.input_ended
             if proc.returncode != 0:
                 raise Fault("hardware", "%s failed: %s" % (tool, (err or b"").decode("utf-8", "replace")[:200]))
             out = {"done": True, "action": action}
