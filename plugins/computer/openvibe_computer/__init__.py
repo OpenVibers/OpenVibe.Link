@@ -129,7 +129,7 @@ import urllib.parse
 from openvibe_plugin import Deferred, Fault, Plugin
 
 from . import watching
-from .browser import PROFILE_MAX_BYTES, KEY_CODES, Browser, BrowserError, find_binary, find_headless_shell, profile_bytes
+from .browser import EXACT_HTTPS_ORIGIN, PROFILE_MAX_BYTES, KEY_CODES, Browser, BrowserError, find_binary, find_headless_shell, profile_bytes
 from .origins import OriginError, allowed as origins_allow, parse_origins
 from .curtain import (Curtain, EnvPrintDetector, Hotkey, PasswordFieldDetector, SecretFileDetector, SiteDetector,
                       _active_window, install_sigusr1)
@@ -139,6 +139,7 @@ from .egress import EgressProxy, not_public
 from .stream import PageScreencast, capture_kinds, desktop_capture
 from .files import Files, Handles
 from . import copilot as _copilot
+from . import routine as _routine
 from . import ocr as _ocr
 
 # The desk stream's curtain heartbeat: the core declares the curtain lost if it hears nothing for two seconds, so this
@@ -195,7 +196,7 @@ INPUT_ACTIONS = frozenset({"move", "click", "double_click", "right_click", "scro
 BROWSER_READS = frozenset({"read", "screenshot", "close", "active_origin"})
 # page_check (plan §AD.25): opens a page like open does (so it is an act at level ask) and answers it as a phone and a
 # desktop draw it, dark and light, with measured faults and pictures.
-BROWSER_ACTS = frozenset({"open", "page_check", "click", "fill", "press", "back", "blind_fill", "profile_export", "profile_import", "profile_sign_out"})
+BROWSER_ACTS = frozenset({"open", "page_check", "click", "fill", "press", "back", "routine", "blind_fill", "profile_export", "profile_import", "profile_sign_out"})
 # The browser's steps a copilot proposal covers (blind_fill has its own grant; profiles are a desk's sign-ins, not steps).
 COPILOT_BROWSER = frozenset({"open", "page_check", "click", "fill", "press", "back"})
 MAX_URL = 2048
@@ -1156,6 +1157,9 @@ class Computer(Plugin):
                 return self._act(cmd, "trusted", run, summary, threaded=True)
             if acting and copilot and action in COPILOT_BROWSER:
                 return self._propose(cmd, level, self._browser_plan(v, run, desk_env, desk_name))
+            if action == "routine" and v.get("confirm") and RANK[level] >= RANK["ask"]:
+                # A step that asks to be confirmed is confirmed by the person at the machine, at every level.
+                return self._act(cmd, "ask", run, summary, threaded=True)
             if acting:
                 return self._act(cmd, level, run, summary, threaded=True)
             return self._start(cmd, run)
@@ -2764,7 +2768,7 @@ class Computer(Plugin):
                 raise Fault("bad_value", "Invalid saved sign-ins")
             if action == "profile_sign_out" and (not isinstance(v.get("site"), str) or not re.fullmatch(r"[a-z0-9.-]{1,253}", v["site"])):
                 raise Fault("bad_value", "Invalid site")
-        selector, text, key, url = v.get("selector"), v.get("text"), v.get("key"), None
+        selector, text, key, url, plan = v.get("selector"), v.get("text"), v.get("key"), None, None
         # The task's origins, when it names them: navigation outside is refused (open and link clicks up
         # front; anything else that lands outside is flagged on the result). Absent means legacy unrestricted.
         if "origins" in v and v["origins"] is None:
@@ -2801,6 +2805,13 @@ class Computer(Plugin):
                 raise Fault("bad_value", "blind fill grant is invalid")
         if action == "press" and key not in KEY_CODES:
             raise Fault("bad_value", "key is one of %s" % ", ".join(sorted(KEY_CODES)))
+        if action == "routine":   # plan item 310: an approved routine, replayed on the page in front without a model
+            def origin_ok(o):
+                return bool(EXACT_HTTPS_ORIGIN.fullmatch(o)) and origins_allow(o + "/", origins)
+            try:
+                plan = _routine.check(v.get("routine"), v.get("inputs", {}), origin_ok, KEY_CODES, MAX_TYPE, v.get("from", 0), v.get("confirm"))
+            except _routine.RoutineError as e:
+                raise Fault("bad_value", str(e))
         width = _int(v.get("max_width"), "max_width", 320, 2560, 1280)
 
         lock_key = desk if env else "main"
@@ -2880,6 +2891,9 @@ class Computer(Plugin):
                         out = b.fill(selector, text)
                     elif action == "press":
                         out = b.press(key)
+                    elif action == "routine":
+                        out = _routine.replay(plan, v.get("inputs", {}), b.routine_driver(), v.get("from", 0), v.get("confirm") or [],
+                                              stopped=self._generation_changed)
                     else:
                         out = b.back()
                     self._browser_result(b, out)
@@ -2914,6 +2928,12 @@ class Computer(Plugin):
             summary = "press %s in the browser%s" % (_plain(key), where)
         elif action == "back":
             summary = "go back in the browser%s" % where
+        elif action == "routine":
+            start, steps = v.get("from", 0), plan["steps"]
+            typed = ", ".join("%s (%d characters)" % (n, len(t)) for n, t in sorted(v.get("inputs", {}).items()))
+            summary = "run the routine %r version %d on %s in the browser%s: steps %d to %d of %d%s%s" % (
+                _plain(plan["name"])[:80], plan["version"], plan["origin"], where, start + 1, len(steps), len(steps),
+                "; types " + typed if typed else "", "; confirms " + ", ".join(v["confirm"]) if v.get("confirm") else "")
         else:
             summary = "%s the browser%s" % (action, where)
         return run, summary, action in BROWSER_ACTS

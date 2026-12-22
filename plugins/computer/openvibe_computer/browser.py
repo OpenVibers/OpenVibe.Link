@@ -315,6 +315,82 @@ PAGE_CHECK_JS = r"""(() => {
 })()"""
 
 
+# A routine step's element (plan item 310): each candidate is CSS selectors that must all match one element. LOCATE
+# counts each candidate's matches (-1: a selector the page cannot read); ACT finds the one element and acts on it in the
+# same script, so the element it checked is the element it touches. It refuses a disabled or covered element and a link
+# that leaves the routine's origin rather than following it.
+ROUTINE_LOCATE_JS = """((cands) => cands.map((c) => {
+  try { return [...document.querySelectorAll(c[0])].filter((el) => c.every((s) => el.matches(s))).length; } catch (e) { return -1; }
+}))(%s)"""
+
+ROUTINE_ACT_JS = """((c, how, origin) => {
+  let els;
+  try { els = [...document.querySelectorAll(c[0])].filter((el) => c.every((s) => el.matches(s))); } catch (e) { return 'not_found'; }
+  if (els.length !== 1) return els.length ? 'ambiguous' : 'not_found';
+  const el = els[0];
+  if (el.disabled || el.closest('[inert]') || el.getAttribute('aria-disabled') === 'true') return 'disabled';
+  el.scrollIntoView({ block: 'center' });
+  const r = el.getBoundingClientRect();
+  const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+  if (!top || !(top === el || el.contains(top) || (top.control && top.control === el))) return 'covered';
+  if (how === 'click') {
+    const link = el.closest('a[href]');
+    if (link) { try { if (new URL(link.href).origin !== origin) return 'outside_origin'; } catch (e) { return 'outside_origin'; } }
+    el.click();
+    return 'ok';
+  }
+  el.focus();
+  if (how === 'fill') {
+    if ('value' in el) { el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); } else if (el.isContentEditable) el.textContent = '';
+  }
+  return 'ok';
+})(%s, %s, %s)"""
+
+ROUTINE_SEEN_JS = """((e) => e.url !== undefined ? location.href.startsWith(e.url)
+  : (document.body ? document.body.innerText : '').includes(e.text))(%s)"""
+ROUTINE_HOLDS = ("not_found", "ambiguous", "disabled", "covered", "outside_origin")
+
+
+class RoutineDriver:
+    """routine.replay's hands on one Browser: the page in front only, never a new address."""
+
+    def __init__(self, browser, sleep=time.sleep):
+        self.b, self.sleep = browser, sleep
+
+    def origin(self):
+        return self.b.active_origin().get("origin")
+
+    def locate(self, match):
+        counts = self.b._eval(ROUTINE_LOCATE_JS % json.dumps(match))
+        ok = isinstance(counts, list) and len(counts) == len(match) and all(isinstance(n, int) for n in counts)
+        return counts if ok else [-1] * len(match)
+
+    def act(self, step, pick, origin, value):
+        self.b._mark()
+        if pick is not None:
+            got = self.b._eval(ROUTINE_ACT_JS % (json.dumps(step["match"][pick]), json.dumps(step["do"]), json.dumps(origin)),
+                               gesture=step["do"] == "click")
+            if got != "ok":
+                return got if got in ROUTINE_HOLDS else "not_found"
+        if step["do"] == "fill":
+            self.b.call("Input.insertText", {"text": value})
+        elif step["do"] == "press":
+            self.b._key(step["key"])
+        self.b._settle()
+        return "ok"
+
+    def seen(self, expect, tries=5):
+        for n in range(tries):   # a page may answer a moment after the action: about two seconds at most
+            if self.b._eval(ROUTINE_SEEN_JS % json.dumps(expect)) is True:
+                return True
+            if n < tries - 1:
+                self.sleep(0.4)
+        return False
+
+    def pause(self):
+        self.sleep(0.5)
+
+
 class BrowserError(Exception):
     def __init__(self, code, message):
         super().__init__(message)
@@ -898,6 +974,9 @@ class Browser:
             return {"outcome": "failed", "reason": result.get("reason", "refused") if isinstance(result, dict) else "refused"}
         return {"outcome": "ok"}
 
+    def routine_driver(self):
+        return RoutineDriver(self)
+
     def _before(self):
         try:
             return self._eval(BEFORE_JS)
@@ -945,14 +1024,17 @@ class Browser:
 
     def press(self, key):
         self._need()
-        code, text = KEY_CODES[key]
         before = self._before()
         self._mark()
+        self._key(key)
+        self._settle()
+        return self._with_receipt(before)
+
+    def _key(self, key):
+        code, text = KEY_CODES[key]
         base = {"key": key, "code": key if key != "Space" else "Space", "windowsVirtualKeyCode": code, "nativeVirtualKeyCode": code}
         self.call("Input.dispatchKeyEvent", dict(base, type="keyDown", **({"text": text} if text else {})))
         self.call("Input.dispatchKeyEvent", dict(base, type="keyUp"))
-        self._settle()
-        return self._with_receipt(before)
 
     def back(self):
         self._need()
