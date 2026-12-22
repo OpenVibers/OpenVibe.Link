@@ -43,27 +43,43 @@ Set `agents_talk: true` in Link's config to turn on **Let my agents talk**. It i
 `machine_use_details` keeps the tool list short: an agent asks for the one operation it is about to run instead of
 reading every one up front. The `openvibe-link mcp` process answers it itself, from the same action list and the same
 limits the relay checks (no Link, no network), so its answer cannot list an operation the relay refuses. The answer
-(`version` `openvibe-link.machine_use_details@2`) gives, for each operation:
+(`version` `openvibe-link.machine_use_details@3`) says once how limits are counted (`units`: `maxLength` counts
+characters, `x-max-bytes` and every `*_bytes` count UTF-8 bytes) and gives, for each operation:
 
 - `data`: a JSON Schema (2020-12) of every field the target takes, with its type, bounds and default, under a versioned
-  `$id` (`openvibe-link:machine_use/<scope>.<action>@2`); `follows` names the platform contract it is, when there is
-  one (`platform.job@1` for a worker `run`, `live.agent-stream@1` for `desk.stream`);
+  `$id` (`openvibe-link:machine_use/<scope>.<action>@3`), and its conditions in `allOf` (`if`/`then`): what one action
+  needs or refuses, for example `screen_stream` start needs `whip_url` and `publish_key`, a point `input` takes `target`
+  or `x` and `y` but not both, `exec` with `detach` needs a desk other than `main` and no `stdin`, a `function` or
+  `code` job needs an `artifact`. A field the target counts in bytes (an agent task's text, an envelope, `stdin`,
+  `publish_key`) carries `x-max-bytes`; `follows` names the platform contract it is, when there is one
+  (`platform.job@1` for a worker `run`, `live.agent-stream@1` for `desk.stream`);
 - `switch`: the target switch that refuses it (a test holds each one to the switch the target really checks);
 - `policy`: what the target checks, per operation and per action inside it. `screen_stream` and `desk.stream` start
   with no level check (they run at `observe` without asking the owner); `screen_stream` publishes to the `whip_url` in
   `data` and replaces any running screen stream; `desk.stream` opens a stream on OpenVibe.Live with the visibility in
   `data` (`private` unless it says `unlisted` or `public`);
-- `limits` and the scope's `transport`: data at most 1 MiB, the request at most 256 KiB, an answer frame at most
-  500 KiB (a larger one is dropped and the call ends at its 120 s timeout), 15 s to open the relay, 60 s for a computer
-  command on the target (an approval at `ask` included); a sealed item's envelope is at most 900,000 characters and,
-  over the relay, must fit the 256 KiB request (a larger one goes only on the LAN);
-- `kept`: what stays behind, where and until when: an activity line on each machine (in memory, the newest 30); the
-  target's answer cache for screen, desk and computer operations (the whole answer, data included, in memory for at
-  least 10 minutes, the newest 4,096); a one-line summary of each acting command in the target's log; an agent task
-  in the target's inbox on disk (24 hours); a sealed item in the target's memory until its owner answers; a worker
-  job's `job_exit`, result included, in the target's memory (the newest 1,024), its output frames sent to OpenVibe.Bot
-  and, for a Codes job, a line in the target's Codes task list for the day; a stream's frames at its stream address or
-  on OpenVibe.Live.
+- `limits` and the scope's `transport`, each saying what it counts: the call's JSON-RPC line at most 1,048,576 bytes,
+  data's JSON at most 1,048,576 bytes, the request sent to the target at most 262,144 bytes of JSON, the answer's data
+  at most 524,288 bytes on the target, and the answer frame at most 512,000 bytes on this machine. The frame carries the
+  target's whole answer with `<`, `>` and `&` escaped, so an answer the target allows can be over it: the call then ends
+  at once as closed (`the relay closed: invalid frame`), not at the timeout. 15 s to open the relay, 120 s for the
+  answer, 60 s for a computer command on the target (an approval at `ask` included); a sealed item's envelope is at most
+  900,000 bytes and, over the relay, must fit the 262,144-byte request (a larger one goes only on the LAN);
+- `transport.outcomes`: how a call ends and whether the operation ran: `answered` (yes), `refused` before anything
+  reached the target (no), `failed` with the target's error (no, or partly), `closed` (`the relay closed: <reason>`)
+  and `timed_out` (unknown: the target is not told to stop, and calling again runs it again);
+- `states` for what an operation leaves waiting, as `pending`, `closed` and `timed_out` apart: an agent task is
+  `pending`, then `completed`, and stops being listed or answerable 24 hours after it arrived; a sealed item waits until
+  its owner answers and never times out; a worker job runs until its `job_exit`; a screen stream ends on stop or when
+  its seconds run out;
+- `kept`: what stays behind and where, each with `expires` (when it stops counting) apart from `retained` (when it is
+  really deleted): an activity line on each machine (in memory, the newest 30); the target's answer cache for screen,
+  desk and computer operations (the whole answer, data included: it expires 10 minutes after the request, but stays in
+  memory until the next command reaches the target, the newest 4,096); a one-line summary of each acting command in the
+  target's log; an agent task in the target's inbox (it expires after 24 hours, but stays on disk until the inbox is
+  next written); a sealed item in the target's memory until its owner answers; a worker job's `job_exit`, result
+  included, in the target's memory (the newest 1,024), its output frames sent to OpenVibe.Bot and, for a Codes job, a
+  line in the target's Codes task list for the day; a stream's frames at its stream address or on OpenVibe.Live.
 
 For `computer`, `data.level` (`ask` when left out) is refused when the target's own level is lower and never changes
 it: the target's own level decides what waits for its owner.

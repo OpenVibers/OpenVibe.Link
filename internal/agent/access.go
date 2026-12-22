@@ -54,7 +54,7 @@ func (n *Agent) receiveAgentTask(frame protocol.AgentTaskFrame) error {
 	if n.accessInbox == nil || n.opt.Creds == nil || !n.opt.Creds.NetworkPaired() {
 		return errors.New("agent inbox unavailable")
 	}
-	if len(frame.Task) == 0 || len(frame.Task) > 200<<10 {
+	if len(frame.Task) == 0 || len(frame.Task) > access.TaskMaxBytes {
 		return errors.New("agent task is missing or too large")
 	}
 	var task access.Task
@@ -223,8 +223,8 @@ func (n *Agent) mcpControl(name, caller string, raw json.RawMessage) localctl.Re
 		if n.link == nil {
 			return localctl.Response{Error: "the Link is not connected to OpenVibe.Bot"}
 		}
-		if strings.TrimSpace(args.Text) == "" || len(args.Text) > 8000 {
-			return localctl.Response{Error: "a reply needs up to 8000 characters"}
+		if strings.TrimSpace(args.Text) == "" || len(args.Text) > access.TaskTextMax {
+			return localctl.Response{Error: fmt.Sprintf("a reply is 1 to %d bytes", access.TaskTextMax)}
 		}
 		result, _ := json.Marshal(map[string]any{"parts": []any{map[string]any{"type": "text", "text": args.Text}}})
 		// Bot records the answer on Network; a node token may not post agent
@@ -549,9 +549,12 @@ func (n *Agent) machineUse(raw json.RawMessage) localctl.Response {
 		return responseJSON(map[string]any{"id": bodyID, "machine": args.Machine, "scope": args.Scope, "result": publicJSON(reply.Data)})
 	case <-time.After(access.RelayAnswerWait):
 		n.closeRelay(session, "timeout")
-		return localctl.Response{Error: "machine did not answer within 120 seconds"}
+		return localctl.Response{Error: relayTimeoutError}
 	}
 }
+
+// relayTimeoutError is machine_use's answer when the target does not answer in time.
+var relayTimeoutError = fmt.Sprintf("machine did not answer within %d seconds", int(access.RelayAnswerWait/time.Second))
 
 func requestedComputerLevel(raw json.RawMessage) string {
 	var object struct {
@@ -967,14 +970,7 @@ func (n *Agent) relayResult(m protocol.Message) bool {
 		}
 		return false
 	}
-	reply := relayReply{ID: source.bodyID, OK: true}
-	if nk, ok := m.(protocol.Nack); ok {
-		reply.OK = false
-		reply.Error = nk.Message
-	} else {
-		reply.Data, _ = json.Marshal(m)
-	}
-	body, err := json.Marshal(reply)
+	body, err := relayAnswerBody(source.bodyID, m)
 	if err != nil {
 		return true
 	}
@@ -982,6 +978,19 @@ func (n *Agent) relayResult(m protocol.Message) bool {
 		_ = n.link.Send(protocol.RelayFrame{Relay: source.relay, Scope: source.scope, Body: body})
 	}
 	return true
+}
+
+// relayAnswerBody is the answer frame the target sends for a command's or a job's answer: the whole answer message
+// (its id and latency around the data) as the frame's data, so the caller's frame limit counts more than the data.
+func relayAnswerBody(bodyID string, m protocol.Message) ([]byte, error) {
+	reply := relayReply{ID: bodyID, OK: true}
+	if nk, ok := m.(protocol.Nack); ok {
+		reply.OK = false
+		reply.Error = nk.Message
+	} else {
+		reply.Data, _ = json.Marshal(m)
+	}
+	return json.Marshal(reply)
 }
 
 type localAgent struct{ ID, Owner, Name string }

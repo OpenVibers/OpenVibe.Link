@@ -38,7 +38,7 @@ func TestDetailsNameTheSwitchAndTheKeepingTheTargetDoes(t *testing.T) {
 				}
 				if strings.Contains(k.What, "answer, with its data") {
 					cached = true
-					if k.Where != mcp.OnTargetMemory || k.Max != commandAnswersKept || k.Seconds != int(commandAnswerTTL/time.Second) {
+					if k.Where != mcp.OnTargetMemory || k.Max != commandAnswersKept || k.ExpiresSeconds != int(commandAnswerTTL/time.Second) {
 						t.Fatalf("%s %s: answer cache %+v, the Link keeps %d for %s", scope, action, k, commandAnswersKept, commandAnswerTTL)
 					}
 				}
@@ -91,5 +91,56 @@ func TestRelayedJobExitIsKeptAndStatusEndsWithTheJob(t *testing.T) {
 	st, err := mcp.Describe("worker", "status")
 	if err != nil || !strings.Contains(strings.Join(st.Actions[0].Policy, " "), "only while it runs") {
 		t.Fatalf("worker status's details: %+v %v", st, err)
+	}
+}
+
+// The ways machine_use ends are told as the caller sees them: an answer the target allows (data within
+// max_answer_data_bytes) can be over max_answer_frame_bytes once framed, and then the call ends at once as closed
+// ("the relay closed: invalid frame"), not at the timeout; and a timed-out call reads as the details say.
+func TestDetailsOutcomesAreWhatTheCallerSees(t *testing.T) {
+	d, err := mcp.Describe("computer", "browser")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outcomes := map[string]mcp.Outcome{}
+	for _, o := range d.Transport.Outcomes {
+		outcomes[o.Status] = o
+	}
+	if outcomes[mcp.OutcomeTimedOut].Answer != relayTimeoutError || outcomes[mcp.OutcomeTimedOut].Ran != "unknown" {
+		t.Fatalf("timed out: %+v, machine_use answers %q", outcomes[mcp.OutcomeTimedOut], relayTimeoutError)
+	}
+	closedPrefix, _, _ := strings.Cut(outcomes[mcp.OutcomeClosed].Answer, "<")
+	if closedPrefix != "the relay closed: " || outcomes[mcp.OutcomeClosed].Ran != "unknown" {
+		t.Fatalf("closed: %+v", outcomes[mcp.OutcomeClosed])
+	}
+
+	// A page's text with < and > in it: within what the target allows, over what this machine takes once framed.
+	// The plugin writes it with Python's json, which leaves < and > as they are.
+	text := json.RawMessage(`"` + strings.Repeat("<b>", (protocol.MaxAckData-2)/3) + `"`)
+	if len(text) > d.Transport.MaxAnswerDataBytes {
+		t.Fatalf("the data is %d bytes, over the target's %d", len(text), d.Transport.MaxAnswerDataBytes)
+	}
+	body, err := relayAnswerBody("mrl_one", protocol.AckData{ID: "mrl_one", LatencyMS: 12, Data: text})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(body) <= d.Transport.MaxAnswerFrameBytes {
+		t.Fatalf("the frame is %d bytes, within %d", len(body), d.Transport.MaxAnswerFrameBytes)
+	}
+	wait := make(chan relayReply, 1)
+	session := &machineRelay{ID: "rly_one", Peer: "lnk_target", Scopes: map[string]bool{"computer": true}, Opener: true, WaitingID: "mrl_one",
+		Expires: time.Now().Add(time.Hour), CheckedAt: time.Now()}
+	n := &Agent{relaySessions: map[string]*machineRelay{session.ID: session}, relayWaiting: map[string]chan relayReply{"mrl_one": wait}}
+	n.receiveRelayFrame(protocol.RelayFrame{Relay: session.ID, From: "lnk_target", Scope: "computer", Body: body})
+	select {
+	case reply := <-wait:
+		if reply.OK || reply.Error != "the relay closed: invalid frame" || !strings.HasPrefix(reply.Error, closedPrefix) {
+			t.Fatalf("an oversized answer: %+v", reply)
+		}
+	default:
+		t.Fatal("an oversized answer left the call waiting for the timeout")
+	}
+	if !strings.Contains(strings.Join(d.Transport.Notes, " "), `"the relay closed: invalid frame"`) {
+		t.Fatalf("the notes do not say how an oversized answer ends: %v", d.Transport.Notes)
 	}
 }
