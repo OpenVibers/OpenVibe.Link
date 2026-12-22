@@ -27,7 +27,8 @@ import threading
 import time
 
 from openvibe_computer.fence import cap_text, fence as fence_text, parse_fenced
-from openvibe_computer.guide import GUIDE_CHECK_JS, GUIDE_END_JS, GUIDE_SAY_JS, GUIDE_SHOW_JS, verdict as guide_verdict
+from openvibe_computer.guide import (CHECKING as GUIDE_CHECKING, DECODE_S as GUIDE_DECODE_S, GUIDE_CHECK_JS, GUIDE_END_JS,
+                                    GUIDE_SAY_JS, GUIDE_SHOW_JS, STYLE as GUIDE_STYLE, verdict as guide_verdict)
 from openvibe_computer.origins import origin_of, split_origin
 from openvibe_computer.watching import page as _watching_page
 
@@ -964,31 +965,89 @@ class Browser:
         return self._with_receipt(before)
 
     # ---- a person's takeover, guided to one field (plan item 24, guide.py) ------------------------------------------
-    GUIDE_REFUSALS = {"sign-in field": ("not_allowed", "a sign-in or code field is not guided here: hand the whole sign-in to the person")}
+    GUIDE_REFUSALS = {
+        "sign-in field": ("not_allowed", "a sign-in or code field is not guided here: hand the whole sign-in to the person"),
+        "hidden field": ("bad_value", "the person cannot see that field (hidden, see-through or off the page): guide the one they use"),
+        "covered field": ("bad_value", "something on the page covers that field: have it closed first"),
+    }
+    guide_decode_s = GUIDE_DECODE_S
+    _guide = None   # {session, world, expect} of the one guide shown, or None
+
+    def _guide_eval(self, expression, where):
+        """Run in the guide's own isolated world on its own page; None when that page or world is gone."""
+        try:
+            r = self.call("Runtime.evaluate", {"expression": expression, "returnByValue": True, "awaitPromise": True,
+                                               "contextId": where["world"]}, target_session=where["session"])
+        except BrowserError:
+            return None
+        if r.get("exceptionDetails"):
+            return None
+        return r.get("result", {}).get("value")
+
+    def _guide_world(self):
+        """A fresh isolated world on the page in front: the page's scripts can neither read nor change the guide."""
+        frame_id = self.call("Page.getFrameTree").get("frameTree", {}).get("frame", {}).get("id")
+        world = self.call("Page.createIsolatedWorld", {"frameId": frame_id, "worldName": "openvibe-guide",
+                                                        "grantUniveralAccess": False}) if frame_id else {}
+        if not world.get("executionContextId"):
+            raise BrowserError("bad_value", "the browser refused the page script")
+        return {"session": self.session, "world": world["executionContextId"]}
+
+    def _guide_drop(self, g):
+        """Take a guide's outline away (if its page is still there) and forget it."""
+        if self._guide is g:
+            self._guide = None
+        return self._guide_eval(GUIDE_END_JS, g) is True
 
     def guide(self, selector, why, expect=None):
-        """Outline one field for the person and say why; answers its state at once (guide_check)."""
+        """Outline one field for the person and say why; answers its state at once (guide_check). A refused field leaves
+        an earlier guide as it was."""
         self._need()
-        reason = self._eval(GUIDE_SHOW_JS % (json.dumps(selector), json.dumps(why)), sanitize_errors=True)
+        old = self._guide
+        show = GUIDE_SHOW_JS % (json.dumps(selector), json.dumps(why), json.dumps(GUIDE_STYLE))
+        here = reason = None
+        if old is not None and old["session"] == self.session:
+            here = old   # the same page: the new guide replaces the old one in its world, once it is accepted
+            reason = self._guide_eval(show, here)
+        if reason is None:   # no guide on this page yet, or its world went with a navigation
+            here = self._guide_world()
+            reason = self._guide_eval(show, here)
+            if reason is None:
+                raise BrowserError("bad_value", "the browser refused the page script")
         if reason:
             code, message = self.GUIDE_REFUSALS.get(reason, ("bad_value", "%s: %s" % (reason, selector)))
             raise BrowserError(code, message)
-        self.guide_expect = expect
+        if old is not None and (old["session"], old["world"]) != (here["session"], here["world"]):
+            self._guide_drop(old)   # one guide at a time: the one on another page or world goes
+        self._guide = {"session": here["session"], "world": here["world"], "expect": expect}
         return dict(self.guide_check(), selector=selector)
 
     def guide_check(self):
-        """How far the person got in the outlined field; the words on the page follow the state."""
-        self._need()
-        out = guide_verdict(self._eval(GUIDE_CHECK_JS, sanitize_errors=True), getattr(self, "guide_expect", None))
-        if out["state"] != "gone":
-            self._eval(GUIDE_SAY_JS % (json.dumps(out["state"]), json.dumps(out["say"])), sanitize_errors=True)
-        return out
+        """How far the person got in the outlined field; the words on the page follow the state. An answer that a newer
+        check or a newer file overtook is read again; the page changing ends the guide."""
+        g = self._guide
+        if g is None:
+            return guide_verdict(None, None)
+        for _ in range(3):
+            seen = self._guide_eval(GUIDE_CHECK_JS % int(self.guide_decode_s * 1000), g)
+            out = guide_verdict(seen, g["expect"])
+            if out["state"] == "gone":
+                self._guide_drop(g)
+                return out
+            seq = seen.get("seq")
+            painted = self._guide_eval(GUIDE_SAY_JS % (seq if isinstance(seq, int) and not isinstance(seq, bool) else -1,
+                                                       json.dumps(out["state"]), json.dumps(out["say"])), g)
+            if painted == "ok":
+                return out
+            if painted != "stale":
+                self._guide_drop(g)
+                return guide_verdict(None, None)
+        return {"state": "checking", "say": GUIDE_CHECKING}
 
     def guide_end(self):
         """Take the outline away (the person handed back, or the agent moves on)."""
-        self._need()
-        self.guide_expect = None
-        return {"done": True, "was_shown": bool(self._eval(GUIDE_END_JS, sanitize_errors=True))}
+        g, self._guide = self._guide, None
+        return {"done": True, "was_shown": g is not None and self._guide_eval(GUIDE_END_JS, g) is True}
 
     def page_check(self, url, widths=(390, 1280), themes=("dark", "light"), shots=True):
         """A page as a phone and a desktop draw it, dark and light (plan §AD.25, Design's eyes): for each view its measured
@@ -1391,6 +1450,7 @@ class Browser:
             with self.spawn_mu:
                 proc = self.proc
                 self.session, self.target, self.behind = None, None, []
+                self._guide = None   # its outline went with the page
                 files = (self.out, self.inp)
                 self.out = self.inp = None
             for f in files:

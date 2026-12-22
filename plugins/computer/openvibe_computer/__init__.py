@@ -54,8 +54,9 @@ Command kinds and their answers (the ack's ``data``):
   ``key`` (Enter, Tab, Escape, arrows …), ``back`` → ``{url, title, text, truncated, links}``; ``read`` the page the same
   way; ``screenshot`` → ``{format, width, height, content_b64}``; ``close``. ``guide`` (``selector``, ``why``,
   ``expect``?) outlines one field for the person who takes over and says why, ``guide_check`` answers how far they got
-  (waiting, ready, wrong_crop, not_image, other_slot, gone) and ``guide_end`` takes the outline away (``guide.py``).
-  Reading, screenshots, closing and guiding run at every level; the rest are acting commands. Below level full, ``open`` refuses an address on the machine's own network and
+  (waiting, checking, ready, wrong_crop, not_image, unreadable, other_slot, gone) and ``guide_end`` takes the outline
+  away (``guide.py``); neither starts a browser. Reading, screenshots, closing and guiding run at every level; the rest
+  are acting commands. Below level full, ``open`` refuses an address on the machine's own network and
   every download is denied; at full a desk's downloads folder is used only when it resolves inside the roots.
   Config ``allow_browser: false`` turns it off; ``browser_path``, ``browser_headless`` (default true);
   ``browser_headless_shell`` (``auto``, the default: chrome-headless-shell for a headless browser where it is installed
@@ -131,7 +132,7 @@ import urllib.parse
 from openvibe_plugin import Deferred, Fault, Plugin
 
 from . import watching
-from .guide import GuideError, clean_expect, clean_why
+from .guide import GuideError, clean_expect, clean_why, verdict as guide_verdict
 from .browser import PROFILE_MAX_BYTES, KEY_CODES, Browser, BrowserError, find_binary, find_headless_shell, profile_bytes
 from .origins import OriginError, allowed as origins_allow, parse_origins
 from .curtain import (Curtain, EnvPrintDetector, Hotkey, PasswordFieldDetector, SecretFileDetector, SiteDetector,
@@ -2850,7 +2851,14 @@ class Computer(Plugin):
                 else:
                     self._close_browser()
                 return {"done": True}
-            b = browser()
+            if action in ("guide_check", "guide_end"):
+                # These never start a browser: after a close (or before any guide) there is no outline to check or end.
+                with self.mu:
+                    b = self.desk_browsers.get(desk) if env else self.browser
+                if b is None or not b.alive() or getattr(b, "retired", False):
+                    return guide_verdict(None, None) if action == "guide_check" else {"done": True, "was_shown": False}
+            else:
+                b = browser()
             try:
                 with lock():   # one action at a time in each browser; two desks' browsers act in parallel
                     if origins is not None and action == "click":

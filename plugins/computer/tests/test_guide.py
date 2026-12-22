@@ -9,7 +9,6 @@ import struct
 import sys
 import tempfile
 import threading
-import time
 import unittest
 import zlib
 
@@ -19,8 +18,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 sys.path.insert(0, HERE)
 
 from openvibe_computer import Computer  # noqa: E402
-from openvibe_computer.browser import Browser, find_binary  # noqa: E402
-from openvibe_computer.guide import GuideError, clean_expect, clean_why, verdict  # noqa: E402
+from openvibe_computer.browser import Browser, BrowserError, find_binary  # noqa: E402
+from openvibe_computer.guide import COLOURS, EDGE, STYLE, GuideError, clean_expect, clean_why, contrast, verdict  # noqa: E402
 from openvibe_plugin import Runtime  # noqa: E402
 from test_browser import PUBLIC, FakeBrowser  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
@@ -40,7 +39,9 @@ class VerdictTest(unittest.TestCase):
             ({"found": True, "kind": "file", "has_file": True, "is_image": True, "width": 805, "height": 800}, "ready"),
             ({"found": True, "kind": "file", "has_file": True, "is_image": True, "width": 1600, "height": 900}, "wrong_crop"),
             ({"found": True, "kind": "file", "has_file": True, "is_image": True, "width": 200, "height": 200}, "wrong_crop"),
-            ({"found": True, "kind": "file", "has_file": True, "is_image": True, "width": 0, "height": 0}, "wrong_crop"),
+            ({"found": True, "kind": "file", "has_file": True, "is_image": True, "width": 0, "height": 0}, "unreadable"),
+            ({"found": True, "kind": "file", "has_file": True, "is_image": True, "slow": True}, "checking"),
+            ({"found": True, "kind": "file", "changing": True}, "checking"),
             ({"found": True, "kind": "img", "has_file": False}, "waiting"),
             ({"found": True, "kind": "img", "has_file": True, "is_image": True, "width": 512, "height": 512}, "ready"),
             ({"found": True, "kind": "text", "has_value": False}, "waiting"),
@@ -69,6 +70,77 @@ class VerdictTest(unittest.TestCase):
                     {"image": "yes"}, {"image": False, "aspect": "1:1"}, "1:1"):
             with self.assertRaises(GuideError):
                 clean_expect(bad)
+
+
+    def test_the_shape_boundary_itself_fits(self):
+        # 2 % either side, the boundary included: exact fractions, not floating point that refused 102 × 100 as a square.
+        square = clean_expect({"aspect": "1:1"})
+        for w, h in ((102, 100), (98, 100), (100, 102), (100, 100)):
+            self.assertEqual(verdict(self.picture(w, h), square)["state"], "ready", (w, h))
+        for w, h in ((103, 100), (97, 100)):
+            self.assertEqual(verdict(self.picture(w, h), square)["state"], "wrong_crop", (w, h))
+        self.assertEqual(verdict(self.picture(1632, 900), clean_expect({"aspect": "16:9"}))["state"], "ready", "16:9 + 2 %")
+        self.assertEqual(verdict(self.picture(400, 400), SQUARE)["state"], "ready", "exactly the smallest size asked")
+
+    @staticmethod
+    def picture(w, h):
+        return {"found": True, "kind": "file", "has_file": True, "is_image": True, "width": w, "height": h}
+
+    def test_an_image_that_cannot_be_opened_is_never_ready(self):
+        for expect in (None, clean_expect({}), SQUARE):
+            for size in ({"width": 0, "height": 0}, {}, {"width": 800, "height": 0}):
+                seen = dict(self.picture(0, 0), **size)
+                self.assertEqual(verdict(seen, expect)["state"], "unreadable", (expect, size))
+        self.assertEqual(verdict(self.picture(0, 0), clean_expect({"image": False}))["state"], "ready",
+                         "a slot that takes any file takes this one")
+
+    def test_the_words_are_readable_in_every_state(self):
+        for state, (bg, fg) in COLOURS.items():
+            self.assertGreaterEqual(contrast(bg, fg), 4.5, state)
+            self.assertIn(bg, STYLE)
+            self.assertIn(fg, STYLE)
+        self.assertIn("box-shadow:0 0 0 2px %s" % EDGE, STYLE, "the ring has a dark edge on a light page")
+
+
+class StaleAnswerTest(unittest.TestCase):
+    """Browser.guide_check over the guide's world, its answers scripted: a newer check or file overtakes an older one."""
+
+    def browser(self, answers):
+        b = Browser.__new__(Browser)
+        b._guide = {"session": "s", "world": 7, "expect": SQUARE}
+
+        def run(expression, where):
+            self.assertEqual(where, {"session": "s", "world": 7, "expect": SQUARE}, "always the guide's own world")
+            return answers.pop(0)
+        b._guide_eval = run
+        return b
+
+    def test_an_answer_overtaken_while_it_was_read_is_read_again(self):
+        wide = dict(VerdictTest.picture(640, 360), seq=1)
+        square = dict(VerdictTest.picture(600, 600), seq=2)
+        b = self.browser([wide, "stale", square, "ok"])
+        out = b.guide_check()
+        self.assertEqual((out["state"], out["width"], out["height"]), ("ready", 600, 600))
+        b = self.browser([square, "stale", wide, "ok"])
+        self.assertEqual(b.guide_check()["state"], "wrong_crop", "the other order: the newer, wrong picture wins")
+
+    def test_it_never_paints_an_answer_that_keeps_being_overtaken(self):
+        wide = dict(VerdictTest.picture(640, 360), seq=1)
+        b = self.browser([wide, "stale"] * 3)
+        self.assertEqual(b.guide_check()["state"], "checking")
+
+    def test_a_field_gone_ends_the_guide(self):
+        b = self.browser([{"found": False}, True])
+        self.assertEqual(b.guide_check()["state"], "gone")
+        self.assertIsNone(b._guide)
+        b = self.browser([dict(VerdictTest.picture(600, 600), seq=1), "gone", False])
+        self.assertEqual(b.guide_check()["state"], "gone", "the guide went between the check and the words")
+        self.assertIsNone(b._guide)
+
+    def test_no_guide_and_no_browser_needed(self):
+        b = Browser.__new__(Browser)
+        self.assertEqual(b.guide_check()["state"], "gone")
+        self.assertEqual(b.guide_end(), {"done": True, "was_shown": False})
 
 
 class GuidingBrowser(FakeBrowser):
@@ -120,6 +192,19 @@ class GuideCommandTest(unittest.TestCase):
             ("guide_check",), ("guide_end",)])
         self.assertFalse(any(m.get("name") == "approval" for m in self.out.msgs() if m.get("op") == "event"))
 
+    def test_checking_or_ending_never_starts_a_browser(self):
+        self.boot("ask")
+        self.assertEqual(self.cmd({"action": "guide_check"})["data"]["state"], "gone")
+        self.assertEqual(self.cmd({"action": "guide_end"})["data"], {"done": True, "was_shown": False})
+        self.assertEqual(self.made, [], "no browser started to check a guide that was never shown")
+        self.cmd({"action": "guide", "selector": "#avatar", "why": "Choose your profile photo"})
+        self.assertEqual(self.cmd({"action": "close"})["data"], {"done": True})
+        self.assertEqual(self.cmd({"action": "guide_check"})["data"]["state"], "gone", "closing ended the guide")
+        self.assertEqual(self.cmd({"action": "guide_end"})["data"], {"done": True, "was_shown": False})
+        self.assertEqual(len(self.made), 1, "after close, no new browser")
+        self.assertEqual([c[0] for c in self.made[0].calls], ["guide", "close"],
+                         "nothing was asked of the closed browser")
+
     def test_what_it_refuses_before_any_browser_starts(self):
         self.boot("ask")
         for value in ({"action": "guide", "why": "Choose a photo"},
@@ -140,68 +225,120 @@ def png(width, height):
             + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
-class Page(http.server.SimpleHTTPRequestHandler):
-    BODY = (b"<!doctype html><title>Profile</title><meta name=viewport content='width=device-width'>"
-            b"<style>body{margin:0;font:16px sans-serif}.pad{height:900px}label{display:inline-block;padding:14px 20px;border:1px solid}</style>"
-            b"<div class=pad></div><p>Your profile</p>"
-            b"<label id=pick for=avatar>Upload photo</label><input id=avatar type=file accept='image/*' style='display:none'>"
-            b"<p>Cover</p><input id=cover type=file accept='image/*'>"
-            b"<input id=pw type=password><div class=pad></div>")
+HEAD = (b"<!doctype html><meta name=viewport content='width=device-width'>"
+        b"<style>body{margin:0;font:16px sans-serif;background:#fff}.pad{height:900px}"
+        b"label,.btn{display:inline-block;position:relative;padding:14px 20px;border:1px solid}</style>")
+PAGES = {
+    "/": HEAD + (b"<title>Profile</title><div class=pad></div><p>Your profile</p>"
+                 b"<label id=pick for=avatar>Upload photo</label><input id=avatar type=file accept='image/*' style='display:none'>"
+                 b"<p>Cover</p><input id=cover type=file accept='image/*'>"
+                 b"<input id=pw type=password><div class=pad></div>"),
+    "/hidden": HEAD + (b"<title>Hidden</title>"
+                       b"<form id=f><input id=name><input id=loose type=file style='display:none'></form>"
+                       b"<input id=secret style='display:none'><input id=ghost style='opacity:0'>"
+                       b"<input id=away style='position:absolute;left:-9999px'><input id=tok type=hidden value=x>"
+                       b"<div style='position:relative'><input id=covered>"
+                       b"<div style='position:absolute;inset:0;background:#fff'></div></div>"
+                       b"<div class=btn id=drop>Upload<input id=inbtn type=file "
+                       b"style='opacity:0;position:absolute;inset:0;width:100%;height:100%'></div>"
+                       b"<p><input id=shown></p>"),
+    "/tall": HEAD + (b"<title>Tall</title><p>About you</p><textarea id=bio style='width:96%;height:1500px'></textarea>"
+                     b"<p>End</p><input id=last style='margin-bottom:2px'>"),
+}
+LONG = ("Write two lines about what you build and for whom, so the people who find your profile know at once "
+        "whether to follow you.")
 
+
+class Page(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
-        self.send_response(200)
+        body = PAGES.get(self.path.split("?")[0], b"")
+        self.send_response(200 if body else 404)
         self.send_header("Content-Type", "text/html")
-        self.send_header("Content-Length", str(len(self.BODY)))
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(self.BODY)
+        self.wfile.write(body)
 
     def log_message(self, *a):
         pass
 
 
+def rgb(css):
+    r, g, b = (int(float(x)) for x in css[css.index("(") + 1:css.index(")")].split(",")[:3])
+    return "#%02x%02x%02x" % (r, g, b)
+
+
 @unittest.skipUnless(find_binary(shutil.which, sys.platform), "no Chromium-family browser on this machine")
 class RealGuideTest(unittest.TestCase):
-    def put(self, b, selector, path):
-        obj = b.call("Runtime.evaluate", {"expression": "document.querySelector(%s)" % json.dumps(selector)})["result"]
-        b.call("DOM.setFileInputFiles", {"files": [path], "objectId": obj["objectId"]})
+    @classmethod
+    def setUpClass(cls):
+        cls.srv = socketserver.TCPServer(("127.0.0.1", 0), Page)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.tmp = tempfile.mkdtemp(prefix="ov-guide-")
+        cls.files = {}
+        for name, (w, h) in {"square": (600, 600), "wide": (640, 360), "small": (100, 100)}.items():
+            cls.files[name] = os.path.join(cls.tmp, name + ".png")
+            with open(cls.files[name], "wb") as f:
+                f.write(png(w, h))
+        cls.files["text"] = os.path.join(cls.tmp, "notes.txt")
+        with open(cls.files["text"], "w") as f:
+            f.write("not a picture")
+        cls.files["broken"] = os.path.join(cls.tmp, "broken.png")
+        with open(cls.files["broken"], "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)   # an image by its name and type, but not one that opens
+        cls.b = Browser(find_binary(shutil.which, sys.platform), os.path.join(cls.tmp, "profile"),
+                        extra_args=["--no-sandbox"] if os.environ.get("CI") else [])
 
-    def geometry(self, b):
-        return b._eval("""(() => { const g = window.__ovGuide; const q = (e) => { const r = e.getBoundingClientRect();
-            return [r.left, r.top, r.right, r.bottom]; };
-            const ring = g.box.querySelector('.ring'), cs = getComputedStyle(ring);
-            return { field: q(g.target), ring: q(ring), border: parseFloat(cs.borderTopWidth), say: q(g.say),
-                     text: g.say.textContent, cls: g.box.className, hit: document.elementFromPoint(
-                       (q(g.target)[0] + q(g.target)[2]) / 2, (q(g.target)[1] + q(g.target)[3]) / 2) === g.target }; })()""")
+    @classmethod
+    def tearDownClass(cls):
+        cls.b.close()
+        cls.srv.shutdown()
+        cls.srv.server_close()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def setUp(self):
+        self.b.guide_decode_s = Browser.guide_decode_s
+        self.addCleanup(self.b.guide_end)
+
+    def open(self, path="/", width=None):
+        b = self.b
+        b.open("http://127.0.0.1:%d%s" % (self.srv.server_address[1], path))
+        if width:
+            b.call("Emulation.setDeviceMetricsOverride", {"width": width, "height": 844 if width < 600 else 800,
+                                                         "deviceScaleFactor": 1, "mobile": width < 600})
+            self.addCleanup(lambda: b.call("Emulation.clearDeviceMetricsOverride"))
+        return b
+
+    def put(self, selector, path):
+        obj = self.b.call("Runtime.evaluate", {"expression": "document.querySelector(%s)" % json.dumps(selector)})["result"]
+        self.b.call("DOM.setFileInputFiles", {"files": [path], "objectId": obj["objectId"]})
+
+    def world(self, expression):
+        """Run in the guide's own world (the test's view of what the person sees), after the next frame is drawn."""
+        return self.b._guide_eval("(async () => { await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));"
+                                  " const g = window.__ovGuide; return (%s); })()" % expression, self.b._guide)
+
+    def geometry(self):
+        return self.world("""(() => { const q = (e) => { const r = e.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; };
+            const cs = getComputedStyle(g.ring), ss = getComputedStyle(g.words), t = q(g.target);
+            return { field: t, ring: q(g.ring), border: parseFloat(cs.borderTopWidth), say: q(g.words), text: g.words.textContent,
+                     cls: g.box.className, shown: g.box.style.display !== 'none', bg: ss.backgroundColor, fg: ss.color,
+                     view: [document.documentElement.clientWidth, document.documentElement.clientHeight],
+                     hit: document.elementFromPoint((t[0] + t[2]) / 2, (t[1] + t[3]) / 2) === g.target }; })()""")
+
+    def overlays(self):
+        return self.b._eval("document.querySelectorAll('[data-ov-guide]').length")
 
     def test_the_outline_sits_around_the_field_and_follows_the_person(self):
-        srv = socketserver.TCPServer(("127.0.0.1", 0), Page)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        self.addCleanup(srv.shutdown)
-        tmp = tempfile.mkdtemp(prefix="ov-guide-")
-        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
-        files = {}
-        for name, (w, h) in {"square": (600, 600), "wide": (640, 360), "small": (100, 100)}.items():
-            files[name] = os.path.join(tmp, name + ".png")
-            with open(files[name], "wb") as f:
-                f.write(png(w, h))
-        files["text"] = os.path.join(tmp, "notes.txt")
-        with open(files["text"], "w") as f:
-            f.write("not a picture")
-        b = Browser(find_binary(shutil.which, sys.platform), os.path.join(tmp, "profile"),
-                    extra_args=["--no-sandbox"] if os.environ.get("CI") else [])
-        self.addCleanup(b.close)
-        b.open("http://127.0.0.1:%d/" % srv.server_address[1])
-
-        with self.assertRaises(Exception) as refused:
+        b = self.open()
+        with self.assertRaises(BrowserError) as refused:
             b.guide("#pw", "Type your password")
         self.assertEqual(refused.exception.code, "not_allowed", "a sign-in field is never guided")
-        with self.assertRaises(Exception):
+        with self.assertRaises(BrowserError):
             b.guide("input[type=file]", "Choose a photo")   # two match: name exactly one
 
         out = b.guide("#avatar", "Choose your profile photo", SQUARE)
         self.assertEqual((out["state"], out["selector"]), ("waiting", "#avatar"))
-        time.sleep(0.2)
-        g = self.geometry(b)
+        g = self.geometry()
         fl, ft, fr, fb = g["field"]
         rl, rt, rr, rb = g["ring"]
         self.assertTrue(fr - fl > 0 and fb - ft > 0, "the hidden file field is outlined at its visible label")
@@ -209,33 +346,186 @@ class RealGuideTest(unittest.TestCase):
                         "the ring's border is drawn outside the field: %r" % g)
         sl, st, sr, sb = g["say"]
         self.assertTrue(sb <= ft or st >= fb, "the words sit above or below the field, never on it: %r" % g)
-        self.assertTrue(0 <= sl and sr <= b._eval("innerWidth"), "the words stay on the screen")
+        self.assertTrue(0 <= sl and sr <= g["view"][0], "the words stay on the screen")
         self.assertTrue(g["hit"], "a click in the middle of the field reaches the field")
         self.assertEqual(g["text"], "Choose your profile photo")
         self.assertNotIn("Choose your profile photo", b.read()["text"], "the words are not page text for the agent")
 
-        self.put(b, "#cover", files["square"])
+        self.put("#cover", self.files["square"])
         self.assertEqual(b.guide_check()["state"], "other_slot", "a picture in another slot is caught")
-        self.assertIn("different slot", self.geometry(b)["text"])
-        self.put(b, "#avatar", files["text"])
+        self.assertIn("different slot", self.geometry()["text"])
+        self.put("#avatar", self.files["text"])
         self.assertEqual(b.guide_check()["state"], "not_image")
-        self.put(b, "#avatar", files["wide"])
+        self.put("#avatar", self.files["wide"])
         out = b.guide_check()
         self.assertEqual((out["state"], out["width"], out["height"]), ("wrong_crop", 640, 360))
-        self.assertEqual(self.geometry(b)["cls"], "box wrong")
-        self.put(b, "#avatar", files["small"])
+        self.assertEqual(self.geometry()["cls"], "box wrong")
+        self.put("#avatar", self.files["small"])
         self.assertEqual(b.guide_check()["state"], "wrong_crop", "too small for the slot")
-        self.put(b, "#avatar", files["square"])
+        self.put("#avatar", self.files["square"])
         out = b.guide_check()
         self.assertEqual((out["state"], out["width"], out["height"]), ("ready", 600, 600))
-        g = self.geometry(b)
+        g = self.geometry()
         self.assertEqual((g["cls"], g["text"]), ("box ready", "This picture fits. Hand it back when you are done."))
         self.assertNotIn("square.png", json.dumps(out), "the file's name never leaves the page")
 
         self.assertEqual(b.guide_end(), {"done": True, "was_shown": True})
-        self.assertEqual(b._eval("document.querySelectorAll('[data-ov-guide]').length"), 0)
+        self.assertEqual(self.overlays(), 0)
         self.assertEqual(b.guide_check()["state"], "gone")
+
+    def test_the_page_cannot_read_or_steer_the_guide(self):
+        b = self.open()
+        b.guide("#avatar", "Choose your profile photo", SQUARE)
+        self.assertEqual(b._eval("typeof window.__ovGuide"), "undefined", "the guide's state is not the page's")
+        self.assertEqual(b._eval("(() => { const h = document.querySelector('[data-ov-guide]');"
+                                 " return [h.shadowRoot === null, h.textContent]; })()"), [True, ""])
+        b._eval("window.__ovGuide = { check: async () => ({ found: true, kind: 'text', has_value: true }) }")
+        self.assertEqual(b.guide_check()["state"], "waiting", "a page's own __ovGuide changes nothing")
+
+    def test_a_replaced_file_in_another_slot_is_caught(self):
+        b = self.open()
+        self.put("#cover", self.files["wide"])   # the cover slot already held a picture before the guide
+        b.guide("#avatar", "Choose your profile photo", SQUARE)
+        self.assertEqual(b.guide_check()["state"], "waiting", "what was there before is not the person's step")
+        self.put("#cover", self.files["square"])  # the person swapped the cover's picture, not the avatar's
+        self.assertEqual(b.guide_check()["state"], "other_slot")
+
+    def swap_during_decode(self, width, height):
+        """While the slot's picture is read, the person picks another one (made here, width × height)."""
+        self.assertTrue(self.world("""(async () => { const c = new OffscreenCanvas(%d, %d); c.getContext('2d').fillRect(0, 0, 1, 1);
+            const file = new File([await c.convertToBlob({ type: 'image/png' })], 'swap.png', { type: 'image/png' });
+            const real = createImageBitmap;
+            globalThis.createImageBitmap = (f) => { globalThis.createImageBitmap = real;
+              const dt = new DataTransfer(); dt.items.add(file); g.field.files = dt.files; return real(f); };
+            return true; })()""" % (width, height)))
+
+    def test_a_picture_changed_while_it_is_read_is_read_again_both_ways(self):
+        b = self.open()
+        b.guide("#avatar", "Choose your profile photo", SQUARE)
+        self.put("#avatar", self.files["square"])
+        self.swap_during_decode(640, 360)
+        out = b.guide_check()
+        self.assertEqual((out["state"], out["width"], out["height"]), ("wrong_crop", 640, 360),
+                         "the square that was replaced while it was read is not reported ready")
+        self.assertEqual(self.geometry()["cls"], "box wrong")
+        self.put("#avatar", self.files["wide"])
+        self.swap_during_decode(600, 600)
+        out = b.guide_check()
+        self.assertEqual((out["state"], out["width"], out["height"]), ("ready", 600, 600))
+        self.assertEqual(self.geometry()["cls"], "box ready")
+
+    def test_an_older_answer_never_paints_over_a_newer_one(self):
+        b = self.open()
+        b.guide("#avatar", "Choose your profile photo", SQUARE)
+        self.put("#avatar", self.files["wide"])
+        got = self.world("""(async () => { const a = await g.check(3000), b = await g.check(3000);
+            return [g.say(a.seq, 'wrong_crop', 'old'), g.say(b.seq, 'ready', 'new'), g.say(a.seq, 'wrong_crop', 'old'),
+                    g.box.className]; })()""")
+        self.assertEqual(got, ["stale", "ok", "stale", "box ready"])
+        self.assertEqual(self.geometry()["text"], "new")
+        got = self.world("""(async () => { const a = await g.check(3000); const first = g.say(a.seq, 'waiting', 'first');
+            const dt = new DataTransfer(); dt.items.add(new File(['x'], 'n.txt', { type: 'text/plain' })); g.field.files = dt.files;
+            return [first, g.say(a.seq, 'ready', 'for a file no longer there')]; })()""")
+        self.assertEqual(got, ["ok", "stale"], "an answer for a file the person already replaced is not shown")
+
+    def test_a_slow_picture_is_never_reported_from_an_earlier_one(self):
+        b = self.open()
+        b.guide("#avatar", "Choose your profile photo", SQUARE)
+        self.put("#avatar", self.files["square"])
+        self.world("(() => { globalThis.__real = createImageBitmap; globalThis.createImageBitmap = () => new Promise(() => {}); return true; })()")
+        b.guide_decode_s = 0.05
+        self.assertEqual(b.guide_check()["state"], "checking")
+        g = self.geometry()
+        self.assertEqual((g["cls"], g["text"]), ("box", "Still reading this picture. A moment."))
+        self.world("(() => { globalThis.createImageBitmap = globalThis.__real; return true; })()")
+        b.guide_decode_s = Browser.guide_decode_s
+        self.assertEqual(b.guide_check()["state"], "ready")
+
+    def test_an_image_that_does_not_open_is_not_ready(self):
+        b = self.open()
+        b.guide("#avatar", "Choose your profile photo")   # no crop asked
+        self.put("#avatar", self.files["broken"])
+        out = b.guide_check()
+        self.assertEqual(out["state"], "unreadable", out)
+        self.assertEqual(self.geometry()["cls"], "box wrong")
+
+    def test_a_removed_field_takes_its_outline_with_it(self):
+        b = self.open()
+        b.guide("#cover", "Choose a cover picture")
+        b._eval("document.getElementById('cover').remove()")
+        self.assertEqual(b.guide_check()["state"], "gone")
+        self.assertEqual(self.overlays(), 0, "no ring left on the page where the field was")
+        self.assertIsNone(b._guide)
+        self.assertEqual(b.guide_end(), {"done": True, "was_shown": False})
+
+        self.open()
+        b.guide("#cover", "Choose a cover picture")
+        b._eval("document.getElementById('cover').remove()")
+        self.assertEqual(b._eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() =>"
+                                 " r(document.querySelectorAll('[data-ov-guide]').length))))"), 0,
+                         "the outline goes with the field even before anyone checks")
+        self.assertEqual(b.guide_check()["state"], "gone")
+
+    def test_a_refused_new_guide_keeps_the_one_shown(self):
+        b = self.open()
+        b.guide("#avatar", "Choose your profile photo", SQUARE)
+        for selector in ("#pw", "#nothing", "input[type=file]"):
+            with self.assertRaises(BrowserError):
+                b.guide(selector, "Something else")
+            self.assertEqual(b.guide_check()["state"], "waiting", selector)
+            self.assertEqual(self.overlays(), 1)
+            self.assertEqual(self.geometry()["text"], "Choose your profile photo", selector)
+        self.put("#avatar", self.files["wide"])
+        self.assertEqual(b.guide_check()["state"], "wrong_crop", "the kept guide still checks its own crop")
+        b.guide("#cover", "Now the cover")
+        self.assertEqual(self.overlays(), 1, "a new guide replaces the old one, one ring at a time")
+
+    def test_a_new_page_or_a_closed_browser_ends_the_guide(self):
+        b = self.open()
+        b.guide("#cover", "Choose a cover picture")
+        self.open("/tall")
+        self.assertEqual(b.guide_check()["state"], "gone")
+        self.assertIsNone(b._guide)
+        self.open()
+        b.guide("#cover", "Choose a cover picture")
         b.close()
+        self.assertIsNone(b._guide)
+        self.assertEqual(b.guide_check()["state"], "gone")
+        self.assertEqual(b.guide_end(), {"done": True, "was_shown": False})
+
+    def test_fields_the_person_cannot_see_are_refused(self):
+        b = self.open("/hidden")
+        for selector in ("#secret", "#ghost", "#away", "#tok", "#covered", "#loose"):
+            with self.assertRaises(BrowserError, msg=selector) as refused:
+                b.guide(selector, "Fill this in")
+            self.assertEqual(refused.exception.code, "bad_value", selector)
+            self.assertIn("covers" if selector == "#covered" else "cannot see", refused.exception.message, selector)
+            self.assertEqual(self.overlays(), 0, selector)
+        self.assertEqual(b.guide("#inbtn", "Upload your file")["state"], "waiting")
+        self.assertEqual(self.world("g.target.id"), "drop", "a see-through file field is outlined at its own button")
+        b.guide("#shown", "Your name")
+        self.assertTrue(self.geometry()["shown"])
+        b._eval("document.getElementById('shown').style.display = 'none'")
+        self.assertFalse(self.geometry()["shown"], "no ring drawn on nothing while the field is hidden")
+
+    def test_the_words_stay_on_screen_and_readable_at_phone_and_desktop_width(self):
+        for width in (390, 1280):
+            for selector in ("#bio", "#last"):
+                b = self.open("/tall", width)
+                b.guide(selector, LONG)
+                for state, cls in (("waiting", "box"), ("ready", "box ready"), ("wrong_crop", "box wrong")):
+                    self.assertEqual(self.world("(async () => { const a = await g.check(100); return g.say(a.seq, %s, null); })()"
+                                                % json.dumps(state)), "ok")
+                    g = self.geometry()
+                    vw, vh = g["view"]
+                    sl, st, sr, sb = g["say"]
+                    where = (width, selector, state, g)
+                    self.assertEqual(g["cls"], cls, where)
+                    self.assertTrue(0 <= sl and sr <= vw and 0 <= st and sb <= vh, "the words are not clipped: %r" % (where,))
+                    self.assertGreaterEqual(contrast(rgb(g["bg"]), rgb(g["fg"])), 4.5, where)
+                    self.assertEqual(g["text"], LONG)
+                b.guide_end()
+                b.call("Emulation.clearDeviceMetricsOverride")
 
 
 if __name__ == "__main__":

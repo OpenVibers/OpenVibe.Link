@@ -315,15 +315,24 @@ text and keys are passed to the tool as arguments, never through a shell, and `k
 - **A guided takeover** (`guide`, plan item 24). When an agent hands its person one step on its browser, such as a
   photo to upload, `{ "action": "guide", "selector", "why", "expect"? }` outlines that one field on the page and shows
   `why` (one sentence, at most 160 characters) just above or below it.
-  - **Never covers it.** The ring sits just outside the field, and neither the ring nor the words take a click. A file
-    field the page hides behind its own button is outlined at that button.
+  - **Never covers it.** The ring sits just outside the field, the words stay on the screen (at 390 px as at 1280 px,
+    beside a field taller than the screen too), and neither takes a click. A file field the page hides behind its own
+    button is outlined at that button: its label, or the one visible element that holds it and no other field. A field
+    the person cannot see (hidden, see-through, off the page or covered) is refused, not outlined somewhere else.
+  - **Readable.** Amber with dark words while waiting, green when ready and red when something is wrong, each at least
+    4.5:1; the ring has a dark edge so it shows on light and dark pages.
   - **The checks.** `expect` (`{ "image"?, "aspect"?: "1:1", "min_width"?, "min_height"? }`) is what the slot should
-    hold. `guide_check` answers `waiting`, `ready`, `wrong_crop` (with the picture's size), `not_image`, `other_slot`
-    (a file went into another file field) or `gone` (the page changed). The words and colour on the page change to
-    match: amber while waiting, green when ready, red when something is wrong.
-  - **Ending it.** `guide_end` takes the outline away.
+    hold; a shape within 2 % fits, the boundary included. `guide_check` answers `waiting`, `checking` (a picture is
+    still being read, or the person is still changing it: ask again), `ready`, `wrong_crop` (with the picture's size),
+    `not_image`, `unreadable` (an image file this browser cannot open, so it is never `ready`), `other_slot` (a file
+    went into, or replaced one in, another file field) or `gone` (the page changed). An answer is only shown for the
+    file it was read from: when the person picks another file while one is read, the new one is read.
+  - **Ending it.** `guide_end` takes the outline away. When the field leaves the page the outline goes with it and the
+    check answers `gone`; a refused new `guide` leaves the earlier one as it was; closing the browser ends it, and
+    `guide_check`/`guide_end` never start a browser.
   - **What it reads.** Only facts: whether a file is there, whether it is a picture, and its pixel size. Never a file
-    name, the file's contents or a typed value.
+    name, the file's contents or a typed value. It runs in its own isolated world, so the page's scripts can neither
+    read the agent's words nor change what the check reports.
   - **What it refuses.** Password and one-time-code fields: sign-ins are handed over whole, not guided.
   - **Levels.** Guiding draws but does not act on the site, so it runs at every level without an approval. The core
     still refuses it while the stop is latched.
