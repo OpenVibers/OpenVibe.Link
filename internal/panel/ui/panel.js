@@ -97,7 +97,9 @@
         $('[data-lk-running]').replaceChildren.apply($('[data-lk-running]'), running.map(function (r) {
             var li = el('li'); var k = el('span', 'lk-kind', KIND[r.kind] || '•'); k.setAttribute('data-kind', r.kind || ''); k.setAttribute('aria-hidden', 'true');
             var t = el('span'); t.append(el('b', '', r.title || 'Working'), el('small', '', [r.detail, r.started_at ? ago(r.started_at) : ''].filter(Boolean).join(' · ')));
-            var stop = el('button', 'lk-btn is-stop', 'Stop'); stop.type = 'button'; stop.setAttribute('aria-label', 'Stop ' + (r.title || 'this'));
+            // A row may name its own button: the agent's browser is taken over and given back, not stopped.
+            var verb = r.action === 'take' ? 'Take over' : r.action === 'give' ? 'Give back' : 'Stop';
+            var stop = el('button', verb === 'Stop' ? 'lk-btn is-stop' : 'lk-btn is-primary', verb); stop.type = 'button'; stop.setAttribute('aria-label', verb + ': ' + (r.title || 'this'));
             stop.addEventListener('click', function () { stop.disabled = true; send('running/' + encodeURIComponent(r.id) + '/stop').catch(function () { stop.disabled = false; }); });
             li.append(k, t, stop); return li;
         }));

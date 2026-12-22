@@ -427,6 +427,10 @@ class Computer(Plugin):
         self._sigusr1_old = None
         self.browser_mu = threading.Lock()
         self.browser_op_mu = threading.Lock()
+        # The person took over the agent's browser in Link's window (on_takeover): its tabs are theirs until they give
+        # it back. Each takeover raises browser_epoch, so a step sent before it never acts, even after the hand back.
+        self.browser_held = False
+        self.browser_epoch = 0
         self.browser_factory = browser_factory or self._new_browser
         # Every agent browser's connections go through the egress guard (Node v0.25.0): a page's own scripts never reach
         # the machine's own network below level full (config browser_egress: "open" turns it off).
@@ -962,9 +966,13 @@ class Computer(Plugin):
             self.fail(cid, "not_allowed", "nobody answered on the machine in time")
         # Sensors are what the core forwards to Bot: the machines page shows the level and what waits on the machine.
         streaming = self.stream is not None
+        b = self.browser
+        tabs = b.agent_tabs() if b is not None and hasattr(b, "agent_tabs") else 0
         return {"sensors": {"computer_level": self.effective_level(), "computer_waiting": waiting, "computer_running": running,
                             "computer_screen_stream": "live" if streaming else "off",
-                            "computer_desks": len(self.desks.running_names())}}
+                            "computer_desks": len(self.desks.running_names()),
+                            # Link's window shows who has the agent's browser and how many tabs (counts only).
+                            "computer_browser_tabs": tabs, "computer_browser_held": self.browser_held}}
 
     # ---- paths -----------------------------------------------------------------------------------------------------
     def _node_control_dirs(self):
@@ -2230,6 +2238,25 @@ class Computer(Plugin):
         self._close_prompt(cid)
         self._answer_proposal(cid, item, prop, generation, True, text)
 
+    def on_takeover(self, taken):
+        """The person took over the agent's browser in Link's window (taken), or gave it back. While it is theirs every
+        browser step on this machine's own browser is refused, and a step already queued or running stops at its next
+        message to the browser. Desks are not affected: a person takes one over through its live screen."""
+        with self.mu:
+            if taken and not self.browser_held:
+                self.browser_epoch += 1
+            self.browser_held = bool(taken)
+        self.log("the person %s the agent's browser", "took over" if taken else "gave back")
+
+    def _browser_fence(self, epoch):
+        """Refuse a step on this machine's own browser while the person has it, or one sent before their takeover."""
+        with self.mu:
+            held, now = self.browser_held, self.browser_epoch
+        if held:
+            raise BrowserError("not_ready", "the person took over this browser: wait until they give it back in Link")
+        if epoch != now:
+            raise BrowserError("not_ready", "the person took over this browser after this step was sent: send it again")
+
     def on_tray(self, attached, ttl_s):
         try:
             ttl = max(1.0, min(float(ttl_s or 15), 60.0))
@@ -2804,6 +2831,7 @@ class Computer(Plugin):
         width = _int(v.get("max_width"), "max_width", 320, 2560, 1280)
 
         lock_key = desk if env else "main"
+        epoch = self.browser_epoch   # when the step was sent: a takeover after this refuses it (_browser_fence)
 
         def browser():
             if env:   # on a desk: its own browser (shown on a whole desk, headless on a browser desk)
@@ -2829,8 +2857,16 @@ class Computer(Plugin):
             with self.browser_mu:
                 return self.browser_locks.setdefault(lock_key, threading.Lock())
 
+        def fence():
+            if not env:   # this machine's own browser, the one the person can take over
+                self._browser_fence(epoch)
+
         def run():
             self._check_identity()
+            try:
+                fence()
+            except BrowserError as e:
+                raise Fault(e.code, e.message)
             if action == "close":
                 if env:
                     with self._desk_lifecycle_lock(desk):
@@ -2841,7 +2877,9 @@ class Computer(Plugin):
                 return {"done": True}
             b = browser()
             try:
-                with lock():   # one action at a time in each browser; two desks' browsers act in parallel
+                step = b.step(fence) if hasattr(b, "step") else contextlib.nullcontext()
+                with lock(), step:   # one action at a time in each browser; two desks' browsers act in parallel
+                    fence()   # it may have waited for the lock while the person took over
                     if origins is not None and action == "click":
                         href = b.click_href(selector=selector, text=None if selector else text)
                         if href and not origins_allow(href, origins):

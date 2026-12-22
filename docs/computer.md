@@ -123,6 +123,22 @@ Input on the person's own screen (not a desk) waits until their keyboard and mou
 count as theirs. X11 reads the XScreenSaver idle time, macOS the HID system's; a machine that cannot tell is guarded by
 the approval and the tray as before. Desks and lent desktops are not gated (nobody types there).
 
+### Taking over the agent's browser (plan item 22)
+
+Link's window lists the agent's browser on this machine under Running now, with how many tabs it works in. **Take
+over** makes those tabs the person's:
+
+- every new `browser` step on this machine's own browser is refused with `not_ready` ("the person took over this
+  browser"), `close` too, so the browser is never closed under them;
+- a step already running stops at its next message to the browser, so it cannot click or type again;
+- a step sent before the takeover (waiting for its approval, or for the browser) is refused even after the hand back:
+  the agent sends it again, against the page as the person left it.
+
+**Give back** lets new steps run. The window sends the takeover to the plugin as the Node's own `takeover` message,
+never as a command, so nothing from the network can take the browser over or give it back. The plugin's sensors carry
+only the tab count and who has it (`computer_browser_tabs`, `computer_browser_held`). Desks are not affected: a person
+takes a desk over through its live screen.
+
 ### Copilot: the agent proposes each step, you accept, edit or skip it (Link automations step 2)
 
 In copilot mode a mouse, keyboard or browser step does not run when the agent sends it: it waits on the machine as a

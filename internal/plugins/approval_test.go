@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -95,5 +96,27 @@ func TestApprovalEditGoesAsARefusalCarryingTheText(t *testing.T) {
 	}
 	if p.AnswerEdited(nil, "x") == nil || p.Answer(nil, true) == nil {
 		t.Fatal("a missing approval was answered")
+	}
+}
+
+// The takeover is the Node's own message to the plugin, never a command: nothing from the network can send it.
+func TestTakeoverIsTheNodesOwnMessage(t *testing.T) {
+	p := newPlugin(Spec{Name: "computer"}, slog.Default(), make(chan Output, 8))
+	p.state, p.queue = StateReady, make(chan line, 4)
+	if err := p.Takeover(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Takeover(false); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`{"op":"takeover","taken":true}`, `{"op":"takeover","taken":false}`} {
+		if got := strings.TrimSpace(string((<-p.queue).b)); got != want {
+			t.Fatalf("sent %s, want %s", got, want)
+		}
+	}
+	for _, k := range protocol.Kinds {
+		if k == "takeover" {
+			t.Fatal("takeover must not be a command kind")
+		}
 	}
 }

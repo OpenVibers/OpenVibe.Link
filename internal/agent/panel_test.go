@@ -318,3 +318,28 @@ func TestShareAddWithoutAMachineIsRefused(t *testing.T) {
 		t.Fatalf("share without pairing: %v", err)
 	}
 }
+
+// The agent's browser is a row of its own: how many tabs it works in, and a Take over button; once the person took it
+// over, the same tabs are theirs and the button gives it back. Without a browser for agents, nothing is taken.
+func TestPanelShowsTheAgentsBrowserAndWhoHasIt(t *testing.T) {
+	if _, ok := panelBrowser(map[string]any{"computer_browser_tabs": float64(0), "computer_browser_held": false}); ok {
+		t.Fatal("a row for a browser that is not running")
+	}
+	r, ok := panelBrowser(map[string]any{"computer_browser_tabs": float64(2), "computer_browser_held": false})
+	if !ok || r.ID != "browser:take" || r.Action != "take" || r.Title != "The agent's browser" || !strings.HasPrefix(r.Detail, "2 tabs") {
+		t.Fatalf("the agent has it: %+v", r)
+	}
+	r, ok = panelBrowser(map[string]any{"computer_browser_tabs": float64(1), "computer_browser_held": true})
+	if !ok || r.ID != "browser:give" || r.Action != "give" || !strings.HasPrefix(r.Detail, "1 tab ") {
+		t.Fatalf("the person has it: %+v", r)
+	}
+	dir, err := os.MkdirTemp("", "ovp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	n := panelTestNode(t, config.HomePaths(dir))
+	if err := n.panelStop("browser:take"); err == nil || !strings.Contains(err.Error(), "no browser for agents") {
+		t.Fatalf("take over with no computer plugin: %v", err)
+	}
+}

@@ -17,6 +17,7 @@ first links, and ``watching`` naming the page for the Now card (``watching.py``)
 """
 
 import base64
+import contextlib
 import json
 import os
 import re
@@ -409,6 +410,22 @@ class Browser:
         self.after_start = None    # called once the browser runs (a kept profile's session cookies go back in)
         self.allowed_origins = None  # fixed for this browser process; a new task gets a new proxy and process
         self.task_egress = None
+        self._step = threading.local()   # the check of the agent's step on this thread (step), or none
+
+    @contextlib.contextmanager
+    def step(self, check):
+        """Run one of the agent's steps on this thread with check() called before every message it sends to the
+        browser: a check that raises (the person took over the browser) stops the step at its next message, so work
+        already running cannot act again. The live view and closing the browser are not steps."""
+        self._step.check = check
+        try:
+            yield
+        finally:
+            self._step.check = None
+
+    def agent_tabs(self):
+        """How many tabs the agent works in: the page in front and the pages it was opened from (0: not running)."""
+        return 1 + len(self.behind) if self.target and self.alive() else 0
 
     # ---- the process and the pipe ------------------------------------------------------------------------------------
     def alive(self):
@@ -603,6 +620,9 @@ class Browser:
                 slot[0].set()
 
     def call(self, method, params=None, session=True, timeout_s=None, *, target_session=None):
+        check = getattr(self._step, "check", None)
+        if check is not None and method != "Browser.close":
+            check()
         sid = (target_session or self.session) if session else None
         with self.mu:
             self.next_id += 1

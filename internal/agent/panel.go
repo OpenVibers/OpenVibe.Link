@@ -421,6 +421,9 @@ func (n *Agent) panelRunning(st Status) []panel.Running {
 		out = append(out, panel.Running{ID: "party:" + partyID, Kind: "desk",
 			Title: "Hosting a party desktop", Detail: partyID})
 	}
+	if r, ok := panelBrowser(st.Telemetry.Sensors); ok {
+		out = append(out, r)
+	}
 	if desks := sensorInt(st.Telemetry.Sensors["computer_desks"]); desks > 0 {
 		title := fmt.Sprintf("%d desks for your agents", desks)
 		if desks == 1 {
@@ -429,6 +432,47 @@ func (n *Agent) panelRunning(st Status) []panel.Running {
 		out = append(out, panel.Running{ID: "desks", Kind: "desk", Title: title, Detail: "Desktop"})
 	}
 	return out
+}
+
+// panelBrowser is the agent's browser on this machine, from the computer plugin's sensors: how many tabs it works in,
+// and whether the person has taken them over. The row's button takes the browser over or gives it back.
+func panelBrowser(sensors map[string]any) (panel.Running, bool) {
+	tabs := sensorInt(sensors["computer_browser_tabs"])
+	held, _ := sensors["computer_browser_held"].(bool)
+	count := fmt.Sprintf("%d tabs", tabs)
+	if tabs == 1 {
+		count = "1 tab"
+	}
+	switch {
+	case held:
+		return panel.Running{ID: "browser:give", Kind: "agent", Title: "You have the agent's browser",
+			Detail: count + " · the agent waits until you give it back", Action: "give"}, true
+	case tabs > 0:
+		return panel.Running{ID: "browser:take", Kind: "agent", Title: "The agent's browser",
+			Detail: count + " · the agent is using it", Action: "take"}, true
+	}
+	return panel.Running{}, false
+}
+
+// takeBrowser gives the agent's browser on this machine to the person (taken) or back to the agent. It goes to the
+// plugin that handles computer kinds as a message of the Node's own: only this window can send it.
+func (n *Agent) takeBrowser(taken bool) error {
+	var p *plugins.Plugin
+	if n.mgr != nil {
+		p = n.mgr.Route(protocol.KindBrowser, "", "")
+	}
+	if p == nil {
+		return errors.New("no browser for agents on this computer")
+	}
+	if err := p.Takeover(taken); err != nil {
+		return err
+	}
+	if taken {
+		n.addActivity("You took over the agent's browser")
+	} else {
+		n.addActivity("You gave the browser back to the agent")
+	}
+	return nil
 }
 
 // panelShares lists the connected shares with the address Connect gave them.
@@ -720,6 +764,8 @@ func (n *Agent) panelStop(id string) error {
 		return n.stopParty(strings.TrimPrefix(id, "party:"))
 	case id == "desks":
 		return errors.New("a desk is stopped by the agent that started it, or by Pause everything")
+	case id == "browser:take" || id == "browser:give":
+		return n.takeBrowser(id == "browser:take")
 	}
 	return fmt.Errorf("nothing is running with the id %q", id)
 }
