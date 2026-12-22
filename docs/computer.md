@@ -63,12 +63,16 @@ whether stdin is given with its size and digest; a write's path, mode, size and 
 or its length and digest. Control, ANSI and bidi characters are escaped. A notification or dialog that cannot show all
 of it offers no **Approve** button: answer that request from `openvibe-link approvals`.
 
-A **shell line** in argv (`powershell`/`pwsh -Command`, `-EncodedCommand` shown decoded, `cmd /c`, `sh`/`bash`/`zsh -c`)
-is marked as one and its script shown whole, only where you read and answer it: the tray's menu and
-`openvibe-link approvals`. Desktop notifications and the Link window's activity and running list say only that a shell
-line waits, with no **Approve** button. A shell line too long to show whole (over 400 characters, or a PowerShell
-script from stdin over 200) is refused at `ask`, never approved from a cut view; at `trusted` and `full`, which never
-ask, the display limit does not apply.
+A **shell line** (any `powershell`/`pwsh`, `cmd` or `sh`/`bash`/`zsh`/`dash`/`ksh`/`fish` argv: `-Command`, `cmd /c`,
+`bash -lc`, `sh -c '…' _ <argument>`) is marked as one and shown exactly, only where you read and answer it: the tray's
+menu and `openvibe-link approvals`. Every argument is shown, one quoted value each, with backslashes doubled so a newline
+(`\n`) never reads like a backslash and an n (`\\n`); an `-EncodedCommand` (however it is spelled) is shown decoded in
+place of its base64, and stdin given to a shell is shown in full; an encoded argument list (`-EncodedArguments`) is
+refused at `ask`. In the tray's menu each line of the request sits between two `│` marks, so a space where a line is cut
+stays visible, and underscores (Linux) and ampersands (Windows) show as themselves. Desktop notifications and the Link
+window's activity and running list say only that a shell line waits, with no **Approve** button. A shell line too long to
+show whole (over 400 characters, or stdin over 200) is refused at `ask`, never approved from a cut view; at `trusted` and
+`full`, which never ask, the display limit does not apply.
 
 **What an approval does not limit.** Approving a program lets it run as your account, with everything that account can
 reach: the folders are the plugin's own limit, not a sandbox around the program. Read what it would do before you

@@ -9,6 +9,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -74,17 +75,96 @@ func TestTraySlotLabel(t *testing.T) {
 func TestTraySlotShowsTheWholeRequestBeforeApprove(t *testing.T) {
 	long := "run shell line (PowerShell): " + strings.Repeat("Remove-Item C:\\keep\\x; ", 30) + "TAIL-SENTINEL"
 	lines, whole := slotDetail(agent.Approval{Kind: "exec", Summary: long})
-	if !whole || strings.Join(lines, "") != safety.DisplayText(long) || !strings.Contains(lines[len(lines)-1], "TAIL-SENTINEL") {
+	if !whole || menuReadBack(t, runtime.GOOS, lines) != safety.DisplayText(long) || !strings.Contains(lines[len(lines)-1], "TAIL-SENTINEL") {
 		t.Fatalf("the slot must carry the whole summary: whole=%v %q", whole, lines)
 	}
 	for _, l := range lines {
-		if n := len([]rune(l)); n > trayLineRunes {
+		if n := len([]rune(menuShown(runtime.GOOS, l))); n > trayLineRunes+2 {
 			t.Fatalf("a menu line of %d runes", n)
 		}
 	}
 	huge := strings.Repeat("x", trayLineRunes*trayDetailLines+1)
 	if lines, whole := slotDetail(agent.Approval{Summary: huge}); whole || len(lines) != 1 || strings.Contains(lines[0], "xxx") {
 		t.Fatalf("too long for the menu: whole=%v %q", whole, lines)
+	}
+}
+
+// menuShown is a menu item's label as a menu shows it on goos: a lone mnemonic character (an underscore in a D-Bus menu,
+// an ampersand on Windows) is hidden and a doubled one shows once; a menu may also drop spaces at the label's edges.
+func menuShown(goos, label string) string {
+	mark := map[string]rune{"linux": '_', "windows": '&'}[goos]
+	var b strings.Builder
+	r := []rune(label)
+	for i := 0; i < len(r); i++ {
+		if mark != 0 && r[i] == mark {
+			if i+1 < len(r) && r[i+1] == mark {
+				b.WriteRune(mark)
+				i++
+			}
+			continue
+		}
+		b.WriteRune(r[i])
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// menuReadBack is what the owner reads from a slot's detail lines: each line as the menu shows it, without the
+// first and last character (the line marks), the lines joined.
+func menuReadBack(t *testing.T, goos string, lines []string) string {
+	t.Helper()
+	var b strings.Builder
+	for _, l := range lines {
+		r := []rune(menuShown(goos, l))
+		if len(r) < 2 || string(r[0]) != trayLineMark || string(r[len(r)-1]) != trayLineMark {
+			t.Fatalf("a detail line without its marks as the menu shows it: %q", string(r))
+		}
+		b.WriteString(string(r[1 : len(r)-1]))
+	}
+	return b.String()
+}
+
+// The tray's menu is a private approval view: what the owner reads there before Approve is the request character for
+// character, so two different (harmless) requests never read the same, on Linux's D-Bus menu, on Windows and
+// elsewhere. Neither a mnemonic character nor a space where a line is cut may vanish.
+func TestTrayMenuShowsDistinctSafeDummyScopesDistinctly(t *testing.T) {
+	x70 := strings.Repeat("x", trayLineRunes)
+	pairs := [][2]string{
+		{"run shell line (sh): sh -c 'echo a_b'", "run shell line (sh): sh -c 'echo ab'"},
+		{"run shell line (cmd): cmd /c 'echo a&b'", "run shell line (cmd): cmd /c 'echo ab'"},
+		{"run shell line (cmd): cmd /c 'echo a&&b'", "run shell line (cmd): cmd /c 'echo a&b'"},
+		{x70 + " rm-dummy", x70 + "rm-dummy"},               // a space opening a line
+		{x70[:69] + " echo-dummy", x70[:69] + "echo-dummy"}, // a space closing a line
+	}
+	// Every platform's menu shows menuText's output as the text itself.
+	for _, goos := range []string{"linux", "windows", "darwin"} {
+		for _, p := range pairs {
+			for _, summary := range p {
+				if got := menuShown(goos, menuText(goos, summary)); got != summary {
+					t.Fatalf("a menu on %s shows %q for %q", goos, got, summary)
+				}
+			}
+		}
+	}
+	// What this platform's menu shows of a slot: the whole request, read back exactly, never two requests alike.
+	goos := runtime.GOOS
+	for _, p := range pairs {
+		var read [2]string
+		for i, summary := range p {
+			lines, whole := slotDetail(agent.Approval{Kind: "exec", Summary: summary})
+			if !whole {
+				t.Fatalf("%q fits the menu", summary)
+			}
+			read[i] = menuReadBack(t, goos, lines)
+			if read[i] != safety.DisplayText(summary) {
+				t.Fatalf("the menu (%s) reads %q for %q", goos, read[i], summary)
+			}
+		}
+		if read[0] == read[1] {
+			t.Fatalf("two different requests read the same in the menu (%s): %q", goos, read[0])
+		}
+	}
+	if label := menuShown(goos, slotLabel(agent.Approval{Kind: "exec", Summary: "run a_b & c"})); label != "exec: run a_b & c" {
+		t.Fatalf("the slot's label on %s reads %q", goos, label)
 	}
 }
 
@@ -273,7 +353,7 @@ func TestTrayCoreAgainstANode(t *testing.T) {
 	if ui.state != trayWaiting || ui.level != "ask" || !ui.panel || len(ui.slots) != 1 || ui.slots[0] != "exec: run echo hi" {
 		t.Fatalf("ui after the first poll: %+v", ui)
 	}
-	if b := ui.bindings[0]; !b.Approvable || strings.Join(b.Detail, "") != "run echo hi" {
+	if b := ui.bindings[0]; !b.Approvable || menuReadBack(t, runtime.GOOS, b.Detail) != "run echo hi" {
 		t.Fatalf("the slot shows the whole request before Approve: %+v", b)
 	}
 	if strings.Join(notes.asked, ",") != "c1" || len(f.tray) != 1 || !f.tray[0] {

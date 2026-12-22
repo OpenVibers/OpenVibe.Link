@@ -249,6 +249,69 @@ class ComputerTest(unittest.TestCase):
         r = reply(self.out, self.cmd("exec", {"argv": ["pwsh"], "stdin": "z" * 250}))
         self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), "over-long stdin script refused unshown")
 
+    def test_private_approval_shows_distinct_safe_dummy_scopes_distinctly(self):
+        # The private approval view is the only place a shell line is read before Approve: two requests that would do
+        # different things must never read the same there, and nothing material may be left out. Every pair below
+        # is two different, harmless requests; none runs (only summaries, and an ask that is denied).
+        self.boot("ask")
+        enc = lambda text: base64.b64encode(text.encode("utf-16le")).decode()
+
+        def summary(argv, stdin=None, detached=False):
+            return self.plugin._exec_summary(argv, self.dir, stdin, "main", detached=detached)
+
+        pairs = [
+            # sh -c's positional arguments are what "$1" runs on.
+            ((["sh", "-c", 'echo "$1"', "_", "alpha"],), (["sh", "-c", 'echo "$1"', "_", "beta"],)),
+            # A newline is a second command; a backslash and an n are not.
+            ((["sh", "-c", "echo ok\nid"],), (["sh", "-c", "echo ok\\nid"],)),
+            # PowerShell's own switches.
+            ((["pwsh", "-NoProfile", "-Command", "Get-Date"],), (["pwsh", "-Command", "Get-Date"],)),
+            ((["pwsh", "-Command", "Get-Date", "-Format", "o"],), (["pwsh", "-Command", "Get-Date"],)),
+            # Everything around an encoded command, and the encoded command itself.
+            ((["powershell", "-ExecutionPolicy", "Bypass", "-EncodedCommand", enc("Get-Date")],),
+             (["powershell", "-EncodedCommand", enc("Get-Date")],)),
+            ((["powershell", "-EncodedCommand", enc("Get-Date\nGet-Host")],),
+             (["powershell", "-EncodedCommand", enc("Get-Date\\nGet-Host")],)),
+            # cmd's switches and how its line is split into arguments.
+            ((["cmd", "/d", "/c", "echo", "a&b"],), (["cmd", "/c", "echo", "a&b"],)),
+            ((["cmd", "/c", "echo", "a&b"],), (["cmd", "/c", "echo a&b"],)),
+            # A stdin script is not an argument that reads like one.
+            ((["pwsh", "-Command", "-"], "Get-Date"), (["pwsh", "-Command", "(script from stdin) Get-Date"],)),
+            ((["bash", "-s"], "echo alpha"), (["bash", "-s"], "echo beta")),
+            # A field's value never runs into the next field.
+            ((["sh", "-c", "echo a; executable /bin/true"],), (["sh", "-c", "echo a"],)),
+        ]
+        for one, other in pairs:
+            a, b = summary(*one), summary(*other)
+            self.assertNotEqual(a, b, "two different requests read the same: %r / %r" % (one, other))
+            for s in (a, b):
+                self.assertTrue(s.private, "a shell line is private: %r" % s)
+                self.assertFalse(s.refuse, s)
+        for argv in (["sh", "-c", 'echo "$1"', "_", "alpha"], ["pwsh", "-NoProfile", "-Command", "Get-Date"],
+                     ["cmd", "/d", "/c", "echo", "a&b"]):
+            shown = summary(argv)
+            for arg in argv:
+                self.assertIn(arg, shown, "every argument of a shell line is shown")
+        # Spellings of the same shells are shell lines too, an encoded command decoded however it is spelled.
+        for argv in (["bash", "-lc", "echo hi"], ["sh", "-e", "-c", "echo hi"], ["cmd", "/s", "/c", "echo hi"],
+                     ["cmd", "/C", "echo hi"], ["pwsh", "-c", "echo hi"], ["dash", "-c", "echo hi"]):
+            shown = summary(argv)
+            self.assertTrue(getattr(shown, "private", False), "%r is a shell line" % argv)
+            self.assertIn("echo hi", shown)
+        for spelling in ("-e", "-ec", "/EncodedCommand", "--encodedcommand", "\u2013enc"):
+            shown = summary(["pwsh", spelling, enc("Get-Date")])
+            self.assertIn("<decoded-command> = Get-Date;", shown, "%s is decoded for the approver" % spelling)
+        wrapped = enc("Get-Date")
+        self.assertIn("<decoded-command> = Get-Date;", summary(["pwsh", "-EncodedCommand", wrapped[:4] + "\n " + wrapped[4:]]))
+        self.assertTrue(summary(["powershell", "-EncodedArguments", "AAAA"]).refuse, "an opaque argument list is refused")
+        # The same view goes through the ask: the event carries it whole and marked private.
+        cid = self.cmd("exec", {"argv": ["sh", "-c", 'echo "$1"', "_", "DUMMY-SCOPE-ALPHA"]})
+        ev = self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
+        self.assertIn("DUMMY-SCOPE-ALPHA", ev["summary"])
+        self.assertIs(ev.get("private"), True)
+        self.rt.dispatch({"op": "approval", "id": cid, "approved": False})
+        self.assertEqual(reply(self.out, cid)["fault_code"], "not_allowed")
+
     def test_display_cap_never_refuses_a_level_that_does_not_ask(self):
         # Trusted never shows an approval, so the approval view's display limit must not refuse it. Inert on every
         # platform: the program does not exist, so it fails to start instead of running anything.

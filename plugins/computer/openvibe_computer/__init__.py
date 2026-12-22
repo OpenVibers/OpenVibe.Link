@@ -298,9 +298,26 @@ class _ShellSummary(str):
 SHELL_SHOWN_MAX = 400
 SHELL_STDIN_SHOWN_MAX = 200
 SHELL_TOO_LONG = "the shell line is too long to show in full for approval, so it will not run unshown"
-SHELL_STDIN_TOO_LONG = "the PowerShell script from stdin is too long to show in full for approval"
+SHELL_STDIN_TOO_LONG = "the shell's stdin is too long to show in full for approval, so it will not run unshown"
+SHELL_ENCODED_ARGS = "PowerShell's encoded argument list cannot be shown for approval, so it will not run unshown"
+# Programs whose argv is a shell line (or a script on stdin) whatever its switches: `bash -lc`, `sh -e -c`, `sh -s`.
+POSIX_SHELLS = ("sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish")
+# Stands in the shown argv for an -EncodedCommand payload; the decoded command follows it. shlex.quote never leaves
+# `<` bare, so no argument can read as this mark.
+DECODED_MARK = "<decoded-command>"
 PRIVATE_NOTICE = ("Your agent asks to run a shell line. Its detail stays in the approval view: read it in full "
                   "in the tray's menu or with `%s`, and answer it there." % FULL_VIEW_HINT)
+
+
+def _exact(value):
+    """_plain that also doubles each backslash, so every escape reads one way: a newline (`\\n`) never looks like a
+    backslash and an n (`\\\\n`). Two different values never show the same."""
+    return _plain(str(value).replace("\\", "\\\\"))
+
+
+def _exact_quote(value):
+    """One value as a single shell-quoted token of _exact text: where it starts and ends is never in doubt."""
+    return shlex.quote(_exact(value))
 
 
 def _argv_text(argv):
@@ -2378,48 +2395,58 @@ class Computer(Plugin):
     # ---- exec ------------------------------------------------------------------------------------------------------
     @staticmethod
     def _shell_line(argv, stdin):
-        """(shell name, shown script, refusal) when argv is a shell line in literal clothing, else None.
+        """(shell name, index of an encoded payload or None, decoded command or None, stdin shown or None, refusal)
+        when argv runs a shell, else None.
 
         `powershell -Command <script>`, `-EncodedCommand <base64>`, `cmd /c <line>` and `sh -c <script>` pass the
-        argv shape check but are shell lines: the whole script is one argument, quoted as an ordinary string in
-        the summary. Shown verbatim (an encoded command decoded), so the approver reads what will run. An encoded
-        command that cannot be read is refused rather than run unshown. `refusal` names a script too long to show in
-        full; it refuses only an ask (see _ShellSummary), never a level that runs without one."""
+        argv shape check but are shell lines. Every argument of one is material (`sh -c 'rm "$1"' _ <target>`, a
+        PowerShell switch, a cmd switch), so the summary shows the whole argv exactly, an encoded command decoded and
+        a stdin script in full. An encoded command that cannot be read is refused rather than run unshown. `refusal`
+        names a line too long to show in full; it refuses only an ask (see _ShellSummary), never a level that runs
+        without one."""
         prog = argv[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
         if prog.endswith(".exe"):
             prog = prog[:-4]
         args = argv[1:]
+        refuse = None
+        payload = decoded = None
         if prog in ("powershell", "pwsh"):
+            name_of = "PowerShell"
             for i, a in enumerate(args):
-                low = a.lower()
-                if not low.startswith("-") or low.startswith("--"):
+                # PowerShell takes a switch after -, /, an en or em dash or a horizontal bar, and a second dash.
+                if not a or a[0] not in "-/\u2013\u2014\u2015":
                     continue
-                name = low[1:]
-                if len(name) >= 3 and "encodedcommand".startswith(name):
-                    payload = args[i + 1] if i + 1 < len(args) else ""
+                name = a[1:]
+                if name and name[0] in "-\u2013\u2014\u2015":
+                    name = name[1:]
+                name = name.lower()
+                if name in ("e", "ec") or (len(name) >= 3 and "encodedcommand".startswith(name)):
+                    payload = i + 2
+                    raw = args[i + 1] if i + 1 < len(args) else ""
                     try:
-                        decoded = base64.b64decode(payload, validate=True).decode("utf-16le")
+                        # PowerShell's base64 reader skips whitespace; anything else unreadable is refused.
+                        decoded = base64.b64decode("".join(raw.split()), validate=True).decode("utf-16le")
                     except Exception:
                         raise Fault("bad_value", "the encoded PowerShell command could not be read to show it for approval")
-                    return ("PowerShell", decoded, None)
-                if len(name) >= 3 and "command".startswith(name):
-                    script = " ".join(args[i + 1:]) if i + 1 < len(args) else ""
-                    if script == "-":
-                        if len(stdin or "") > SHELL_STDIN_SHOWN_MAX:
-                            return ("PowerShell", "", SHELL_STDIN_TOO_LONG)
-                        script = "(script from stdin) " + (stdin or "")
-                    return ("PowerShell", script, None)
-            shown = _argv_text(args) if args else "(interactive shell)"
-            if stdin:
-                if len(stdin) > SHELL_STDIN_SHOWN_MAX:
-                    return ("PowerShell", "", SHELL_STDIN_TOO_LONG)
-                shown += " (script from stdin: %s)" % stdin
-            return ("PowerShell", shown, None)
-        if prog == "cmd" and args and args[0].lower() == "/c":
-            return ("cmd", " ".join(args[1:]), None)
-        if prog in ("sh", "bash", "zsh") and args and args[0] == "-c":
-            return (prog, args[1] if len(args) > 1 else "", None)
-        return None
+                    break
+                if name == "ea" or (len(name) >= 8 and "encodedarguments".startswith(name)):
+                    refuse = SHELL_ENCODED_ARGS
+                    break
+                if name in ("c", "f") or (len(name) >= 3 and ("command".startswith(name) or "file".startswith(name))):
+                    break  # the rest is the script (or the file and its arguments), shown as argv
+        elif prog == "cmd":
+            name_of = "cmd"
+        elif prog in POSIX_SHELLS:
+            name_of = prog
+        else:
+            return None
+        shown_stdin = None
+        if stdin:
+            if len(stdin) > SHELL_STDIN_SHOWN_MAX:
+                refuse = refuse or SHELL_STDIN_TOO_LONG
+            else:
+                shown_stdin = stdin
+        return (name_of, payload, decoded, shown_stdin, refuse)
 
     def _exec_summary(self, argv, cwd, stdin, desk, detached=False):
         """What the owner is asked to run: the full argv, the program it resolves to, the cwd, stdin and the fact that
@@ -2434,17 +2461,28 @@ class Computer(Plugin):
         account = "%s with everything that account can reach, not only the folders %s" % (
             _account_name(), ", ".join(_plain(r) for r in self.roots) or "allowed")
         shell = self._shell_line(argv, None if detached else stdin)
-        refuse = None
         if shell:
-            refuse = shell[2] or (SHELL_TOO_LONG if len(_plain(shell[1])) > SHELL_SHOWN_MAX else None)
-        # Never approve from a cut view: a script too long to show whole is shown whole or refused at the ask (normal
-        # and detached alike, both built here); a level that runs it without asking never meets this limit.
-        lead = "shell line (%s): %s" % (shell[0], _plain(shell[1])) if shell and not refuse else _argv_text(argv)
-        wrap = (lambda text: _ShellSummary(text, refuse)) if shell else str
+            # A shell line is shown exactly, every value one quoted token with every character told apart (a newline
+            # from a backslash and an n), so two different requests never read the same. Never approve from a cut
+            # view: one too long to show whole is refused at the ask (normal and detached alike, both built here); a
+            # level that runs it without asking never meets this limit.
+            name, payload, decoded, shown_stdin, refuse = shell
+            line = " ".join(DECODED_MARK if i == payload else _exact_quote(a) for i, a in enumerate(argv))
+            if decoded is not None:
+                line += "; %s = %s" % (DECODED_MARK, _exact_quote(decoded))
+            if not refuse and len(line) > SHELL_SHOWN_MAX:
+                refuse = SHELL_TOO_LONG
+            if shown_stdin is not None:
+                line += "; stdin text %s" % _exact_quote(shown_stdin)
+            lead = "shell line (%s): %s" % (name, line)
+            show = _exact_quote
+            wrap = lambda text: _ShellSummary(text, refuse)
+        else:
+            lead, show, wrap = _argv_text(argv), _plain, str
         if detached:
             where = "the private desk" if desk == "private" else "desk %s" % desk
             return wrap("start %s on %s (it keeps running until the desk stops); executable %s; cwd %s; stdin none; "
-                        "runs as %s" % (lead, where, _plain(resolved), _plain(cwd or "none"), account))
+                        "runs as %s" % (lead, where, show(resolved), show(cwd or "none"), account))
         where = "" if desk == "main" else (" on the private desk" if desk == "private" else " on desk %s" % desk)
         if stdin is None:
             cinfo = "none"
@@ -2452,7 +2490,7 @@ class Computer(Plugin):
             data = stdin.encode("utf-8")
             cinfo = "%d bytes, sha256 %s" % (len(data), _digest(data))
         return wrap("run %s; executable %s; cwd %s%s; stdin %s; runs as %s"
-                    % (lead, _plain(resolved), _plain(cwd or "none"), where, cinfo, account))
+                    % (lead, show(resolved), show(cwd or "none"), where, cinfo, account))
 
     @staticmethod
     def _child_preexec(cwd_fd=None):

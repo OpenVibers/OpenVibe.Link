@@ -28,6 +28,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -135,6 +136,23 @@ const trayNoticeMax = 300
 // trayFullView is where a request too long (or too private) for a surface is read in full and answered.
 const trayFullView = "the tray's menu or with openvibe-link approvals"
 
+// trayLineMark opens and closes each detail line in the menu, so a space where a line is cut stays visible (a menu
+// may drop it at a line's edge) and the reader drops exactly the first and last character of each line.
+const trayLineMark = "│"
+
+// menuText is untrusted text as a menu item shows it literally on goos: a menu takes a lone mnemonic character as an
+// access key and hides it (an underscore in a D-Bus menu on Linux, an ampersand on Windows), so a doubled one shows
+// as itself. Without this, `a_b` reads `ab` and `cmd /c a&b` reads `cmd /c ab`.
+func menuText(goos, s string) string {
+	switch goos {
+	case "linux":
+		return strings.ReplaceAll(s, "_", "__")
+	case "windows":
+		return strings.ReplaceAll(s, "&", "&&")
+	}
+	return s
+}
+
 // slotLabel is one waiting request in the menu: its kind and what it would do, cut to fit a menu line. It only names
 // the request; the whole text is in slotDetail, shown above the buttons.
 func slotLabel(a agent.Approval) string {
@@ -143,13 +161,15 @@ func slotLabel(a agent.Approval) string {
 		s = string([]rune(s)[:69]) + "…"
 	}
 	if a.Kind != "" {
-		return safety.DisplayText(a.Kind) + ": " + s
+		s = safety.DisplayText(a.Kind) + ": " + s
 	}
-	return s
+	return menuText(runtime.GOOS, s)
 }
 
 // slotDetail is the whole summary as menu lines (cut only between lines, never shortened) and whether it fits the
-// menu whole. When it does not, the only line says where to read it, and the slot offers no Approve.
+// menu whole. When it does not, the only line says where to read it, and the slot offers no Approve. Each line is
+// trayLineRunes of the summary between two trayLineMarks, its mnemonic characters doubled for this platform's menu:
+// read back, it is the summary character for character, so two different requests never read the same.
 func slotDetail(a agent.Approval) (lines []string, whole bool) {
 	r := []rune(safety.DisplayText(a.Summary))
 	if len(r) > trayLineRunes*trayDetailLines {
@@ -157,7 +177,7 @@ func slotDetail(a agent.Approval) (lines []string, whole bool) {
 	}
 	for len(r) > 0 {
 		n := min(len(r), trayLineRunes)
-		lines = append(lines, string(r[:n]))
+		lines = append(lines, trayLineMark+menuText(runtime.GOOS, string(r[:n]))+trayLineMark)
 		r = r[n:]
 	}
 	return lines, true
