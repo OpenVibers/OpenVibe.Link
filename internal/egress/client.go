@@ -187,6 +187,10 @@ func validatePlan(p *Plan) error {
 	return nil
 }
 
+// ErrWaiting is Desk's answer for a valid plan that has nothing to serve until the computer is
+// back. The plan returned with it is valid: a running desk adopts it instead of keeping old routes.
+var ErrWaiting = errors.New("waiting for your computer")
+
 func (c *Client) Desk(ctx context.Context, desk string) (Plan, error) {
 	var p Plan
 	err := c.Call(ctx, "GET", "/api/v1/link/self/egress/desks/"+url.PathEscape(desk), nil, &p, true)
@@ -207,7 +211,7 @@ func (c *Client) Desk(ctx context.Context, desk string) (Plan, error) {
 			}
 		}
 		if !servable {
-			return p, errors.New("waiting for your computer")
+			return p, ErrWaiting
 		}
 	}
 	for _, route := range p.Routes {
