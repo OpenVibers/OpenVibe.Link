@@ -218,6 +218,25 @@ CLICLICK_KEYS = {"return": "return", "enter": "enter", "escape": "esc", "esc": "
                  "delete": "fwd-delete", "space": "space", "up": "arrow-up", "down": "arrow-down", "left": "arrow-left",
                  "right": "arrow-right", "home": "home", "end": "end", "page_up": "page-up", "prior": "page-up",
                  "page_down": "page-down", "next": "page-down"}
+# The key names an X11 chord may use (lower case → the X keysym name xdotool is given). xdotool presses any keysym name
+# it knows, silently skips a name it does not ("Hello", "enter") and takes a number of two digits or more as a raw
+# keycode, so a word meant as text could press nothing or some other key after the owner approved it. Only these
+# names, single letters and digits, F1 to F24 and the modifiers pass, checked before any approval (as on macOS);
+# anything else is text, for action type.
+X11_KEYS = {"return": "Return", "enter": "Return", "kp_enter": "KP_Enter", "tab": "Tab", "backspace": "BackSpace",
+            "escape": "Escape", "esc": "Escape", "delete": "Delete", "insert": "Insert", "home": "Home", "end": "End",
+            "left": "Left", "up": "Up", "right": "Right", "down": "Down", "page_up": "Page_Up", "prior": "Prior",
+            "page_down": "Page_Down", "next": "Next", "space": "space", "menu": "Menu", "print": "Print",
+            "pause": "Pause", "caps_lock": "Caps_Lock", "num_lock": "Num_Lock", "scroll_lock": "Scroll_Lock",
+            "minus": "minus", "-": "minus", "underscore": "underscore", "_": "underscore", "equal": "equal",
+            "plus": "plus", "comma": "comma", "period": "period", "slash": "slash", "backslash": "backslash",
+            "semicolon": "semicolon", "apostrophe": "apostrophe", "grave": "grave", "bracketleft": "bracketleft",
+            "bracketright": "bracketright", "xf86audiomute": "XF86AudioMute", "xf86audioraisevolume": "XF86AudioRaiseVolume",
+            "xf86audiolowervolume": "XF86AudioLowerVolume", "xf86audioplay": "XF86AudioPlay",
+            "xf86audionext": "XF86AudioNext", "xf86audioprev": "XF86AudioPrev"}
+X11_KEYS.update({"f%d" % i: "F%d" % i for i in range(1, 25)})
+# MODIFIERS' names → xdotool's own (it knows ctrl, alt, shift, super and meta; cmd, option and win it would skip).
+X11_MODIFIERS = {"ctrl": "ctrl", "alt": "alt", "shift": "shift", "cmd": "super", "super": "super"}
 # A desk host serving other people (desk_isolation sandbox, Desks plan D5): each desk's browser runs under
 # `openvibe-link desk-sandbox`, which replaces Chrome's own sandbox (it cannot nest inside ours) and has no /dev/shm;
 # its profile and downloads live in the sandbox's /tmp, gone with the desk; its environment is only this.
@@ -230,6 +249,26 @@ SANDBOX_ENV = ("HOME=/tmp/desk", "TMPDIR=/tmp/desk", "PATH=/usr/bin:/bin", "LANG
 # person's whose desk it is (a desk is seen there through screen, a picture answered to the command).
 SHARED_DESK_KINDS = frozenset({"screen", "input", "browser"})
 
+
+
+def _x11_chord(keys):
+    """The chord xdotool is given for keys ("enter" → "Return", "cmd+s" → "super+s"), or a bad_value Fault when any
+    part names no key here: a word is text to type, never a key name xdotool would skip or read as a keycode."""
+    parts = keys.split("+")
+    if not 1 <= len(parts) <= 5 or "" in parts:
+        raise Fault("bad_value", "keys is one key or chord of up to five parts, for example Return or ctrl+s (plus is \"plus\")")
+    mods = [X11_MODIFIERS.get(MODIFIERS.get(p.lower(), "")) for p in parts[:-1]]
+    if None in mods:
+        raise Fault("bad_value", "unknown modifier in %s" % keys)
+    key = parts[-1]
+    if len(key) == 1 and key.isalnum():
+        named = key
+    else:
+        low = key.lower()
+        named = X11_KEYS.get(low) or X11_MODIFIERS.get(MODIFIERS.get(low, ""))
+        if named is None:
+            raise Fault("bad_value", "no key is named %s; to write text, use action type" % key)
+    return "+".join(mods + [named])
 
 
 def _parse_notify_send(out):
@@ -2972,6 +3011,10 @@ class Computer(Plugin):
             keys = v.get("keys")
             if not isinstance(keys, str) or not keys or len(keys) > 64 or not set(keys) <= KEYS_OK or keys.startswith("-"):
                 raise Fault("bad_value", "keys is one key or chord, for example Return or ctrl+s")
+            if tool == "xdotool":
+                _x11_chord(keys)   # an unknown name is refused here, before any approval, not skipped by xdotool
+            elif tool == "cliclick":
+                self._input_argv(tool, action, None, v)   # the same for macOS: refused before the approval
 
         def run():
             nonlocal point
@@ -3050,7 +3093,8 @@ class Computer(Plugin):
                 # A person may be typing a sign-in on this desk. Keep neither text nor a password digest in history.
                 summary = "type %d characters%s" % (len(text), where)
         elif action == "key":
-            summary = "press %s%s" % (_plain(v["keys"]), where)
+            pressed = _x11_chord(v["keys"]) if tool == "xdotool" else v["keys"]
+            summary = "press %s%s%s" % (_plain(v["keys"]), " (%s)" % pressed if pressed != v["keys"] else "", where)
         elif action == "scroll":
             summary = "scroll %s %d%s" % ("up" if v["dy"] < 0 else "down", abs(v["dy"]), where)
         elif target is not None:
@@ -3135,7 +3179,7 @@ class Computer(Plugin):
                 return ["xdotool"] + move + ["click", "--repeat", str(abs(v["dy"])), "4" if v["dy"] < 0 else "5"]
             if action == "type":
                 return ["xdotool", "type", "--delay", "12", "--", v["text"]]
-            return ["xdotool", "key", "--", v["keys"]]
+            return ["xdotool", "key", "--", _x11_chord(v["keys"])]
         # cliclick (macOS): c: click, dc: double, rc: right, m: move, t: type, kd/ku: modifier down/up, kp: a named key.
         if action in POINT_ACTIONS:
             verb = {"move": "m", "click": "c", "double_click": "dc", "right_click": "rc"}[action]

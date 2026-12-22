@@ -649,6 +649,34 @@ class ComputerTest(unittest.TestCase):
             self.assertEqual((r["op"], r["fault_code"]), ("nack", code), value)
         self.assertEqual(len(self.argvs), before)
 
+    def test_input_keys_on_x11_are_key_names_never_text(self):
+        # xdotool skips a name it does not know ("Hello", "enter") and reads "12" as a raw keycode, after the approval.
+        # Every such name is refused before the owner is asked; known names go to xdotool as X spells them.
+        self.boot_input("ask")
+        for keys in ("Hello", "enter_key", "12", "ctrl+Hello", "hyper+s", "ctrl++", "a+b", "ctrl+shift+alt+super+meta+s"):
+            r = reply(self.out, self.cmd("input", {"action": "key", "keys": keys}))
+            self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), keys)
+        self.assertFalse([m for m in self.out.msgs() if m.get("name") == "approval"], "refused before any approval")
+        self.assertEqual(self.argvs, [])
+        cid = self.cmd("input", {"action": "key", "keys": "cmd+enter"})
+        ev = self.out.wait_for(lambda m: m.get("op") == "event" and m.get("name") == "approval")
+        self.assertEqual(ev["summary"], "press cmd+enter (super+Return)", "the approval says what is pressed")
+        self.plugin.on_approval(cid, True)
+        self.assertEqual(reply(self.out, cid)["op"], "ack")
+        self.assertEqual(self.argvs[-1], ["xdotool", "key", "--", "super+Return"])
+        self.boot_input("trusted")
+        for keys, sent in [("Return", "Return"), ("page_up", "Page_Up"), ("ctrl+shift+T", "ctrl+shift+T"), ("ctrl+-", "ctrl+minus"),
+                           ("option+F12", "alt+F12"), ("BackSpace", "BackSpace"), ("shift", "shift"), ("XF86AudioMute", "XF86AudioMute")]:
+            r = reply(self.out, self.cmd("input", {"action": "key", "keys": keys}))
+            self.assertEqual(r["op"], "ack", keys)
+            self.assertEqual(self.argvs[-1], ["xdotool", "key", "--", sent], keys)
+
+    def test_input_on_macos_refuses_an_unknown_key_before_approval(self):
+        self.boot_input("ask", platform="darwin", tool="cliclick", size=(1440, 900))
+        r = reply(self.out, self.cmd("input", {"action": "key", "keys": "Hello"}))
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "unsupported"))
+        self.assertFalse([m for m in self.out.msgs() if m.get("name") == "approval"])
+
     def test_input_on_macos_uses_cliclick(self):
         self.boot_input("trusted", platform="darwin", tool="cliclick", size=(1440, 900))
         reply(self.out, self.cmd("input", {"action": "right_click", "x": 640, "y": 400, "width": 1280, "height": 800}))
