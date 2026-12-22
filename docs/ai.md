@@ -173,6 +173,9 @@ When the machine is off or its model server is down, the request fails and says 
   started before the server or the offered models changed is not counted, and answers count in the order they began:
   a reply or a failure of one that began before the last counted answer or failure changes nothing. With no current
   speed, nothing is shown; the core and Bot take each telemetry frame whole, so a speed left out is gone there too.
+  When the ai plugin's process exits or restarts, the core stops sending its last frame (and sends empty frames if
+  nothing else is left), so Bot's machines list and OpenVibe.AI's ranking do not keep a speed from a process that is
+  gone ([protocol](protocol.md)).
 - It never acts on the machine, so it also runs while the machine's stop is latched.
 
 **Embeddings (v0.82.0, contracts 0.448.0).** `ai` `{"model", "input": ["text", …]}` → `{model, embeddings: [[number]],
