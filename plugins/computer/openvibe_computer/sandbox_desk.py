@@ -13,9 +13,10 @@ sandbox's two pipe ends, fds 3 and 4, one JSON line each way:
     {"id": n, "op": "xdotool", "argv": [...]}  -> {"id": n, "ok": bool, "out": "...", "err": "..."}
     {"id": n, "op": "stop"}                    -> {"id": n, "ok": true}, and the desktop ends
 
-Its first line is the ready message. It names the protocol it speaks (``"proto": 1``; a helper older than that says
-nothing and speaks 1) and, where the helper opened the display itself, the screen it got (``width``, ``height``). The
-plugin drives only a helper of its own protocol on the screen it asked for: anything else is ended, never guessed at.
+Its first line is the ready message. It names the protocol it speaks (``"proto": 1``) and the screen X opened
+(``width``, ``height``: what the X server says, not what was asked). The plugin drives only a helper of its own protocol
+that names both and opened the screen it asked for: anything else is ended, never guessed at. A helper older than the
+protocol says neither and speaks 1; it is taken, and its screen is ``"unknown"`` in the status, never "verified".
 
 The helper and what runs beside it belong to the person the desk is lent to: whatever it answers is theirs, so the
 plugin trusts none of it beyond its size (MAX_REPLY), its time (each call's timeout) and its shape.
@@ -99,9 +100,18 @@ for name, argv in APPS:
             time.sleep(0.5)
     except OSError:
         pass
-say({"ready": True, "apps": started, "proto": 1})
 def run(argv, timeout):
     return subprocess.run(argv, env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=HOME, timeout=timeout)
+# The screen X opened, as the X server says it: the plugin checks it against the size it asked for.
+try:
+    p = run(["xdotool", "getdisplaygeometry"], 10)
+    SW, SH = [int(n) for n in p.stdout.split()] if p.returncode == 0 else (0, 0)
+except Exception:
+    SW = SH = 0
+if SW <= 0 or SH <= 0:
+    say({"ready": False, "error": "the display's size could not be read"})
+    end(1)
+say({"ready": True, "apps": started, "proto": 1, "width": SW, "height": SH})
 for line in rd:
     try:
         req = json.loads(line.decode("utf-8", "replace"))
@@ -188,6 +198,7 @@ class SandboxDesktop:
         self.call_mu = threading.Lock()  # one request on the pipe at a time
         self.proc = self.out = self.inp = None
         self.width = self.height = self.since = None
+        self.screen = None  # "verified": the helper named the screen X opened and it is the one asked for; "unknown": a helper from before PROTO
         self.n = 0
         self.buf = bytearray()
         self.stderr_tail = []
@@ -234,7 +245,7 @@ class SandboxDesktop:
         if not self.running():
             return {"running": False, "available": self.available(), "sandboxed": True}
         return {"running": True, "width": self.width, "height": self.height, "since": int(self.since), "sandboxed": True,
-                "window_manager": self.window_manager()}
+                "window_manager": self.window_manager(), "screen": self.screen}
 
     def start(self, width=1280, height=800):
         with self.mu:
@@ -273,25 +284,33 @@ class SandboxDesktop:
                 why = (hello or {}).get("error") or "it did not answer in %d s" % START_S
                 self._end()
                 raise Fault("hardware", "the lent desktop did not start: %s%s" % (why, self._tail()))
-            self._check_hello(hello, width, height)
+            self.screen = self._check_hello(hello, width, height)
             self.width, self.height, self.since = width, height, self.clock()
             self.paths = {k: hello[k] for k in ("capture", "encoder") if isinstance(hello.get(k), str)}
             self.helper = hello.get("helper") if isinstance(hello.get("helper"), str) else None
             return self.status()
 
     def _check_hello(self, hello, width, height):
-        """End the helper unless it speaks PROTO and opened the screen asked for: input scaled to one size and sent to
-        another lands in the wrong place, and an answer of another protocol may not mean what it says."""
-        proto = hello.get("proto", PROTO)
+        """End the helper unless it speaks PROTO, names the screen X opened and that is the screen asked for: input
+        scaled to one size and sent to another lands in the wrong place, and an answer of another protocol may not mean
+        what it says. Answers "verified", or "unknown" for a helper from before PROTO (it names neither)."""
+        if "proto" not in hello:
+            return "unknown"
+        proto = hello["proto"]
         if type(proto) is not int or proto != PROTO:
             self._end()
             raise Fault("unsupported", "the lent desktop's helper speaks desk protocol %s and this Link speaks %d: install "
                                        "the Link and ov-desk from the same release" % (str(proto)[:16], PROTO))
-        got = (hello.get("width", width), hello.get("height", height))
+        got = (hello.get("width"), hello.get("height"))
+        if not all(type(n) is int and n > 0 for n in got):
+            self._end()
+            raise Fault("hardware", "the lent desktop's helper did not say the screen it opened (width and height): "
+                                    "install the Link and ov-desk from the same release")
         if got != (width, height):
             self._end()
             raise Fault("hardware", "the lent desktop opened a %sx%s screen, not the %dx%d asked for"
                         % (str(got[0])[:8], str(got[1])[:8], width, height))
+        return "verified"
 
     def stop(self):
         with self.mu:
@@ -422,7 +441,7 @@ class SandboxDesktop:
                 pass
         self.out = self.inp = None
         self.buf = bytearray()
-        self.width = self.height = self.since = None
+        self.width = self.height = self.since = self.screen = None
         if proc is None:
             return
         if proc.poll() is None:

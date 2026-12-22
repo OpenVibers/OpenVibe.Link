@@ -14,7 +14,8 @@ It speaks exactly the protocol of the Go helper (`openvibe-link desk-display`, `
 | `stop` | ends the desktop |
 
 Its ready message says `proto: 1` (the protocol, `PROTO` in serve.rs, the Go helper's `deskdisplay.Proto`) and the
-screen's `width` and `height`; the plugin drives only a helper of its own protocol on the screen it asked for.
+screen's `width` and `height` as X reports them; the plugin drives only a helper of its own protocol that names both
+and opened the screen it asked for.
 
 So the plugin can run either helper. It prefers `ov-desk` where the sandbox sees it (under /usr, /bin or /opt), then
 the Link's own binary, then the Python helper.

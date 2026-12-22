@@ -289,11 +289,24 @@ class HelperPipeTest(unittest.TestCase):
                     sys.exit(0)
             """
         d = self.stand_in('\n            say({"ready": True, "native": True, "proto": 1, "width": 800, "height": 600})' + serve)
-        self.assertEqual(d.start(800, 600)["width"], 800, "its own protocol on the screen asked for")
+        st = d.start(800, 600)
+        self.assertEqual((st["width"], st["screen"]), (800, "verified"), "its own protocol on the screen asked for")
         d.stop()
+        d = self.stand_in('\n            say({"ready": True, "native": True})' + serve)
+        st = d.start(800, 600)
+        self.assertEqual((st["running"], st["screen"]), (True, "unknown"), "a helper from before the protocol: its screen is not known")
+        d.stop()
+        unsaid = "did not say the screen it opened"
         for hello, why in (({"proto": 2, "width": 800, "height": 600}, "desk protocol 2"),
                            ({"proto": "1"}, "desk protocol 1 and this Link speaks 1"),
-                           ({"proto": 1, "width": 1280, "height": 800}, "opened a 1280x800 screen, not the 800x600")):
+                           ({"proto": 1, "width": 1280, "height": 800}, "opened a 1280x800 screen, not the 800x600"),
+                           ({"proto": 1}, unsaid),
+                           ({"proto": 1, "width": 800}, unsaid),
+                           ({"proto": 1, "height": 600}, unsaid),
+                           ({"proto": 1, "width": 800, "height": None}, unsaid),
+                           ({"proto": 1, "width": "800", "height": 600}, unsaid),
+                           ({"proto": 1, "width": True, "height": 600}, unsaid),
+                           ({"proto": 1, "width": 0, "height": 0}, unsaid)):
             d = self.stand_in("\n            say(%r)" % dict(hello, ready=True) + serve)
             with self.assertRaises(Fault) as e:
                 d.start(800, 600)
@@ -301,6 +314,70 @@ class HelperPipeTest(unittest.TestCase):
             self.assertFalse(d.running(), "a helper it cannot trust is ended: %r" % hello)
             with self.assertRaises(Fault):
                 d.shot()
+
+    def real_helper(self, geometry):
+        """The real HELPER on the pipe, with Xvfb, the apps and xdotool stood in for: xdotool getdisplaygeometry answers
+        geometry ("fail": it fails)."""
+        d = tempfile.mkdtemp(prefix="ov-helper-")
+        self.addCleanup(lambda: shutil.rmtree(d, ignore_errors=True))
+        path = os.path.join(d, "sandbox.py")
+        with open(path, "w") as f:
+            f.write(textwrap.dedent("""\
+                import os, subprocess, sys, time
+                geometry, home = sys.argv[1], sys.argv[2]
+                i = sys.argv.index("-c")
+                source, sys.argv = sys.argv[i + 1], ["-c"] + sys.argv[i + 2:]
+                os.environ["HOME"] = home
+                class Proc:
+                    pid = 0
+                    def __init__(self, argv, **kw):
+                        pass
+                    def poll(self):
+                        return None
+                    def terminate(self):
+                        pass
+                    def wait(self, timeout=None):
+                        return 0
+                    def kill(self):
+                        pass
+                class Done:
+                    def __init__(self, code, out):
+                        self.returncode, self.stdout, self.stderr = code, out, b""
+                def run(argv, **kw):
+                    if argv == ["xdotool", "getdisplaygeometry"]:
+                        return Done(1, b"") if geometry == "fail" else Done(0, geometry.encode())
+                    return Done(0, b"")
+                subprocess.Popen, subprocess.run = Proc, run
+                X = "/tmp/.X11-unix"
+                exists, makedirs, chmod = os.path.exists, os.makedirs, os.chmod
+                os.path.exists = lambda p: p == X + "/X0" or exists(p)
+                os.makedirs = lambda p, *a, **k: None if p == X else makedirs(p, *a, **k)
+                os.chmod = lambda p, *a, **k: None if p == X else chmod(p, *a, **k)
+                time.sleep = lambda s: None
+                exec(compile(source, "<helper>", "exec"), {"__name__": "__main__"})
+                """))
+        home = os.path.join(d, "home")
+        os.mkdir(home)
+        return SandboxDesktop(sandbox_argv=lambda: [sys.executable, path, geometry, home, "--"],
+                              apps=lambda w, h: [["wm", ["/usr/bin/openbox"]]], which=lambda n: "/usr/bin/" + n, exists=lambda p: True)
+
+    def test_the_python_helper_says_the_screen_x_opened(self):
+        d = self.real_helper("800 600\n")
+        st = d.start(800, 600)
+        self.assertEqual((st["running"], st["width"], st["height"], st["screen"]), (True, 800, 600, "verified"))
+        self.assertEqual(d.xdotool(["xdotool", "key", "--", "Return"])["ok"], True)
+        self.assertEqual(d.stop(), {"running": False, "stopped": True})
+        d = self.real_helper("1024 768\n")
+        with self.assertRaises(Fault) as e:
+            d.start(800, 600)
+        self.assertIn("opened a 1024x768 screen, not the 800x600", e.exception.message)
+        self.assertFalse(d.running())
+        for geometry in ("fail", "800\n", "wide tall\n"):
+            d = self.real_helper(geometry)
+            with self.assertRaises(Fault) as e:
+                d.start(800, 600)
+            self.assertIn("the display's size could not be read", e.exception.message, geometry)
+            self.assertFalse(d.running())
 
     def test_every_helper_says_the_same_protocol(self):
         self.assertEqual(PROTO, 1)
