@@ -323,6 +323,21 @@ text and keys are passed to the tool as arguments, never through a shell, and `k
 - **Closing.** It closes after `browser_idle_s` without a command and at the kill switch.
 - **Platforms.** Linux and macOS; not offered on Windows yet.
 
+### What this OS allows (`platform`, plan DESK-02)
+
+`describe` also carries `platform`: `os`, `session` (`x11`, `wayland`, `macos`, `windows`, `mobile` or `none`) and
+`surfaces`. Each surface (`screen`, `input`, `background`, `desk_desktop`, `desk_browser`) has one `status` and a short
+`why`:
+- `native`: the OS's own screen or input, with a tool found here (`import`, `xdotool`, ...).
+- `emulated`: on a desk the plugin made (Xvfb or a browser page of its own), not on your screen.
+- `unsupported`: this OS or session has no way the plugin uses: Windows screen and input, Wayland input, a phone.
+- `unknown`: it depends on something checked only by trying. On macOS, screen and input need the Screen Recording and
+  Accessibility permissions.
+
+`background` (a covered or minimized window, or while you use the machine) is never `native`: the plugin sees and
+clicks only the visible screen, so only a desk works in the background. The block says what the OS and the installed
+tools allow; your switches still decide what is offered.
+
 ### The private desk (`desk`, Link v0.15.0)
 
 An agent can work on a desk of its own instead of your screen (plan track K: Vibe's agent mode):

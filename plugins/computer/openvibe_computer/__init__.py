@@ -128,7 +128,7 @@ import urllib.parse
 
 from openvibe_plugin import Deferred, Fault, Plugin
 
-from . import watching
+from . import support, watching
 from .browser import PROFILE_MAX_BYTES, KEY_CODES, Browser, BrowserError, find_binary, find_headless_shell, profile_bytes
 from .origins import OriginError, allowed as origins_allow, parse_origins
 from .curtain import (Curtain, EnvPrintDetector, Hotkey, PasswordFieldDetector, SecretFileDetector, SiteDetector,
@@ -621,7 +621,18 @@ class Computer(Plugin):
                             "screen": page or (whole and bool(self._x11_tool())),
                             "named": True, "max_desks": self.desks.max_desks, "kinds": kinds,
                             "profiles": self._kept_profiles_supported()}
+        caps["platform"] = self._platform_support(tool)
         return caps
+
+    def _platform_support(self, tool):
+        """What this OS and its installed tools allow, surface by surface (support.py), switches aside."""
+        desks = []
+        if self.platform.startswith("linux") and self.desks.available():
+            desks.append("desktop")
+        if not self.platform.startswith("win") and find_binary(self.which, self.platform, self.browser_path):
+            desks.append("browser")
+        itool = self._input_tool()
+        return support.describe(self.platform, self.env, tool[0] if tool else None, itool, desks)
 
     def _kept_profiles_supported(self):
         return self.platform.startswith("linux") or self.platform == "darwin"
