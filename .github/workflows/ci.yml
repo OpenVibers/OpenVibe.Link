@@ -77,6 +77,9 @@ jobs:
           desk/target/release/ov-desk stream -display :93 -seconds 2 > /tmp/screen.h264
           test "$(head -c 4 /tmp/screen.h264 | od -An -tx1 | tr -d ' ')" = 00000001
           test "$(stat -c %s /tmp/screen.h264)" -gt 1000
+          # Many screenshots from one process: two requests on one pipe, two pictures back.
+          printf '{"id":1,"max_width":640}\n{"id":2,"max_width":320}\n' | desk/target/release/ov-desk shots -display :93 > /tmp/shots.json
+          grep -q '"ready":true' /tmp/shots.json && test "$(grep -c '"ok":true' /tmp/shots.json)" = 2
           kill %1
       # The tray's desktop notifications, against a fake notification server on a private session bus.
       - name: tray notifications (private D-Bus)

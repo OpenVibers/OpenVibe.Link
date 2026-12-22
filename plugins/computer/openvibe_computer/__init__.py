@@ -395,6 +395,8 @@ class Computer(Plugin):
         self.inputs = set()         # input tool processes (xdotool/cliclick), killed by stop and counted by the guard
         self.captures = set()       # screen capture processes, killed by stop
         self.children = set()       # pids of programs this plugin started (never reaped from under Popen)
+        self._shots = None          # the kept `ov-desk shots` helper (OPENVIBE_SCREEN_SHOTS_KEEP=1), or None
+        self._shots_mu = threading.Lock()
         self.generation = 0         # rises on every stop: work authorized before one never starts after it
         self._gate = threading.local()   # the generation of the closure this thread is running
         # Every exec'd program carries this in its environment, so a stop can find its descendants even after they
@@ -3265,6 +3267,10 @@ class Computer(Plugin):
         if not exe or not os.path.basename(exe).startswith("ov-desk") or getattr(self, "_shot_unsupported", False):
             return None
         e = env or self.env
+        if self.env.get("OPENVIBE_SCREEN_SHOTS_KEEP") == "1":
+            kept = self._kept_shot(exe, e, max_width)
+            if kept is not None:
+                return kept
         argv = [exe, "shot", "-display", e.get("DISPLAY", ":0"), "-max-width", str(int(max_width)), "-max-bytes", str(SCREEN_MAX_BYTES)]
         try:
             out = subprocess.run(argv, capture_output=True, timeout=15, env=dict(e))
@@ -3282,6 +3288,98 @@ class Computer(Plugin):
         if doc.get("format") != "jpeg" or not doc.get("content_b64"):
             return None
         return {"format": "jpeg", "width": int(doc["width"]), "height": int(doc["height"]), "content_b64": doc["content_b64"]}
+
+    def _kept_shot(self, exe, env, max_width):
+        """The screen from one kept `ov-desk shots` helper, or None (then `ov-desk shot` runs once, as before). Off
+        unless OPENVIBE_SCREEN_SHOTS_KEEP=1. A find or an input's two receipt pictures then start no process each: the
+        helper keeps the display open and answers a JSON line per picture. It is a capture process, so a stop kills it;
+        it ends by itself after a minute idle or when this plugin's pipe closes, and the next picture starts a new one."""
+        if getattr(self, "_shots_unsupported", False) or not hasattr(os, "read"):
+            return None
+        key = (exe, env.get("DISPLAY", ":0"), env.get("XAUTHORITY", ""))
+        with self._shots_mu:
+            for _ in range(2):   # a helper that ended while idle is started once more
+                srv = self._shots
+                if srv is not None and (srv["key"] != key or srv["proc"].poll() is not None):
+                    self._end_kept_shots_locked()
+                    srv = None
+                if srv is None:
+                    srv = self._start_kept_shots(exe, env, key)
+                    if srv is None:
+                        return None
+                srv["id"] += 1
+                line = json.dumps({"id": srv["id"], "max_width": int(max_width), "max_bytes": SCREEN_MAX_BYTES})
+                try:
+                    srv["proc"].stdin.write((line + "\n").encode())
+                    srv["proc"].stdin.flush()
+                except (OSError, ValueError):
+                    self._end_kept_shots_locked()
+                    continue
+                doc = self._kept_line(srv, 15)
+                if doc is None:
+                    self._end_kept_shots_locked()
+                    continue
+                if doc.get("id") != srv["id"] or not doc.get("ok") or doc.get("format") != "jpeg" or not doc.get("content_b64"):
+                    return None
+                return {"format": "jpeg", "width": int(doc["width"]), "height": int(doc["height"]), "content_b64": doc["content_b64"]}
+        return None
+
+    def _start_kept_shots(self, exe, env, key):
+        argv = [exe, "shots", "-display", key[1], "-idle-seconds", "60"]
+        try:
+            proc = self._spawn(argv, kind="capture", stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               start_new_session=True, env=dict(env))
+        except OSError:
+            return None
+        srv = {"key": key, "proc": proc, "buf": b"", "id": 0}
+        hello = self._kept_line(srv, 5)
+        if hello is None or not hello.get("ready"):
+            self._shots = srv
+            self._end_kept_shots_locked()
+            if proc.returncode == 2:
+                self._shots_unsupported = True   # an ov-desk without `shots`: `shot` once per picture, as before
+            return None
+        self._shots = srv
+        return srv
+
+    @staticmethod
+    def _kept_line(srv, timeout):
+        """The helper's next JSON line within timeout seconds, or None (it ended, hung or said something else)."""
+        import select
+        fd = srv["proc"].stdout.fileno()
+        end = time.monotonic() + timeout
+        while b"\n" not in srv["buf"]:
+            left = end - time.monotonic()
+            if left <= 0 or not select.select([fd], [], [], left)[0]:
+                return None
+            chunk = os.read(fd, 1 << 16)
+            if not chunk:
+                return None
+            srv["buf"] += chunk
+        line, srv["buf"] = srv["buf"].split(b"\n", 1)
+        try:
+            doc = json.loads(line)
+        except ValueError:
+            return None
+        return doc if isinstance(doc, dict) else None
+
+    def _end_kept_shots_locked(self):
+        srv, self._shots = self._shots, None
+        if srv is None:
+            return
+        proc = srv["proc"]
+        if proc.poll() is None:
+            self._kill(proc)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        for f in (proc.stdin, proc.stdout):
+            try:
+                f.close()
+            except OSError:
+                pass
+        self._forget(proc, "capture")
 
     # ---- the live screen --------------------------------------------------------------------------------------------
     @staticmethod

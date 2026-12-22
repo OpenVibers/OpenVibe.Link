@@ -254,6 +254,11 @@ You can watch your machine's screen live on openvibe.bot (**Your machines** → 
   with Pillow. On a 1280×800 screen at 640 wide, over 3 rounds of 40, CPU went from 165–169 ms to 11 ms a picture
   (−93%) and the wait from 145 ms to 14 ms. The pictures are about a quarter larger (24 KB against 19), since
   Pillow's optimized Huffman tables are not used. An older ov-desk, Wayland or `OPENVIBE_SCREEN_SHOT=0` keep the tool.
+- **One helper for many screenshots (off by default).** With `OPENVIBE_SCREEN_SHOTS_KEEP=1` in the Link's
+  environment, the plugin keeps one `ov-desk shots` running and asks it for each picture over a pipe, so a find or an
+  input's two receipt pictures no longer start a process and open the display each time. A stop kills it like any
+  capture; it ends by itself after a minute with no picture or when the plugin's pipe closes. An ov-desk without
+  `shots`, a helper that hangs (15 s) or a bad answer fall back to `ov-desk shot` once per picture.
 - **You are told.** The desktop says when it starts ("Your screen is live on OpenVibe"), and `openvibe-link status`
   shows `Screen: live … until …` while it runs.
 - **It ends** when its time is up, when you press Stop, when capturing fails five times in a row, and at once on
