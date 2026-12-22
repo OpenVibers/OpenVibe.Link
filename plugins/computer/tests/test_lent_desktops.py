@@ -315,6 +315,40 @@ class HelperPipeTest(unittest.TestCase):
             with self.assertRaises(Fault):
                 d.shot()
 
+    def test_legacy_and_modern_geometry(self):
+        """Only a helper that says nothing of its screen is taken as legacy; a size it does report must be whole and the
+        one asked for, with or without a protocol."""
+        serve = """
+            for line in rd:
+                req = json.loads(line)
+                say({"id": req["id"], "ok": True})
+                if req["op"] == "stop":
+                    sys.exit(0)
+            """
+        for hello, screen in (({}, "unknown"),
+                              ({"proto": 1, "width": 800, "height": 600}, "verified"),
+                              ({"width": 800, "height": 600}, "unknown")):
+            d = self.stand_in("\n            say(%r)" % dict(hello, ready=True, native=True) + serve)
+            st = d.start(800, 600)
+            self.assertEqual((st["running"], st["width"], st["height"], st["screen"]), (True, 800, 600, screen), hello)
+            d.stop()
+        unsaid = "did not say the screen it opened"
+        for hello, why in (({"width": 1280, "height": 800}, "opened a 1280x800 screen, not the 800x600"),
+                           ({"proto": 1, "width": 1280, "height": 800}, "opened a 1280x800 screen, not the 800x600"),
+                           ({"width": 800}, unsaid),
+                           ({"height": 600}, unsaid),
+                           ({"width": None, "height": None}, unsaid),
+                           ({"width": 800, "height": "600"}, unsaid),
+                           ({"width": 0, "height": 0}, unsaid),
+                           ({"width": True, "height": 600}, unsaid),
+                           ({"proto": 1, "width": 800}, unsaid)):
+            d = self.stand_in("\n            say(%r)" % dict(hello, ready=True, native=True) + serve)
+            with self.assertRaises(Fault) as e:
+                d.start(800, 600)
+            self.assertIn(why, e.exception.message, hello)
+            self.assertFalse(d.running(), "a helper whose screen does not add up is ended: %r" % hello)
+            self.assertEqual(d.status()["running"], False)
+
     def real_helper(self, geometry):
         """The real HELPER on the pipe, with Xvfb, the apps and xdotool stood in for: xdotool getdisplaygeometry answers
         geometry ("fail": it fails)."""

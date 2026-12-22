@@ -16,7 +16,8 @@ sandbox's two pipe ends, fds 3 and 4, one JSON line each way:
 Its first line is the ready message. It names the protocol it speaks (``"proto": 1``) and the screen X opened
 (``width``, ``height``: what the X server says, not what was asked). The plugin drives only a helper of its own protocol
 that names both and opened the screen it asked for: anything else is ended, never guessed at. A helper older than the
-protocol says neither and speaks 1; it is taken, and its screen is ``"unknown"`` in the status, never "verified".
+protocol says none of the three and speaks 1; it is taken, and its screen is ``"unknown"`` in the status, never
+"verified". One without a protocol that does name a size is held to the same size rule (both, whole, the one asked for).
 
 The helper and what runs beside it belong to the person the desk is lent to: whatever it answers is theirs, so the
 plugin trusts none of it beyond its size (MAX_REPLY), its time (each call's timeout) and its shape.
@@ -198,7 +199,7 @@ class SandboxDesktop:
         self.call_mu = threading.Lock()  # one request on the pipe at a time
         self.proc = self.out = self.inp = None
         self.width = self.height = self.since = None
-        self.screen = None  # "verified": the helper named the screen X opened and it is the one asked for; "unknown": a helper from before PROTO
+        self.screen = None  # "verified": the helper named the screen X opened and it is the one asked for; "unknown": a helper that names no protocol
         self.n = 0
         self.buf = bytearray()
         self.stderr_tail = []
@@ -293,11 +294,14 @@ class SandboxDesktop:
     def _check_hello(self, hello, width, height):
         """End the helper unless it speaks PROTO, names the screen X opened and that is the screen asked for: input
         scaled to one size and sent to another lands in the wrong place, and an answer of another protocol may not mean
-        what it says. Answers "verified", or "unknown" for a helper from before PROTO (it names neither)."""
-        if "proto" not in hello:
+        what it says. Answers "verified", or "unknown" for a helper from before PROTO: only one that names neither its
+        protocol nor any size is that, and a size a helper without a protocol does report is held to the same rule (both,
+        whole, the one asked for) and still never "verified"."""
+        legacy = "proto" not in hello
+        if legacy and "width" not in hello and "height" not in hello:
             return "unknown"
-        proto = hello["proto"]
-        if type(proto) is not int or proto != PROTO:
+        proto = hello.get("proto")
+        if not legacy and (type(proto) is not int or proto != PROTO):
             self._end()
             raise Fault("unsupported", "the lent desktop's helper speaks desk protocol %s and this Link speaks %d: install "
                                        "the Link and ov-desk from the same release" % (str(proto)[:16], PROTO))
@@ -310,7 +314,7 @@ class SandboxDesktop:
             self._end()
             raise Fault("hardware", "the lent desktop opened a %sx%s screen, not the %dx%d asked for"
                         % (str(got[0])[:8], str(got[1])[:8], width, height))
-        return "verified"
+        return "unknown" if legacy else "verified"
 
     def stop(self):
         with self.mu:

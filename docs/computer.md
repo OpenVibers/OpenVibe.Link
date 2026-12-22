@@ -559,7 +559,9 @@ only where both are on.
   when it cannot). The plugin ends a helper of another protocol ("install the Link and ov-desk from the same release"),
   one that names its protocol but not both `width` and `height`, and one whose screen is not the size it asked for, since
   every click is scaled to that size. Its status says `screen: "verified"`. A helper from before the protocol says
-  neither: it is taken as speaking 1 and its status says `screen: "unknown"`, never verified. A `desk start` on any desk
+  none of `proto`, `width` and `height`: it is taken as speaking 1 and its status says `screen: "unknown"`, never
+  verified. One without `proto` that does say a size is held to the same rule: missing one of the two, not a whole
+  number above 0, or not the size asked for, it is ended; else it too is `"unknown"`. A `desk start` on any desk
   that already runs takes it back only at the size asked for: one without `width` and `height` takes it as it runs, and
   another size is refused (`not_ready`, "stop it first") instead of quietly handing back the old screen.
 - **What `describe` says.** `desk.kinds` lists `desktop` when it is lent and the machine has everything a desktop needs
