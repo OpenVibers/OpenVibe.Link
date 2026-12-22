@@ -199,7 +199,11 @@ upgrade or `hello`; then `status` whenever a plugin changes state or faults and 
 `estop` and latch change. Bot reads `latched:true` as the device stopping the robot and latches it (only the owner
 clears that); `latched:false` is a report only. Plugin events (`cliff`, `picked_up`,
 `low_battery`, `heartbeat_lost`, …) travel in `telemetry.events` and are sent within 100 ms; sensor telemetry is sent
-at most every 500 ms (≤ 2 Hz, Bot's cap). There is no separate `event` message type.
+at most every 500 ms (≤ 2 Hz, Bot's cap). Each frame is whole: it carries the latest sensors of every plugin whose
+process is running, and Bot keeps a machine's last frame until the next. A plugin that is starting again, down or
+stopped is left out until its new process reports (its last readings, such as an AI speed, were measured by a process
+that is gone), and when that leaves nothing to report, three empty frames follow so Bot drops what it held (AW-03).
+There is no separate `event` message type.
 
 `fleet` is the OpenVibe.Codes runner's own probe (`openvibe-codes logins --json`) read as the Link's own user, once a
 minute and once per heartbeat when read: each agent's id, whether it is installed and signed in, and each limit
