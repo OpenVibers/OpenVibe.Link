@@ -339,11 +339,16 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   in a profile of its own (`browser_profile` + `-desk`). Without `desk` (or with `main`) they act on your own screen,
   as before.
 - **What a desk's picture shows** (plan item 170). A picture with a size is not yet a picture of anything: in the
-  12-13 checks of Computer's live view, the still loaded and stayed white. So every `screen` of a desk also answers
-  `frame`: `seq` (how many different pictures this desk has shown; it moves only when the picture changes, and starts
-  again when the desk stops), `changed` (this picture differs from the desk's last one) and, with Pillow, `blank` (the
-  whole picture is one colour, such as an empty white page). A viewer can then say "nothing has loaded yet" rather than
-  paint a white box, and skip a still it already has. Your own screen's `screen` answer is unchanged.
+  12-13 checks of Computer's live view, the still loaded and stayed white. So every `screen` of a desk (a browser desk,
+  a whole desk, a desktop lent to other people's agents) also answers `frame`: `seq` (how many different pictures this
+  run of the desk has shown; it moves only when the picture changes, and starts again with each run: a stop, the local
+  stop, or a desk that ended on its own and was started again), `changed` (this picture differs from the desk's last
+  one) and, with Pillow, `blank` (every pixel is the same colour, such as an empty white page; a light grey loading bar
+  is not blank). Pixels are compared, not bytes: the same picture at another `max_width`, as PNG or at another JPEG
+  quality is not a new one. Without Pillow a picture at another size or format cannot be compared, so `changed` is
+  left out and `seq` stays. A picture taken as its desk stopped carries no `frame`. A viewer can then say "nothing has
+  loaded yet" rather than paint a white box, and skip a still it already has. Your own screen's `screen` answer is
+  unchanged.
 - **Several desks at once** (Link v0.19.0, the Desks plan's step D1). Every `desk` command and every `screen`,
   `screen_stream`, `input` and `browser` command may name a desk: `"desk": "desk-<name>"` (lower-case letters, digits
   and dashes, up to 24 after `desk-`; `private` is the first desk, as before). Each desk is a separate computer for

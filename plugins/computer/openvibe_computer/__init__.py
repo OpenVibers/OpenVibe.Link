@@ -696,6 +696,7 @@ class Computer(Plugin):
         errors.extend(self._close_desk_browsers())
         self._end_desk_programs()
         self.desks.stop_all()
+        self.desk_frames.forget_all()   # every desk's count starts again with its next run
         self._drop_desk_profiles()
         self._kill_exec_descendants()
         self._reap_orphans()
@@ -1099,7 +1100,8 @@ class Computer(Plugin):
         page = bool(desk_name) and self.desks.kind(desk_name) == "browser"   # a browser desk: its page is its screen
         if cmd.kind == "screen" and page:
             width = _int(v.get("max_width"), "max_width", 320, 3840, 1280)
-            return self._start(cmd, lambda: self.desk_frames.note(desk_name, self._page_shot(desk_name, width, env=desk_env)))
+            life = self.desk_frames.life(desk_name)
+            return self._start(cmd, lambda: self.desk_frames.note(desk_name, self._page_shot(desk_name, width, env=desk_env), life))
         if cmd.kind == "screen":
             tool = self._x11_tool() if desk_env else self._screen_tool()
             if not tool:
@@ -1113,7 +1115,8 @@ class Computer(Plugin):
             width = _int(v.get("max_width"), "max_width", 320, 3840, 1280)
             if desk_name:
                 # A desk's picture says whether it is new and whether it shows anything (plan item 170).
-                return self._start(cmd, lambda: self.desk_frames.note(desk_name, self._screen(tool, width, env=desk_env)))
+                life = self.desk_frames.life(desk_name)
+                return self._start(cmd, lambda: self.desk_frames.note(desk_name, self._screen(tool, width, env=desk_env), life))
             return self._start(cmd, lambda: self._screen(tool, width, env=desk_env))
         if cmd.kind == "screen_stream":
             return self._screen_stream(v, env=desk_env, desk=desk_name, page=page)
@@ -1249,7 +1252,8 @@ class Computer(Plugin):
         self.desk_used[name] = self.clock()
         if cmd.kind == "screen":
             width = _int(v.get("max_width"), "max_width", 320, 3840, 1280)
-            return self._start(cmd, lambda: self._lent_shot(lent, width))
+            life = self.desk_frames.life(name)   # a lent desktop's picture says the same as any desk's (plan item 170)
+            return self._start(cmd, lambda: self.desk_frames.note(name, self._lent_shot(lent, width), life))
         if cmd.kind == "input":
             if not self.allow_input:
                 raise Fault("unsupported", "this machine does not allow mouse and keyboard input")
@@ -1450,6 +1454,9 @@ class Computer(Plugin):
                             self.profile_writers[profile] = claim
                     try:
                         st = self.desks.start(name, width, height, kind)
+                        if not active:
+                            # A new run of the desk (also after one that ended on its own): its count starts again.
+                            self.desk_frames.forget(name)
                         with self.mu:
                             if self._generation_changed():
                                 self.desks.stop(name)

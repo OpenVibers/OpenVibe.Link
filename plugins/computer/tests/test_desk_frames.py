@@ -20,19 +20,35 @@ from PIL import Image, ImageDraw  # noqa: E402
 from openvibe_computer import frames  # noqa: E402
 from test_computer import reply  # noqa: E402
 import test_desk  # noqa: E402
+import test_lent_desktops  # noqa: E402
 
 
-def jpeg(text=None, colour="white", size=(640, 400)):
-    im = Image.new("RGB", size, colour)
+def picture(text=None, colour="white", size=(640, 400), bar=None):
+    """One page drawn at 1280 x 800 and scaled to the size asked: the same picture at any size."""
+    im = Image.new("RGB", (1280, 800), colour)
+    draw = ImageDraw.Draw(im)
     if text:
-        ImageDraw.Draw(im).text((40, 40), text, fill="black")
+        for i in range(12):   # a page's worth of lines
+            draw.text((80, 80 + 52 * i), "%s %d" % (text, i), fill="black", font_size=28)
+    if bar:
+        draw.rectangle((0, 0, 1279, 3), fill=bar)   # a loading bar along the top
+    return im if size == im.size else im.resize(size)
+
+
+def jpeg(text=None, colour="white", size=(640, 400), quality=70, bar=None):
     buf = io.BytesIO()
-    im.save(buf, "JPEG", quality=70)
+    picture(text, colour, size, bar).save(buf, "JPEG", quality=quality)
     return buf.getvalue()
 
 
-def shot(data):
-    return {"format": "jpeg", "width": 640, "height": 400, "content_b64": base64.b64encode(data).decode("ascii")}
+def png(text=None, size=(640, 400)):
+    buf = io.BytesIO()
+    picture(text, size=size).save(buf, "PNG")
+    return buf.getvalue()
+
+
+def shot(data, fmt="jpeg", size=(640, 400)):
+    return {"format": fmt, "width": size[0], "height": size[1], "content_b64": base64.b64encode(data).decode("ascii")}
 
 
 class BlankTest(unittest.TestCase):
@@ -41,6 +57,14 @@ class BlankTest(unittest.TestCase):
         self.assertTrue(frames.blank(jpeg(colour="black", size=(1600, 900))))
         self.assertFalse(frames.blank(jpeg("Sign in")))
         self.assertIsNone(frames.blank(b"not a picture"))
+
+    def test_a_visible_grey_loading_bar_is_not_blank(self):
+        # Review of 8d62a7f: a light grey bar (240 on a white 255 page) was within the old spread of 16, and the 1/8
+        # draft decode thinned it further, so a page that was visibly loading was called blank.
+        for size in ((1280, 800), (640, 400)):
+            for grey in ((240, 240, 240), (241, 243, 244)):
+                self.assertFalse(frames.blank(jpeg(size=size, bar=grey)), (size, grey))
+        self.assertTrue(frames.blank(jpeg(colour=(250, 250, 250), size=(1280, 800))), "one light grey is still one colour")
 
     def test_without_pillow_it_does_not_guess(self):
         white = jpeg()
@@ -71,8 +95,49 @@ class FramesTest(unittest.TestCase):
         f.note("b", s)
         f.note("c", s)
         self.assertEqual(list(f.last), ["b", "c"])
+        self.assertEqual(len(f.last["c"].grid), 64 * 40 * 3, "a small thumbnail per desk, never the picture")
         self.assertEqual(f.note("x", {"format": "png"}), {"format": "png"})
         self.assertEqual(f.note("x", {"content_b64": "@@"}), {"content_b64": "@@"})
+
+    def test_another_size_or_format_of_the_same_picture_is_not_fresh(self):
+        # Review of 8d62a7f: the counter followed the bytes, so the same page asked at another max_width, re-encoded at
+        # another quality or sent as PNG counted as a new picture.
+        f = frames.Frames()
+        page = "Example Domain"
+        self.assertEqual(f.note("d", shot(jpeg(page)))["frame"], {"seq": 1, "changed": True, "blank": False})
+        for again in (shot(jpeg(page, size=(1280, 800)), size=(1280, 800)),
+                      shot(jpeg(page, size=(1280, 800), quality=90), size=(1280, 800)),
+                      shot(jpeg(page, size=(320, 200), quality=50), size=(320, 200)),
+                      shot(png(page), "png"),
+                      shot(jpeg(page))):
+            self.assertEqual(f.note("d", again)["frame"], {"seq": 1, "changed": False, "blank": False}, again["width"])
+        # A real change at another size still counts; and encoded alike, other pixels are another picture.
+        self.assertEqual(f.note("d", shot(jpeg("Sign in", size=(1280, 800)), size=(1280, 800)))["frame"]["seq"], 2)
+        self.assertEqual(f.note("d", shot(jpeg("Sign in!", size=(1280, 800)), size=(1280, 800)))["frame"]["seq"], 3)
+        self.assertEqual(f.note("d", shot(jpeg()))["frame"], {"seq": 4, "changed": True, "blank": True})
+
+    def test_without_pillow_another_size_is_not_called_fresh(self):
+        f = frames.Frames()
+        small, big, other = shot(jpeg("A")), shot(jpeg("A", size=(1280, 800)), size=(1280, 800)), shot(jpeg("B", size=(1280, 800)), size=(1280, 800))
+        with mock.patch.dict(sys.modules, {"PIL": None}):
+            self.assertEqual(f.note("d", small)["frame"], {"seq": 1, "changed": True})
+            self.assertEqual(f.note("d", big)["frame"], {"seq": 1},
+                             "it cannot compare the pixels, so it does not say the picture changed")
+            self.assertEqual(f.note("d", other)["frame"], {"seq": 2, "changed": True})
+
+    def test_a_picture_of_an_ended_run_is_not_counted(self):
+        f = frames.Frames()
+        life = f.life("d")
+        self.assertEqual(f.note("d", shot(jpeg("A")), life)["frame"]["seq"], 1)
+        f.note("d", shot(jpeg("B")), life)
+        f.forget("d")    # the desk stopped (and maybe started again) while a picture was being taken
+        late = shot(jpeg("C"))
+        self.assertEqual(f.note("d", late, life), late, "a picture of the old run carries no count")
+        self.assertNotEqual(f.life("d"), life)
+        self.assertEqual(f.note("d", shot(jpeg("C")), f.life("d"))["frame"], {"seq": 1, "changed": True, "blank": False})
+        f.note("e", shot(jpeg("C")))
+        f.forget_all()
+        self.assertEqual(f.note("e", shot(jpeg("C")))["frame"]["seq"], 1)
 
 
 class DeskScreenFramesTest(unittest.TestCase):
@@ -114,6 +179,86 @@ class DeskScreenFramesTest(unittest.TestCase):
             r = reply(self.out, self.cmd("screen", {}))
             self.assertEqual(r["op"], "ack", r)
             self.assertNotIn("frame", r["data"])
+        self.plugin.stop()
+
+    def browser_desk(self, pictures):
+        """A browser desk desk-a whose page shows these pictures in turn (at the max_width asked), then the last."""
+        class Page(test_desk.FakePageBrowser):
+            def screenshot(self, max_width):
+                self.calls.append(("screenshot", max_width))
+                text = pictures.pop(0) if len(pictures) > 1 else pictures[0]
+                size = (max_width, max_width * 5 // 8)
+                return shot(jpeg(text, size=size), size=size)
+        self.plugin.browser_factory = lambda binary, profile, headless, env=None: Page(binary, profile, headless, env)
+        self.assertEqual(reply(self.out, self.cmd("desk", {"action": "start", "desk": "desk-a", "kind": "browser"}))["op"], "ack")
+
+    def look(self, width=640):
+        r = reply(self.out, self.cmd("screen", {"desk": "desk-a", "max_width": width}))
+        self.assertEqual(r["op"], "ack", r)
+        return r["data"]["frame"]
+
+    def test_the_same_page_at_another_width_is_not_fresh(self):
+        self.boot("trusted", max_desks=1)
+        self.browser_desk(["Example Domain", "Example Domain", "Example Domain", "Sign in"])
+        self.assertEqual(self.look(640), {"seq": 1, "changed": True, "blank": False})
+        self.assertEqual(self.look(1280), {"seq": 1, "changed": False, "blank": False}, "a bigger still of the same page")
+        self.assertEqual(self.look(320), {"seq": 1, "changed": False, "blank": False})
+        self.assertEqual(self.look(1280), {"seq": 2, "changed": True, "blank": False})
+        self.plugin.stop()
+
+    def test_a_local_stop_starts_every_count_again(self):
+        # Review of 8d62a7f: the local stop (halt, the kill switch) stopped every desk but kept their counts, so the next
+        # run of a desk went on from the old run's number and called its first picture old.
+        self.boot("trusted", max_desks=1)
+        self.browser_desk(["", "Example Domain"])
+        self.assertEqual(self.look()["seq"], 1)
+        self.assertEqual(self.look()["seq"], 2)
+        self.plugin.stop()
+        self.assertEqual(reply(self.out, self.cmd("desk", {"action": "start", "desk": "desk-a", "kind": "browser"}))["op"], "ack")
+        self.assertEqual(self.look(), {"seq": 1, "changed": True, "blank": False})
+        self.plugin.stop()
+
+    def test_a_desk_that_ended_on_its_own_starts_its_count_again(self):
+        self.boot("trusted", max_desks=1)
+        self.browser_desk(["", "Example Domain"])
+        self.look()
+        self.assertEqual(self.look()["seq"], 2)
+        gone = self.plugin.desks.get("desk-a")
+        if gone.runtime is not None:
+            self.addCleanup(gone.runtime.cleanup)
+        gone.on = False   # it ended without a stop (its browser or the machine let it go)
+        self.assertEqual(reply(self.out, self.cmd("desk", {"action": "start", "desk": "desk-a", "kind": "browser"}))["op"], "ack")
+        self.assertEqual(self.look(), {"seq": 1, "changed": True, "blank": False})
+        # Starting a desk that already runs is not a new run: its count goes on.
+        self.assertEqual(reply(self.out, self.cmd("desk", {"action": "start", "desk": "desk-a", "kind": "browser"}))["op"], "ack")
+        self.assertEqual(self.look(), {"seq": 1, "changed": False, "blank": False})
+        self.plugin.stop()
+
+
+class LentDesktopFramesTest(unittest.TestCase):
+    # Review of 8d62a7f: a desktop lent to other people's agents answered screen without frame.
+    boot = test_lent_desktops.LentDesktopTest.boot
+    cmd = test_lent_desktops.LentDesktopTest.cmd
+
+    def test_a_lent_desktop_says_it_too(self):
+        self.boot(desk_shared_kinds=["browser", "desktop"])
+        self.assertEqual(self.cmd("desk", {"action": "start", "desk": "desk-a", "kind": "desktop"})["op"], "ack")
+        [d] = [d for d in self.lent if d.on]
+        d.shot = lambda max_width=0, max_bytes=0: ("jpeg", jpeg(), 640, 400)   # the Go helper's JPEG at size
+        r = self.cmd("screen", {"desk": "desk-a", "max_width": 640})
+        self.assertEqual(r["data"]["frame"], {"seq": 1, "changed": True, "blank": True}, r)
+        self.assertEqual(self.cmd("screen", {"desk": "desk-a", "max_width": 640})["data"]["frame"],
+                         {"seq": 1, "changed": False, "blank": True})
+        d.shot = lambda max_width=0, max_bytes=0: ("png", png("Terminal"))   # the Python helper's PNG, encoded here
+        self.assertEqual(self.cmd("screen", {"desk": "desk-a", "max_width": 640})["data"]["frame"],
+                         {"seq": 2, "changed": True, "blank": False})
+        # Stopped and lent again, it starts at one.
+        self.assertEqual(self.cmd("desk", {"action": "stop", "desk": "desk-a"})["op"], "ack")
+        self.assertEqual(self.cmd("desk", {"action": "start", "desk": "desk-a", "kind": "desktop"})["op"], "ack")
+        [d] = [d for d in self.lent if d.on]
+        d.shot = lambda max_width=0, max_bytes=0: ("png", png("Terminal"))
+        self.assertEqual(self.cmd("screen", {"desk": "desk-a", "max_width": 640})["data"]["frame"],
+                         {"seq": 1, "changed": True, "blank": False})
         self.plugin.stop()
 
 
