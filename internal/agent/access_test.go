@@ -124,3 +124,40 @@ func TestEveryRelayScopeMapsToItsLocalFeature(t *testing.T) {
 		t.Fatal("capability mapping")
 	}
 }
+
+// A computer action's level goes beside its data in the relay body, never inside it: the computer plugin refuses a
+// field its kind does not read (plan item 13), so a "level":"observe" left in an fs read to an observe-level machine
+// would be refused where it used to run. The target strips it too, for a Link that still sends it there.
+func TestComputerRelayLevelLeavesTheActionData(t *testing.T) {
+	for _, tc := range []struct{ in, level, data string }{
+		{`{"op":"read","path":"/tmp/a","level":"observe"}`, "observe", `{"op":"read","path":"/tmp/a"}`},
+		{`{"action":"click","x":1,"y":2,"level":"full"}`, "full", `{"action":"click","x":1,"y":2}`},
+		{`{"op":"stat","path":"/tmp/a"}`, "ask", `{"op":"stat","path":"/tmp/a"}`},
+		{`{"op":"stat","level":"root"}`, "ask", `{"op":"stat"}`},
+		{`{"op":"stat","level":5}`, "ask", `{"op":"stat"}`},
+		{`{"level":null}`, "ask", `{}`},
+		{`{}`, "ask", `{}`},
+	} {
+		level, data, ok := computerRelayData(json.RawMessage(tc.in))
+		if !ok || level != tc.level {
+			t.Fatalf("%s: level %q ok %v, want %q", tc.in, level, ok, tc.level)
+		}
+		var got, want map[string]any
+		if json.Unmarshal(data, &got) != nil || json.Unmarshal([]byte(tc.data), &want) != nil {
+			t.Fatalf("%s: data %s", tc.in, data)
+		}
+		if _, left := got["level"]; left || len(got) != len(want) {
+			t.Fatalf("%s: data %s, want %s", tc.in, data, tc.data)
+		}
+		for key, value := range want {
+			if gotValue, present := got[key]; !present || gotValue != value {
+				t.Fatalf("%s: data %s, want %s", tc.in, data, tc.data)
+			}
+		}
+	}
+	for _, bad := range []string{`[1]`, `null`, `"fs"`, `{`} {
+		if _, _, ok := computerRelayData(json.RawMessage(bad)); ok {
+			t.Fatalf("%s accepted as a computer action", bad)
+		}
+	}
+}

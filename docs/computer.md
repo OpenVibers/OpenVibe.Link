@@ -114,6 +114,9 @@ latch, never this computer.
 `input` and `browser`, plus `find` (`screen`), `target`, `receipt` and `copilot` (`input`), and `copilot`, `page_check`'s,
 the saved sign-ins' and the blind fill's fields (`browser`). Any other field, a misspelled one too, is refused with
 `bad_value` naming it, before the owner is asked or anything runs; it is never ignored.
+A computer action used from another machine (`machine_use`, scope `computer`) may still carry `level` in its data: the
+sending Link moves it beside the data, where the target checks it against its own level, and never passes it to the
+plugin.
 
 A program runs in its own process group with the Link account's rights, at most 2 at a time, and is killed at
 `timeout_s` (the owner's `timeout_s` is the cap). A write with `overwrite` replaces the file atomically. Screens come

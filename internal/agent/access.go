@@ -414,9 +414,10 @@ func (n *Agent) machineUse(raw json.RawMessage) localctl.Response {
 	if len(args.Data) == 0 {
 		args.Data = json.RawMessage(`{}`)
 	}
+	level := ""
 	if args.Scope == "computer" {
-		var object map[string]any
-		if json.Unmarshal(args.Data, &object) != nil || object == nil {
+		var ok bool
+		if level, args.Data, ok = computerRelayData(args.Data); !ok {
 			return localctl.Response{Error: "a computer action must be a JSON object"}
 		}
 	}
@@ -477,7 +478,6 @@ func (n *Agent) machineUse(raw json.RawMessage) localctl.Response {
 	}
 	body := map[string]any{"id": bodyID, "action": args.Action, "data": args.Data}
 	if args.Scope == "computer" {
-		level := requestedComputerLevel(args.Data)
 		body["level"] = level
 	}
 	bodyJSON, err := json.Marshal(body)
@@ -553,16 +553,32 @@ func (n *Agent) machineUse(raw json.RawMessage) localctl.Response {
 	}
 }
 
-func requestedComputerLevel(raw json.RawMessage) string {
-	var object struct {
-		Level string `json:"level"`
+// computerRelayData splits the level a caller asks for out of a computer action's data. The level travels beside the
+// data in the relay body, where the target checks it against its own; the data goes to the computer plugin, which
+// refuses any field its kind does not read (plan item 13), so "level" must not stay in it. A missing or unknown level
+// asks for "ask". ok is false when the data is not a JSON object.
+func computerRelayData(raw json.RawMessage) (level string, data json.RawMessage, ok bool) {
+	var object map[string]json.RawMessage
+	if json.Unmarshal(raw, &object) != nil || object == nil {
+		return "", raw, false
 	}
-	_ = json.Unmarshal(raw, &object)
-	switch object.Level {
-	case "observe", "ask", "trusted", "full":
-		return object.Level
+	level = "ask"
+	var asked string
+	if json.Unmarshal(object["level"], &asked) == nil {
+		switch asked {
+		case "observe", "ask", "trusted", "full":
+			level = asked
+		}
 	}
-	return "ask"
+	if _, present := object["level"]; !present {
+		return level, raw, true
+	}
+	delete(object, "level")
+	rest, err := json.Marshal(object)
+	if err != nil {
+		return "", raw, false
+	}
+	return level, rest, true
 }
 
 func computerRank(level string) int {
@@ -788,10 +804,17 @@ func (n *Agent) dispatchRelay(session *machineRelay, scope string, request relay
 		if !json.Valid(request.Data) {
 			return true, nil, errors.New("invalid command data")
 		}
+		value := request.Data
+		if scope == "computer" {
+			// A Link from before plan item 13 also left the level in the data; the plugin would refuse it there.
+			if _, rest, ok := computerRelayData(value); ok {
+				value = rest
+			}
+		}
 		n.mu.Lock()
 		n.relaySources[request.ID] = relaySource{to: session.Peer, scope: scope, relay: session.ID, bodyID: request.ID}
 		n.mu.Unlock()
-		n.command(protocol.Command{ID: request.ID, Kind: request.Action, Value: request.Data, Operator: &protocol.Operator{Subject: session.Peer, Role: "machine"}}, time.Now().UnixMilli(), 0, mono.Now())
+		n.command(protocol.Command{ID: request.ID, Kind: request.Action, Value: value, Operator: &protocol.Operator{Subject: session.Peer, Role: "machine"}}, time.Now().UnixMilli(), 0, mono.Now())
 		return false, nil, nil
 	}
 }
