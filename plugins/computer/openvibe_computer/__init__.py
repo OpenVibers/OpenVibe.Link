@@ -107,11 +107,13 @@ import contextlib
 import ctypes
 import getpass
 import hashlib
+import hmac
 import json
 import http.client
 import ipaddress
 import os
 import re
+import secrets
 import socket
 import ssl
 import shlex
@@ -155,6 +157,13 @@ MAX_STDIN = 64 * 1024
 MAX_LIST = 1000
 MAX_RUNNING = 2
 MAX_WAITING = 8
+# Plan item 310: a routine that held is resumed only by the token the Link answered it with (its checkpoint is the
+# Link's, never the caller's), for an hour, and only a few at a time. The revisions the person at the machine approved
+# are kept for this run of the Link: after a restart a routine asks again.
+ROUTINE_HOLD_S = 3600
+MAX_ROUTINE_HELD = 32
+MAX_ROUTINE_REVISIONS = 256
+ROUTINE_RESUME = re.compile(r"[A-Za-z0-9_-]{22,64}")
 # An approval from the desktop (the notification's button or the macOS dialog) is not taken while the agent drives the
 # mouse or keyboard, nor this many seconds after: an approved click must not land on another request's Approve button.
 INPUT_GUARD_S = 2.0
@@ -386,6 +395,9 @@ class Computer(Plugin):
         self.input_ended = None
         self.approval_timeout_s = 120
         self.pending = {}  # command id -> ((run, threaded), expires_at, summary)
+        self.routine_revisions = {}   # (name, version) -> digest of the revision the person at the machine approved
+        self.routine_held = {}        # resume token -> where a held routine stands (digest, inputs, checkpoint, desk)
+        self._routine_key = secrets.token_bytes(32)   # keys the held runs' input fingerprints; never leaves this process
         # Copilot (Link automations step 2): every input and browser step is a proposal the person accepts, edits or
         # skips (config copilot: true), or the steps a command asks for (its copilot: true). Never above the level.
         self.copilot = False
@@ -1144,7 +1156,8 @@ class Computer(Plugin):
             return self._act(cmd, level, self._driving(run), summary, threaded=True)
         if cmd.kind == "browser":
             copilot = self._copilot_wanted(v)
-            run, summary, acting = self._browser_op(v, level, env=desk_env, desk=desk_name)
+            run, summary, acting = self._browser_op(v, level, env=desk_env, desk=desk_name,
+                                                    deadline=(cmd.deadline, self._deadline_clock()))
             action = v.get("action")
             if acting and action not in COPILOT_BROWSER and v.get("copilot") is True:
                 raise Fault("bad_value", "copilot proposes the browser's %s steps; %s keeps its own approval"
@@ -1157,8 +1170,9 @@ class Computer(Plugin):
                 return self._act(cmd, "trusted", run, summary, threaded=True)
             if acting and copilot and action in COPILOT_BROWSER:
                 return self._propose(cmd, level, self._browser_plan(v, run, desk_env, desk_name))
-            if action == "routine" and v.get("confirm") and RANK[level] >= RANK["ask"]:
-                # A step that asks to be confirmed is confirmed by the person at the machine, at every level.
+            if action == "routine" and getattr(run, "person_first", False) and RANK[level] >= RANK["ask"]:
+                # A revision new on this machine, and a step that asks to be confirmed, are the person's at the machine,
+                # at every level (ask, trusted and full).
                 return self._act(cmd, "ask", run, summary, threaded=True)
             if acting:
                 return self._act(cmd, level, run, summary, threaded=True)
@@ -2753,8 +2767,44 @@ class Computer(Plugin):
             raise Fault("not_allowed", "%s is outside the task's origins" % u.hostname)
         return raw
 
-    def _browser_op(self, v, level, env=None, desk=None):
-        """(run, summary, acting) for one browser action; nothing is opened or clicked before run()."""
+    def _routine_known(self, plan, revision):
+        """Whether the person at the machine approved this exact revision of the routine. A name and version approved
+        with other steps is refused: an approved revision never changes, a change is a new version."""
+        with self.mu:
+            known = self.routine_revisions.get((plan["name"], plan["version"]))
+        if known is not None and not hmac.compare_digest(known, revision):
+            raise Fault("not_allowed", "routine %r version %d was approved on this machine with other steps: a change "
+                        "is a new version" % (_plain(plan["name"])[:80], plan["version"]))
+        return known is not None
+
+    def _routine_approved(self, plan, revision):
+        """Keep the revision the person just approved (at the moment it runs, after the approval)."""
+        key = (plan["name"], plan["version"])
+        with self.mu:
+            known = self.routine_revisions.get(key)
+            if known is not None and not hmac.compare_digest(known, revision):
+                raise Fault("not_allowed", "routine %r version %d was approved on this machine with other steps"
+                            % (_plain(plan["name"])[:80], plan["version"]))
+            self.routine_revisions.pop(key, None)
+            self.routine_revisions[key] = revision
+            while len(self.routine_revisions) > MAX_ROUTINE_REVISIONS:
+                self.routine_revisions.pop(next(iter(self.routine_revisions)))
+
+    def _routine_hold(self, held):
+        """A resume token for where a routine held. Only this Link issues one, and each is used once."""
+        token = secrets.token_urlsafe(24)
+        with self.mu:
+            now = self.clock()
+            for t in [t for t, h in self.routine_held.items() if h["expires"] <= now]:
+                del self.routine_held[t]
+            while len(self.routine_held) >= MAX_ROUTINE_HELD:
+                del self.routine_held[min(self.routine_held, key=lambda t: self.routine_held[t]["expires"])]
+            self.routine_held[token] = dict(held, expires=now + ROUTINE_HOLD_S)
+        return token
+
+    def _browser_op(self, v, level, env=None, desk=None, deadline=None):
+        """(run, summary, acting) for one browser action; nothing is opened or clicked before run(). deadline is the
+        command's (instant, clock): a routine looks at it again before each effect."""
         binary = self._browser_binary()
         if not binary:
             raise Fault("unsupported", "no browser on this machine (Chromium, Chrome, Edge or Brave), or this machine does not allow it")
@@ -2805,13 +2855,32 @@ class Computer(Plugin):
                 raise Fault("bad_value", "blind fill grant is invalid")
         if action == "press" and key not in KEY_CODES:
             raise Fault("bad_value", "key is one of %s" % ", ".join(sorted(KEY_CODES)))
+        resume, held, revision, fingerprint, person_first = None, None, None, None, False
         if action == "routine":   # plan item 310: an approved routine, replayed on the page in front without a model
             def origin_ok(o):
                 return bool(EXACT_HTTPS_ORIGIN.fullmatch(o)) and origins_allow(o + "/", origins)
+            if "from" in v:
+                raise Fault("bad_value", "a routine resumes only where it held: send the resume token it answered")
+            resume = v.get("resume")
+            if resume is not None:
+                if not isinstance(resume, str) or not ROUTINE_RESUME.fullmatch(resume):
+                    raise Fault("bad_value", "resume is the token a held routine answered")
+                with self.mu:
+                    held = self.routine_held.get(resume)
+                if held is None or held["expires"] <= self.clock():
+                    raise Fault("not_allowed", "no routine waits here under that resume token (it resumed already, "
+                                "it expired or the Link restarted): start it again")
             try:
-                plan = _routine.check(v.get("routine"), v.get("inputs", {}), origin_ok, KEY_CODES, MAX_TYPE, v.get("from", 0), v.get("confirm"))
+                plan = _routine.check(v.get("routine"), v.get("inputs", {}), origin_ok, KEY_CODES, MAX_TYPE,
+                                      held["start"] if held else 0, v.get("confirm"))
             except _routine.RoutineError as e:
                 raise Fault("bad_value", str(e))
+            revision = _routine.digest(plan)
+            fingerprint = hmac.new(self._routine_key, _routine.canonical(v.get("inputs", {})), hashlib.sha256).hexdigest()
+            if held is not None and not (hmac.compare_digest(held["revision"], revision) and hmac.compare_digest(
+                    held["inputs"], fingerprint) and held["desk"] == (desk if env else "main")):
+                raise Fault("not_allowed", "the held routine was another revision, other inputs or another desk")
+            person_first = bool(v.get("confirm")) or not self._routine_known(plan, revision)
         width = _int(v.get("max_width"), "max_width", 320, 2560, 1280)
 
         lock_key = desk if env else "main"
@@ -2892,8 +2961,7 @@ class Computer(Plugin):
                     elif action == "press":
                         out = b.press(key)
                     elif action == "routine":
-                        out = _routine.replay(plan, v.get("inputs", {}), b.routine_driver(), v.get("from", 0), v.get("confirm") or [],
-                                              stopped=self._generation_changed)
+                        return routine_run(b)
                     else:
                         out = b.back()
                     self._browser_result(b, out)
@@ -2909,6 +2977,36 @@ class Computer(Plugin):
                     return out
             except BrowserError as e:
                 raise Fault(e.code, e.message)
+
+        def routine_run(b):
+            """Replay under the browser's lock. The receipt carries no page content, so even a browser a stop retired
+            answers it: whoever sent the routine learns which step may have happened."""
+            if held is not None:
+                with self.mu:   # used once: a second resume of the same hold finds nothing
+                    if self.routine_held.pop(resume, None) is not held:
+                        raise Fault("not_allowed", "this held routine resumed already: start it again")
+            if level == "ask" or person_first:   # the person at the machine approved this revision just now
+                self._routine_approved(plan, revision)
+            authorized = RANK["ask"] if (level == "ask" or person_first) else RANK[level]
+
+            def guard():   # asked before every effect, not once per command
+                if self._generation_changed() or getattr(b, "retired", False):
+                    return "stopped"
+                now = self.effective_level()
+                if now == "observe":
+                    return "stopped"
+                if RANK[now] < authorized:
+                    return "level"
+                if deadline is not None and deadline[1]() >= deadline[0]:
+                    return "expired"
+                return None
+
+            out = _routine.replay(plan, v.get("inputs", {}), b.routine_driver(), held["start"] if held else 0,
+                                  v.get("confirm") or [], guard=guard, uncertain=bool(held and held["uncertain"]))
+            if out["state"] == "held":
+                out["resume"] = self._routine_hold({"revision": revision, "inputs": fingerprint, "start": out["checkpoint"],
+                                                    "uncertain": "uncertain" in out, "desk": lock_key})
+            return out
 
         where = "" if not env else (" on the private desk" if desk == "private" else " on desk %s" % desk)
         if action == "open":
@@ -2929,13 +3027,20 @@ class Computer(Plugin):
         elif action == "back":
             summary = "go back in the browser%s" % where
         elif action == "routine":
-            start, steps = v.get("from", 0), plan["steps"]
+            start, steps = held["start"] if held else 0, plan["steps"]
             typed = ", ".join("%s (%d characters)" % (n, len(t)) for n, t in sorted(v.get("inputs", {}).items()))
-            summary = "run the routine %r version %d on %s in the browser%s: steps %d to %d of %d%s%s" % (
-                _plain(plan["name"])[:80], plan["version"], plan["origin"], where, start + 1, len(steps), len(steps),
+            new = "" if not person_first or self._routine_known(plan, revision) else (
+                ", new on this machine: %s" % ", ".join("%s (%s%s)" % (s["id"], s["do"], ", confirm" if s.get("confirm") else "")
+                                                     for s in steps)[:400])
+            again = ("; step %s may have happened: it is looked at again, never sent again" % steps[start]["id"]
+                     if held and held["uncertain"] else "")
+            summary = "run the routine %r version %d (revision %s%s) on %s in the browser%s: steps %d to %d of %d%s%s%s" % (
+                _plain(plan["name"])[:80], plan["version"], revision[:16], _plain(new), plan["origin"], where,
+                start + 1, len(steps), len(steps), again,
                 "; types " + typed if typed else "", "; confirms " + ", ".join(v["confirm"]) if v.get("confirm") else "")
         else:
             summary = "%s the browser%s" % (action, where)
+        run.person_first = person_first
         return run, summary, action in BROWSER_ACTS
 
     def _input_tool(self):

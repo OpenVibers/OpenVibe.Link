@@ -40,16 +40,27 @@ class Page:
 
     def __init__(self, counts=None, shows=("Sent",), origin=ORIGIN, act=None):
         self.counts, self.shows, self.at, self.acts, self.act_answer = counts or {}, list(shows), origin, [], act or {}
+        self.front, self.on_act, self.on_locate = "tab-1", None, None
+
+    def context(self):
+        return self.front
 
     def origin(self):
         return self.at
 
     def locate(self, match):
+        if self.on_locate:
+            self.on_locate()
         return [self.counts.get(tuple(c), 1) for c in match]
 
     def act(self, step, pick, origin, value):
         self.acts.append((step["id"], pick, value))
-        return self.act_answer.get(step["id"], "ok")
+        if self.on_act:
+            self.on_act(step)
+        answer = self.act_answer.get(step["id"], "ok")
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
     def seen(self, expect):
         return expect.get("text") in self.shows if "text" in expect else False
@@ -80,17 +91,47 @@ class ReplayTest(unittest.TestCase):
         out = R.replay(check(routine(), start=1, confirmed=["send"]), {"note": SECRET}, page, start=1, confirmed=["send"])
         self.assertEqual((out["state"], out["checkpoint"]), ("done", 2))
 
-    def test_a_failed_step_is_never_a_checkpoint_and_retries_are_bounded(self):
+    def test_retries_look_for_the_element_again_and_are_bounded(self):
+        r = routine()
+        r["steps"][1].update(retries=2, confirm=False)
+        page = Page(counts={("button", ".primary"): 0, ("#send",): 0})
+        out = R.replay(check(r), {"note": SECRET}, page)
+        self.assertEqual((out["hold"], out["at"], out["checkpoint"], out["tries"]), ("not_found", "send", 1, 3))
+        self.assertEqual([s["id"] for s in out["steps"]], ["type"], "the failed step is not in the receipt as done")
+        self.assertEqual([a[0] for a in page.acts], ["type"], "nothing was clicked: nothing fit")
+        page = Page()   # the page script found two by the time it ran: nothing was sent, look again
+        answers = iter(["ambiguous", "ok"])
+        page.act = lambda step, pick, origin, value: (page.acts.append(step["id"]), next(answers) if step["id"] == "send" else "ok")[1]
+        out = R.replay(check(r), {"note": SECRET}, page)
+        self.assertEqual((out["state"], out["steps"][1]["tries"]), ("done", 2))
+
+    def test_uncertain_receipt_an_unverified_effect_is_never_sent_again(self):
         r = routine()
         r["steps"][1].update(retries=2, confirm=False)
         page = Page(shows=())
         out = R.replay(check(r), {"note": SECRET}, page)
-        self.assertEqual((out["hold"], out["at"], out["checkpoint"], out["tries"]), ("not_verified", "send", 1, 3))
-        self.assertEqual([s["id"] for s in out["steps"]], ["type"], "the failed step is not in the receipt as done")
-        self.assertEqual([a[0] for a in page.acts], ["type", "send", "send", "send"])
-        page.shows = ["Sent"]
-        again = R.replay(check(r, start=out["checkpoint"]), {"note": SECRET}, page, start=out["checkpoint"])
-        self.assertEqual((again["state"], again["checkpoint"]), ("done", 2), "resumes at the failed step, not past it")
+        self.assertEqual((out["state"], out["hold"], out["at"], out["checkpoint"]), ("held", "uncertain", "send", 1))
+        self.assertEqual(out["uncertain"], {"id": "send", "do": "click", "tries": 1, "candidate": 0})
+        self.assertEqual([s["id"] for s in out["steps"]], ["type"], "an uncertain step is not done")
+        self.assertEqual([a[0] for a in page.acts], ["type", "send"], "the click is sent once, retries or not")
+        # Resuming at an uncertain step only looks: not shown yet, it stays uncertain and nothing is sent.
+        again = R.replay(check(r, start=1), {"note": SECRET}, page, start=1, uncertain=True)
+        self.assertEqual((again["hold"], again["uncertain"]["id"]), ("uncertain", "send"))
+        self.assertEqual([a[0] for a in page.acts], ["type", "send"])
+        page.shows = ["Sent"]   # it did happen: the resume confirms it and goes on, still without clicking again
+        again = R.replay(check(r, start=1), {"note": SECRET}, page, start=1, uncertain=True)
+        self.assertEqual((again["state"], again["steps"]), ("done", [{"id": "send", "do": "click", "tries": 0, "outcome": "verified"}]))
+        self.assertEqual([a[0] for a in page.acts], ["type", "send"])
+
+    def test_uncertain_receipt_a_browser_failing_while_it_acts_is_uncertain(self):
+        page = Page(act={"send": RuntimeError("the browser went away")})
+        out = R.replay(check(routine()), {"note": SECRET}, page, confirmed=["send"])
+        self.assertEqual((out["hold"], out["uncertain"]["id"], out["checkpoint"]), ("uncertain", "send", 1))
+        page = Page()
+        page.locate = lambda match: (_ for _ in ()).throw(RuntimeError("gone"))   # before any effect: lost, not uncertain
+        out = R.replay(check(routine()), {"note": SECRET}, page, confirmed=["send"])
+        self.assertEqual((out["hold"], out["at"], page.acts), ("lost", "type", []))
+        self.assertNotIn("uncertain", out)
 
     def test_no_unique_element_holds_without_acting_or_healing(self):
         for counts, why in (({("button", ".primary"): 2, ("#send",): 3}, "ambiguous"), ({("button", ".primary"): 0, ("#send",): 0}, "not_found")):
@@ -101,10 +142,30 @@ class ReplayTest(unittest.TestCase):
 
     def test_it_holds_off_its_origin_when_stopped_and_on_a_refused_element(self):
         self.assertEqual(R.replay(check(routine()), {"note": SECRET}, Page(origin="https://other.example"))["hold"], "left_origin")
-        self.assertEqual(R.replay(check(routine()), {"note": SECRET}, Page(), stopped=lambda: True)["hold"], "stopped")
+        self.assertEqual(R.replay(check(routine()), {"note": SECRET}, Page(), guard=lambda: "stopped")["hold"], "stopped")
         page = Page(act={"send": "outside_origin"})
         out = R.replay(check(routine()), {"note": SECRET}, page, confirmed=["send"])
         self.assertEqual((out["hold"], out["checkpoint"]), ("outside_origin", 1))
+
+    def test_context_cancel_deadline_checked_right_before_each_effect(self):
+        # A stop (or the deadline, or a lower level) that lands after the element was found still holds before the click.
+        for why in ("stopped", "expired", "level"):
+            page, state = Page(), {"why": None}
+            page.on_locate = lambda: state.update(why=why) if page.acts else None
+            out = R.replay(check(routine()), {"note": SECRET}, page, confirmed=["send"], guard=lambda: state["why"])
+            self.assertEqual((out["hold"], out["at"], out["checkpoint"]), (why, "send", 1))
+            self.assertEqual([a[0] for a in page.acts], ["type"], "nothing is clicked after a %s" % why)
+        # Another page in front (a tab that replaced it) or another origin between finding and acting: held.
+        for change, why in (("front", "context"), ("at", "left_origin")):
+            page = Page()
+            page.on_locate = lambda: setattr(page, change, "tab-2" if change == "front" else "https://other.example") if page.acts else None
+            out = R.replay(check(routine()), {"note": SECRET}, page, confirmed=["send"])
+            self.assertEqual((out["hold"], [a[0] for a in page.acts]), (why, ["type"]))
+        # A step that changed the page in front is not verified by what the other page shows.
+        page = Page()
+        page.on_act = lambda step: setattr(page, "front", "tab-2") if step["id"] == "send" else None
+        out = R.replay(check(routine()), {"note": SECRET}, page, confirmed=["send"])
+        self.assertEqual((out["hold"], out["uncertain"]["id"]), ("uncertain", "send"))
 
     def test_what_it_refuses_before_anything_runs(self):
         bad_steps = [
@@ -123,6 +184,14 @@ class ReplayTest(unittest.TestCase):
             with self.assertRaises(R.RoutineError):
                 check(r, inputs, confirmed=confirmed)
 
+    def test_approval_checkpoint_what_runs_is_the_checked_copy(self):
+        r = routine()
+        plan = check(r)
+        r["steps"][1]["confirm"] = False   # the command's value changing afterwards changes nothing that runs
+        self.assertTrue(plan["steps"][1]["confirm"])
+        self.assertEqual(R.digest(plan), R.digest(routine()))
+        self.assertNotEqual(R.digest(plan), R.digest(routine(version=4)))
+
 
 class RoutineBrowser(FakeBrowser):
     def __init__(self, *a):
@@ -136,15 +205,18 @@ class RoutineBrowser(FakeBrowser):
 
 class PluginTest(unittest.TestCase):
     def boot(self, level):
-        self.made, self.out, self.n = [], Out(), 0
+        self.made, self.out, self.n, self.now = [], Out(), 0, [1000.0]
+        self.pages = []
 
         def factory(binary, profile, headless):
             self.made.append(RoutineBrowser(binary, profile, headless))
+            if self.pages:
+                self.made[-1].page = self.pages.pop(0)
             return self.made[-1]
 
         self.plugin = Computer(env={}, platform="linux", which=lambda n: "/usr/bin/chromium" if n == "chromium" else None,
                                browser_factory=factory, resolve=lambda h: PUBLIC.get(h, []))
-        self.rt = Runtime(self.plugin, infile=io.StringIO(""), outfile=self.out)
+        self.rt = Runtime(self.plugin, infile=io.StringIO(""), outfile=self.out, clock=lambda: self.now[0])
         self.rt.dispatch({"op": "hello", "config": {"level": level, "roots": [HERE]}})
 
     def cmd(self, value):
@@ -153,22 +225,111 @@ class PluginTest(unittest.TestCase):
         self.rt.dispatch({"op": "command", "id": cid, "kind": "browser", "value": value, "deadline_ms": 30000})
         return cid
 
+    def approval(self, cid):
+        return self.out.wait_for(lambda m: m.get("op") == "event" and m.get("name") == "approval" and m.get("id") == cid)
+
+    def run_approved(self, value):
+        """A command that waits for the person at the machine, approved there; its answer."""
+        cid = self.cmd(value)
+        ev = self.approval(cid)
+        self.plugin.on_approval(cid, True)
+        return ev, reply(self.out, cid)
+
     def test_trusted_runs_it_up_to_the_confirmation(self):
         self.boot("trusted")
-        data = reply(self.out, self.cmd({"action": "routine", "routine": routine(), "inputs": {"note": SECRET}}))["data"]
+        _, r = self.run_approved({"action": "routine", "routine": routine(), "inputs": {"note": SECRET}})
+        data = r["data"]
         self.assertEqual((data["state"], data["hold"], data["checkpoint"]), ("held", "confirm", 1))
         self.assertNotIn(SECRET, json.dumps(self.out.msgs()), "no input value is in any answer or event")
 
     def test_a_confirmation_is_the_person_at_the_machine_even_at_full(self):
         self.boot("full")
-        cid = self.cmd({"action": "routine", "routine": routine(), "inputs": {"note": SECRET}, "from": 1, "confirm": ["send"]})
-        ev = self.out.wait_for(lambda m: m.get("op") == "event" and m.get("name") == "approval")
-        self.assertEqual(ev["summary"], "run the routine 'Send a note' version 3 on https://example.org in the browser: "
-                                        "steps 2 to 2 of 2; types note (%d characters); confirms send" % len(SECRET))
-        self.assertEqual(self.made, [], "nothing runs before the person confirms")
+        _, first = self.run_approved({"action": "routine", "routine": routine(), "inputs": {"note": SECRET}})
+        cid = self.cmd({"action": "routine", "routine": routine(), "inputs": {"note": SECRET},
+                        "resume": first["data"]["resume"], "confirm": ["send"]})
+        ev = self.approval(cid)
+        self.assertEqual(ev["summary"], "run the routine 'Send a note' version 3 (revision %s) on https://example.org in the "
+                                        "browser: steps 2 to 2 of 2; types note (%d characters); confirms send"
+                         % (R.digest(routine())[:16], len(SECRET)))
+        self.assertEqual(self.made[0].page.acts, [("type", 0, SECRET)], "nothing is clicked before the person confirms")
         self.plugin.on_approval(cid, True)
         self.assertEqual(reply(self.out, cid)["data"]["state"], "done")
         self.assertNotIn(SECRET, json.dumps(self.out.msgs()))
+
+    def test_approval_checkpoint_a_new_revision_is_the_persons_and_never_changes(self):
+        self.boot("full")
+        r = routine()
+        r["steps"][1]["confirm"] = False
+        cid = self.cmd({"action": "routine", "routine": r, "inputs": {"note": SECRET}})
+        ev = self.approval(cid)   # full, no step to confirm: still the person's, because this revision is new here
+        self.assertIn("revision %s, new on this machine: type (fill), send (click)" % R.digest(r)[:16], ev["summary"])
+        self.assertEqual(self.made, [], "nothing runs before the person approves the revision")
+        self.plugin.on_approval(cid, True)
+        self.assertEqual(reply(self.out, cid)["data"]["state"], "done")
+        # The same revision again runs at the level, without asking.
+        self.assertEqual(reply(self.out, self.cmd({"action": "routine", "routine": r, "inputs": {"note": "x"}}))["data"]["state"], "done")
+        # The same name and version with any other step is refused: an approved revision never changes.
+        changed = json.loads(json.dumps(r))
+        changed["steps"][1]["match"] = [["#elsewhere"]]
+        nack = reply(self.out, self.cmd({"action": "routine", "routine": changed, "inputs": {"note": "x"}}))
+        self.assertEqual((nack["op"], nack["fault_code"]), ("nack", "not_allowed"))
+        # A denied new revision is not kept: it asks again.
+        cid = self.cmd({"action": "routine", "routine": routine(version=4), "inputs": {"note": "x"}})
+        self.approval(cid)
+        self.plugin.on_approval(cid, False)
+        self.assertEqual(reply(self.out, cid)["fault_code"], "not_allowed")
+        cid = self.cmd({"action": "routine", "routine": routine(version=4), "inputs": {"note": "x"}})
+        self.assertIn("new on this machine", self.approval(cid)["summary"])
+
+    def test_approval_checkpoint_only_the_links_own_resume_token_resumes_once(self):
+        self.boot("trusted")
+        base = {"action": "routine", "routine": routine(), "inputs": {"note": SECRET}}
+        _, first = self.run_approved(base)
+        token = first["data"]["resume"]
+        self.assertRegex(token, r"^[A-Za-z0-9_-]{22,64}$")
+        for value, code in ((dict(base, **{"from": 1}), "bad_value"),                      # the caller's own index
+                            (dict(base, resume="A" * 32), "not_allowed"),                  # a token it never issued
+                            (dict(base, resume=token, inputs={"note": "other"}), "not_allowed"),
+                            (dict(base, resume=token, routine=routine(name="Other")), "not_allowed")):
+            r = reply(self.out, self.cmd(value))
+            self.assertEqual((r["op"], r["fault_code"]), ("nack", code), value.keys())
+        _, done = self.run_approved(dict(base, resume=token, confirm=["send"]))
+        self.assertEqual(done["data"]["state"], "done")
+        self.assertEqual([a[0] for a in self.made[0].page.acts], ["type", "send"], "resumed at the checkpoint, nothing again")
+        r = reply(self.out, self.cmd(dict(base, resume=token, confirm=["send"])))
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_allowed"), "a resume token is used once")
+
+    def test_context_cancel_deadline_a_long_routine_holds_at_its_deadline_and_at_a_stop(self):
+        r = routine()
+        r["steps"][1]["confirm"] = False
+        for cause, why in (("deadline", "expired"), ("stop", "stopped")):
+            self.boot("full")
+            page = Page()
+            self.pages.append(page)
+            if cause == "deadline":   # the first step outlives the command's 30 s deadline (on the runtime's clock)
+                page.on_act = lambda step: self.now.__setitem__(0, self.now[0] + 31)
+            else:                     # the Link's stop while the first step acts
+                page.on_act = lambda step: self.plugin.stop()
+            _, out = self.run_approved({"action": "routine", "routine": r, "inputs": {"note": SECRET}})
+            self.assertEqual((out["data"]["hold"], out["data"]["at"]), (why, "send"), cause)
+            self.assertEqual([a[0] for a in page.acts], ["type"], "nothing is sent after the %s" % cause)
+            self.assertNotIn("uncertain", out["data"])
+
+    def test_uncertain_receipt_through_the_plugin(self):
+        self.boot("trusted")
+        r = routine()
+        r["steps"][1]["confirm"] = False
+        page = Page(shows=())
+        self.pages.append(page)
+        _, out = self.run_approved({"action": "routine", "routine": r, "inputs": {"note": SECRET}})
+        self.assertEqual((out["data"]["hold"], out["data"]["uncertain"]["id"]), ("uncertain", "send"))
+        cid = self.cmd({"action": "routine", "routine": r, "inputs": {"note": SECRET}, "resume": out["data"]["resume"]})
+        again = reply(self.out, cid)["data"]
+        self.assertEqual(again["hold"], "uncertain", "still not shown: still uncertain")
+        page.shows = ["Sent"]
+        done = reply(self.out, self.cmd({"action": "routine", "routine": r, "inputs": {"note": SECRET}, "resume": again["resume"]}))
+        self.assertEqual(done["data"]["state"], "done")
+        self.assertEqual([a[0] for a in page.acts], ["type", "send"], "the uncertain click was sent once, never again")
 
     def test_refused_at_observe_and_outside_the_tasks_origins(self):
         self.boot("observe")
@@ -214,6 +375,8 @@ class RealPageTest(unittest.TestCase):
         for match, why in (([["#off"]], "disabled"), ([["#under"]], "covered"), ([["#away"]], "outside_origin")):
             self.assertEqual(d.act({"id": "x", "do": "click", "match": match}, 0, base, None), why)
         self.assertTrue(b.summary()["url"].startswith(base), "the link that leaves the origin was not followed")
+        self.assertEqual(d.act(click, 1, "https://example.org", None), "left_origin", "the page script checks its origin")
+        self.assertEqual(d.context(), b.target)
 
 
 if __name__ == "__main__":

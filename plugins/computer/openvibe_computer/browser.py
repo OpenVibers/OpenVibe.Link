@@ -317,13 +317,15 @@ PAGE_CHECK_JS = r"""(() => {
 
 # A routine step's element (plan item 310): each candidate is CSS selectors that must all match one element. LOCATE
 # counts each candidate's matches (-1: a selector the page cannot read); ACT finds the one element and acts on it in the
-# same script, so the element it checked is the element it touches. It refuses a disabled or covered element and a link
-# that leaves the routine's origin rather than following it.
+# same script, so the element it checked is the element it touches, on the origin it checked. It refuses a disabled or
+# covered element and a link that leaves the routine's origin rather than following it. Anything that fails after the
+# script may have acted (the browser going away, typing, a key) raises: the routine counts that step as uncertain.
 ROUTINE_LOCATE_JS = """((cands) => cands.map((c) => {
   try { return [...document.querySelectorAll(c[0])].filter((el) => c.every((s) => el.matches(s))).length; } catch (e) { return -1; }
 }))(%s)"""
 
 ROUTINE_ACT_JS = """((c, how, origin) => {
+  if (location.origin !== origin) return 'left_origin';
   let els;
   try { els = [...document.querySelectorAll(c[0])].filter((el) => c.every((s) => el.matches(s))); } catch (e) { return 'not_found'; }
   if (els.length !== 1) return els.length ? 'ambiguous' : 'not_found';
@@ -348,7 +350,7 @@ ROUTINE_ACT_JS = """((c, how, origin) => {
 
 ROUTINE_SEEN_JS = """((e) => e.url !== undefined ? location.href.startsWith(e.url)
   : (document.body ? document.body.innerText : '').includes(e.text))(%s)"""
-ROUTINE_HOLDS = ("not_found", "ambiguous", "disabled", "covered", "outside_origin")
+ROUTINE_HOLDS = ("not_found", "ambiguous", "disabled", "covered", "outside_origin", "left_origin")
 
 
 class RoutineDriver:
@@ -359,6 +361,11 @@ class RoutineDriver:
 
     def origin(self):
         return self.b.active_origin().get("origin")
+
+    def context(self):
+        """The page in front (its target): a routine acts only on the page it started on, not one that replaced it."""
+        self.b._need()
+        return self.b.target
 
     def locate(self, match):
         counts = self.b._eval(ROUTINE_LOCATE_JS % json.dumps(match))

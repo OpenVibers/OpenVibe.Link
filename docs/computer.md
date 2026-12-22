@@ -211,7 +211,7 @@ outline down. The `approval` event carries `copilot: true` and `editable`, and `
 
 ### Approved routines, replayed without a model (`browser` `routine`, plan item 310)
 
-`{"kind": "browser", "action": "routine", "routine": {...}, "inputs": {"note": "..."}, "from": 0, "confirm": []}`
+`{"kind": "browser", "action": "routine", "routine": {...}, "inputs": {"note": "..."}, "resume": "<token>", "confirm": []}`
 replays a routine someone already taught and approved (Actor keeps them) on the page in front. Nothing in it opens an
 address: the page must already be on the routine's one exact `https` origin, inside the task's `origins` if it has any.
 
@@ -220,16 +220,31 @@ address: the page must already be on the routine's one exact `https` origin, ins
   2) and `confirm: true`. `match` is up to four candidates, each up to four CSS selectors that must all fit **one**
   element; the first candidate that fits exactly one is used. Nothing is healed or guessed: no fit, two fits, a
   disabled or covered element, or a link to another origin holds the routine where it is.
-- **Checked:** `expect` is `{"text": ...}` the page shows or `{"url": ...}` it starts with, on the routine's origin;
-  every click and press and the last step need one. A fill is never read back.
-- **Held, then resumed:** the answer is `state` `done` or `held` with `hold` (`confirm`, `not_verified`,
-  `not_found`, `ambiguous`, `disabled`, `covered`, `outside_origin`, `left_origin`, `stopped`), the step `at` and
-  `checkpoint`: the index to send as `from`. A step that failed is never a checkpoint, so resuming runs it again.
+- **An approved revision never changes:** a revision is the sha256 of the routine's canonical JSON. The first time a
+  revision runs on this machine the person at the machine approves it, at every level (the approval shows its
+  revision, steps and input lengths); after that it runs at the level. The same `name` and `version` with any other
+  step is refused: a change is a new version. Approved revisions are kept while the Link runs; after a restart a
+  routine asks again. What runs is the copy that was checked.
+- **Checked before every effect:** right before each click, fill or key the Link looks again at its stop, the level
+  (an approved run needs `ask`, one that ran at `trusted` or `full` needs that level still), the command's deadline,
+  the page in front (the same tab) and its origin; the page script checks the origin again as it acts. Any of them
+  holds the routine before anything is sent.
+- **Confirmed, sent or uncertain:** `expect` is `{"text": ...}` the page shows or `{"url": ...}` it starts with, on the
+  routine's origin; every click and press and the last step need one. A step whose `expect` shows is `verified`; a
+  fill with no `expect` is `sent`. A step that acted but whose `expect` did not show, or whose browser failed while it
+  acted, is **uncertain**: the routine holds with `hold: "uncertain"` and `uncertain` naming it. An effect is sent at
+  most once: `retries` only look for the element again, and a resume at an uncertain step only looks for its
+  `expect` (it goes on if it shows, holds again if not) and never sends it again.
+- **Held, then resumed:** the answer is `state` `done` or `held` with `hold` (`confirm`, `uncertain`, `not_found`,
+  `ambiguous`, `disabled`, `covered`, `outside_origin`, `left_origin`, `context`, `stopped`, `level`, `expired`,
+  `lost`), the step `at`, the `checkpoint` (steps before it are verified or sent) and `resume`. The checkpoint is the
+  Link's: only `resume`, a token this Link issued for that revision, those inputs and that desk, resumes it, once,
+  within an hour (`from` is refused).
 - **Confirmation is the person's:** a command whose `confirm` names a step asks the person at the machine first, at
   every level (`ask`, `trusted` and `full`); observe refuses routines.
-- **Masked receipt:** `steps` lists each done step's `id`, `do`, `tries`, `outcome` (`verified`, or `sent` for an
-  unchecked fill), the candidate used and, for a fill, only `chars`. No input value or page text is in the answer, the
-  approval or the log.
+- **Masked receipt:** `steps` lists each done step's `id`, `do`, `tries`, `outcome` (`verified` or `sent`), the
+  candidate used and, for a fill, only `chars`. No input value or page text is in the answer, the approval or the log.
+  A stop does not swallow the receipt: whoever sent the routine learns which step may have happened.
 
 ### The live screen (`screen_stream`, Link v0.12.0)
 
