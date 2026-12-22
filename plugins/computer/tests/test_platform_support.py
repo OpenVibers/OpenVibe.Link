@@ -6,7 +6,9 @@ for on this machine's disk are emptied, so a browser installed on the machine ru
 import os
 import sys
 import tempfile
+import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -14,6 +16,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 
 from openvibe_computer import Computer  # noqa: E402
+from openvibe_plugin import Fault  # noqa: E402
 from openvibe_computer import browser as browser_mod  # noqa: E402
 from openvibe_computer.support import STATUSES  # noqa: E402
 
@@ -40,12 +43,17 @@ def hermetic():
     return mock.patch.multiple(browser_mod, MAC_APPS=(), HEADLESS_SHELL_PATHS=())
 
 
-def caps_for(platform, env, tools=ALL, lent_desktop=True, **config):
+def plugin_for(platform, env, tools=ALL, lent_desktop=True, **config):
     which = lambda name: "/usr/bin/" + name if name in tools else None  # noqa: E731
     plugin = Computer(env=env, platform=platform, which=which,
                       sandbox_desktop_factory=lambda: FakeLentDesktop(lent_desktop))
     with hermetic():
-        return plugin.describe({"level": "trusted", "roots": [tempfile.gettempdir()], "notify": False, **config})
+        caps = plugin.describe({"level": "trusted", "roots": [tempfile.gettempdir()], "notify": False, **config})
+    return plugin, caps
+
+
+def caps_for(platform, env, tools=ALL, lent_desktop=True, **config):
+    return plugin_for(platform, env, tools, lent_desktop, **config)[1]
 
 
 def statuses(block):
@@ -104,6 +112,55 @@ class PlatformSupportTest(unittest.TestCase):
             for key in ("screen", "input", "browser", "desk", "desk.stream"):
                 self.assertNotIn(key, caps, (platform, "an installed browser makes no desk on a phone"))
             self.assertFalse(caps.get("terminal", {}).get("desks"), platform)
+
+    def test_a_phone_offers_nothing_but_its_presence_and_runs_no_command(self):
+        # Presence only means the whole descriptor, not just the screen: files, terminal and probe are switched on by
+        # default, and a phone still offers none of them, nor runs one.
+        env = {"DISPLAY": ":0", "OPENVIBE_LINK_EXE": NODE}
+        for platform in ("android", "ios"):
+            _, lent = plugin_for(platform, env, desk_isolation="sandbox", desk_shared_kinds=["browser", "desktop"])
+            self.assertEqual(lent, {}, "lending desks needs Linux: refused, nothing offered")
+            plugin, caps = plugin_for(platform, env, allow_exec=True, probe=True)
+            self.assertEqual(sorted(caps), ["platform"], platform)
+            self.assertEqual(caps["platform"]["session"], "mobile")
+            self.assertEqual(set(statuses(caps["platform"]).values()), {"unavailable"}, platform)
+            for kind, value in (("fs", {"op": "list", "path": tempfile.gettempdir()}), ("exec", {"argv": ["true"]}),
+                                ("probe", {"url": "http://192.168.1.1/"}), ("screen", {}), ("input", {"action": "move"}),
+                                ("desk", {"op": "list"})):
+                with self.assertRaises(Fault) as got:
+                    plugin.handle(SimpleNamespace(id="c1", kind=kind, value=value, deadline=time.monotonic() + 30))
+                self.assertEqual(got.exception.code, "unsupported", (platform, kind))
+
+    def test_input_off_is_not_offered_on_a_private_desk(self):
+        caps, _, st = surfaces("linux", {"DISPLAY": ":0"}, allow_input=False)
+        self.assertNotIn("input", caps)
+        self.assertEqual(caps["desk"]["kinds"], ["desktop", "browser"])
+        self.assertIs(caps["desk"]["input"], False, "handle refuses input on every desk when allow_input is off")
+        self.assertIs(caps["desk"]["screen"], True, "the desk is still seen")
+        self.assertEqual((st["desk_desktop"], st["desk_browser"]), ("limited", "limited"))
+        for name in ("desk_desktop", "desk_browser"):
+            self.assertIn("allow_input", caps["platform"]["surfaces"][name]["why"], name)
+        self.assertNotIn("xdotool", caps["platform"]["surfaces"]["desk_desktop"]["why"],
+                         "no tool is missing for input the owner turned off")
+        caps = caps_for("linux", {"DISPLAY": ":0"})
+        self.assertIs(caps["desk"]["input"], True, "on by default")
+        for name in ("desk_desktop", "desk_browser"):
+            self.assertNotIn("allow_input", caps["platform"]["surfaces"][name]["why"], name)
+
+    def test_input_off_is_not_offered_on_a_lent_desk(self):
+        env = {"DISPLAY": ":0", "OPENVIBE_LINK_EXE": NODE}
+        for kinds in (["browser"], ["browser", "desktop"], ["desktop"]):
+            config = {"desk_isolation": "sandbox", "desk_shared_kinds": kinds}
+            caps = caps_for("linux", env, allow_input=False, **config)
+            self.assertIs(caps["desk"]["input"], False, kinds)
+            self.assertIs(caps["desk"]["screen"], True, kinds)
+            for name, s in caps["platform"]["surfaces"].items():
+                self.assertEqual(s["status"], "limited", (kinds, name))
+                self.assertIn("allow_input", s["why"], (kinds, name))
+            caps = caps_for("linux", env, **config)
+            self.assertIs(caps["desk"]["input"], True, kinds)
+            for name, s in caps["platform"]["surfaces"].items():
+                self.assertNotIn("allow_input", s["why"], (kinds, name))
 
     def test_background_is_never_native_on_the_owners_screen(self):
         for platform, env in (("linux", {"DISPLAY": ":0"}), ("darwin", {}), ("win32", {})):

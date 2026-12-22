@@ -12,7 +12,8 @@ Every surface has exactly one status:
 The statuses follow what describe actually offers: a tool or a browser that is installed but turned off, or that this
 OS never uses, is unavailable. Background work (a covered or minimized window, or while the person uses the machine)
 is never native: the plugin captures and clicks the visible screen only, so only a desk works in the background.
-A phone is presence only: every surface is unavailable there, whatever is installed.
+A phone is presence only: every surface is unavailable there, whatever is installed, and describe offers nothing else
+(no files, terminal or probe either). The owner's allow_input holds on desks too: with it off, a desk is seen only.
 """
 
 STATUSES = ("native", "limited", "unknown", "unavailable")
@@ -46,6 +47,12 @@ def _s(status, why):
 
 OFF = "turned off on this machine (%s)"
 PHONE = "a phone shows presence only, never its screen, input or a desk"
+NO_INPUT = "; seen only: mouse and keyboard are turned off on this machine (allow_input)"
+
+
+def _input_note(switches):
+    """The owner's allow_input holds on a desk too (handle refuses input there): a desk then is seen, never clicked."""
+    return "" if switches.get("allow_input", True) else NO_INPUT
 
 
 def _screen(kind, tool):
@@ -94,7 +101,7 @@ def _desk_desktop(platform, kind, offered, switches, missing):
         why = "on a display of its own (Xvfb), never your screen"
         if missing:
             why += "".join("; without %s it cannot be %s" % (tool, what) for tool, what in missing)
-        return _s("limited", why)
+        return _s("limited", why + _input_note(switches))
     if kind == "mobile":
         return _s("unavailable", PHONE)
     if not switches.get("allow_desk", True):
@@ -106,7 +113,7 @@ def _desk_desktop(platform, kind, offered, switches, missing):
 
 def _desk_browser(kind, offered, switches):
     if offered:
-        return _s("limited", "a browser page of its own, never your windows")
+        return _s("limited", "a browser page of its own, never your windows" + _input_note(switches))
     if kind == "mobile":
         return _s("unavailable", PHONE)
     if kind == "windows":
@@ -139,12 +146,14 @@ def describe(platform, env, screen_tool, input_tool, desk_kinds, switches=None, 
     return {"os": platform, "session": kind, "surfaces": surfaces}
 
 
-def describe_lent(platform, desk_kinds):
+def describe_lent(platform, desk_kinds, allow_input=True):
     """The platform block of a desk host for other people: only the isolated desks it lends, each in a sandbox of its
-    own. Nothing of the machine's own session, screen or input is described: none of it is offered."""
+    own. Nothing of the machine's own session, screen or input is described: none of it is offered. With the owner's
+    allow_input off, a lent desk is seen only, as handle refuses its mouse and keyboard."""
+    note = _input_note({"allow_input": allow_input})
     surfaces = {}
     if "browser" in desk_kinds:
-        surfaces["desk_browser"] = _s("limited", "a browser page in a sandbox of its own")
+        surfaces["desk_browser"] = _s("limited", "a browser page in a sandbox of its own" + note)
     if "desktop" in desk_kinds:
-        surfaces["desk_desktop"] = _s("limited", "a display in a sandbox of its own")
+        surfaces["desk_desktop"] = _s("limited", "a display in a sandbox of its own" + note)
     return {"os": platform, "session": "sandbox", "isolation": "sandbox", "surfaces": surfaces}

@@ -577,20 +577,25 @@ class Computer(Plugin):
             self._configure(config)
         except Fault:
             return {}
+        if support.is_mobile(self.platform):
+            # A phone is presence only: no files, terminal, probe, screen, input, browser or desk, whatever is installed
+            # or switched on. The platform block says so, and handle refuses every command.
+            return {"platform": support.describe(self.platform, self.env, None, None, ())}
         if self._shared():
             # A desk host for other people offers its desks, each sandboxed, and nothing of the machine itself: browser
             # desks, and whole desktops where its owner lends them and the machine has what one needs.
             kinds = self._desk_kinds()
             if not kinds:
                 return {}
-            desk = {"level": self.level, "window_manager": None, "input": True, "screen": True, "named": True,
+            # Mouse and keyboard on a lent desk follow the owner's allow_input, as handle does (_lent_desktop_cmd).
+            desk = {"level": self.level, "window_manager": None, "input": self.allow_input, "screen": True, "named": True,
                     "max_desks": self.desks.max_desks, "kinds": kinds, "profiles": False,
                     "isolation": "sandbox", "limits": dict(self.desk_limits), "egress": self.desk_egress}
             if "desktop" in kinds:
                 desk["window_manager"] = self.sandbox_desktop_factory().window_manager()
                 desk["desktop_limits"] = dict(self.desktop_limits)
             # What this OS allows, for the lent desks only: each is isolated, and nothing of the machine is offered.
-            return {"desk": desk, "platform": support.describe_lent(self.platform, kinds)}
+            return {"desk": desk, "platform": support.describe_lent(self.platform, kinds, self.allow_input)}
         caps = {"files": {"level": self.level, "roots": self.roots, "max_read_bytes": self.max_read}}
         if self.allow_exec:
             caps["terminal"] = {"level": self.level, "timeout_s": self.timeout_s, "max_output_bytes": self.max_output,
@@ -616,9 +621,10 @@ class Computer(Plugin):
                                    "hotkey": self.desk_stream_hotkey, "allow_sites": True}
         if kinds:
             # A browser desk's screen and input are its page's own (the browser's pipe); a whole desk's need X tools.
+            # Input on any desk follows the owner's allow_input, as handle does: off means no input on a desk either.
             whole, page = "desktop" in kinds, "browser" in kinds
             caps["desk"] = {"level": self.level, "window_manager": self.desks.window_manager() if whole else None,
-                            "input": page or (whole and bool(self.which("xdotool"))),
+                            "input": self.allow_input and (page or (whole and bool(self.which("xdotool")))),
                             "screen": page or (whole and bool(self._x11_tool())),
                             "named": True, "max_desks": self.desks.max_desks, "kinds": kinds,
                             "profiles": self._kept_profiles_supported()}
@@ -630,7 +636,7 @@ class Computer(Plugin):
         every helper installed here) and the owner's switches, which say why an installed tool is not offered."""
         missing = []
         if desk and "desktop" in kinds:
-            if not self.which("xdotool"):
+            if self.allow_input and not self.which("xdotool"):
                 missing.append(("xdotool", "clicked"))
             if not self._x11_tool():
                 missing.append(("import or scrot", "seen"))
@@ -1093,6 +1099,8 @@ class Computer(Plugin):
     def handle(self, cmd):
         # Every command is an execution gate: the account must still be the one setup accepted.
         self._check_identity()
+        if support.is_mobile(self.platform):
+            raise Fault("unsupported", "a phone shows presence only: no command runs on it")
         v = cmd.value
         if not isinstance(v, dict):
             raise Fault("bad_value", "value must be an object")

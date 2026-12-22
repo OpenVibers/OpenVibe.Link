@@ -339,12 +339,15 @@ text and keys are passed to the tool as arguments, never through a shell, and `k
 The statuses follow what `describe` offers: a tool or browser that is installed but turned off (`allow_input`,
 `allow_desk`, `allow_browser`) is `unavailable`, and says so. `background` (a covered or minimized window, or while
 you use the machine) is never `native`: the plugin sees and clicks only the visible screen, so background work is
-`limited` to a desk, and `unavailable` when no desk is offered. A phone is presence only: every surface is
-`unavailable`, and no browser or desk is offered there, whatever is installed.
+`limited` to a desk, and `unavailable` when no desk is offered. `allow_input: false` holds on desks too: a desk is
+then seen only, its `input` is `false` and its `why` says so. A phone is presence only: every surface is `unavailable`,
+`describe` offers nothing but `platform` (no files, terminal, probe, browser or desk, whatever is installed or switched
+on) and every command is refused.
 
 On a desk host for other people (`desk_isolation: sandbox`), `platform` describes only the isolated desks it lends:
 `session` and `isolation` are `sandbox`, and `surfaces` holds `desk_browser` and/or `desk_desktop` (`limited`, each in a
-sandbox of its own). Nothing of the machine's own session, screen or input is described, since none of it is offered.
+sandbox of its own; seen only when `allow_input` is off). Nothing of the machine's own session, screen or input is
+described, since none of it is offered.
 
 ### The private desk (`desk`, Link v0.15.0)
 
@@ -595,7 +598,7 @@ only where both are on.
 | `copilot`            | `false`        | `true`: every mouse, keyboard and browser step is a proposal you accept, edit or skip, at every level that acts (see "Copilot"); a command cannot turn it off |
 | `notify`             | `true`         | the plugin's own prompt when a request waits and no tray shows it (graphical session only) |
 | `probe`              | `true`         | `false`: no probes (OpenVibe.Watch's `node` source) |
-| `allow_input`        | `true`         | `false`: never use the mouse or keyboard (no `input` capability) |
+| `allow_input`        | `true`         | `false`: never use the mouse or keyboard (no `input` capability, and `desk.input` is `false`) |
 | `allow_desk`         | `true`         | `false`: never start a private desk (no `desk` capability) |
 | `max_desks`          | memory / 2 GiB, 1 to 8 | how many whole desks run at once (1 to 10); a browser desk counts as half |
 | `desk_idle_s`        | `900`          | a desk no command used this long is stopped (60 to 86400) |
