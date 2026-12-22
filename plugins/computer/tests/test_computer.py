@@ -176,15 +176,24 @@ class ComputerTest(unittest.TestCase):
         self.assertEqual((r["data"]["timed_out"], r["data"]["exit_code"] != 0), (True, True))
         self.assertLess(r["data"]["duration_ms"], 5000, "the owner's timeout_s caps the request's")
 
-    def test_exec_refuses_unknown_fields_and_takes_timeout_as_timeout_s(self):
-        self.boot("ask")
+    def spy_spawns(self):
         spawned = []
         real_popen = self.plugin.popen
         self.plugin.popen = lambda argv, **kw: spawned.append(argv) or real_popen(argv, **kw)
-        for value in ({"argv": ["echo", "hi"], "timout_s": 5},
+        return spawned
+
+    def test_exec_takes_exactly_bot_command_fields_as_bot_checks_them(self):
+        # Review of #260 (1): exec's fields are bot.command@1's (OpenVibe.Contracts), which OpenVibe.Bot checks with
+        # additionalProperties false. "timeout" is not one of them: Bot refuses it, so Link refuses it too rather than
+        # documenting an alias no caller through Bot could ever send.
+        self.boot("ask")
+        spawned = self.spy_spawns()
+        for value in ({"argv": ["echo", "hi"], "timeout": 2},
+                      {"argv": ["echo", "hi"], "timeout": 5, "timeout_s": 5},
+                      {"argv": ["echo", "hi"], "timout_s": 5},
                       {"argv": ["echo", "hi"], "shell": True},
                       {"argv": ["echo", "hi"], "env": {"PATH": "/tmp"}},
-                      {"argv": ["echo", "hi"], "timeout": 2, "timeout_s": 3}):
+                      {"argv": ["echo", ""]}):   # bot.command@1: every argument is a non-empty string
             r = reply(self.out, self.cmd("exec", value))
             self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), value)
         r = reply(self.out, self.cmd("exec", {"argv": ["echo", "hi"], "\x1b[2Jcolumn": 1}))
@@ -192,13 +201,43 @@ class ComputerTest(unittest.TestCase):
         self.assertEqual(spawned, [], "a refused command never asks the owner and never runs")
         self.assertFalse([m for m in self.out.msgs() if m.get("op") == "event"], "no approval was asked")
 
+        # What OpenVibe.Actor's computer_run sends (and Bot passes) runs: argv alone; argv with cwd and timeout_s, the
+        # owner's timeout_s still the cap; a whole number written as 5.0 (JSON Schema's integer).
         self.boot("trusted", timeout_s=30)
+        spawned = self.spy_spawns()
+        for value in ({"argv": ["echo", "ok"]},
+                      {"argv": ["echo", "ok"], "cwd": self.dir, "timeout_s": 600},
+                      {"argv": ["echo", "ok"], "timeout_s": 5.0, "stdin": "", "desk": "main", "detach": False}):
+            r = reply(self.out, self.cmd("exec", value))
+            self.assertEqual((r["op"], r["data"]["stdout"]), ("ack", "ok\n"), value)
+        self.assertEqual(len(spawned), 3)
         started = time.monotonic()
-        r = reply(self.out, self.cmd("exec", {"argv": [sys.executable, "-c", "import time; time.sleep(30)"], "timeout": 1}))
-        self.assertEqual((r["op"], r["data"]["timed_out"]), ("ack", True), "timeout is the request's timeout_s")
+        r = reply(self.out, self.cmd("exec", {"argv": [sys.executable, "-c", "import time; time.sleep(30)"], "timeout_s": 1}))
+        self.assertEqual((r["op"], r["data"]["timed_out"]), ("ack", True), "the request's timeout_s is kept")
         self.assertLess(time.monotonic() - started, 10)
-        r = reply(self.out, self.cmd("exec", {"argv": ["echo", "same"], "timeout": 5, "timeout_s": 5}))
-        self.assertEqual(r["data"]["stdout"], "same\n", "the alias and the name may both be given when they agree")
+
+    def test_exec_checks_every_supplied_field_before_using_any(self):
+        # Review of #260 (2): each supplied field is checked on its own, as bot.command@1 does, before it is compared,
+        # clamped, defaulted or used: a timeout_s of 0 or 9999 is refused, not clamped; a null is refused, not taken as
+        # absent; nothing runs and nobody is asked.
+        self.boot("trusted", timeout_s=30)
+        spawned = self.spy_spawns()
+        bad = [("timeout_s", v) for v in (0, -1, 601, 10 ** 9, 2.5, float("inf"), True, "5", None, [5])] + \
+              [("cwd", v) for v in (None, "", 5, ["/"], "/tmp\x00x", "/" + "a" * 4096)] + \
+              [("stdin", v) for v in (None, 5, ["x"], "\ud800", "x" * (64 * 1024 + 1))] + \
+              [("desk", v) for v in (None, "", "Main", "private\n", "desk-", "desk-" + "a" * 25, 3)] + \
+              [("detach", v) for v in (None, "yes", 1, 0)]
+        for field, value in bad:
+            r = reply(self.out, self.cmd("exec", {"argv": ["echo", "hi"], field: value}))
+            self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), (field, value))
+            self.assertIn(field, r["message"], (field, value))
+        for argv in (None, [], "echo hi", ["echo", 5], ["echo", None], ["a"] * 65, ["echo", "x\x00"], ["echo", "a" * 4097]):
+            r = reply(self.out, self.cmd("exec", {"argv": argv}))
+            self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), argv)
+        # A wrong field is refused even when another field would have refused it later for another reason.
+        r = reply(self.out, self.cmd("exec", {"argv": ["echo", "hi"], "cwd": "/nowhere/at/all", "detach": "yes"}))
+        self.assertEqual((r["fault_code"], "detach" in r["message"]), ("bad_value", True))
+        self.assertEqual(spawned, [], "nothing ran")
 
     def test_ask_holds_until_the_owner_answers(self):
         self.boot("ask")
