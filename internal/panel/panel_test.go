@@ -148,6 +148,7 @@ func TestStateShapeMatchesTheDesign(t *testing.T) {
 		Machine:       &Machine{ID: "dev_1", Name: "Workshop desktop", OS: "linux", Online: true, Paused: false, NeedsYou: 1},
 		Running:       []Running{{ID: "r_1", Kind: "agent", Title: "t", Detail: "d", StartedAt: now}},
 		Capabilities:  []Capability{{ID: "files", Name: "n", Who: "w", On: true}},
+		Roles:         []Role{{ID: "codes.worker", Name: "n", On: true, Note: "On here"}},
 		Shares:        []Share{{Port: 3000, URL: "https://x", ExpiresAt: now}},
 		Devices:       []Device{{Name: "d", Kind: "desktop", Online: true, Here: true}},
 		GPU:           &GPU{Name: "RTX", VRAMGB: 24, Models: []Model{{Name: "m", TPS: 41, Loaded: true}}},
@@ -182,7 +183,7 @@ func keysOf(m map[string]json.RawMessage) []string {
 func TestEmptySectionsAreOmitted(t *testing.T) {
 	srv := testServer(t, Options{State: func() State { return State{Machine: &Machine{Name: "x"}} }})
 	w := do(t, srv, http.MethodGet, "/panel/api/state", testToken, "", "")
-	for _, k := range []string{"running", "capabilities", "shares", "devices", "gpu", "earnings_today", "activity"} {
+	for _, k := range []string{"running", "capabilities", "roles", "shares", "devices", "gpu", "earnings_today", "activity"} {
 		if strings.Contains(w.Body.String(), `"`+k+`"`) {
 			t.Fatalf("an empty section (%s) was written: %s", k, w.Body)
 		}

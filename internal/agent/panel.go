@@ -370,6 +370,7 @@ func (n *Agent) panelState() panel.State {
 		},
 		Running:      n.panelRunning(st),
 		Capabilities: n.panelCapabilities(st),
+		Roles:        n.panelRoles(st.Roles),
 		Shares:       n.panelShares(st),
 		Codes:        n.panelCodes(),
 	}
@@ -436,6 +437,45 @@ func (n *Agent) panelShares(st Status) []panel.Share {
 	out := []panel.Share{}
 	for _, sh := range st.Shares {
 		out = append(out, panel.Share{Port: sh.Port, URL: sh.URL})
+	}
+	return out
+}
+
+// panelRoles says, for each role the owner picked on the hub, whether this machine does it, and in plain words why not
+// when it does not. It reads the same facts applyRoles acts on; it changes nothing (a role never turns on a feature
+// the local configuration has off).
+func (n *Agent) panelRoles(roles []string) []panel.Role {
+	n.mu.Lock()
+	working := n.worker != nil
+	n.mu.Unlock()
+	out := []panel.Role{}
+	for _, id := range roles {
+		r := panel.Role{ID: id, Name: id, Note: "This version of Link does not know this role"}
+		switch id {
+		case RoleCodesWorker:
+			r.Name, r.On = "Runs your coding jobs", working
+			if !working && !n.opt.Config.Worker.Enabled {
+				r.Note = "Off in this computer's settings"
+			} else if !working {
+				r.Note = "Jobs cannot run safely in a sandbox here"
+			}
+		case RoleDesksHost:
+			r.Name, r.On = "Hosts desks for your agents", n.hasDeskHost()
+			if !r.On {
+				r.Note = "No desk host is set up on this computer"
+			}
+		case RoleAIHost:
+			r.Name, r.On = "Serves your own AI models", n.hasAIHost()
+			if !r.On {
+				r.Note = "No model server is set up on this computer"
+			}
+		case RoleBotRobot:
+			r.Name, r.On = "Drives its robot", true
+		}
+		if r.On {
+			r.Note = "On here"
+		}
+		out = append(out, r)
 	}
 	return out
 }

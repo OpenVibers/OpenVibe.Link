@@ -65,6 +65,17 @@ type Capability struct {
 	Confirm string `json:"confirm,omitempty"`
 }
 
+// Role is one thing the owner asked this machine to do for the network, on the machines hub (codes.worker,
+// desks.host, ai.host, bot.robot), and whether the machine does it. The local configuration always wins, so a role
+// can be asked for and still be off here; Note says why in plain words. The window only shows them: the owner picks
+// them on OpenVibe.Network.
+type Role struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	On   bool   `json:"on"`
+	Note string `json:"note"`
+}
+
 // Share is one port put on the web through OpenVibe Connect.
 type Share struct {
 	Port      int       `json:"port"`
@@ -138,6 +149,7 @@ type State struct {
 	Machine       *Machine     `json:"machine,omitempty"`
 	Running       []Running    `json:"running,omitempty"`
 	Capabilities  []Capability `json:"capabilities,omitempty"`
+	Roles         []Role       `json:"roles,omitempty"`
 	Shares        []Share      `json:"shares,omitempty"`
 	Devices       []Device     `json:"devices,omitempty"`
 	GPU           *GPU         `json:"gpu,omitempty"`

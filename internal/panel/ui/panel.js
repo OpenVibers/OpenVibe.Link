@@ -116,6 +116,14 @@
         }));
         root.querySelector('[data-lk-sec="caps"]').hidden = caps.length === 0;
 
+        // The roles the owner picked on the hub, and whether each is on here (the local settings win).
+        var roles = Array.isArray(s.roles) ? s.roles : [];
+        $('[data-lk-roles]').replaceChildren.apply($('[data-lk-roles]'), roles.map(function (r) {
+            var li = el('li', r.on ? 'is-on' : ''); li.append(el('b', '', r.name || r.id), el('small', '', r.note || (r.on ? 'On here' : 'Off here')));
+            return li;
+        }));
+        root.querySelector('[data-lk-sec="roles"]').hidden = roles.length === 0;
+
         var shares = Array.isArray(s.shares) ? s.shares : [];
         $('[data-lk-shares]').replaceChildren.apply($('[data-lk-shares]'), shares.map(function (sh) {
             var li = el('li'); var t = el('span'); t.append(el('b', '', 'Port ' + sh.port), el('small', '', sh.url || ''));

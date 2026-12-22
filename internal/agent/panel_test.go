@@ -161,6 +161,42 @@ func TestPanelStateComesFromTheNode(t *testing.T) {
 	}
 }
 
+// The window shows each role the owner picked on the hub and whether this machine does it: a role the local
+// configuration has off, or this machine was not set up for, says so instead of claiming it is on.
+func TestPanelStateShowsTheRolesAndWhetherTheyAreOnHere(t *testing.T) {
+	dir, err := os.MkdirTemp("", "ovp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	n := panelTestNode(t, config.HomePaths(dir))
+	if roles := n.panelState().Roles; len(roles) != 0 {
+		t.Fatalf("roles shown before the hub sent any: %+v", roles)
+	}
+	n.opt.Config.Plugins = []config.PluginConfig{{Name: "computer", Config: map[string]any{"allow_desk": true}}}
+	n.mu.Lock()
+	n.roles = []string{RoleCodesWorker, RoleDesksHost, RoleAIHost, RoleBotRobot, "nope.nope"}
+	n.mu.Unlock()
+
+	want := []panel.Role{
+		{ID: RoleCodesWorker, Name: "Runs your coding jobs", On: false, Note: "Off in this computer's settings"},
+		{ID: RoleDesksHost, Name: "Hosts desks for your agents", On: true, Note: "On here"},
+		{ID: RoleAIHost, Name: "Serves your own AI models", On: false, Note: "No model server is set up on this computer"},
+		{ID: RoleBotRobot, Name: "Drives its robot", On: true, Note: "On here"},
+		{ID: "nope.nope", Name: "nope.nope", On: false, Note: "This version of Link does not know this role"},
+	}
+	if got := n.panelState().Roles; !reflect.DeepEqual(got, want) {
+		t.Fatalf("roles:\n got %+v\nwant %+v", got, want)
+	}
+	// Showing the roles turns nothing on: the worker the local configuration has off stays off.
+	n.mu.Lock()
+	working := n.worker != nil
+	n.mu.Unlock()
+	if working {
+		t.Fatal("showing the roles started the job worker")
+	}
+}
+
 func TestFirstRunIsShownThenCleared(t *testing.T) {
 	dir, err := os.MkdirTemp("", "ovp")
 	if err != nil {

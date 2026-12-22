@@ -31,7 +31,7 @@ A restart makes a new port and a new token: an old link stops working.
 
 | Call | What it does | Today |
 |---|---|---|
-| `GET /panel/api/state` | Everything the page shows | Machine (with its paired id), running (waiting approvals, jobs, connected shares, desks), capabilities, shares, Codes (the agent CLIs here and the worker's tasks today), activity |
+| `GET /panel/api/state` | Everything the page shows | Machine (with its paired id), running (waiting approvals, jobs, connected shares, desks), capabilities, roles, shares, Codes (the agent CLIs here and the worker's tasks today), activity |
 | `POST /panel/api/pause` `{ "paused": true }` | The local kill switch, the same latch as `openvibe-link stop` / the tray | Real |
 | `POST /panel/api/running/:id/stop` | Stops one running thing | Waiting approvals (deny), jobs (cancel), shares (end) |
 | `POST /panel/api/codes/tasks/:id/stop` | Stops a local Codes task | Real: cancels the Run job in the worker, the same way Codes' own stop does; `409` when it is not running here |
@@ -65,6 +65,11 @@ signed `send` grant, and always waits for the person.
 `state` omits what the Link cannot fill truthfully: `devices` (the paired account's machine list is not read here),
 `gpu` (no GPU detection), and `earnings_today`. `activity` is the Link's own record of what it saw (an approval
 waiting or answered, a pause, a share, a capability), newest first, at most 30.
+
+`roles` are the machine's roles from the hub (`codes.worker`, `desks.host`, `ai.host`, `bot.robot`), as the owner
+picked them on OpenVibe.Network, each with whether this machine does it and a plain note when it does not (off in this
+computer's settings, not set up here, or a role this version does not know). The window only shows them; the local
+configuration always wins, and showing a role turns nothing on.
 
 `codes` is the desktop's Codes module: `agents` are the coding CLIs on this machine, read the way OpenVibe.Codes reads
 them (installed on PATH, signed in by the CLI's own login file, the version the binary reports); `tasks` are the jobs

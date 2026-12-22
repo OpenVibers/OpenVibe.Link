@@ -57,6 +57,20 @@
       "on": false
     }
   ],
+  "roles": [
+    {
+      "id": "codes.worker",
+      "name": "Runs your coding jobs",
+      "on": true,
+      "note": "On here"
+    },
+    {
+      "id": "ai.host",
+      "name": "Serves your own AI models",
+      "on": false,
+      "note": "No model server is set up on this computer"
+    }
+  ],
   "shares": [
     {
       "port": 3000,
