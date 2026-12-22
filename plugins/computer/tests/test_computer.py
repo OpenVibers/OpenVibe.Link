@@ -176,6 +176,30 @@ class ComputerTest(unittest.TestCase):
         self.assertEqual((r["data"]["timed_out"], r["data"]["exit_code"] != 0), (True, True))
         self.assertLess(r["data"]["duration_ms"], 5000, "the owner's timeout_s caps the request's")
 
+    def test_exec_refuses_unknown_fields_and_takes_timeout_as_timeout_s(self):
+        self.boot("ask")
+        spawned = []
+        real_popen = self.plugin.popen
+        self.plugin.popen = lambda argv, **kw: spawned.append(argv) or real_popen(argv, **kw)
+        for value in ({"argv": ["echo", "hi"], "timout_s": 5},
+                      {"argv": ["echo", "hi"], "shell": True},
+                      {"argv": ["echo", "hi"], "env": {"PATH": "/tmp"}},
+                      {"argv": ["echo", "hi"], "timeout": 2, "timeout_s": 3}):
+            r = reply(self.out, self.cmd("exec", value))
+            self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), value)
+        r = reply(self.out, self.cmd("exec", {"argv": ["echo", "hi"], "\x1b[2Jcolumn": 1}))
+        self.assertIn("\\x1b[2Jcolumn", r["message"], "the unknown field is named, escaped")
+        self.assertEqual(spawned, [], "a refused command never asks the owner and never runs")
+        self.assertFalse([m for m in self.out.msgs() if m.get("op") == "event"], "no approval was asked")
+
+        self.boot("trusted", timeout_s=30)
+        started = time.monotonic()
+        r = reply(self.out, self.cmd("exec", {"argv": [sys.executable, "-c", "import time; time.sleep(30)"], "timeout": 1}))
+        self.assertEqual((r["op"], r["data"]["timed_out"]), ("ack", True), "timeout is the request's timeout_s")
+        self.assertLess(time.monotonic() - started, 10)
+        r = reply(self.out, self.cmd("exec", {"argv": ["echo", "same"], "timeout": 5, "timeout_s": 5}))
+        self.assertEqual(r["data"]["stdout"], "same\n", "the alias and the name may both be given when they agree")
+
     def test_ask_holds_until_the_owner_answers(self):
         self.boot("ask")
         r = reply(self.out, self.cmd("fs", {"op": "list", "path": self.dir}))

@@ -20,8 +20,9 @@ Command kinds and their answers (the ack's ``data``):
 
 * ``exec`` ``{"argv": [...], "cwd"?, "timeout_s"?, "stdin"?, "desk"?, "detach"?}`` → ``{exit_code, stdout, stderr,
   truncated, timed_out, duration_ms}``. A program and its arguments, never a shell line; output is cut at
-  ``max_output_bytes``. ``desk`` (Node v0.26) runs it in that desk's session (its display, bus and temp folder), so a
-  program with windows opens on the desk. ``detach`` (a whole desk only) starts a program that keeps running (an office
+  ``max_output_bytes``. ``timeout`` is taken as ``timeout_s``; any other field is refused before any approval, never
+  ignored. ``desk`` (Node v0.26) runs it in that desk's session (its display, bus and temp folder), so a program with
+  windows opens on the desk. ``detach`` (a whole desk only) starts a program that keeps running (an office
   suite, a terminal) and answers at once ``{started, pid, desk}``; it is ended when its desk stops (at most
   MAX_DESK_PROGRAMS per desk).
 * ``fs`` ``{"op": "list"|"stat"|"read"|"write"|"mkdir", "path", …}``: ``read`` takes ``offset``/``length`` and answers
@@ -191,6 +192,10 @@ STREAM_MAX_FAILURES = 5
 RECEIPT_WIDTH = 960
 RECEIPT_SETTLE_S = 0.35
 RECEIPT_THRESHOLD = 24
+# exec's fields. A field it does not know is refused before any approval prompt, never ignored: "timeout": 5 that is
+# dropped would run the program for the owner's whole timeout_s. "timeout" is accepted as timeout_s, in seconds.
+EXEC_FIELDS = ("argv", "cwd", "timeout_s", "stdin", "desk", "detach")
+EXEC_ALIASES = {"timeout": "timeout_s"}
 INPUT_ACTIONS = frozenset({"move", "click", "double_click", "right_click", "scroll", "type", "key"})
 BROWSER_READS = frozenset({"read", "screenshot", "close", "active_origin"})
 # page_check (plan §AD.25): opens a page like open does (so it is an act at level ask) and answers it as a phone and a
@@ -2385,6 +2390,7 @@ class Computer(Plugin):
         return {"cwd": None, "pass_fds": (fd,), "_cwd_fd": fd}
 
     def _exec_op(self, cmd, v, level):
+        v = self._exec_fields(v)
         argv = v.get("argv")
         if not isinstance(argv, list) or not argv or len(argv) > MAX_ARGS or \
                 not all(isinstance(a, str) and len(a) <= MAX_ARG_LEN and "\x00" not in a for a in argv) or not argv[0]:
@@ -2428,6 +2434,23 @@ class Computer(Plugin):
             return out
 
         return run, self._exec_summary(argv, cwd.path if cwd is not None else None, stdin, desk)
+
+    @staticmethod
+    def _exec_fields(v):
+        """exec's value with every field known and each alias under its own name, or a bad_value naming what is not."""
+        unknown = sorted(k for k in v if k not in EXEC_FIELDS and k not in EXEC_ALIASES)
+        if unknown:
+            named = ", ".join(_plain(str(k))[:40] for k in unknown[:3]) + (" …" if len(unknown) > 3 else "")
+            raise Fault("bad_value", "exec does not take %s: it takes %s (timeout is timeout_s)" % (named, ", ".join(EXEC_FIELDS)))
+        out = dict(v)
+        for alias, name in EXEC_ALIASES.items():
+            if alias not in out:
+                continue
+            given = out.pop(alias)
+            if name in out and out[name] != given:
+                raise Fault("bad_value", "%s and %s are the same time and differ: give one" % (alias, name))
+            out[name] = given
+        return out
 
     def _default_cwd(self, level):
         """The folder a program runs in when the request names none: the first root, as a handle."""
