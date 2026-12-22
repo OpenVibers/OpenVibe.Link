@@ -9,7 +9,8 @@ every picture of a desk (a browser desk, a display desk, a lent desktop) says, b
 * ``changed``: whether this picture differs from the desk's last one (the first one of a run always has). Its pixels
   are compared, not its bytes: the same picture at another size, in another format or encoded at another JPEG quality
   is the same picture. At the same size and encoding, any other pixel is another picture; across encodings, the two
-  are compared on a small grid of averages, past the encoding's noise. Without Pillow a picture at another size or in
+  are compared on a small grid of averages, past the encoding's noise, and a picture that turns blank or stops being
+  blank (a white page that shows a thin loading bar) is always another picture. Without Pillow a picture at another size or in
   another format cannot be compared, so ``changed`` is left out and ``seq`` does not move.
 * ``blank``: every pixel is the same colour (a white page, a black display). Only with Pillow; an answer without
   Pillow leaves it out rather than guessing.
@@ -73,10 +74,10 @@ def blank(data):
 
 
 class _Seen:
-    __slots__ = ("life", "seq", "form", "digest", "grid")
+    __slots__ = ("life", "seq", "form", "digest", "grid", "flat")
 
     def __init__(self, life):
-        self.life, self.seq, self.form, self.digest, self.grid = life, 0, None, None, None
+        self.life, self.seq, self.form, self.digest, self.grid, self.flat = life, 0, None, None, None, None
 
 
 class Frames:
@@ -114,10 +115,11 @@ class Frames:
             return shot
         pic, form = _decode(data)
         if pic is not None:
-            digest, grid = hashlib.sha256(pic.tobytes()).digest(), _grid(pic)
+            digest, grid, flat = hashlib.sha256(pic.tobytes()).digest(), _grid(pic), _flat(pic)
         else:   # without Pillow: the bytes, and the size and format the answer gives
             digest, grid = hashlib.sha256(data).digest(), None
             form = (shot.get("format"), shot.get("width"), shot.get("height"))
+            flat = None
         with self.mu:
             if life is None:
                 seen = self._seen(desk)
@@ -132,19 +134,21 @@ class Frames:
                 changed = False
             elif form == seen.form:
                 changed = True     # encoded alike: other pixels are another picture
+            elif flat is not None and seen.flat is not None and flat != seen.flat:
+                changed = True     # blank turned into content or back: a thin bar is lost in the grid, not here
             elif grid is not None and seen.grid is not None:
                 changed = max(abs(a - b) for a, b in zip(grid, seen.grid)) > CHANGE_TOLERANCE
             else:
                 changed = None     # encoded otherwise, and no pixels to compare
             if changed:
                 seen.seq += 1
-            seen.form, seen.digest, seen.grid = form, digest, grid
+            seen.form, seen.digest, seen.grid, seen.flat = form, digest, grid, flat
             seq = seen.seq
         frame = {"seq": seq}
         if changed is not None:
             frame["changed"] = changed
-        if pic is not None:
-            frame["blank"] = _flat(pic)
+        if flat is not None:
+            frame["blank"] = flat
         return dict(shot, frame=frame)
 
     def forget(self, desk):

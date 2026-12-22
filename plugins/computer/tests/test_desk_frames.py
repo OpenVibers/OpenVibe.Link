@@ -41,9 +41,9 @@ def jpeg(text=None, colour="white", size=(640, 400), quality=70, bar=None):
     return buf.getvalue()
 
 
-def png(text=None, size=(640, 400)):
+def png(text=None, size=(640, 400), bar=None):
     buf = io.BytesIO()
-    picture(text, size=size).save(buf, "PNG")
+    picture(text, size=size, bar=bar).save(buf, "PNG")
     return buf.getvalue()
 
 
@@ -115,6 +115,29 @@ class FramesTest(unittest.TestCase):
         self.assertEqual(f.note("d", shot(jpeg("Sign in", size=(1280, 800)), size=(1280, 800)))["frame"]["seq"], 2)
         self.assertEqual(f.note("d", shot(jpeg("Sign in!", size=(1280, 800)), size=(1280, 800)))["frame"]["seq"], 3)
         self.assertEqual(f.note("d", shot(jpeg()))["frame"], {"seq": 4, "changed": True, "blank": True})
+
+    def test_blank_to_content_across_format_and_width_counts_once_in_both_orders(self):
+        # Review of 2b81c8f: a white page and the same page with a light grey loading bar, asked at another max_width
+        # or format, differed by less than the grid's tolerance, so blank flipped while seq stayed and changed was False.
+        grey = (240, 240, 240)
+        white = [shot(png(size=(1280, 800)), "png", (1280, 800)), shot(jpeg(size=(640, 400))),
+                 shot(jpeg(size=(320, 200), quality=50), size=(320, 200))]
+        loading = [shot(jpeg(size=(320, 200), quality=50, bar=grey), size=(320, 200)),
+                   shot(png(size=(1280, 800), bar=grey), "png", (1280, 800)), shot(jpeg(size=(640, 400), bar=grey))]
+        for first, then in ((white, loading), (loading, white)):
+            for a in first:
+                for b in then:
+                    if (a["format"], a["width"]) == (b["format"], b["width"]):
+                        continue   # encoded alike is the same-format case, covered above
+                    f, case = frames.Frames(), (a["format"], a["width"], b["format"], b["width"])
+                    was = first is white
+                    self.assertEqual(f.note("d", a)["frame"], {"seq": 1, "changed": True, "blank": was}, case)
+                    self.assertEqual(f.note("d", a)["frame"], {"seq": 1, "changed": False, "blank": was}, case)
+                    self.assertEqual(f.note("d", b)["frame"], {"seq": 2, "changed": True, "blank": not was}, case)
+                    # Exactly once: the new picture again, or at the other encodings, is not fresh again.
+                    for again in [b] + [c for c in then if c is not b]:
+                        self.assertEqual(f.note("d", again)["frame"], {"seq": 2, "changed": False, "blank": not was},
+                                         case + (again["format"], again["width"]))
 
     def test_without_pillow_another_size_is_not_called_fresh(self):
         f = frames.Frames()
@@ -204,6 +227,27 @@ class DeskScreenFramesTest(unittest.TestCase):
         self.assertEqual(self.look(1280), {"seq": 1, "changed": False, "blank": False}, "a bigger still of the same page")
         self.assertEqual(self.look(320), {"seq": 1, "changed": False, "blank": False})
         self.assertEqual(self.look(1280), {"seq": 2, "changed": True, "blank": False})
+        self.plugin.stop()
+
+    def test_a_browser_desk_counts_a_loading_bar_at_another_width_and_format(self):
+        # Review of 2b81c8f, through the desk's screen: a white PNG at 1280, then a JPEG at 320 with a grey loading bar.
+        self.boot("trusted", max_desks=1)
+        grey, sent = (240, 240, 240), []
+
+        class Page(test_desk.FakePageBrowser):
+            def screenshot(self, max_width):
+                size = (max_width, max_width * 5 // 8)
+                bar = grey if sent else None
+                sent.append(max_width)
+                if max_width == 1280:
+                    return shot(png(size=size, bar=bar), "png", size)
+                return shot(jpeg(size=size, quality=50, bar=bar), size=size)
+        self.plugin.browser_factory = lambda binary, profile, headless, env=None: Page(binary, profile, headless, env)
+        self.assertEqual(reply(self.out, self.cmd("desk", {"action": "start", "desk": "desk-a", "kind": "browser"}))["op"], "ack")
+        self.assertEqual(self.look(1280), {"seq": 1, "changed": True, "blank": True})
+        self.assertEqual(self.look(320), {"seq": 2, "changed": True, "blank": False}, "the loading bar is a new picture")
+        self.assertEqual(self.look(320), {"seq": 2, "changed": False, "blank": False})
+        self.assertEqual(self.look(1280), {"seq": 2, "changed": False, "blank": False}, "the same bar at 1280 as PNG")
         self.plugin.stop()
 
     def test_a_local_stop_starts_every_count_again(self):
