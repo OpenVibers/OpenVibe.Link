@@ -32,6 +32,27 @@ ov-desk bench -display :99 -seconds 10 -fps 30     # the desk loop timed on a di
 - it runs at 15 a second, at most 1600 px wide, with a keyframe every 2 seconds;
 - SIGUSR1 makes the next frame a keyframe: the Link's core sends it when a viewer asks for one (a PLI, a new viewer).
 
+`-skip-still` (plan 306, off unless asked for; the core does not pass it yet) uses what changed since the last frame:
+- each frame is compared with the last one, row by row (one memcmp for an unchanged row), and the box around the
+  changed pixels is kept;
+- only the changed rows are converted to YUV;
+- a still screen is encoded 5 times a second instead of at the full rate. This is the heartbeat the Go desk recipe keeps
+  (mpdecimate max=fps/5-1). A keyframe request is never skipped.
+
+When it ends, `ov-desk stream` writes one `done {…}` line to stderr with frames, encoded, still_skipped,
+rows_converted_pct, frame_ms_p50/p99 (capture to encoded frame), cpu_ms_per_frame and max_rss_kb. Measured on Xvfb
+1600×900 at 15 a second, 8 s each (2026-12-22, rust 1.100, release build):
+
+| screen | flag | CPU a frame | frame p50 / p99 | peak memory |
+| --- | --- | --- | --- | --- |
+| still | off | 12.9 ms | 13.9 / 21.9 ms | 42.8 MB |
+| still | `-skip-still` | 4.7 ms | 12.2 / 36.7 ms | 48.4 MB |
+| xclock ticking | off | 11.6 ms | 12.2 / 17.7 ms | 42.9 MB |
+| xclock ticking | `-skip-still` | 3.6 ms | 9.1 / 13.0 ms | 48.2 MB |
+
+The cost is the kept frame: about 5.5 MB at this size. Hardware encoding, and the Windows and macOS capture paths,
+still need the same measurements.
+
 `ov-desk publish` (v0.77) is the same capture, published over WHIP by ov-desk itself, with no pipe and no Go in
 between. The owner asked for Rust wherever it gains at all, and the Go media path (frames, RTP, SRTP) lost to Rust on
 every input (docs/computer.md).

@@ -2,14 +2,22 @@
 //! block's chroma from the average of its four pixels. The openh264 crate's own conversion took 19.9 ms for a 1280×800
 //! frame on the workstation (2026-11-17), more than the encoding itself; this one is a few milliseconds.
 
-/// Converts `src` (w×h BGRX, tightly packed; w and h even) into the three planes, grown as needed.
+/// Converts `src` (w×h BGRX, tightly packed; w and h even) into the three planes, grown as needed. The live screen calls
+/// bgrx_to_i420_rows with every row; this whole-frame form is what the tests compare against.
+#[cfg(test)]
 pub fn bgrx_to_i420(src: &[u8], w: usize, h: usize, y: &mut Vec<u8>, u: &mut Vec<u8>, v: &mut Vec<u8>) {
+    bgrx_to_i420_rows(src, w, h, 0..h, y, u, v);
+}
+
+/// Converts only the pixel rows in `rows` (widened to even bounds), leaving the rest of the planes as they were: the
+/// live screen's `-skip-still` converts just the rows that changed since the last frame (plan 306).
+pub fn bgrx_to_i420_rows(src: &[u8], w: usize, h: usize, rows: std::ops::Range<usize>, y: &mut Vec<u8>, u: &mut Vec<u8>, v: &mut Vec<u8>) {
     debug_assert!(w % 2 == 0 && h % 2 == 0 && src.len() >= w * h * 4);
     let (cw, ch) = (w / 2, h / 2);
     y.resize(w * h, 0);
     u.resize(cw * ch, 0);
     v.resize(cw * ch, 0);
-    for j in 0..ch {
+    for j in rows.start / 2..rows.end.div_ceil(2).min(ch) {
         let top = &src[2 * j * w * 4..(2 * j + 1) * w * 4];
         let bottom = &src[(2 * j + 1) * w * 4..(2 * j + 2) * w * 4];
         let (y0, rest) = y[2 * j * w..(2 * j + 2) * w].split_at_mut(w);
@@ -49,5 +57,19 @@ mod tests {
             assert_eq!((y[0], u[0], v[0]), want, "{bgrx:?}");
             assert!(y.iter().all(|&p| p == want.0));
         }
+    }
+
+    #[test]
+    fn converting_the_changed_rows_matches_a_whole_conversion() {
+        let (w, h) = (16, 12);
+        let mut a: Vec<u8> = (0..w * h * 4).map(|i| (i * 7 % 251) as u8).collect();
+        let (mut y, mut u, mut v) = (Vec::new(), Vec::new(), Vec::new());
+        bgrx_to_i420(&a, w, h, &mut y, &mut u, &mut v);
+        // Change rows 5 to 7 (odd bounds: the pairs 4-5 and 6-7 are redone), then convert only them.
+        for b in &mut a[5 * w * 4..8 * w * 4] { *b = b.wrapping_add(90); }
+        bgrx_to_i420_rows(&a, w, h, 5..8, &mut y, &mut u, &mut v);
+        let (mut y2, mut u2, mut v2) = (Vec::new(), Vec::new(), Vec::new());
+        bgrx_to_i420(&a, w, h, &mut y2, &mut u2, &mut v2);
+        assert_eq!((y, u, v), (y2, u2, v2));
     }
 }
