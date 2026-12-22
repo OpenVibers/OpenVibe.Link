@@ -17,7 +17,18 @@ sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 
 from openvibe_plugin import Runtime  # noqa: E402
-from openvibe_ai import Ai  # noqa: E402
+from openvibe_ai import SPEED_FRESH_S, Ai  # noqa: E402
+
+
+class StepClock:
+    """A monotonic clock for one plugin: the queued ticks first (a reply's start and end), then the last one until set."""
+    def __init__(self, *ticks):
+        self.ticks, self.t = list(ticks), ticks[0]
+
+    def __call__(self):
+        if self.ticks:
+            self.t = self.ticks.pop(0)
+        return self.t
 
 
 class FakeServer(http.server.BaseHTTPRequestHandler):
@@ -256,13 +267,60 @@ class AiPluginTest(unittest.TestCase):
     def test_it_says_how_fast_each_model_answers_here(self):
         self.boot()
         self.assertEqual(self.p.poll(), {"sensors": {"ai_busy": 0}}, "nothing measured before the first answer")
-        ticks = iter([10.0, 10.5, 20.0, 21.0])   # the first answer takes 0.5 s, the second 1 s
-        self.p.clock = lambda: next(ticks)
+        clock = self.p.clock = StepClock(10.0, 10.5)   # the first answer takes 0.5 s, the second 1 s
         self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "hi"}]})
         self.assertEqual(self.p.poll()["sensors"], {"ai_busy": 0, "ai_model": "llama3.1:8b", "ai_tokens_per_s": 8.0},
                          "4 reply tokens in half a second")
+        clock.ticks = [20.0, 21.0]
         self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "again"}]})
         self.assertEqual(self.p.poll()["sensors"]["ai_tokens_per_s"], round(8.0 * 0.7 + 4.0 * 0.3, 1), "the latest counts most")
+
+    def test_an_old_speed_is_not_shown_as_current(self):
+        self.boot()
+        clock = self.p.clock = StepClock(10.0, 10.5)
+        self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "hi"}]})
+        clock.t = 10.5 + SPEED_FRESH_S - 1
+        self.assertEqual(self.p.poll()["sensors"].get("ai_tokens_per_s"), 8.0, "still current inside the window")
+        clock.t = 10.5 + SPEED_FRESH_S + 1
+        self.assertEqual(self.p.poll(), {"sensors": {"ai_busy": 0}}, "an old measurement is not this machine's speed now")
+        self.assertEqual(self.p.describe({"endpoint": self.endpoint})["ai"]["speed"], {}, "nor on the machine card")
+        clock.ticks = [5000.0, 5001.0]
+        self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "again"}]})
+        self.assertEqual(self.p.poll()["sensors"]["ai_tokens_per_s"], 4.0, "a new answer is not averaged with the old one")
+
+    def test_a_speed_goes_when_its_model_is_no_longer_offered_or_answering(self):
+        self.boot()
+        self.p.clock = StepClock(10.0, 10.5)
+        self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "hi"}]})
+        caps = self.p.describe({"endpoint": self.endpoint, "models": ["qwen2.5:7b"]})["ai"]
+        self.assertEqual((caps["speed"], self.p.poll()), ({}, {"sensors": {"ai_busy": 0}}), "the owner stopped offering it")
+        self.p.describe({"endpoint": self.endpoint})
+        self.p.clock = StepClock(20.0, 20.5)
+        self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "hi"}]})
+        self.assertIn("ai_tokens_per_s", self.p.poll()["sensors"])
+        self.srv.shutdown()
+        self.srv.server_close()
+        r = self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "x"}]})
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "hardware"), "the local server is down: it says so, nothing else answers")
+        self.assertEqual(self.p.poll(), {"sensors": {"ai_busy": 0}}, "a failed answer leaves no speed behind")
+        caps = self.p.describe({"endpoint": self.endpoint})["ai"]
+        self.assertEqual((caps["ready"], caps["speed"]), (False, {}))
+
+    def test_an_answer_that_outlived_a_server_change_is_not_measured(self):
+        self.boot()
+        self.rt.feed_line(json.dumps({"op": "command", "id": "late", "kind": "ai",
+                                      "value": {"model": "slow", "messages": [{"role": "user", "content": "x"}]}, "deadline_ms": 30000}))
+        deadline = time.monotonic() + 5
+        while not FakeServer.seen and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(self.p.poll()["sensors"]["ai_busy"], 1, "busy while the model answers")
+        self.p.describe({"endpoint": "http://127.0.0.1:9"})   # the server went away meanwhile ...
+        self.p.describe({"endpoint": self.endpoint})           # ... and came back
+        FakeServer.hold.set()
+        r = self.out.wait_for(lambda m: m.get("id") == "late" and m.get("op") in ("ack", "nack"))
+        self.assertEqual(r["op"], "ack", "the person still gets the answer")
+        self.assertEqual(self.p.poll(), {"sensors": {"ai_busy": 0}}, "but its timing is from before the change, not current")
+        self.assertEqual(self.p.describe({"endpoint": self.endpoint})["ai"]["speed"], {})
 
     def test_a_config_can_offer_fewer_models_and_cap_the_reply(self):
         caps = self.boot(models=["qwen2.5:7b"], max_tokens=100)[0]["capabilities"]["ai"]
@@ -365,8 +423,7 @@ class AiPluginTest(unittest.TestCase):
 
     def test_the_seller_card_speed_is_advertised_per_model(self):
         self.boot()
-        ticks = iter([10.0, 10.5])
-        self.p.clock = lambda: next(ticks)
+        self.p.clock = StepClock(10.0, 10.5)
         self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "hi"}]})
         caps = self.p.describe({"endpoint": self.endpoint})["ai"]
         self.assertIn("llama3.1:8b", caps["speed"])
