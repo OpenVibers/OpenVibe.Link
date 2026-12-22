@@ -37,7 +37,17 @@ a key the Android Keystore holds, and nothing on the phone is backed up.
   credential behind it on Android 11+), and the answer is only sent after it succeeds.
 - **Activity**: the Dock's timeline, read-only.
 - **This phone**: what the phone is paired as, **Stay connected** (a foreground service with a notification you can
-  always see and stop), sign-in, and **Unpair**.
+  always see and stop), **What agents can use**, sign-in, and **Unpair**.
+
+### What agents can use
+
+The **This phone** card says, for each, what it is for and whether Android allows it now:
+- **Camera**: never held. The app has no camera permission; a photo request opens your camera app for one picture.
+- **Location**: shared once, approximate (about 1 km) unless you choose precise. On Android 13 and later the app gives
+  the permission back after every share (`revokeSelfPermissionsOnKill`), so it ends when the app closes even if
+  Android's prompt said "While using the app". While Android still allows it, **Turn off location** gives it back; before
+  Android 13 the button opens Android's settings page for the app instead.
+- **Notifications**: your agents' notices come only while **Stay connected** is on.
 
 Approvals and Activity need your OpenVibe account as well as the pairing: tap **Sign in to OpenVibe**. That is a public
 OAuth client (`link`) with PKCE S256 and no secret in the APK. The sign-in returns to
@@ -120,7 +130,8 @@ A second, non-blocking job takes screenshots on an emulator.
 ## Tests
 
 - `android/app/src/test`: the approval categories that need biometrics (`ApprovalRulesTest`), the share-intent
-  parsing (`ShareIntentsTest`), the pairing links and PKCE (`PairLinksTest`).
+  parsing (`ShareIntentsTest`), the pairing links and PKCE (`PairLinksTest`), camera, location and notification
+  access and how location is taken back (`DeviceAccessTest`).
 - `go test ./mobile`: pairing against a fake Network and Bot.
 - The rest of the Go tests are unchanged.
 

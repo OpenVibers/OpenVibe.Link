@@ -51,6 +51,7 @@ import network.openvibe.link.data.ActionItem
 import network.openvibe.link.data.Api
 import network.openvibe.link.data.DeviceLocation
 import network.openvibe.link.data.LinkController
+import network.openvibe.link.data.LocationGrant
 import network.openvibe.link.data.Store
 
 /** Each category's tone and icon: money amber, deleting red, passwords violet, a new recipient blue. */
@@ -129,7 +130,10 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
                         Messages.show("Your location was shared once.")
                     } catch (e: Exception) {
                         Messages.show(e.message ?: "The location was not shared.")
-                    } finally { working = null }
+                    } finally {
+                        LocationGrant.afterShare(context)
+                        working = null
+                    }
                 }
             }
         }
@@ -232,6 +236,8 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
                             camera.launch(uri)
                         }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Take a photo") }
                 } else if (deviceKind == "location") {
+                    Text("Shared once, about 1 km wide unless you choose precise.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Button(enabled = working == null && (preview != null || LinkController.connected),
                         onClick = {
                             locationRequest = item to false
