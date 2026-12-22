@@ -20,8 +20,8 @@ Command kinds and their answers (the ack's ``data``):
 
 * ``exec`` ``{"argv": [...], "cwd"?, "timeout_s"?, "stdin"?, "desk"?, "detach"?}`` → ``{exit_code, stdout, stderr,
   truncated, timed_out, duration_ms}``. A program and its arguments, never a shell line; output is cut at
-  ``max_output_bytes``. Each field is checked as OpenVibe.Bot's ``bot.command@1`` checks it, before any approval;
-  any other field (``timeout`` too) is refused, never ignored. ``desk`` (Node v0.26) runs it in that desk's session
+  ``max_output_bytes``. Each field is checked as OpenVibe.Bot's ``bot.command@1`` checks it, before any approval,
+  plus what no program can take (EXEC_FIELDS); any other field (``timeout`` too) is refused, never ignored. ``desk`` (Node v0.26) runs it in that desk's session
   (its display, bus and temp folder), so a program with windows opens on the desk. ``detach`` (a whole desk only) starts a program that keeps running (an office
   suite, a terminal) and answers at once ``{started, pid, desk}``; it is ended when its desk stops (at most
   MAX_DESK_PROGRAMS per desk).
@@ -193,9 +193,12 @@ RECEIPT_WIDTH = 960
 RECEIPT_SETTLE_S = 0.35
 RECEIPT_THRESHOLD = 24
 # exec's fields: exactly those of bot.command@1 (OpenVibe.Contracts), the contract OpenVibe.Bot checks every exec
-# against, so what Bot refuses is refused here too (an access relay reaches this plugin without Bot's check); the only
-# extra refusals are what no program can take (a NUL byte, stdin over 64 KB once encoded). A field it does not know is refused before any approval prompt, never ignored: a "timeout": 5
-# that is dropped would run the program for the owner's whole timeout_s.
+# against, so what Bot refuses is refused here too (an access relay reaches this plugin without Bot's check). The only
+# extra refusals are what no program can take, each named in docs/computer.md: a NUL byte or a lone surrogate (JSON's
+# "\ud800" is no UTF-8 text) in argv or cwd, a cwd that is not absolute as written ("~" too), and stdin over
+# MAX_STDIN bytes once encoded as UTF-8 (the contract counts characters; the pipe takes bytes). A field it does not
+# know is refused before any approval prompt, never ignored: a "timeout": 5 that is dropped would run the program
+# for the owner's whole timeout_s.
 EXEC_FIELDS = ("argv", "cwd", "timeout_s", "stdin", "desk", "detach")
 EXEC_TIMEOUT_MAX = 600   # bot.command@1's timeout_s maximum; the owner's timeout_s caps it further
 INPUT_ACTIONS = frozenset({"move", "click", "double_click", "right_click", "scroll", "type", "key"})
@@ -296,6 +299,18 @@ def _account_name():
         return _plain(getpass.getuser())
     except Exception:  # noqa: BLE001 - no passwd entry, a container without one
         return str(os.geteuid()) if hasattr(os, "geteuid") else "this account"
+
+
+def _exec_text(value):
+    """An exec argument or folder: a string of 1 to MAX_ARG_LEN characters (bot.command@1 counts characters) that a
+    program can be given, so no NUL byte and no lone surrogate (JSON lets "\\ud800" through; no UTF-8 encodes it)."""
+    if not isinstance(value, str) or not 0 < len(value) <= MAX_ARG_LEN or "\x00" in value:
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _no_new_privs_available():
@@ -2442,12 +2457,15 @@ class Computer(Plugin):
             raise Fault("bad_value", "exec does not take %s: it takes %s" % (named, ", ".join(EXEC_FIELDS)))
         argv = v.get("argv")
         if not isinstance(argv, list) or not argv or len(argv) > MAX_ARGS or \
-                not all(isinstance(a, str) and 0 < len(a) <= MAX_ARG_LEN and "\x00" not in a for a in argv):
-            raise Fault("bad_value", "argv is a list of 1 to %d non-empty strings: a program and its arguments" % MAX_ARGS)
+                not all(_exec_text(a) for a in argv):
+            raise Fault("bad_value", "argv is a list of 1 to %d non-empty strings of UTF-8 text: a program and its arguments"
+                        % MAX_ARGS)
         if "cwd" in v:
             cwd = v["cwd"]
-            if not isinstance(cwd, str) or not 0 < len(cwd) <= MAX_ARG_LEN or "\x00" in cwd:
-                raise Fault("bad_value", "cwd is an absolute folder: a non-empty string")
+            # Absolute as written, on this machine's own rules (C:\\ on Windows): no "~" or relative name is resolved
+            # into one, so the folder the owner approves is the one the request named.
+            if not _exec_text(cwd) or not os.path.isabs(cwd):
+                raise Fault("bad_value", "cwd is an absolute folder: a non-empty string of UTF-8 text")
         if "timeout_s" in v:
             t = v["timeout_s"]
             whole = isinstance(t, int) or (isinstance(t, float) and t.is_integer())
@@ -2460,7 +2478,7 @@ class Computer(Plugin):
             except UnicodeEncodeError:   # a lone surrogate from JSON's \ud800: not text it could write
                 fits = False
             if not fits:
-                raise Fault("bad_value", "stdin is a string of at most 64 KB")
+                raise Fault("bad_value", "stdin is text of at most 64 KB (%d bytes) as UTF-8" % MAX_STDIN)
         if "desk" in v:
             desk = v["desk"]
             if not isinstance(desk, str) or not (desk == "main" or DESK_NAME.fullmatch(desk)):

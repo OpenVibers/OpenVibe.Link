@@ -239,6 +239,129 @@ class ComputerTest(unittest.TestCase):
         self.assertEqual((r["fault_code"], "detach" in r["message"]), ("bad_value", True))
         self.assertEqual(spawned, [], "nothing ran")
 
+    # bot.command@1's exec value, pinned from OpenVibe.Contracts 0.488.0 (contracts/bot/command.v1.json, the exec branch;
+    # descriptions left out): the schema OpenVibe.Bot validates every exec against (server/realtime.js).
+    EXEC_CONTRACT = {
+        "type": "object", "required": ["argv"], "additionalProperties": False,
+        "properties": {
+            "argv": {"type": "array", "minItems": 1, "maxItems": 64,
+                     "items": {"type": "string", "minLength": 1, "maxLength": 4096}},
+            "cwd": {"type": "string", "minLength": 1, "maxLength": 4096},
+            "timeout_s": {"type": "integer", "minimum": 1, "maximum": 600},
+            "stdin": {"type": "string", "maxLength": 65536},
+            "desk": {"type": "string", "pattern": "^(main|private|desk-[a-z0-9][a-z0-9-]{0,23})$"},
+            "detach": {"type": "boolean"},
+        },
+    }
+
+    @classmethod
+    def contract_accepts(cls, value, schema=None):
+        """JSON Schema 2020-12 for the keywords the pinned schema uses: lengths count characters (as Ajv does), an
+        integer may be written 5.0, true is no number, and $ ends the string (JavaScript's, not Python's, $)."""
+        import math
+        import re
+        schema = cls.EXEC_CONTRACT if schema is None else schema
+        kind = schema.get("type")
+        if kind == "object":
+            if not isinstance(value, dict) or any(k not in value for k in schema["required"]):
+                return False
+            props = schema["properties"]
+            return all(k in props and cls.contract_accepts(x, props[k]) for k, x in value.items())
+        if kind == "array":
+            return isinstance(value, list) and schema["minItems"] <= len(value) <= schema["maxItems"] and \
+                all(cls.contract_accepts(x, schema["items"]) for x in value)
+        if kind == "string":
+            return isinstance(value, str) and schema.get("minLength", 0) <= len(value) <= schema.get("maxLength", math.inf) and \
+                ("pattern" not in schema or re.search(schema["pattern"][:-1] + r"\Z", value) is not None)
+        if kind == "integer":
+            whole = isinstance(value, int) or (isinstance(value, float) and math.isfinite(value) and value.is_integer())
+            return not isinstance(value, bool) and whole and schema["minimum"] <= value <= schema["maximum"]
+        if kind == "boolean":
+            return isinstance(value, bool)
+        raise AssertionError("the pinned contract uses a keyword this check does not know: %r" % schema)
+
+    def test_exec_fields_keep_parity_with_the_pinned_contract(self):
+        # Review of #260 on a8d1a6c5: every optional field's type, path and UTF-8 handling, compared with the pinned
+        # bot.command@1 case by case (omitted, null, each range edge, Unicode, each plugin platform). Link accepts what
+        # the contract accepts, except the few things no program can take, each named here and in docs/computer.md.
+        import openvibe_computer as oc
+        props = self.EXEC_CONTRACT["properties"]
+        self.assertEqual(oc.EXEC_FIELDS, tuple(props))
+        self.assertEqual((oc.MAX_ARGS, oc.MAX_ARG_LEN, oc.EXEC_TIMEOUT_MAX, oc.MAX_STDIN),
+                         (props["argv"]["maxItems"], props["argv"]["items"]["maxLength"], props["timeout_s"]["maximum"],
+                          props["stdin"]["maxLength"]))
+        root = os.path.abspath(os.sep)   # "/" here; what a machine's own rules call absolute
+        argv = ["echo", "hi"]
+        extra = [   # the contract takes them; no program can (documented)
+            {"argv": ["echo", "x\x00"]}, {"argv": ["echo", "\ud800"]}, {"argv": ["\udc80"]},
+            {"argv": argv, "cwd": root + "tmp\x00"}, {"argv": argv, "cwd": root + "tmp\udfff"},
+            {"argv": argv, "cwd": "~"}, {"argv": argv, "cwd": "~/work"}, {"argv": argv, "cwd": "work"},
+            {"argv": argv, "cwd": "." + os.sep}, {"argv": argv, "stdin": "\ud800"},
+            {"argv": argv, "stdin": "é" * (32 * 1024 + 1)}, {"argv": argv, "stdin": "🙂" * (16 * 1024 + 1)},
+        ]
+        both = [
+            # omission: only argv is required
+            {"argv": argv}, {"argv": ["a"]}, {"argv": ["a"] * 64}, {"argv": ["a" * 4096]}, {"argv": ["é" * 4096]},
+            {"argv": ["🙂" * 4096]}, {"argv": ["echo", "héllo wörld 🙂 日本"]},
+            {"argv": argv, "cwd": root}, {"argv": argv, "cwd": root + "a" * 4095}, {"argv": argv, "cwd": root + "日本"},
+            {"argv": argv, "timeout_s": 1}, {"argv": argv, "timeout_s": 600}, {"argv": argv, "timeout_s": 5.0},
+            {"argv": argv, "stdin": ""}, {"argv": argv, "stdin": "x" * 65536}, {"argv": argv, "stdin": "é" * 32768},
+            {"argv": argv, "stdin": "🙂" * 16384}, {"argv": argv, "desk": "main"}, {"argv": argv, "desk": "private"},
+            {"argv": argv, "desk": "desk-a"}, {"argv": argv, "desk": "desk-" + "a" * 24}, {"argv": argv, "detach": True},
+            {"argv": argv, "detach": False},
+        ]
+        refused = [
+            {}, {"argv": None}, {"argv": []}, {"argv": "echo hi"}, {"argv": [""]}, {"argv": ["a"] * 65},
+            {"argv": ["a" * 4097]}, {"argv": ["é" * 4097]}, {"argv": ["echo", 5]}, {"argv": ["echo", None]},
+            {"argv": argv, "timeout": 5}, {"argv": argv, "\ud800": 1}, {"argv": argv, "metadata": {}},
+        ]
+        for field, values in (
+                ("cwd", (None, "", 5, [root], root + "a" * 4096)),
+                ("timeout_s", (None, 0, -1, 601, 10 ** 9, 2.5, float("inf"), float("nan"), True, False, "5", [5])),
+                ("stdin", (None, 5, ["x"], "x" * 65537, b"x")),
+                ("desk", (None, "", "Main", "main\n", "private\n", "desk-", "desk-A", "desk-é", "desk-" + "a" * 25, 3)),
+                ("detach", (None, "yes", "true", 1, 0))):
+            refused += [{"argv": argv, field: x} for x in values]
+        for value in extra:
+            self.assertTrue(self.contract_accepts(value), ascii(value)[:80])
+        for value in both:
+            self.assertTrue(self.contract_accepts(value), ascii(value)[:80])
+        for value in refused:
+            self.assertFalse(self.contract_accepts(value), ascii(value)[:80])
+
+        def link_accepts(value):
+            try:
+                Computer._exec_fields(value)
+            except Fault as e:
+                self.assertEqual(e.code, "bad_value", ascii(value)[:80])
+                return False
+            return True
+
+        for value in both:
+            self.assertTrue(link_accepts(value), ascii(value)[:80])
+        for value in extra + refused:
+            self.assertFalse(link_accepts(value), ascii(value)[:80])
+
+        # Through the plugin, on each platform it knows: the same answer, bad_value naming the field, before the
+        # program is looked up, a folder is opened or the owner is asked; never a hardware fault from an encoder.
+        for platform in ("linux", "darwin", "win32"):
+            self.boot("ask", plugin_platform=platform)
+            spawned = self.spy_spawns()
+            for value in extra:
+                field = next((k for k in ("cwd", "stdin") if k in value), "argv")
+                r = reply(self.out, self.cmd("exec", value))
+                self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), (platform, ascii(value)[:80]))
+                self.assertIn(field, r["message"], (platform, ascii(value)[:80]))
+            self.assertEqual(spawned, [], platform)
+            self.assertFalse([m for m in self.out.msgs() if m.get("op") == "event"], "no approval was asked")
+
+        # What both take runs, Unicode included: arguments and stdin reach the program as the UTF-8 that was sent.
+        self.boot("trusted")
+        echo = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(sys.argv[1].encode() + sys.stdin.buffer.read())"]
+        r = reply(self.out, self.cmd("exec", {"argv": echo + ["héllo 🙂|"], "cwd": self.dir, "stdin": "🙂" * 16384}))
+        self.assertEqual(r["op"], "ack", r)
+        self.assertEqual(r["data"]["stdout"][:9], "héllo 🙂|🙂")
+
     def test_ask_holds_until_the_owner_answers(self):
         self.boot("ask")
         r = reply(self.out, self.cmd("fs", {"op": "list", "path": self.dir}))
