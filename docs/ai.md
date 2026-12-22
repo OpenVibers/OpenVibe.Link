@@ -181,8 +181,10 @@ says `ai.embed: true`. OpenVibe.AI uses it to run embeddings on the shared node 
 lists: Vision's CLIP server (`npm run clip-server` in OpenVibe.Vision, `http://127.0.0.1:7997`) beside Ollama gives
 `clip-vit-b-32`, and its requests go to it even while Ollama is down. Both `endpoint` and `extra_endpoints` must be on
 this machine's own network (loopback, private or link-local); a public address is refused before contact, never tried
-as an external fallback. Turning on an own model never turns on the network offer, and the desktop/browser plugins
-have separate controls and permissions.
+as an external fallback. Discovery, chat and embeddings never follow a redirect or proxy off an approved local server
+(a redirect is refused) while model/build downloads keep their separate provisioning transport. The whole config is
+validated before any setting or readiness changes, so a refused config leaves the accepted one in place. Turning on an
+own model never turns on the network offer, and the desktop/browser plugins have separate controls and permissions.
 
 ## Machine pools (Linux)
 

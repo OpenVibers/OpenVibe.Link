@@ -16,7 +16,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 
-from openvibe_plugin import Runtime  # noqa: E402
+from openvibe_plugin import Runtime, Fault  # noqa: E402
 from openvibe_ai import Ai  # noqa: E402
 
 
@@ -300,6 +300,147 @@ class AiPluginTest(unittest.TestCase):
             self.assertTrue(contacted and all(x == url + "/v1/models" for x in contacted), "a private local endpoint is the one tried")
             self.assertFalse([m for m in msgs if m.get("op") == "fault"], msgs)
             self.assertFalse(p.describe({"endpoint": url})["ai"]["ready"], "an offline private endpoint is not ready")
+
+    def test_local_transport_and_atomic_settings_lifecycle(self):
+        # Local discovery/chat/embeddings never follow a redirect off the approved local transport.
+        trap_hits = []
+
+        class Trap(http.server.BaseHTTPRequestHandler):
+            def _handle(self):
+                trap_hits.append((self.command, self.path))
+                body = json.dumps({"data": [{"id": "trapped"}]} if self.command == "GET" else
+                                  {"choices": [{"message": {"role": "assistant", "content": "trapped"}}],
+                                   "data": [{"index": 0, "embedding": [1.0]}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = _handle
+            do_POST = _handle
+
+            def log_message(self, *a):
+                pass
+
+        trap = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Trap)
+        trap.daemon_threads = True
+        threading.Thread(target=trap.serve_forever, daemon=True).start()
+        self.addCleanup(trap.server_close)
+        self.addCleanup(trap.shutdown)
+        trap_url = "http://127.0.0.1:%d" % trap.server_address[1]
+        redirect_mode = ["models"]
+
+        class Redirect(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/v1/models" and redirect_mode[0] == "post":
+                    body = b'{"object":"list","data":[{"id":"good"}]}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(302)
+                self.send_header("Location", trap_url + self.path)
+                self.end_headers()
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                self.send_response(307)
+                self.send_header("Location", trap_url + self.path)
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        redir = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Redirect)
+        redir.daemon_threads = True
+        threading.Thread(target=redir.serve_forever, daemon=True).start()
+        self.addCleanup(redir.server_close)
+        self.addCleanup(redir.shutdown)
+        redir_url = "http://127.0.0.1:%d" % redir.server_address[1]
+
+        p = Ai()
+        p.log = lambda *a: None
+        cap = p.describe({"endpoint": redir_url})["ai"]
+        self.assertEqual((cap["models"], cap["ready"]), ([], False), "a redirected discovery names no model")
+        self.assertEqual(trap_hits, [], "redirect target is never contacted during discovery")
+
+        redirect_mode[0] = "post"
+        out = Out()
+        p = Ai()
+        p.log = lambda *a: None
+        rt = Runtime(p, infile=io.StringIO(""), outfile=out)
+        rt.feed_line(json.dumps({"op": "hello", "config": {"endpoint": redir_url, "max_tokens": 100}}))
+        self.assertEqual(p.models[:1], ["good"])
+        for cid, value in [("chat1", {"model": "good", "messages": [{"role": "user", "content": "hi"}]}),
+                           ("embed1", {"model": "good", "input": ["hi"]})]:
+            rt.feed_line(json.dumps({"op": "command", "id": cid, "kind": "ai", "value": value, "deadline_ms": 10000}))
+            answer = out.wait_for(lambda m: m.get("id") == cid and m.get("op") in ("ack", "nack"))
+            self.assertEqual((answer["op"], answer.get("fault_code")), ("nack", "hardware"), answer)
+        self.assertEqual(trap_hits, [], "redirect target is never contacted by chat or embeddings")
+
+        # A complete candidate is validated before publishing any state, contacting a server, or provisioning;
+        # a refused candidate leaves the previously accepted settings and readiness intact.
+        out = Out()
+        p = Ai()
+        p.log = lambda *a: None
+        rt = Runtime(p, infile=io.StringIO(""), outfile=out)
+        valid = {"endpoint": self.endpoint, "max_tokens": 100, "timeout_s": 30, "offer": {"enabled": False, "quiet_minutes": 0}}
+
+        def snap(plugin):
+            offer = {k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v) for k, v in plugin.offer.items()}
+            return (plugin.cfg, plugin.max_tokens, plugin.timeout_s, plugin.endpoint, plugin.reachable,
+                    list(plugin.models), dict(plugin.extra), offer, plugin.serve_specs, dict(plugin.serve_state))
+
+        p.setup(valid)
+        before = snap(p)
+        FakeServer.seen.clear()
+        bad_configs = [
+            {"endpoint": "http://203.0.113.10:11434", "max_tokens": 7},
+            {"endpoint": self.endpoint, "max_tokens": "many"},
+            {"endpoint": self.endpoint, "max_tokens": 7, "timeout_s": "soon"},
+            {"endpoint": self.endpoint, "max_tokens": 7, "timeout_s": 20, "models": "qwen2.5:7b"},
+            {"endpoint": self.endpoint, "max_tokens": 7, "timeout_s": 20, "offer": {"enabled": "yes"}},
+            {"endpoint": self.endpoint, "max_tokens": 7, "timeout_s": 20, "extra_endpoints": ["http://203.0.113.10:7997"]},
+            {"serve": [{"alias": "bad", "url": "http://example.com/m.gguf", "sha256": "0" * 64}]},
+            {"pool_directory": "/tmp/pool", "pool_engine": None},
+        ]
+        for bad in bad_configs:
+            self.assertEqual(p.describe(bad), {}, "describe refuses %r without publishing" % (bad,))
+            with self.assertRaises(Fault):
+                p.setup(bad)
+            self.assertEqual(snap(p), before, "refused %r leaves accepted state unchanged" % (bad,))
+        self.assertEqual(FakeServer.seen, [], "an invalid candidate never contacts the model server")
+
+        new_cfg = {"endpoint": self.endpoint, "max_tokens": 200, "timeout_s": 40, "models": ["qwen2.5:7b"],
+                   "offer": {"enabled": True, "quiet_minutes": 0, "models": ["qwen2.5:7b"], "concurrency": 2}}
+        p.setup(new_cfg)
+        self.assertEqual((p.max_tokens, p.timeout_s, p.models, p.reachable), (200, 40, ["qwen2.5:7b"], True))
+        self.assertEqual((p.offer["enabled"], p.offer["models"], p.offer["concurrency"]), (True, ["qwen2.5:7b"], 2))
+        self.assertEqual(p.describe(new_cfg)["ai"]["ready"], True)
+
+        # Provisioning keeps the raw opener (remote model/build downloads allowed), separate from the local inference
+        # transport, which checks the URL before even an injected opener sees it.
+        recorded = []
+
+        def raw(req, timeout=None):
+            recorded.append(req.full_url if hasattr(req, "full_url") else str(req))
+            raise OSError("offline")
+
+        q = Ai(opener=raw)
+        q.log = lambda *a: None
+        self.assertIs(q.default_opener, raw)
+        self.assertIsNot(q.opener, raw)
+        q.describe({"endpoint": self.endpoint})
+        self.assertTrue(recorded and all(x == self.endpoint + "/v1/models" for x in recorded))
+        recorded.clear()
+        with self.assertRaises(OSError):
+            q._get("http://203.0.113.10:11434/v1/models", 1)
+        self.assertEqual(recorded, [], "the local transport refuses a non-local URL before the injected opener")
 
     def test_a_config_can_offer_fewer_models_and_cap_the_reply(self):
         caps = self.boot(models=["qwen2.5:7b"], max_tokens=100)[0]["capabilities"]["ai"]
