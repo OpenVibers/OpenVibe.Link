@@ -66,10 +66,14 @@ signed `send` grant, and always waits for the person.
 `gpu` (no GPU detection), and `earnings_today`. `activity` is the Link's own record of what it saw (an approval
 waiting or answered, a pause, a share, a capability), newest first, at most 30.
 
-`roles` are the machine's roles from the hub (`codes.worker`, `desks.host`, `ai.host`, `bot.robot`), as the owner
-picked them on OpenVibe.Network, each with whether this machine does it and a plain note when it does not (off in this
-computer's settings, not set up here, or a role this version does not know). The window only shows them; the local
-configuration always wins, and showing a role turns nothing on.
+`roles` are the machine's roles from the hub (`codes.worker`, `desks.host`, `ai.host`, `bot.robot`), as the owner picked
+them on OpenVibe.Network, each in one of five states with a plain note: `assigned` (nothing for it is set up on this
+computer), `configured` (set up here but not verified ready now: the plugin is starting, down or faulted, no model is
+ready, or jobs cannot run in a sandbox), `on` (only when it is verified ready now: the job worker started, a ready
+computer plugin offering desks, a ready model server, a ready robot driver), `off` (off in this computer's settings, or
+the computer is paused or stopped from OpenVibe.Bot) and `unknown` (a role this version does not know, or, with
+`last_known`, the link to the hub is down or its config has not come since the last connect, so the list is the last one
+it sent). The window only shows them; the local configuration always wins, and showing a role turns nothing on.
 
 `codes` is the desktop's Codes module: `agents` are the coding CLIs on this machine, read the way OpenVibe.Codes reads
 them (installed on PATH, signed in by the CLI's own login file, the version the binary reports); `tasks` are the jobs

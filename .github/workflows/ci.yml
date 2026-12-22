@@ -48,6 +48,8 @@ jobs:
         with:
           node-version: "22"
       - run: node --test internal/skills/skill_runner.test.js
+      # The window's roles in the real panel.js against a stand-in DOM (states in words, newest answer, Link down).
+      - run: node --test internal/panel/panel.test.js
       # A job's private root holds /usr only: put the runner's Node.js where the root sandbox test below can see it.
       - run: sudo install -m 0755 "$(command -v node)" /usr/local/bin/node
       - run: go test -race -count=1 ./...

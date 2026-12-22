@@ -370,7 +370,7 @@ func (n *Agent) panelState() panel.State {
 		},
 		Running:      n.panelRunning(st),
 		Capabilities: n.panelCapabilities(st),
-		Roles:        n.panelRoles(st.Roles),
+		Roles:        n.panelRoles(st),
 		Shares:       n.panelShares(st),
 		Codes:        n.panelCodes(),
 	}
@@ -441,44 +441,127 @@ func (n *Agent) panelShares(st Status) []panel.Share {
 	return out
 }
 
-// panelRoles says, for each role the owner picked on the hub, whether this machine does it, and in plain words why not
-// when it does not. It reads the same facts applyRoles acts on; it changes nothing (a role never turns on a feature
-// the local configuration has off).
-func (n *Agent) panelRoles(roles []string) []panel.Role {
+// panelRoles says, for each role the owner picked on the hub, what this machine does about it, as one of five states
+// that never blur into each other (panel.RoleAssigned … panel.RoleUnknown), and in plain words why when it is not on.
+// "on" is only said for what is verified ready here right now: the job worker started, a ready plugin that offers the
+// desk or a ready model server, a ready robot driver. A paused computer does nothing, so nothing it was set up for is
+// on. Roles are the hub's: when the link to it is down (or its config has not come since the last connect) the list
+// is the last one it sent, and each role says unknown rather than a state the hub may since have changed. It reads the
+// same facts applyRoles acts on and changes nothing (a role never turns on a feature the local configuration has off).
+func (n *Agent) panelRoles(st Status) []panel.Role {
 	n.mu.Lock()
-	working := n.worker != nil
+	roles := append([]string(nil), n.roles...)
+	current, working := n.configured, n.worker != nil
 	n.mu.Unlock()
 	out := []panel.Role{}
 	for _, id := range roles {
-		r := panel.Role{ID: id, Name: id, Note: "This version of Link does not know this role"}
-		switch id {
-		case RoleCodesWorker:
-			r.Name, r.On = "Runs your coding jobs", working
-			if !working && !n.opt.Config.Worker.Enabled {
-				r.Note = "Off in this computer's settings"
-			} else if !working {
-				r.Note = "Jobs cannot run safely in a sandbox here"
-			}
-		case RoleDesksHost:
-			r.Name, r.On = "Hosts desks for your agents", n.hasDeskHost()
-			if !r.On {
-				r.Note = "No desk host is set up on this computer"
-			}
-		case RoleAIHost:
-			r.Name, r.On = "Serves your own AI models", n.hasAIHost()
-			if !r.On {
-				r.Note = "No model server is set up on this computer"
-			}
-		case RoleBotRobot:
-			r.Name, r.On = "Drives its robot", true
+		r := n.panelRole(id, st, working)
+		switch {
+		case r.State == panel.RoleUnknown:
+		case !current:
+			r.State, r.LastKnown = panel.RoleUnknown, true
+			r.Note = "Not connected to OpenVibe.Network: this is the last role list it sent"
+		case st.Latch.Local && (r.State == panel.RoleOn || r.State == panel.RoleConfigured):
+			r.State, r.Note = panel.RoleOff, "Paused on this computer: nothing runs until you resume"
+		case st.Latch.Stopped() && (r.State == panel.RoleOn || r.State == panel.RoleConfigured):
+			r.State, r.Note = panel.RoleOff, "Stopped from OpenVibe.Bot: nothing runs until it is cleared there"
 		}
-		if r.On {
-			r.Note = "On here"
-		}
+		r.On = r.State == panel.RoleOn
 		out = append(out, r)
 	}
 	return out
 }
+
+// panelRole is one role's state from this machine's own facts alone (the hub link and the pause are panelRoles').
+func (n *Agent) panelRole(id string, st Status, working bool) panel.Role {
+	ready := func(match func(PluginStatus) bool) (configured, on bool, why string) {
+		for _, p := range st.Plugins {
+			if !match(p) {
+				continue
+			}
+			configured = true
+			if p.State == plugins.StateReady {
+				return true, true, ""
+			}
+			if why == "" {
+				why = p.State
+			}
+		}
+		return configured, false, why
+	}
+	r := panel.Role{ID: id, Name: id, State: panel.RoleUnknown, Note: "This version of Link does not know this role"}
+	switch id {
+	case RoleCodesWorker:
+		r.Name = "Runs your coding jobs"
+		switch {
+		case working:
+			r.State, r.Note = panel.RoleOn, "On here"
+		case !n.opt.Config.Worker.Enabled:
+			r.State, r.Note = panel.RoleOff, "Off in this computer's settings"
+		default:
+			r.State, r.Note = panel.RoleConfigured, "Set up here, but jobs cannot run safely in a sandbox here"
+		}
+	case RoleDesksHost:
+		r.Name = "Hosts desks for your agents"
+		if !n.hasDeskHost() {
+			r.State, r.Note = panel.RoleAssigned, "No desk host is set up on this computer"
+			break
+		}
+		_, on, why := ready(func(p PluginStatus) bool {
+			_, desk := p.Capabilities["desk"]
+			return isPlugin(p.Name, "computer") && (desk || p.State != plugins.StateReady)
+		})
+		r.State, r.Note = panelRoleReady(on, why, "the desk host is not ready")
+	case RoleAIHost:
+		r.Name = "Serves your own AI models"
+		if !n.hasAIHost() {
+			r.State, r.Note = panel.RoleAssigned, "No model server is set up on this computer"
+			break
+		}
+		_, on, why := ready(func(p PluginStatus) bool {
+			ai, _ := p.Capabilities["ai"].(map[string]any)
+			up, _ := ai["ready"].(bool)
+			return isPlugin(p.Name, "ai") && (up || p.State != plugins.StateReady)
+		})
+		r.State, r.Note = panelRoleReady(on, why, "the model server has no model ready")
+	case RoleBotRobot:
+		r.Name = "Drives its robot"
+		configured, on, why := ready(func(p PluginStatus) bool {
+			if isPlugin(p.Name, "computer") || isPlugin(p.Name, "ai") || isPlugin(p.Name, "voice") {
+				return false
+			}
+			if p.State != plugins.StateReady {
+				return true // not described yet (or down): it may be the robot's driver
+			}
+			for _, k := range []string{"drive", "ptz", "actuator"} {
+				if _, ok := p.Capabilities[k]; ok {
+					return true
+				}
+			}
+			return false
+		})
+		if !configured {
+			r.State, r.Note = panel.RoleAssigned, "No robot driver is set up on this computer"
+			break
+		}
+		r.State, r.Note = panelRoleReady(on, why, "no robot driver is ready")
+	}
+	return r
+}
+
+// panelRoleReady is a set-up role's state: on when a ready plugin does it, else configured, saying the plugin's state.
+func panelRoleReady(on bool, why, otherwise string) (string, string) {
+	if on {
+		return panel.RoleOn, "On here"
+	}
+	if why != "" {
+		otherwise = "the driver is " + why
+	}
+	return panel.RoleConfigured, "Set up here, but " + otherwise
+}
+
+// isPlugin says whether a configured plugin name is the bundled one (as "name" or its "name.py" entry point).
+func isPlugin(name, bundled string) bool { return name == bundled || name == bundled+".py" }
 
 // panelCapabilities maps the daemon's permission switches to the window's list. A capability is on when a plugin
 // offers it, the computer is not at level observe, and the person has not turned it off here.

@@ -61,12 +61,14 @@
     {
       "id": "codes.worker",
       "name": "Runs your coding jobs",
+      "state": "on",
       "on": true,
       "note": "On here"
     },
     {
       "id": "ai.host",
       "name": "Serves your own AI models",
+      "state": "assigned",
       "on": false,
       "note": "No model server is set up on this computer"
     }

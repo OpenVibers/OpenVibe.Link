@@ -7,7 +7,7 @@
   color-scheme: dark;
 }
 @media (prefers-color-scheme: light) {
-  :root { --bg: #f5f7fb; --surface: #ffffff; --surface-2: #eef2f8; --line: #d9e0ec; --text: #0f172a; --text-2: #3c4a63; --muted: #66748c;
+  :root { --bg: #f5f7fb; --surface: #ffffff; --surface-2: #eef2f8; --line: #d9e0ec; --text: #0f172a; --text-2: #3c4a63; --muted: #5b6981;
     --accent: #2f5bea; --accent-2: #2f5bea; --shadow: 0 10px 28px rgba(15, 23, 42, .12); color-scheme: light; }
 }
 * { box-sizing: border-box; }
@@ -131,13 +131,15 @@ a.lk-btn.is-primary { color: var(--on-accent); }
 .lk-devices li::before { content: ""; position: absolute; top: 12px; right: 12px; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
 .lk-devices li.is-on::before { background: var(--ok); }
 
-/* Roles: what the owner asked this computer to do, a dot for whether it does it here. */
+/* Roles: what the owner asked this computer to do; the words say the state, the dot repeats it. */
 .lk-roles { display: grid; gap: 6px; }
 .lk-roles li { position: relative; display: grid; gap: 2px; padding: 10px 28px 10px 12px; border-radius: 12px; background: var(--surface-2); }
 .lk-roles b { overflow-wrap: anywhere; }
 .lk-roles small { color: var(--muted); font-size: 12px; }
 .lk-roles li::before { content: ""; position: absolute; top: 14px; right: 12px; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
 .lk-roles li.is-on::before { background: var(--ok); }
+.lk-roles li[data-state="configured"]::before { background: var(--warn); }
+.lk-roles li[data-state="assigned"]::before, .lk-roles li[data-state="unknown"]::before { background: transparent; border: 2px solid var(--muted); box-sizing: border-box; }
 .lk-roles-acts { margin: 10px 0 0; }
 .lk-roles-acts .lk-btn { min-height: 44px; }
 
