@@ -55,6 +55,7 @@ switch on any machine pause the whole pool; leaving the pool drops the link and 
 """
 
 import datetime
+import ipaddress
 import json
 import os
 import re
@@ -64,6 +65,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from openvibe_plugin import Deferred, Fault, Plugin
@@ -71,6 +73,7 @@ from openvibe_plugin import Deferred, Fault, Plugin
 from openvibe_ai import serve as served_models
 
 VERSION = "0.6.0"
+_LOCAL_NETWORKS = tuple(ipaddress.ip_network(n) for n in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10"))
 DEFAULT_ENDPOINTS = ("http://127.0.0.1:11434", "http://127.0.0.1:1234", "http://127.0.0.1:8080")
 MAX_REPLY_CHARS = 200 * 1024     # well inside the core's answer limit (512 KB)
 MAX_MESSAGES = 200
@@ -173,6 +176,36 @@ def _int(v, name, lo, hi, default):
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         raise Fault("bad_value", "%s must be a number" % name)
     return int(max(lo, min(hi, v)))
+
+
+def _local_base(value, name):
+    """A model-server base URL on this machine's own network (loopback, private or link-local).
+
+    Own local inference is local-only: a public endpoint is refused before any connection, so a prompt
+    is never sent to a remote substitute. Hostnames other than localhost are refused here rather than
+    resolved (a DNS lookup could itself reach out); IP literals are checked directly.
+    """
+    if not isinstance(value, str) or len(value) > 2048 or not value.startswith(("http://", "https://")):
+        raise Fault("bad_value", "%s is the model server's http(s) base, for example http://127.0.0.1:11434" % name)
+    try:
+        host = urllib.parse.urlsplit(value).hostname
+    except ValueError:
+        host = None
+    if not host:
+        raise Fault("bad_value", "%s is the model server's http(s) base, for example http://127.0.0.1:11434" % name)
+    local = host.lower() == "localhost"
+    if not local:
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            ip = None
+        if ip is not None:
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+                ip = ip.ipv4_mapped
+            local = any(ip.version == net.version and ip in net for net in _LOCAL_NETWORKS)
+    if not local:
+        raise Fault("not_allowed", "%s must be on this machine's own network (loopback, private or link-local addresses); %s is never contacted" % (name, host))
+    return value.rstrip("/")
 
 
 def _amount(v, name):
@@ -431,8 +464,13 @@ class Ai(Plugin):
             self._configure_serve(cfg)
             return
         endpoint = cfg.get("endpoint")
-        if endpoint is not None and (not isinstance(endpoint, str) or not endpoint.startswith(("http://", "https://"))):
-            raise Fault("bad_value", "endpoint is the model server's http(s) base, for example http://127.0.0.1:11434")
+        if endpoint is not None:
+            endpoint = _local_base(endpoint, "endpoint")
+        extra = cfg.get("extra_endpoints")
+        if extra is not None and (not isinstance(extra, list) or len(extra) > 4):
+            raise Fault("bad_value", "extra_endpoints is a list of at most 4 http(s) bases, for example http://127.0.0.1:7997")
+        if extra is not None:
+            extra = [_local_base(e, "extra_endpoints") for e in extra]
         listed = None
         self.reachable = False
         for candidate in ([endpoint] if endpoint else DEFAULT_ENDPOINTS):
@@ -448,9 +486,6 @@ class Ai(Plugin):
             raise Fault("bad_value", "models is a list of model names")
         self.models = [m for m in (listed or []) if wanted is None or m in wanted] if listed is not None else list(wanted or [])
         # More servers on this machine, each answering what it lists (plan 3.3b: CLIP beside Ollama).
-        extra = cfg.get("extra_endpoints")
-        if extra is not None and (not isinstance(extra, list) or len(extra) > 4 or not all(isinstance(e, str) and e.startswith(("http://", "https://")) for e in extra)):
-            raise Fault("bad_value", "extra_endpoints is a list of at most 4 http(s) bases, for example http://127.0.0.1:7997")
         self.extra = {}
         for e in extra or []:
             for m in self._list_models(e) or []:

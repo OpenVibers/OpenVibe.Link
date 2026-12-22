@@ -264,6 +264,43 @@ class AiPluginTest(unittest.TestCase):
         self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "again"}]})
         self.assertEqual(self.p.poll()["sensors"]["ai_tokens_per_s"], round(8.0 * 0.7 + 4.0 * 0.3, 1), "the latest counts most")
 
+    def test_remote_model_endpoints_are_refused_before_contact(self):
+        contacted = []
+
+        def opener(req, timeout=None):
+            contacted.append(req.full_url if hasattr(req, "full_url") else str(req))
+            raise OSError("sentinel opener: no remote contact allowed")
+
+        def run(config):
+            out = Out()
+            p = Ai(opener=opener)
+            p.log = lambda *a: None
+            rt = Runtime(p, infile=io.StringIO(""), outfile=out)
+            rt.feed_line(json.dumps({"op": "hello", "config": config}))
+            return out.msgs(), p
+
+        for label, config in [
+            ("public IPv4", {"endpoint": "http://8.8.8.8:11434"}),
+            ("documentation IPv4", {"endpoint": "http://203.0.113.10:11434"}),
+            ("public IPv6", {"endpoint": "https://[2001:4860:4860::8888]:443"}),
+            ("public hostname", {"endpoint": "https://api.example.com"}),
+            ("public extra server", {"endpoint": self.endpoint, "extra_endpoints": ["http://203.0.113.10:7997"]}),
+        ]:
+            contacted.clear()
+            msgs, p = run(config)
+            self.assertEqual(contacted, [], "%s was contacted instead of refused" % label)
+            fault = [m for m in msgs if m.get("op") == "fault"]
+            self.assertTrue(fault and "never contacted" in fault[0]["message"], (label, msgs))
+            self.assertEqual(p.describe(config).get("ai"), None, "%s resolves to no model when refused" % label)
+
+        # Loopback, private and link-local endpoints are allowed and attempted (never silently redirected elsewhere).
+        for url in ["http://10.1.2.3:11434", "http://192.168.1.20:11434", "http://169.254.10.1:11434"]:
+            contacted.clear()
+            msgs, p = run({"endpoint": url})
+            self.assertTrue(contacted and all(x == url + "/v1/models" for x in contacted), "a private local endpoint is the one tried")
+            self.assertFalse([m for m in msgs if m.get("op") == "fault"], msgs)
+            self.assertFalse(p.describe({"endpoint": url})["ai"]["ready"], "an offline private endpoint is not ready")
+
     def test_a_config_can_offer_fewer_models_and_cap_the_reply(self):
         caps = self.boot(models=["qwen2.5:7b"], max_tokens=100)[0]["capabilities"]["ai"]
         self.assertEqual(caps["models"], ["qwen2.5:7b"])
