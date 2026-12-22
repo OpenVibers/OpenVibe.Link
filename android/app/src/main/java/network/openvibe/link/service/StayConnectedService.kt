@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -166,10 +167,19 @@ class StayConnectedService : Service() {
             }
         }
 
-        /** Whether Android lets the "Your agents" channel through now (DeviceAccess.channelAllowed holds the rule). */
-        fun agentChannelAllowed(context: Context): Boolean = DeviceAccess.channelAllowed(
-            Build.VERSION.SDK_INT,
-            context.getSystemService(NotificationManager::class.java)?.getNotificationChannel(AGENTS_CHANNEL)?.importance,
+        /**
+         * "This phone"'s notifications line from Android's current state: the app-wide switch and the "Your agents"
+         * channel, made sure of first and then read (DeviceAccess.currentNotificationsLine holds the rule).
+         */
+        fun noticesLine(context: Context): String = DeviceAccess.currentNotificationsLine(
+            stayConnected = Store.stayConnected,
+            signedIn = Store.signedIn,
+            sdk = Build.VERSION.SDK_INT,
+            appAllowed = { NotificationManagerCompat.from(context).areNotificationsEnabled() },
+            ensureChannel = { ensureChannel(context) },
+            channelImportance = {
+                context.getSystemService(NotificationManager::class.java)?.getNotificationChannel(AGENTS_CHANNEL)?.importance
+            },
         )
 
         fun start(context: Context) {

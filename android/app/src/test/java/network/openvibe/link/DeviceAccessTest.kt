@@ -8,6 +8,8 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 
 class DeviceAccessTest {
     @Test fun locationStateFollowsAndroidsGrant() {
@@ -107,5 +109,78 @@ class DeviceAccessTest {
         assertTrue(DeviceAccess.channelAllowed(34, 3))
         assertFalse("blocked in Android's settings", DeviceAccess.channelAllowed(34, DeviceAccess.CHANNEL_BLOCKED))
         assertFalse("a deleted channel shows nothing", DeviceAccess.channelAllowed(34, null))
+    }
+
+    @Test fun permissionLifecycle() {
+        // The person's Off outlives the app's process while Android still lists the grant.
+        val kept = DeviceAccess.KeptInMemory()
+        val first = DeviceAccess.LocationGate(kept)
+        val ticket = first.begin(held = true)!!
+        first.turnOff()
+        val restarted = DeviceAccess.LocationGate(kept)
+        assertTrue(restarted.turnedOff)
+        assertEquals(Location.TURNED_OFF, DeviceAccess.location(coarse = true, fine = false, restarted.handedBack, restarted.turnedOff))
+        assertNull("still refused after a restart", restarted.begin(held = true))
+        assertFalse("a ticket from an earlier process is never consent here", restarted.allows(ticket))
+        assertTrue("13+: Android is asked again to remove it", restarted.handBackOwed(34, held = true))
+        assertFalse("before 13 the person finishes in Android's settings", restarted.handBackOwed(30, held = true))
+        assertFalse(restarted.handBackOwed(34, held = false))
+        // Once Android no longer allows it, the kept Off is cleared and the next tap asks again.
+        assertNotNull(restarted.begin(held = false))
+        assertFalse(kept.turnedOff)
+
+        // A hand-back still pending is kept too, and asked for again in the next process.
+        DeviceAccess.LocationGate(kept).handBack()
+        val again = DeviceAccess.LocationGate(kept)
+        assertEquals(Location.ENDING, DeviceAccess.location(coarse = true, fine = true, again.handedBack, again.turnedOff))
+        assertTrue(again.handBackOwed(33, held = true))
+        again.released()
+        assertFalse(kept.handedBack)
+
+        // A prompt answer the screen can no longer match to a request reads nothing.
+        val gate = DeviceAccess.LocationGate(kept)
+        val pending = gate.begin(held = true)!!
+        gate.abandon()
+        assertFalse(gate.allows(pending))
+    }
+
+    @Test fun aPhotoWhoseScreenWasLostIsDeleted() {
+        val folder = Files.createTempDirectory("device-photos").toFile()
+        try {
+            File(folder, "a.jpg").writeText("photo")
+            File(folder, "b.jpg").writeText("photo")
+            File(folder, "keep.txt").writeText("not a photo")
+            assertEquals(2, DeviceAccess.discardPhotos(folder))
+            assertEquals(listOf("keep.txt"), folder.list()!!.toList())
+            assertEquals(0, DeviceAccess.discardPhotos(File(folder, "missing")))
+        } finally {
+            folder.deleteRecursively()
+        }
+    }
+
+    @Test fun sameScreenFirstEnable() {
+        // Android's channels for the app: none until the app creates them, and creating one never overrides the person.
+        val channels = mutableMapOf<String, Int>()
+        var stay = false
+        var signedIn = true
+        var reads = 0
+        fun line() = DeviceAccess.currentNotificationsLine(
+            stayConnected = stay,
+            signedIn = signedIn,
+            sdk = 34,
+            appAllowed = { true },
+            ensureChannel = { channels.putIfAbsent("your_agents", 3) },
+            channelImportance = { reads++; channels["your_agents"] },
+        )
+        assertTrue(line().startsWith("Off."))
+        assertEquals("Off reads no channel", 0, reads)
+
+        stay = true // the first "Stay connected" on this screen
+        assertTrue(line().startsWith("On while Stay connected"))
+
+        channels["your_agents"] = DeviceAccess.CHANNEL_BLOCKED // the person blocks it in Android's settings
+        assertTrue(line().contains("\"Your agents\""))
+        signedIn = false
+        assertTrue(line().contains("Sign in"))
     }
 }

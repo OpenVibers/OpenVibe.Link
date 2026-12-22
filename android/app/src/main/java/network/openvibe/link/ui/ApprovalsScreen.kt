@@ -26,6 +26,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -45,6 +46,7 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
+import network.openvibe.link.LinkApplication
 import network.openvibe.link.approval.ApprovalCategory
 import network.openvibe.link.approval.ApprovalRules
 import network.openvibe.link.approval.Biometrics
@@ -91,6 +93,9 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
     val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
         val pending = capture
         capture = null
+        // The camera came back to a screen that lost its request (recreated while the camera app was open): the photo
+        // is never shared, so it does not stay on the phone either.
+        if (pending == null) DeviceAccess.discardPhotos(File(context.cacheDir, LinkApplication.DEVICE_PHOTOS))
         if (pending != null) {
             val (item, file) = pending
             if (saved) {
@@ -119,6 +124,8 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
         val pending = locationRequest
         locationRequest = null
         if (pending == null) {
+            // The screen no longer knows which request this answered: nothing is read, and the ticket that was out is void.
+            LocationGrant.abandon()
             Messages.show(stillAllowed)
             return@rememberLauncherForActivityResult
         }
@@ -163,6 +170,11 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
                 else arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION),
             )
         }
+    }
+
+    // Leaving the screen with Android's prompt still out abandons that request: its answer reads nothing.
+    DisposableEffect(Unit) {
+        onDispose { locationRequest?.let { LocationGrant.finish(it.third) } }
     }
 
     LaunchedEffect(Store.signedIn) {
@@ -255,7 +267,7 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
                 if (deviceKind == "camera") {
                     Button(enabled = working == null && (preview != null || LinkController.connected),
                         onClick = {
-                            val folder = File(context.cacheDir, "device-photos").apply { mkdirs() }
+                            val folder = File(context.cacheDir, LinkApplication.DEVICE_PHOTOS).apply { mkdirs() }
                             val file = File(folder, "${UUID.randomUUID()}.jpg")
                             val uri = FileProvider.getUriForFile(context, "${context.packageName}.devicephotos", file)
                             capture = item to file

@@ -16,8 +16,21 @@ import androidx.core.content.ContextCompat
 object LocationGrant {
     private val PERMISSIONS = listOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION)
 
-    /** Process memory is right: once the app closes, Android's grant is gone and so is anything pending here. */
-    private val gate = DeviceAccess.LocationGate()
+    /**
+     * The person's Off and a hand-back are kept in the app's preferences: Android may still list the grant after the
+     * app's process ends (before 13 until the person finishes in settings; on 13+ if the removal had not run), and the
+     * Off must hold in the next process too. Tickets stay in this process only.
+     */
+    private val gate by lazy {
+        DeviceAccess.LocationGate(object : DeviceAccess.Kept {
+            override var turnedOff: Boolean
+                get() = Store.locationTurnedOff()
+                set(value) = Store.keepLocationTurnedOff(value)
+            override var handedBack: Boolean
+                get() = Store.locationHandedBack()
+                set(value) = Store.keepLocationHandedBack(value)
+        })
+    }
 
     /** Bumped on every change of the gate, so "This phone" reads the state again. */
     var changes: Int by mutableIntStateOf(0)
@@ -37,6 +50,22 @@ object LocationGrant {
     fun allows(ticket: Long): Boolean = gate.allows(ticket)
 
     fun finish(ticket: Long) = gate.finish(ticket)
+
+    /** A prompt answer for a request the screen no longer has: the ticket that was out is void. */
+    fun abandon() = gate.abandon()
+
+    /**
+     * At the app's start: forget an Off or hand-back Android has since carried out, or ask Android again (13+) to
+     * remove a grant it still lists after the person turned it off or it was handed back in an earlier process.
+     */
+    fun reconcile(context: Context) {
+        val held = PERMISSIONS.any { granted(context, it) }
+        if (!held) {
+            gate.released()
+        } else if (gate.handBackOwed(Build.VERSION.SDK_INT, held) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.revokeSelfPermissionsOnKill(PERMISSIONS)
+        }
+    }
 
     /**
      * Right after Android's prompt answers, whatever it answered and before any reading: on Android 13+ any grant is

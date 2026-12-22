@@ -73,55 +73,95 @@ object DeviceAccess {
     else "You turned location off. Finish in Android's settings; then a request asks you again."
 
     /**
+     * What the gate keeps across the app's process: the person's Off and a hand-back still owed. A reading's ticket is
+     * deliberately not kept: consent is one tap in one running app, and a new process asks again.
+     */
+    interface Kept {
+        var turnedOff: Boolean
+        var handedBack: Boolean
+    }
+
+    class KeptInMemory : Kept {
+        override var turnedOff = false
+        override var handedBack = false
+    }
+
+    /**
      * The app's own switch on reading location, so "Turn off" holds at once while Android's removal waits for the app
      * to close. A read needs a ticket from the person's tap on "Share … once"; turning location off voids every ticket,
-     * including one whose reading is under way, and refuses new ones until Android no longer allows location.
+     * including one whose reading is under way, and refuses new ones until Android no longer allows location. The Off
+     * and the hand-back are kept (on the phone, [Kept] is the app's preferences), so a restarted app still refuses and
+     * asks Android again to remove what it still lists.
      */
-    class LocationGate {
+    class LocationGate(private val kept: Kept = KeptInMemory()) {
         private var issued = 0L
         private var live: Long? = null
 
-        var turnedOff = false
-            private set
-        var handedBack = false
-            private set
+        val turnedOff: Boolean
+            @Synchronized get() = kept.turnedOff
+        val handedBack: Boolean
+            @Synchronized get() = kept.handedBack
 
         /** The person's tap: a ticket for one reading, or null while their "Turn off" still waits for Android. */
         @Synchronized
         fun begin(held: Boolean): Long? {
-            if (!held) turnedOff = false
-            if (turnedOff) return null
+            if (!held) released()
+            if (kept.turnedOff) return null
             issued++
             live = issued
             return issued
         }
 
         @Synchronized
-        fun allows(ticket: Long): Boolean = !turnedOff && live == ticket
+        fun allows(ticket: Long): Boolean = !kept.turnedOff && live == ticket
 
         @Synchronized
         fun finish(ticket: Long) {
             if (live == ticket) live = null
         }
 
+        /**
+         * A prompt answer or a screen that no longer knows which request it was for: whatever ticket is out is void,
+         * so nothing is read on an answer the person can no longer see.
+         */
+        @Synchronized
+        fun abandon() {
+            live = null
+        }
+
         @Synchronized
         fun handBack() {
-            handedBack = true
+            kept.handedBack = true
         }
 
         @Synchronized
         fun turnOff() {
-            turnedOff = true
+            kept.turnedOff = true
             live = null
         }
 
         /** Android no longer allows location (or never did): nothing is pending any more. */
         @Synchronized
         fun released() {
-            turnedOff = false
-            handedBack = false
+            if (kept.turnedOff) kept.turnedOff = false
+            if (kept.handedBack) kept.handedBack = false
         }
+
+        /**
+         * When the app starts again with Android still listing the grant: true when it must ask Android again to remove
+         * it (13+), because the person turned it off or it was handed back before the app closed.
+         */
+        @Synchronized
+        fun handBackOwed(sdk: Int, held: Boolean): Boolean =
+            held && revokeRoute(sdk) == Revoke.SELF && (kept.turnedOff || kept.handedBack)
     }
+
+    /**
+     * Photos taken for a request whose screen was lost before the camera came back (the app was recreated or its
+     * process ended): never shared, so they are deleted. Returns how many were.
+     */
+    fun discardPhotos(folder: java.io.File): Int =
+        folder.listFiles()?.count { it.isFile && it.name.endsWith(".jpg") && it.delete() } ?: 0
 
     /** NotificationManager.IMPORTANCE_NONE: the person blocked the channel in Android's settings. */
     const val CHANNEL_BLOCKED = 0
@@ -131,6 +171,25 @@ object DeviceAccess {
      * a channel that is missing (deleted) or set to IMPORTANCE_NONE shows nothing, whatever the app-wide switch says.
      */
     fun channelAllowed(sdk: Int, importance: Int?): Boolean = sdk < 26 || (importance != null && importance != CHANNEL_BLOCKED)
+
+    /**
+     * The notifications line from what Android has now, read each time "This phone" shows it or Stay connected or the
+     * sign-in changes: the "Your agents" channel is made sure of before it is read (as the service does when it
+     * starts), so turning Stay connected on for the first time on this screen reads the channel Android holds, never a
+     * channel that was not created yet.
+     */
+    fun currentNotificationsLine(
+        stayConnected: Boolean,
+        signedIn: Boolean,
+        sdk: Int,
+        appAllowed: () -> Boolean,
+        ensureChannel: () -> Unit,
+        channelImportance: () -> Int?,
+    ): String {
+        if (!stayConnected || !signedIn) return notificationsLine(stayConnected, signedIn, appAllowed = true, channelAllowed = true)
+        ensureChannel()
+        return notificationsLine(true, true, appAllowed(), channelAllowed(sdk, channelImportance()))
+    }
 
     /**
      * Agent notices are polled with the person's session while Stay connected runs, and posted on the "Your agents"

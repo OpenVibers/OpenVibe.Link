@@ -38,7 +38,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import android.os.Build
-import androidx.core.app.NotificationManagerCompat
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import network.openvibe.link.data.DeviceAccess
 import network.openvibe.link.data.LocationGrant
@@ -182,8 +181,12 @@ private fun AgentAccessCard(preview: Boolean) {
     val location = remember(checked, LocationGrant.changes) {
         if (preview) DeviceAccess.Location.OFF else LocationGrant.state(context)
     }
-    val appNotices = remember(checked) { preview || NotificationManagerCompat.from(context).areNotificationsEnabled() }
-    val agentChannel = remember(checked) { preview || StayConnectedService.agentChannelAllowed(context) }
+    // Read again on every return to the screen and whenever Stay connected or the sign-in changes, so turning Stay
+    // connected on here shows what Android has for the app and the "Your agents" channel now.
+    val notices = remember(checked, Store.stayConnected, Store.signedIn) {
+        if (preview) DeviceAccess.notificationsLine(Store.stayConnected, Store.signedIn, appAllowed = true, channelAllowed = true)
+        else StayConnectedService.noticesLine(context)
+    }
     LinkCard {
         Text("What agents can use", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
         AccessRow("Camera", DeviceAccess.CAMERA_LINE)
@@ -197,12 +200,7 @@ private fun AgentAccessCard(preview: Boolean) {
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
             ) { Text(label) }
         }
-        AccessRow("Notifications", DeviceAccess.notificationsLine(
-            stayConnected = Store.stayConnected,
-            signedIn = Store.signedIn,
-            appAllowed = appNotices,
-            channelAllowed = agentChannel,
-        ))
+        AccessRow("Notifications", notices)
     }
 }
 

@@ -49,9 +49,13 @@ The **This phone** card says, for each, what it is for and whether Android allow
   the app closes even if the prompt said "While using the app". Before Android 13 the app cannot, and says so after the
   prompt. While Android still allows it, **Turn off location** turns it off in the app at once (a reading under way is
   not sent, and new requests are refused until Android has removed it), then gives it back; before Android 13 it opens
-  Android's settings page for the app instead.
+  Android's settings page for the app instead. That Off and a pending hand-back are kept in the app's preferences, so
+  they still hold after the app restarts while Android lists the grant (on 13+ the app asks Android again); a reading's
+  consent is not kept: a prompt answer the screen can no longer match to a request reads nothing.
+- **Photos**: a photo taken for a request whose screen was lost before the camera came back is deleted, never shared.
 - **Notifications**: your agents' notices come only while **Stay connected** is on and you are signed in, and only if
   Android lets both the app's notifications and its **Your agents** channel through; the line says which one is missing.
+  It is read again on every return to the screen and whenever Stay connected or the sign-in changes.
 
 Approvals and Activity need your OpenVibe account as well as the pairing: tap **Sign in to OpenVibe**. That is a public
 OAuth client (`link`) with PKCE S256 and no secret in the APK. The sign-in returns to
