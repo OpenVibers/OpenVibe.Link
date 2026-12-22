@@ -42,7 +42,7 @@ var Tools = []Tool{
 	{"machines_list", "List machines and grants available to this machine.", schema(map[string]any{})},
 	{"machine_request_access", "Ask another machine's owner for limited access.", schema(map[string]any{"machine": idField, "scopes": map[string]any{"type": "array", "minItems": 1, "items": scopeField}, "for_seconds": map[string]any{"type": "integer", "minimum": 60, "maximum": 2592000}, "reason": map[string]any{"type": "string", "maxLength": 500}}, "machine", "scopes")},
 	{"machine_use", "Use a held grant for one operation on another machine. Call machine_use_details first for that operation's data, its checks and what is kept.", schema(map[string]any{"machine": idField, "scope": scopeField, "action": idField, "data": map[string]any{"type": "object"}}, "machine", "scope", "action")},
-	{DetailsTool, "Show one machine_use scope's operations, or one of them: the data it takes, what the target checks before it runs it, and what is kept.", schema(map[string]any{"scope": scopeField, "action": idField}, "scope")},
+	{DetailsTool, "Show one machine_use scope's operations, or one of them: a versioned JSON Schema of the data it takes, what the target checks before and while it runs it, the relay's limits, and what is kept of it and where.", schema(map[string]any{"scope": scopeField, "action": idField}, "scope")},
 }
 
 type request struct {
@@ -62,7 +62,7 @@ func answer(id json.RawMessage, value any, errCode int, errText string) any {
 // Serve reads one JSON-RPC message per line. Stdout is only the protocol.
 func Serve(in io.Reader, out io.Writer, caller Caller) error {
 	scan := bufio.NewScanner(in)
-	scan.Buffer(make([]byte, 4096), 1<<20)
+	scan.Buffer(make([]byte, 4096), maxLine)
 	enc := json.NewEncoder(out)
 	for scan.Scan() {
 		var req request

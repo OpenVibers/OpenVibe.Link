@@ -650,7 +650,10 @@ func sensorInt(v any) int {
 	return 0
 }
 
-// addActivity records one line for "What happened here"; the newest 30 are kept.
+// activityKept is how many activity lines the Link keeps, in memory, newest first.
+const activityKept = 30
+
+// addActivity records one line for "What happened here"; the newest activityKept are kept.
 func (n *Agent) addActivity(text string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -663,8 +666,8 @@ func (n *Agent) appendActivityLocked(text string) {
 		return
 	}
 	n.activity = append([]panel.Activity{{At: time.Now().UTC(), Text: text}}, n.activity...)
-	if len(n.activity) > 30 {
-		n.activity = n.activity[:30]
+	if len(n.activity) > activityKept {
+		n.activity = n.activity[:activityKept]
 	}
 }
 

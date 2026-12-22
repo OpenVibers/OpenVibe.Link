@@ -41,13 +41,32 @@ Set `agents_talk: true` in Link's config to turn on **Let my agents talk**. It i
 `machine_use` accepts `task` for `agent`, `offer` for `send`, `screen` or `screen_stream` for `screen`, `desk` or `desk.stream` for `desk`, `exec`, `fs`, `input`, `browser` or `probe` for `computer`, and `run`, `status` or `cancel` for `worker`. Its `data` is the existing local feature's JSON value, except an `offer` wraps an `envelope`, `run` carries a platform job, and worker `status`/`cancel` take `{ "id": "job_…" }`. The target checks the specific scope before dispatch. Agent tasks are queued; they do not silently start an agent CLI.
 
 `machine_use_details` keeps the tool list short: an agent asks for the one operation it is about to run instead of
-reading every one up front. The `openvibe-link mcp` process answers it itself, from the same action list the relay
-checks at both ends (no Link, no network), so its answer cannot list an operation the relay refuses. It names the grant
-the operation needs, the target switch it checks (a test holds each name to the switch the target really checks), the
-level rule for `computer` (`data.level`, `ask` when left out, is refused when the target's own level is lower and never
-lowers it: the target's own level decides what waits for its owner), and what is kept: one activity line on each machine
-(in memory, the newest 30), plus what a feature itself keeps (an agent task waits in the target's inbox on disk for up to
-24 hours; a sealed item waits in the target's memory until its owner answers).
+reading every one up front. The `openvibe-link mcp` process answers it itself, from the same action list and the same
+limits the relay checks (no Link, no network), so its answer cannot list an operation the relay refuses. The answer
+(`version` `openvibe-link.machine_use_details@2`) gives, for each operation:
+
+- `data`: a JSON Schema (2020-12) of every field the target takes, with its type, bounds and default, under a versioned
+  `$id` (`openvibe-link:machine_use/<scope>.<action>@2`); `follows` names the platform contract it is, when there is
+  one (`platform.job@1` for a worker `run`, `live.agent-stream@1` for `desk.stream`);
+- `switch`: the target switch that refuses it (a test holds each one to the switch the target really checks);
+- `policy`: what the target checks, per operation and per action inside it. `screen_stream` and `desk.stream` start
+  with no level check (they run at `observe` without asking the owner); `screen_stream` publishes to the `whip_url` in
+  `data` and replaces any running screen stream; `desk.stream` opens a stream on OpenVibe.Live with the visibility in
+  `data` (`private` unless it says `unlisted` or `public`);
+- `limits` and the scope's `transport`: data at most 1 MiB, the request at most 256 KiB, an answer frame at most
+  500 KiB (a larger one is dropped and the call ends at its 120 s timeout), 15 s to open the relay, 60 s for a computer
+  command on the target (an approval at `ask` included); a sealed item's envelope is at most 900,000 characters and,
+  over the relay, must fit the 256 KiB request (a larger one goes only on the LAN);
+- `kept`: what stays behind, where and until when: an activity line on each machine (in memory, the newest 30); the
+  target's answer cache for screen, desk and computer operations (the whole answer, data included, in memory for at
+  least 10 minutes, the newest 4,096); a one-line summary of each acting command in the target's log; an agent task
+  in the target's inbox on disk (24 hours); a sealed item in the target's memory until its owner answers; a worker
+  job's `job_exit`, result included, in the target's memory (the newest 1,024), its output frames sent to OpenVibe.Bot
+  and, for a Codes job, a line in the target's Codes task list for the day; a stream's frames at its stream address or
+  on OpenVibe.Live.
+
+For `computer`, `data.level` (`ask` when left out) is refused when the target's own level is lower and never changes
+it: the target's own level decides what waits for its owner.
 
 For a CLI that supports an MCP server, Link can print the configuration to add by hand, or offer to install it. Installing prompts before writing any tool configuration:
 

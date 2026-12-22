@@ -405,7 +405,7 @@ func (n *Agent) machineUse(raw json.RawMessage) localctl.Response {
 		Action  string          `json:"action"`
 		Data    json.RawMessage `json:"data"`
 	}
-	if json.Unmarshal(raw, &args) != nil || args.Machine == "" || args.Machine == n.opt.Creds.Principal || !access.ValidScope(args.Scope) || !validRelayAction(args.Scope, args.Action) || len(args.Data) > 1<<20 {
+	if json.Unmarshal(raw, &args) != nil || args.Machine == "" || args.Machine == n.opt.Creds.Principal || !access.ValidScope(args.Scope) || !validRelayAction(args.Scope, args.Action) || len(args.Data) > access.RelayMaxData {
 		return localctl.Response{Error: "invalid machine use"}
 	}
 	if !strings.HasPrefix(args.Machine, "lnk_") {
@@ -453,11 +453,11 @@ func (n *Agent) machineUse(raw json.RawMessage) localctl.Response {
 		var offer struct {
 			Envelope string `json:"envelope"`
 		}
-		if json.Unmarshal(args.Data, &offer) != nil || offer.Envelope == "" || len(offer.Envelope) > 900000 {
+		if json.Unmarshal(args.Data, &offer) != nil || offer.Envelope == "" || len(offer.Envelope) > access.SendMaxEnvelope {
 			return localctl.Response{Error: "invalid sealed item"}
 		}
 		client := &send.Client{BaseURL: n.opt.Creds.Network, Tokens: n.accessClient.Tokens, Self: n.opt.Creds.Principal}
-		lanCtx, lanCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		lanCtx, lanCancel := context.WithTimeout(context.Background(), access.SendLANWait)
 		id, lanErr := client.SendGrantedLAN(lanCtx, args.Machine, offer.Envelope, token)
 		lanCancel()
 		if lanErr == nil {
@@ -484,7 +484,7 @@ func (n *Agent) machineUse(raw json.RawMessage) localctl.Response {
 	if err != nil {
 		return localctl.Response{Error: "could not encode the relay body"}
 	}
-	if len(bodyJSON) > 256<<10 {
+	if len(bodyJSON) > access.RelayMaxBody {
 		return localctl.Response{Error: "the relay body is larger than 256 KiB; send files on the LAN or use a smaller item"}
 	}
 	// Bot opens one relay per operation: relay.open, relay.opened to both
@@ -517,7 +517,7 @@ func (n *Agent) machineUse(raw json.RawMessage) localctl.Response {
 		n.mu.Lock()
 		session = n.relaySessions[answer.Frame.Relay]
 		n.mu.Unlock()
-	case <-time.After(15 * time.Second):
+	case <-time.After(access.RelayOpenWait):
 		return localctl.Response{Error: "the other machine did not open the relay in time"}
 	}
 	if session == nil {
@@ -547,7 +547,7 @@ func (n *Agent) machineUse(raw json.RawMessage) localctl.Response {
 		}
 		n.addActivity("Used " + args.Scope + " on machine " + args.Machine)
 		return responseJSON(map[string]any{"id": bodyID, "machine": args.Machine, "scope": args.Scope, "result": publicJSON(reply.Data)})
-	case <-time.After(120 * time.Second):
+	case <-time.After(access.RelayAnswerWait):
 		n.closeRelay(session, "timeout")
 		return localctl.Response{Error: "machine did not answer within 120 seconds"}
 	}
@@ -651,7 +651,7 @@ func (n *Agent) receiveRelayFrame(frame protocol.RelayFrame) {
 	n.mu.Lock()
 	session := n.relaySessions[frame.Relay]
 	n.mu.Unlock()
-	if session == nil || frame.From != session.Peer || !session.Scopes[frame.Scope] || len(frame.Body) == 0 || len(frame.Body) > 500<<10 {
+	if session == nil || frame.From != session.Peer || !session.Scopes[frame.Scope] || len(frame.Body) == 0 || len(frame.Body) > access.RelayMaxFrame {
 		if session != nil {
 			n.closeRelay(session, "invalid frame")
 		}
@@ -726,7 +726,7 @@ func (n *Agent) dispatchRelay(session *machineRelay, scope string, request relay
 		var offer struct {
 			Envelope string `json:"envelope"`
 		}
-		if json.Unmarshal(request.Data, &offer) != nil || len(offer.Envelope) > 900000 {
+		if json.Unmarshal(request.Data, &offer) != nil || len(offer.Envelope) > access.SendMaxEnvelope {
 			return true, nil, errors.New("invalid sealed item")
 		}
 		n.mu.Lock()

@@ -30,6 +30,13 @@ type Task struct {
 	CreatedAt string `json:"created_at,omitempty"`
 }
 
+// An agent task waits in the inbox, on disk, until InboxKeep after it arrived (it is dropped the next time the inbox is
+// read or written after that); the inbox holds at most InboxMax tasks.
+const (
+	InboxKeep = 24 * time.Hour
+	InboxMax  = 100
+)
+
 type InboxEntry struct {
 	Task       Task      `json:"task"`
 	ReceivedAt time.Time `json:"received_at"`
@@ -64,7 +71,7 @@ func (i *Inbox) prune() {
 	now := i.now()
 	out := i.entries[:0]
 	for _, entry := range i.entries {
-		if now.Sub(entry.ReceivedAt) < 24*time.Hour && now.Sub(entry.ReceivedAt) > -time.Minute {
+		if now.Sub(entry.ReceivedAt) < InboxKeep && now.Sub(entry.ReceivedAt) > -time.Minute {
 			out = append(out, entry)
 		}
 	}
@@ -115,7 +122,7 @@ func (i *Inbox) Add(t Task) error {
 			return nil
 		}
 	}
-	if len(i.entries) >= 100 {
+	if len(i.entries) >= InboxMax {
 		return errors.New("agent inbox is full")
 	}
 	i.entries = append(i.entries, InboxEntry{Task: t, ReceivedAt: i.now(), Status: "pending"})
