@@ -430,6 +430,30 @@ A whole desk is a whole computer, so an agent can work in real applications ther
 - `exec` keeps its rules: the folders you allow, the level (approved one by one at `ask`), and `allow_exec`.
   `describe` says `terminal.desks: true`.
 
+**A measured native window (plan card 22, DESK-02, a test fixture only).** `plugins/computer/tests/native_fixture.py`
+puts a harmless window on a fresh Linux desk. The window is one solid colour, with no files or network, and ends
+after 60 s at most. The fixture uses only the plugin's own `desk`, `exec` (detach), `screen` and `input` commands, as
+an agent would. It writes one `link.desk-native-fixture@1` record for each state:
+
+| `state` | what happens on the desk | what a record on Linux X11 shows |
+|---|---|---|
+| `foreground` | the window is on top | `visible: true`, `landed_on: "fixture"` |
+| `covered` | a second window is put on top of it | `visible: false`, `landed_on: "cover"` |
+| `minimized` | `xdotool windowminimize`; this needs the desk's window manager | `visible: false`, `landed_on: "nothing"`; with no window manager, `status: "unsupported"` |
+
+Each record also has these times, in milliseconds from the launch:
+- `app_drawn_ms`: the window's first Expose.
+- `first_frame_ms`: the first desk frame that shows the window. This includes the time the capture takes.
+
+`click_ms` runs from the `input` command to the click reaching a window. `teardown` is `clean` when the desk's stop
+ended every window. One passing state proves nothing about another. A covered or minimized window gets no click:
+the plugin never claims to control a window in the background on its own. Run it on a test machine, never on a
+person's desktop:
+
+```sh
+OPENVIBE_EXPECT_X11=1 python3 plugins/computer/tests/test_native_fixture.py -v RealNativeFixtureTest
+```
+
 ### Kept profiles (`"profile": "<name>"`, Link v0.24.0)
 
 Each agent task gets a desk of its own, and with it a fresh browser. A **kept profile** carries the person's sign-ins
