@@ -37,7 +37,8 @@ class SharedDeskHostTest(unittest.TestCase):
             self.made.append(b)
             return b
         self.plugin = Computer(env={"OPENVIBE_LINK_EXE": NODE} if env is None else env, platform="linux",
-                               which=lambda n: "/usr/bin/" + n, browser_factory=factory)
+                               which=lambda n: "/usr/bin/" + n, browser_factory=factory,
+                               resolve=lambda host: ["93.184.216.34"])  # fake browser: no external DNS
         self.rt = Runtime(self.plugin, infile=io.StringIO(""), outfile=self.out)
         self.rt.dispatch({"op": "hello", "config": {"level": level, "notify": False, "desk_dir": self.desk_dir,
                                                     "desk_isolation": "sandbox", **config}})

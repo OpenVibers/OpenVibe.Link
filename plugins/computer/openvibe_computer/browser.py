@@ -12,20 +12,23 @@ that setting at one.
 On a browser desk (Desks plan D2: a browser alone, no display) the page is also the desk's screen: ``mouse``,
 ``wheel``, ``insert`` and ``keys`` are its mouse and keyboard, and ``frame`` writes one picture of it for the live view.
 
-Every page answer is ``{url, title, text, links}``: the page's visible text (cut at ``MAX_TEXT``) and its first links.
+Every page answer is ``{url, title, text, links, watching}``: the page's visible text (cut at ``MAX_TEXT``), its
+first links, and ``watching`` naming the page for the Now card (``watching.py``).
 """
 
 import base64
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import threading
 import time
 
 from openvibe_computer.fence import cap_text, fence as fence_text, parse_fenced
-from openvibe_computer.origins import origin_of
+from openvibe_computer.origins import origin_of, split_origin
+from openvibe_computer.watching import page as _watching_page
 
 MAX_TEXT = 20000
 MAX_PAGE_BYTES = 48 * 1024
@@ -54,9 +57,83 @@ MAX_SESSION_COOKIES = 3000
 EXACT_HTTPS_ORIGIN = re.compile(r"^https://[a-z0-9.-]+(:[0-9]{1,5})?$")
 _blind_fill_lock = threading.Lock()
 _blind_fill_ids = {}
+PROFILE_MAX_BYTES = 47000
+
+
+def profile_bytes(profile):
+    """Measure the compact UTF-8 envelope Run accepts, not Python's pretty/ASCII JSON."""
+    text = json.dumps(profile, ensure_ascii=False, separators=(",", ":"))
+    # JSON.stringify escapes lone surrogates instead of emitting ill-formed UTF-8.
+    text = re.sub(r"[\ud800-\udfff]", lambda m: "\\u%04x" % ord(m[0]), text)
+    return len(text.encode("utf-8"))
+
+
+def _valid_storage_entries(entries):
+    return isinstance(entries, list) and all(
+        isinstance(pair, (list, tuple)) and len(pair) == 2
+        and all(isinstance(item, str) for item in pair)
+        for pair in entries
+    )
+
+
+def _profile_origin(parts):
+    scheme, host, port = parts
+    host = "[%s]" % host if ":" in host else host
+    default = 443 if scheme == "https" else 80
+    return "%s://%s%s" % (scheme, host, "" if port == default else ":%d" % port)
+
+
 # What Storage.setCookies takes back of what Storage.getCookies gives.
 COOKIE_FIELDS = ("name", "value", "domain", "path", "secure", "httpOnly", "sameSite", "priority", "sourceScheme",
-                 "sourcePort", "partitionKey")   # pages opened from pages (a sign-in popup, a new tab) followed at most this deep
+                 "sourcePort", "partitionKey")
+
+
+def _profile_cookies(cookies, *, code, message):
+    """Project the complete cookie list, never silently filter or truncate a profile."""
+    if not isinstance(cookies, list) or len(cookies) > MAX_SESSION_COOKIES:
+        raise BrowserError(code, message)
+    out = []
+    for cookie in cookies:
+        if (not isinstance(cookie, dict)
+                or not all(isinstance(cookie.get(key), str) for key in ("name", "value", "domain"))
+                or not cookie["domain"].strip() or cookie.get("partitionKeyOpaque", False)
+                or ("path" in cookie and not isinstance(cookie["path"], str))
+                or any(key in cookie and type(cookie[key]) is not bool for key in ("secure", "httpOnly"))
+                or any(key in cookie and cookie[key] not in values for key, values in (
+                    ("sameSite", ("Strict", "Lax", "None")), ("priority", ("Low", "Medium", "High")),
+                    ("sourceScheme", ("Unset", "NonSecure", "Secure"))))):
+            raise BrowserError(code, message)
+        if "sourcePort" in cookie:
+            port = cookie["sourcePort"]
+            if type(port) is not int or (port != -1 and not 1 <= port <= 65535):
+                raise BrowserError(code, message)
+        if "partitionKey" in cookie:
+            partition = cookie["partitionKey"]
+            if (not isinstance(partition, dict) or not isinstance(partition.get("topLevelSite"), str)
+                    or not partition["topLevelSite"] or type(partition.get("hasCrossSiteAncestor")) is not bool):
+                raise BrowserError(code, message)
+        out.append({key: cookie[key] for key in COOKIE_FIELDS if key in cookie})
+    return out
+
+
+def _profile_frame_origins(reply):
+    """An opaque/blank page is valid; a missing parent or child result is not."""
+    def visit(tree):
+        frame = tree.get("frame") if isinstance(tree, dict) else None
+        origin = frame.get("securityOrigin") if isinstance(frame, dict) else None
+        children = tree.get("childFrames", []) if isinstance(tree, dict) else None
+        if not isinstance(origin, str) or not isinstance(children, list):
+            raise BrowserError("hardware", "Saved browser frame tree is unavailable")
+        if origin.startswith(("https://", "http://")):
+            if split_origin(origin) is None:
+                raise BrowserError("hardware", "Saved browser frame origin is invalid")
+            yield origin
+        for child in children:
+            yield from visit(child)
+
+    return set(visit(reply.get("frameTree") if isinstance(reply, dict) else None))
+
+
 KEY_CODES = {
     "Enter": (13, "\r"), "Tab": (9, "\t"), "Escape": (27, ""), "Backspace": (8, ""), "Delete": (46, ""),
     "ArrowUp": (38, ""), "ArrowDown": (40, ""), "ArrowLeft": (37, ""), "ArrowRight": (39, ""),
@@ -316,6 +393,9 @@ class Browser:
         self.page_size = None      # on a browser desk, the page's exact size (the desk's: its page is its screen)
         self.write_mu = threading.Lock()   # one message at a time on the pipe: actions and the live view share it
         self.start_mu = threading.Lock()
+        self.spawn_mu = threading.Lock()  # Stop fences process creation without waiting for CDP to become ready
+        self.exit_mu = threading.Lock()   # one owner confirms exit before any caller can finish teardown
+        self.retired = False
         self.target = None         # the page in front: the agent reads and acts on it, a browser desk shows it
         self.behind = []           # (target, session) of the pages it was opened from, newest last
         self.tab_events = []       # Target.targetCreated / targetDestroyed seen since the last _follow
@@ -323,21 +403,43 @@ class Browser:
         self.last_navigation = None   # the URL of the last main-frame navigation (a desk stream's allow-list reads it)
         self.follow_mu = threading.Lock()
         self.storage_origins = set()
+        self._owner_profile_origins = set()
+        self._owner_profile_pending = {}
+        self._owner_profile_omitted = set()
         self.after_start = None    # called once the browser runs (a kept profile's session cookies go back in)
         self.allowed_origins = None  # fixed for this browser process; a new task gets a new proxy and process
         self.task_egress = None
 
     # ---- the process and the pipe ------------------------------------------------------------------------------------
     def alive(self):
-        return self.proc is not None and self.proc.poll() is None
+        proc = self.proc
+        return proc is not None and proc.poll() is None
 
     def start(self):
         # One start at a time: an action and a browser desk's live view may both find the browser closed at once.
         with self.start_mu:
+            if self.retired:
+                raise BrowserError("not_ready", "this browser was stopped")
             if not self.alive():
                 self._start()
 
     def _start(self):
+        with self.exit_mu, self.spawn_mu:
+            if self.retired:
+                raise BrowserError("not_ready", "this browser was stopped")
+            self._spawn_and_attach_pipes()
+        # Do not hold the spawn lock while waiting for Chrome's first reply. A local stop can close the pipes.
+        target = self.call("Target.createTarget", {"url": "about:blank"}, session=False, timeout_s=max(self.timeout_s, STARTUP_S))["targetId"]
+        self.target, self.behind = target, []
+        self._attach(target)
+        # Pages this page opens (a sign-in popup, a link to a new tab) are followed: see _follow.
+        self.call("Target.setDiscoverTargets", {"discover": True}, session=False)
+        self._apply_download_policy()
+        if self.after_start:
+            hook, self.after_start = self.after_start, None
+            hook()
+
+    def _spawn_and_attach_pipes(self):
         if not self.sandbox:
             os.makedirs(self.profile, mode=0o700, exist_ok=True)
         to_chrome_r, to_chrome_w = os.pipe()
@@ -369,17 +471,7 @@ class Browser:
         os.close(from_chrome_w)
         self.out = os.fdopen(to_chrome_w, "wb", buffering=0)
         self.inp = os.fdopen(from_chrome_r, "rb", buffering=0)
-        threading.Thread(target=self._reader, name="computer-browser", daemon=True).start()
-        # A first start on a fresh profile can take a while on a slow machine: the first command gets a longer window.
-        target = self.call("Target.createTarget", {"url": "about:blank"}, session=False, timeout_s=max(self.timeout_s, STARTUP_S))["targetId"]
-        self.target, self.behind = target, []
-        self._attach(target)
-        # Pages this page opens (a sign-in popup, a link to a new tab) are followed: see _follow.
-        self.call("Target.setDiscoverTargets", {"discover": True}, session=False)
-        self._apply_download_policy()
-        if self.after_start:
-            hook, self.after_start = self.after_start, None
-            hook()
+        threading.Thread(target=self._reader, args=(self.inp,), name="computer-browser", daemon=True).start()
 
     def _apply_download_policy(self):
         """Below level full nothing is downloaded (not into a desk folder, not the browser's own); at full a desk's own
@@ -464,11 +556,12 @@ class Browser:
         for line in iter(stream.readline, b""):
             self.stderr_tail = (self.stderr_tail + [line.decode("utf-8", "replace").strip()])[-5:]
 
-    def _reader(self):
+    def _reader(self, stream=None):
+        stream = self.inp if stream is None else stream
         buf = b""
         while True:
             try:
-                chunk = self.inp.read(65536)
+                chunk = stream.read(65536)
             except (OSError, ValueError):
                 chunk = b""
             if not chunk:
@@ -509,8 +602,8 @@ class Browser:
             for slot in self.waiting.values():
                 slot[0].set()
 
-    def call(self, method, params=None, session=True, timeout_s=None):
-        sid = self.session if session else None
+    def call(self, method, params=None, session=True, timeout_s=None, *, target_session=None):
+        sid = (target_session or self.session) if session else None
         with self.mu:
             self.next_id += 1
             mid = self.next_id
@@ -520,13 +613,19 @@ class Browser:
         if sid:
             msg["sessionId"] = sid
         try:
-            with self.write_mu:
-                self.out.write(json.dumps(msg).encode("utf-8") + b"\0")
-        except (OSError, ValueError, AttributeError):
-            raise BrowserError("hardware", "the browser is not running")
-        ok = slot[0].wait(timeout_s or self.timeout_s)
-        with self.mu:
-            self.waiting.pop(mid, None)
+            try:
+                with self.write_mu:
+                    if self.retired and method != "Browser.close":
+                        raise BrowserError("not_ready", "this browser was stopped")
+                    self.out.write(json.dumps(msg).encode("utf-8") + b"\0")
+            except (OSError, ValueError, AttributeError):
+                raise BrowserError("hardware", "the browser is not running")
+            ok = slot[0].wait(timeout_s or self.timeout_s)
+        finally:
+            with self.mu:
+                self.waiting.pop(mid, None)
+        if self.retired and method != "Browser.close":
+            raise BrowserError("not_ready", "this browser was stopped")
         if not ok:
             raise BrowserError("expired", "the browser did not answer %s in time" % method)
         if slot[1] is None:
@@ -615,6 +714,7 @@ class Browser:
                 elements.append(line)
                 budget -= size
                 cut = cut or line_cut
+            self._note_origin(page.get("url"))
             parts = origin_of(page.get("url"))
             if parts:
                 scheme, host, port = parts
@@ -626,16 +726,98 @@ class Browser:
             fenced, nonce = fence_text(capped, origin=origin)
             page = dict(page, url=url, title=title, text=fenced, links=links, elements=elements,
                         fence=nonce, origin=origin, truncated=bool(page.get("truncated") or cut or title_cut or url_cut))
+            named = _watching_page(page)
+            if named:
+                page["watching"] = named
         return page
+
+    def _note_origin(self, url):
+        """Remember visited top-level origins for the owner snapshot, not legacy browser commands."""
+        parts = origin_of(url)
+        if parts and (self.allowed_origins is None or parts in self.allowed_origins):
+            self._owner_profile_origins.add(_profile_origin(parts))
+
+    def _stage_owner_profile_open(self, url):
+        parts = origin_of(url)
+        if not parts or (self.allowed_origins is not None and parts not in self.allowed_origins):
+            return None
+        origin = _profile_origin(parts)
+        stores = self._owner_profile_pending.get(origin)
+        if not stores:
+            return None
+        # Use a fresh isolated world on this target and only for this explicit open. Match the actual
+        # top-level origin before touching storage (including after redirects); never navigate a site
+        # just because it appeared in a backup. Do not expose backup values to the page's JS world.
+        world, sid = "ov-owner-profile-" + secrets.token_hex(16), self.session
+        source = """(() => {
+          if (window.top !== window || location.origin !== %s) return;
+          const restored = [];
+          for (const [area, entries] of Object.entries(%s)) {
+            try {
+              const store = window[area];
+              for (const [key, value] of entries) {
+                // A rapid redirect/reload must not overwrite values the page already wrote.
+                if (store.getItem(key) === null) store.setItem(key, value);
+              }
+              restored.push(area);
+            } catch {}
+          }
+          globalThis.__ovRestoredProfileAreas = restored;
+        })()""" % (json.dumps(origin), json.dumps(stores))
+        try:
+            script = self.call("Page.addScriptToEvaluateOnNewDocument", {"source": source, "worldName": world},
+                               target_session=sid).get("identifier")
+            if not script:
+                raise BrowserError("hardware", "no initializer identifier")
+        except BrowserError:
+            # Chrome may have installed the initializer before its reply was lost.
+            self.close()
+            raise BrowserError("hardware", "could not stage saved browser storage") from None
+        return origin, sid, world, script
+
+    def _finish_owner_profile_open(self, pending):
+        origin, sid, world, _ = pending
+        frame = self.call("Page.getFrameTree", target_session=sid).get("frameTree", {}).get("frame", {})
+        frame_id = frame.get("id")
+        if not frame_id or frame.get("securityOrigin") != origin:
+            return
+        realm = self.call("Page.createIsolatedWorld", {"frameId": frame_id, "worldName": world},
+                          target_session=sid).get("executionContextId")
+        if realm is None:
+            return
+        reply = self.call("Runtime.evaluate", {"contextId": realm, "expression": "globalThis.__ovRestoredProfileAreas",
+                                                "returnByValue": True}, target_session=sid)
+        done = reply.get("result", {}).get("value")
+        if isinstance(done, list):
+            remaining = self._owner_profile_pending.get(origin)
+            for area in ("localStorage", "sessionStorage"):
+                if remaining is not None and area in done:
+                    remaining.pop(area, None)
+            if remaining == {}:
+                self._owner_profile_pending.pop(origin, None)
 
     def open(self, url):
         self.start()
-        self._mark()
-        r = self.call("Page.navigate", {"url": url})
-        if r.get("errorText"):
-            raise BrowserError("hardware", "could not open %s: %s" % (url, r["errorText"]))
-        self._wait_for(("Page.loadEventFired",), self.timeout_s)
-        time.sleep(0.3)
+        staged = self._stage_owner_profile_open(url)
+        try:
+            self._mark()
+            r = self.call("Page.navigate", {"url": url})
+            if r.get("errorText"):
+                raise BrowserError("hardware", "could not open %s: %s" % (url, r["errorText"]))
+            self._wait_for(("Page.loadEventFired",), self.timeout_s)
+            time.sleep(0.3)
+            if staged:
+                self._finish_owner_profile_open(staged)
+        finally:
+            if staged:
+                try:
+                    self.call("Page.removeScriptToEvaluateOnNewDocument", {"identifier": staged[3]}, target_session=staged[1])
+                except BrowserError:
+                    # An unconfirmed cleanup must not leave a storage initializer armed for later pages.
+                    # If this target already closed, closing the dedicated browser is also safe.
+                    self.close()
+                    raise BrowserError("hardware", "could not clear the saved browser storage initializer")
+        self._note_origin(url)
         return self.summary()
 
     def read(self):
@@ -814,6 +996,7 @@ class Browser:
         return {"url": url, "title": str(first.get("title", ""))[:200], "views": views}
 
     def screenshot(self, max_width=1280):
+        """Return the image alone. A separate title lookup can follow a navigation or a newly opened tab."""
         self._need()
         self.used_at = time.monotonic()
         if self.relay:
@@ -840,7 +1023,7 @@ class Browser:
         return {"format": "jpeg", "width": width, "height": height, "content_b64": base64.b64encode(data).decode("ascii")}
 
     def _need(self):
-        if not self.alive() or not self.session:
+        if self.retired or not self.alive() or not self.session:
             raise BrowserError("not_ready", "no page is open: open a URL first")
         self._follow()
 
@@ -954,40 +1137,147 @@ class Browser:
         os.replace(path + ".part", path)
 
     # ---- cookies a kept profile carries (Node v0.24.1) ------------------------------------------------------------
-    def profile_export(self):
-        """Private Run transport only; never return this to a model or write it to a log."""
+    def profile_export(self, *, owner_profile=False):
+        """Session storage is local to the trusted owner snapshot primitive; never trust a wire option."""
         self._need()
-        cookies = self.call("Storage.getCookies", {}, session=False).get("cookies") or []
-        frame = self.call("Page.getFrameTree").get("frameTree", {})
-        def visit(tree):
-            origin = tree.get("frame", {}).get("securityOrigin", "")
-            if origin.startswith(("https://", "http://")):
-                self.storage_origins.add(origin)
-            for child in tree.get("childFrames", []):
-                visit(child)
-        visit(frame)
-        stores = []
-        for origin in sorted(self.storage_origins):
-            entries = self.call("DOMStorage.getDOMStorageItems", {"storageId": {"securityOrigin": origin, "isLocalStorage": True}}).get("entries", [])
-            stores.append({"origin": origin, "entries": entries})
-        out = {"cookies": [{k: c[k] for k in COOKIE_FIELDS if k in c} for c in cookies], "origins": stores}
-        if len(json.dumps(out).encode()) > 47000:
+        got = self.call("Storage.getCookies", {}, session=False)
+        cookies = _profile_cookies(got.get("cookies") if isinstance(got, dict) else None,
+                                   code="hardware", message="Saved browser cookies are unavailable")
+        self.storage_origins.update(_profile_frame_origins(self.call("Page.getFrameTree")))
+        origins = self.storage_origins
+        if owner_profile:
+            origins = origins | self._owner_profile_origins | self._owner_profile_pending.keys()
+        stores, session_stores = [], []
+        # Reading the destination after a partial restore cannot recover omitted source values.
+        omitted = set(self._owner_profile_omitted) if owner_profile else set()
+        for origin in sorted(origins):
+            if owner_profile and self.allowed_origins is not None and split_origin(origin) not in self.allowed_origins:
+                continue
+            pending = self._owner_profile_pending.get(origin, {}) if owner_profile else {}
+            for local, area, target in ((True, "localStorage", stores), (False, "sessionStorage", session_stores)):
+                if not local and not owner_profile:
+                    continue
+                try:
+                    if area in pending:
+                        entries = pending[area]
+                    else:
+                        got = self.call("DOMStorage.getDOMStorageItems",
+                            {"storageId": {"securityOrigin": origin, "isLocalStorage": local}})
+                        entries = got.get("entries") if isinstance(got, dict) else None
+                    if not _valid_storage_entries(entries):
+                        raise BrowserError("hardware", "Saved browser storage is unavailable")
+                except BrowserError:
+                    # Legacy Run persists ACKs as complete; omitting an inaccessible store
+                    # would replace its last good copy with a partial/empty snapshot.
+                    if not owner_profile:
+                        raise
+                    omitted.add(origin)
+                    continue
+                target.append({"origin": origin, "entries": entries})
+        out = {"cookies": cookies, "origins": stores}
+        if owner_profile:
+            out["session_origins"] = session_stores  # An explicit empty store set is not a missing one.
+        if omitted:
+            out["omitted_origins"] = sorted(omitted)
+        if profile_bytes(out) > PROFILE_MAX_BYTES and owner_profile and session_stores:
+            # Keep the usable core only if the complete omission report also fits.
+            # Dropping even empty rows loses evidence that those stores were inspected.
+            omitted.update(store["origin"] for store in session_stores)
+            out["session_origins"] = []
+            out["omitted_origins"] = sorted(omitted)
+        if profile_bytes(out) > PROFILE_MAX_BYTES:
             raise BrowserError("profile_too_large", "Saved sign-ins exceed this computer's limit")
         return out
 
-    def profile_import(self, profile):
+    def profile_import(self, profile, *, owner_profile=False):
         self._need()
-        self.restore_cookies(profile.get("cookies", []))
-        for store in profile.get("origins", []):
-            origin = store["origin"]
-            if not origin.startswith(("https://", "http://")):
-                raise BrowserError("bad_value", "Invalid saved site")
-            self.storage_origins.add(origin)
-            for key, value in store.get("entries", []):
-                self.call("DOMStorage.setDOMStorageItem", {"storageId": {"securityOrigin": origin, "isLocalStorage": True}, "key": key, "value": value})
-        return {"done": True}
+        if not isinstance(profile, dict) or profile_bytes(profile) > PROFILE_MAX_BYTES:
+            raise BrowserError("bad_value", "Invalid saved sign-ins")
+        optional = ("session_origins", "omitted_origins", "pending_origins")
+        if any(not isinstance(profile.get(field, []), list) for field in optional):
+            raise BrowserError("bad_value", "Invalid saved browser storage")
+        if not owner_profile and any(profile.get(field) for field in optional):
+            # Do not apply an explicitly partial or private-only profile and then ACK it.
+            raise BrowserError("bad_value", "Saved browser storage is incomplete or requires the private transport")
+        omitted = set()
+        if owner_profile:
+            if "session_origins" not in profile:
+                raise BrowserError("bad_value", "Saved browser session storage is unavailable")
+            # Pending without a confirmed restore is just as incomplete as an explicit omission.
+            for name in ("omitted_origins", "pending_origins"):
+                for value in profile.get(name, []):
+                    parts = split_origin(value)
+                    if not parts:
+                        raise BrowserError("bad_value", "Invalid saved site")
+                    omitted.add(_profile_origin(parts))
+        cookies = _profile_cookies(profile.get("cookies"), code="bad_value", message="Invalid saved browser cookies")
+        stores = {}
+        for name, area in (("origins", "localStorage"), ("session_origins", "sessionStorage")):
+            if name == "session_origins" and not owner_profile:
+                continue
+            rows = profile.get(name) if name == "origins" else profile.get(name, [])
+            if not isinstance(rows, list):
+                raise BrowserError("bad_value", "Invalid saved browser storage")
+            for row in rows:
+                parts = split_origin(row.get("origin")) if isinstance(row, dict) else None
+                if not parts:
+                    raise BrowserError("bad_value", "Invalid saved site")
+                entries = row.get("entries")
+                if not _valid_storage_entries(entries):
+                    raise BrowserError("bad_value", "Invalid saved browser storage")
+                if not owner_profile and self.allowed_origins is not None and parts not in self.allowed_origins:
+                    raise BrowserError("bad_value", "Saved site is not allowed in this browser")
+                origin = _profile_origin(parts)
+                areas = stores.setdefault(origin, {})
+                if area in areas:
+                    raise BrowserError("bad_value", "Duplicate saved site in the same browser storage")
+                areas[area] = entries
+        if owner_profile:
+            omitted.update(origin for origin, areas in stores.items() if len(areas) != 2)
+        # Validate the whole snapshot before the first write, including cookies.
+        if cookies:
+            self.call("Storage.setCookies", {"cookies": cookies}, session=False)
+        active = None
+        if owner_profile:
+            self._owner_profile_pending = {}
+            try:
+                active = self.call("Page.getFrameTree").get("frameTree", {}).get("frame", {}).get("securityOrigin")
+            except BrowserError:
+                pass
+        for origin, areas in stores.items():
+            if self.allowed_origins is not None and split_origin(origin) not in self.allowed_origins:
+                omitted.add(origin)
+                continue
+            if owner_profile:
+                self._owner_profile_origins.add(origin)
+            else:
+                self.storage_origins.add(origin)
+            for area, entries in areas.items():
+                if not entries:
+                    continue
+                sid = {"securityOrigin": origin, "isLocalStorage": area == "localStorage"}
+                try:
+                    if owner_profile and origin != active:
+                        self._owner_profile_pending.setdefault(origin, {})[area] = entries
+                        continue
+                    for key, value in entries:
+                        self.call("DOMStorage.setDOMStorageItem", {"storageId": sid, "key": key, "value": value})
+                except BrowserError:
+                    # A failed write (even after an earlier successful one) must fail placement.
+                    if not owner_profile:
+                        raise
+                    omitted.add(origin)
+        if owner_profile:
+            self._owner_profile_omitted = omitted
+        pending = sorted(self._owner_profile_pending) if owner_profile else []
+        out = {"done": not (omitted or pending)}
+        if omitted:
+            out["omitted_origins"] = sorted(omitted)
+        if pending:
+            out["pending_origins"] = pending
+        return out
 
-    def profile_sign_out(self, site):
+    def profile_sign_out(self, site, *, owner_profile=False):
         from urllib.parse import urlparse
         self._need()
         cookies = self.call("Storage.getCookies", {}, session=False).get("cookies") or []
@@ -1000,10 +1290,36 @@ class Browser:
         for cookie in cookies:
             if under(cookie.get("domain", "")):
                 self.call("Network.deleteCookies", {k: cookie[k] for k in ("name", "domain", "path", "partitionKey") if k in cookie})
-        for origin in list(self.storage_origins):
+        origins = self.storage_origins
+        if owner_profile:
+            origins = origins | self._owner_profile_origins | self._owner_profile_pending.keys()
+        for origin in list(origins):
             if under(urlparse(origin).hostname):
                 self.call("Storage.clearDataForOrigin", {"origin": origin, "storageTypes": "local_storage,indexeddb,cache_storage,service_workers"})
+                if not owner_profile:
+                    self.storage_origins.discard(origin)
+                    continue
+                # Chromium omits session storage from clearDataForOrigin. Clear and verify entries
+                # in the live tab; this does not promise clearing state in other tabs.
+                sid = {"securityOrigin": origin, "isLocalStorage": False}
+                try:
+                    items = self.call("DOMStorage.getDOMStorageItems", {"storageId": sid}).get("entries", [])
+                except BrowserError:
+                    items = None
+                if items is not None:
+                    for key, _value in items:
+                        self.call("DOMStorage.removeDOMStorageItem", {"storageId": sid, "key": key})
+                    try:
+                        remaining = self.call("DOMStorage.getDOMStorageItems", {"storageId": sid}).get("entries", [])
+                    except BrowserError:
+                        remaining = None
+                    if remaining:
+                        raise BrowserError("hardware", "session storage for %s could not be cleared" % origin)
+                    if remaining is not None:
+                        self._owner_profile_omitted.discard(origin)
                 self.storage_origins.discard(origin)
+                self._owner_profile_origins.discard(origin)
+                self._owner_profile_pending.pop(origin, None)
         return {"done": True}
 
     def session_cookies(self):
@@ -1022,53 +1338,72 @@ class Browser:
             self.call("Storage.setCookies", {"cookies": [{k: c[k] for k in COOKIE_FIELDS if k in c} for c in ok]}, session=False)
         return len(ok)
 
+    def retire(self, graceful=False):
+        """Close a discarded browser permanently; in-flight callers cannot reopen it."""
+        with self.spawn_mu:
+            self.retired = True
+        return self.close(graceful=graceful)
+
     def close(self, graceful=False):
         """End the browser. graceful: ask it to quit first (a few seconds), so it writes its cookies and storage to the
         profile (a desk's profile is kept, Node v0.24.0); else, and when it does not quit, it is killed."""
-        if graceful and self.alive():
+        proc = self.proc
+        if graceful and proc is not None and proc.poll() is None:
+            # A local stop may force the process down during a graceful flush. Do not make it
+            # wait on the DevTools pipe or hold the final-exit lock while waiting for Chrome.
             try:
                 self.call("Browser.close", session=False, timeout_s=5.0)
             except BrowserError:
                 pass
             try:
-                self.proc.wait(timeout=5)
-            except Exception:
-                pass
-        proc, self.proc, self.session = self.proc, None, None
-        self.target, self.behind = None, []
-        for f in (self.out, self.inp):
-            try:
-                if f:
-                    f.close()
-            except OSError:
-                pass
-        self.out = self.inp = None
-        if proc is not None and self.sandbox and proc.poll() is None:
-            # The sandbox ends its desk and removes its cgroup, network and root on SIGTERM; killed, it would leave them.
-            try:
-                proc.terminate()
                 proc.wait(timeout=5)
-            except Exception:
+            except (OSError, subprocess.TimeoutExpired):
                 pass
-        if proc is not None and proc.poll() is None:
-            try:
-                if hasattr(os, "killpg"):
-                    os.killpg(proc.pid, 9)
-                else:
-                    proc.kill()
-            except (OSError, ProcessLookupError):
-                pass
-        if proc is not None:
-            try:
-                proc.wait(timeout=5)
-            except Exception:
-                pass
-            if proc.stderr:
+        with self.exit_mu:
+            with self.spawn_mu:
+                proc = self.proc
+                self.session, self.target, self.behind = None, None, []
+                files = (self.out, self.inp)
+                self.out = self.inp = None
+            for f in files:
+                try:
+                    if f:
+                        f.close()
+                except OSError:
+                    pass
+            if proc is not None and self.sandbox and proc.poll() is None:
+                # Give the sandbox launcher time to clean its cgroup, network and root on SIGTERM.
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            if proc is not None and proc.poll() is None:
+                try:
+                    if hasattr(os, "killpg"):
+                        os.killpg(proc.pid, 9)
+                    else:
+                        proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                if proc.poll() is None:
+                    # Keep the process handle for the next stop. Never give its profile to another desk.
+                    raise BrowserError("hardware", "browser exit could not be confirmed")
+            with self.spawn_mu:
+                self.proc = None
+                self._owner_profile_origins.clear()
+                self._owner_profile_pending.clear()
+                self._owner_profile_omitted.clear()
+                egress, self.task_egress = self.task_egress, None
+            if proc is not None and proc.stderr:
                 try:
                     proc.stderr.close()
                 except OSError:
                     pass
-        if self.task_egress is not None:
-            self.task_egress.stop()
-            self.task_egress = None
-        return {"done": True, "closed": proc is not None}
+            if egress is not None:
+                egress.stop()
+            return {"done": True, "closed": proc is not None}

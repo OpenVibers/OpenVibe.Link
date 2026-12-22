@@ -140,11 +140,16 @@ func Args(ffmpeg string, c Capture, o EncodeOptions) ([]string, error) {
 		return nil, fmt.Errorf("stream: unknown capture %q", c.Kind)
 	}
 
-	// Variable rate: drop frames that did not change. -fps_mode vfr keeps the capture's timestamps, so a still screen
-	// costs about 5 frames a second and a moving one up to 30. The source's timing is the only clock; nothing is
-	// duplicated to a fixed rate.
+	// -fps_mode vfr keeps capture timestamps; nothing is duplicated to a fixed rate.
+	// Bound duplicate drops on a desktop so a still screen retains frames for periodic keyframes.
+	// The browser FIFO uses a separate capture clock; leave that recipe unchanged.
 	if !o.NoDecimate {
-		filter = append(filter, "mpdecimate=hi=64*12:lo=64*5:frac=0.33")
+		const decimate = "mpdecimate=hi=64*12:lo=64*5:frac=0.33"
+		if c.Kind == CaptureBrowser {
+			filter = append(filter, decimate)
+		} else if maxDrop := o.FPS/5 - 1; maxDrop > 0 {
+			filter = append(filter, fmt.Sprintf("%s:max=%d", decimate, maxDrop))
+		}
 	}
 	if len(filter) > 0 {
 		args = append(args, "-vf", strings.Join(filter, ","))
