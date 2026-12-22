@@ -36,8 +36,18 @@ Set `agents_talk: true` in Link's config to turn on **Let my agents talk**. It i
 | `machines_list` | `{}` | Machines and held grants, without tokens |
 | `machine_request_access` | `{"machine":"lnk_…","scopes":["send"],"for_seconds":3600}` | Pending request |
 | `machine_use` | `{"machine":"lnk_…","scope":"send","action":"offer","data":{"envelope":"<sealed Locker envelope>"}}` | One operation's answer, or a refusal |
+| `machine_use_details` | `{"scope":"computer","action":"exec"}` | One scope's operations, or one of them: the `data` it takes, what the target checks, what is kept |
 
 `machine_use` accepts `task` for `agent`, `offer` for `send`, `screen` or `screen_stream` for `screen`, `desk` or `desk.stream` for `desk`, `exec`, `fs`, `input`, `browser` or `probe` for `computer`, and `run`, `status` or `cancel` for `worker`. Its `data` is the existing local feature's JSON value, except an `offer` wraps an `envelope`, `run` carries a platform job, and worker `status`/`cancel` take `{ "id": "job_…" }`. The target checks the specific scope before dispatch. Agent tasks are queued; they do not silently start an agent CLI.
+
+`machine_use_details` keeps the tool list short: an agent asks for the one operation it is about to run instead of
+reading every one up front. The `openvibe-link mcp` process answers it itself, from the same action list the relay
+checks at both ends (no Link, no network), so its answer cannot list an operation the relay refuses. It names the grant
+the operation needs, the target switch it checks (a test holds each name to the switch the target really checks), the
+level rule for `computer` (`data.level`, `ask` when left out, is refused when the target's own level is lower and never
+lowers it: the target's own level decides what waits for its owner), and what is kept: one activity line on each machine
+(in memory, the newest 30), plus what a feature itself keeps (an agent task waits in the target's inbox on disk for up to
+24 hours; a sealed item waits in the target's memory until its owner answers).
 
 For a CLI that supports an MCP server, Link can print the configuration to add by hand, or offer to install it. Installing prompts before writing any tool configuration:
 

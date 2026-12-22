@@ -580,21 +580,7 @@ func computerRank(level string) int {
 }
 
 func validRelayAction(scope, action string) bool {
-	switch scope {
-	case "agent":
-		return action == "task"
-	case "send":
-		return action == "offer"
-	case "screen":
-		return action == protocol.KindScreen || action == protocol.KindScreenStream
-	case "desk":
-		return action == protocol.KindDesk || action == protocol.KindDeskStream
-	case "computer":
-		return action == protocol.KindExec || action == protocol.KindFS || action == protocol.KindInput || action == protocol.KindBrowser || action == protocol.KindProbe
-	case "worker":
-		return action == "run" || action == "cancel" || action == "status"
-	}
-	return false
+	return access.ValidAction(scope, action)
 }
 
 func (n *Agent) receiveRelayOpened(frame protocol.RelayOpened) {

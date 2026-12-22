@@ -41,7 +41,8 @@ var Tools = []Tool{
 	{"agent_reply", "Reply to a task in the local agent inbox.", schema(map[string]any{"task": idField, "text": textField}, "task", "text")},
 	{"machines_list", "List machines and grants available to this machine.", schema(map[string]any{})},
 	{"machine_request_access", "Ask another machine's owner for limited access.", schema(map[string]any{"machine": idField, "scopes": map[string]any{"type": "array", "minItems": 1, "items": scopeField}, "for_seconds": map[string]any{"type": "integer", "minimum": 60, "maximum": 2592000}, "reason": map[string]any{"type": "string", "maxLength": 500}}, "machine", "scopes")},
-	{"machine_use", "Use a held grant for one operation on another machine.", schema(map[string]any{"machine": idField, "scope": scopeField, "action": idField, "data": map[string]any{"type": "object"}}, "machine", "scope", "action")},
+	{"machine_use", "Use a held grant for one operation on another machine. Call machine_use_details first for that operation's data, its checks and what is kept.", schema(map[string]any{"machine": idField, "scope": scopeField, "action": idField, "data": map[string]any{"type": "object"}}, "machine", "scope", "action")},
+	{DetailsTool, "Show one machine_use scope's operations, or one of them: the data it takes, what the target checks before it runs it, and what is kept.", schema(map[string]any{"scope": scopeField, "action": idField}, "scope")},
 }
 
 type request struct {
@@ -97,16 +98,16 @@ func Serve(in io.Reader, out io.Writer, caller Caller) error {
 				code, msg = -32602, err.Error()
 				break
 			}
+			if p.Name == DetailsTool {
+				// Answered by this binary, from the same lists its relay checks: no socket, no network.
+				result = toolResult(describeCall(p.Arguments))
+				break
+			}
 			if caller == nil {
 				code, msg = -32603, "local Link unavailable"
 				break
 			}
-			data, err := caller.Call(p.Name, p.Arguments)
-			if err != nil {
-				result = map[string]any{"content": []any{map[string]any{"type": "text", "text": err.Error()}}, "isError": true}
-			} else {
-				result = map[string]any{"content": []any{map[string]any{"type": "text", "text": string(data)}}, "structuredContent": map[string]any{"data": json.RawMessage(data)}}
-			}
+			result = toolResult(caller.Call(p.Name, p.Arguments))
 		default:
 			code, msg = -32601, "method not found"
 		}
@@ -115,6 +116,13 @@ func Serve(in io.Reader, out io.Writer, caller Caller) error {
 		}
 	}
 	return scan.Err()
+}
+
+func toolResult(data json.RawMessage, err error) any {
+	if err != nil {
+		return map[string]any{"content": []any{map[string]any{"type": "text", "text": err.Error()}}, "isError": true}
+	}
+	return map[string]any{"content": []any{map[string]any{"type": "text", "text": string(data)}}, "structuredContent": map[string]any{"data": data}}
 }
 
 func validate(name string, raw json.RawMessage) error {
