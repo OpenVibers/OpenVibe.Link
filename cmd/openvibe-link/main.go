@@ -119,6 +119,9 @@ Usage:
                                                     its page on git.openvibe.codes, approved on this computer
   openvibe-link git connect <LINK>                  publish the repositories under --root to OpenVibe Git, read-only,
                                                     until Ctrl-C (the link is on your Git page)
+  openvibe-link mesh preview --domain DOMAIN [--name NAME] [--json]
+                                                    what a private network on a domain you own would give this
+                                                    machine: its name and addresses; sets nothing up
   openvibe-link version
 
 Global flags (before or after the command):
@@ -212,7 +215,8 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 		server       = fs.String("server", "", "OpenVibe.Bot origin (pair)")
 		kind         = fs.String("kind", "", "onboard or bridge (pair)")
 		robot        = fs.String("robot", "", "the rob_… id of the robot to pair with, from the installer command (pair)")
-		name         = fs.String("name", "", "a name for this device on openvibe.bot; default: the hostname (pair)")
+		name         = fs.String("name", "", "a name for this device on openvibe.bot; default: the hostname (pair, mesh)")
+		meshDomain   = fs.String("domain", "", "a domain you own (mesh preview)")
 		codeArg      = fs.String("code", "", "the pairing code, instead of the argument (pair)")
 		network      = fs.String("network", "", "OpenVibe.Network origin: pair this machine there (pair)")
 		pairing      = fs.String("pairing", "", "the pair_… id from the installer command (pair, with --network)")
@@ -362,6 +366,12 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 		if errors.Is(err, errUsage) {
 			return 2
 		}
+	case "mesh":
+		if len(positional) != 1 || positional[0] != "preview" {
+			fmt.Fprintln(stderr, "usage: openvibe-link mesh preview --domain DOMAIN [--name NAME] [--json]")
+			return 2
+		}
+		err = cmdMeshPreview(*meshDomain, *name, meshLAN(), *asJSON, stdout)
 	case "version", "--version":
 		fmt.Fprintf(stdout, "openvibe-link %s %s/%s\n", version, runtime.GOOS, runtime.GOARCH)
 	default:
