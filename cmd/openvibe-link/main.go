@@ -121,7 +121,8 @@ Usage:
                                                     until Ctrl-C (the link is on your Git page)
   openvibe-link mesh preview --domain DOMAIN [--name NAME] [--json]
                                                     what a private network on a domain you own would give this
-                                                    machine: its name and addresses; sets nothing up
+                                                    machine: its name and addresses, all unverified;
+                                                    sets nothing up and checks nothing
   openvibe-link version
 
 Global flags (before or after the command):

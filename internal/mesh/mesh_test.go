@@ -14,6 +14,8 @@ func TestDomainTakesOnlyANameSomeoneCanOwn(t *testing.T) {
 		{"lab.xn--bcher-kva.de", "lab.xn--bcher-kva.de"},
 		{"robots.ada.co.uk", "robots.ada.co.uk"},
 		{"openvibes-fan-club.org", "openvibes-fan-club.org"},
+		{"ada.github.io", "ada.github.io"},
+		{"nas.xn--80aswg.xn--p1ai", "nas.xn--80aswg.xn--p1ai"},
 	} {
 		got, err := Domain(c.in)
 		if err != nil || got != c.want {
@@ -38,6 +40,16 @@ func TestDomainTakesOnlyANameSomeoneCanOwn(t *testing.T) {
 		{"ada_home.net", "letters, digits and hyphens"},
 		{"b\u00fccher.de", "xn-- form"},
 		{"host.123", "ends in a number"},
+		// A public suffix is where names are registered, not a name anyone owns.
+		{"co.uk", "public suffix"},
+		{"github.io", "public suffix"},
+		// An ending no registry runs.
+		{"nas.homelab", "registered top-level domain"},
+		{"host.1a", "registered top-level domain"},
+		// Hyphens in the third and fourth places belong to xn-- names, and an xn-- label must really be one.
+		{"ab--cd.net", "third and fourth"},
+		{"xn--a.net", "not a valid xn-- name"},
+		{"lab.xn--a.de", "not a valid xn-- name"},
 		{strings.Repeat("a", 64) + ".net", "longer than 63"},
 		{strings.Repeat("abcdefghi.", 19) + "net", "too long"},
 	} {
@@ -74,6 +86,9 @@ func TestPlanNamesThisMachineAndChangesNothing(t *testing.T) {
 	}
 	if p.Domain != "home.ada-home.net" || p.Host != "dell-laptop.home.ada-home.net" || p.Proof != "_openvibe.home.ada-home.net" || p.Changed {
 		t.Fatalf("plan: %+v", p)
+	}
+	if want := (Status{Ownership: "unverified", Name: "unverified", Addresses: "unverified", Approval: "unverified", Reachability: "unverified"}); p.Status != want {
+		t.Fatalf("a preview claims something was checked: %+v", p.Status)
 	}
 	if len(p.Addresses) != 2 || p.Addresses[0] != "192.168.1.20" || p.Addresses[1] != "fd12::5" {
 		t.Fatalf("addresses: %v", p.Addresses)

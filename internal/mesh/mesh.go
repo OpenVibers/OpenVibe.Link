@@ -11,17 +11,42 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+	"unicode/utf8"
+
+	"golang.org/x/net/idna"
+	"golang.org/x/net/publicsuffix"
 )
 
+// Unverified is the only state a preview gives anything it proposes.
+const Unverified = "unverified"
+
 // Preview is what a private network on the owner's domain would give this machine: the domain (lower case, no
-// trailing dot), the TXT name Network would check to see the owner holds it, this machine's name on it, and the
-// addresses the owner's approved machines would reach it at. Changed is always false: a preview sets nothing up.
+// trailing dot), the TXT name Network would check to see the owner holds it, this machine's proposed name on it, and
+// the addresses read from this machine's own networks. None of it is checked: Status marks every claim unverified.
+// Changed is always false: a preview sets nothing up.
 type Preview struct {
 	Domain    string   `json:"domain"`
 	Proof     string   `json:"proof"`
 	Host      string   `json:"host"`
 	Addresses []string `json:"addresses"`
+	Status    Status   `json:"status"`
 	Changed   bool     `json:"changed"`
+}
+
+// Status says what a preview has checked: nothing. Ownership: no TXT record was looked up and Network was not asked.
+// Name: the name is proposed, not registered or answered anywhere. Addresses: read from this machine's own networks,
+// never tried from another machine. Approval: no machine or agent is approved and no grant exists. Reachability: no
+// connection, tunnel or relay was tried. Each is Unverified.
+type Status struct {
+	Ownership    string `json:"ownership"`
+	Name         string `json:"name"`
+	Addresses    string `json:"addresses"`
+	Approval     string `json:"approval"`
+	Reachability string `json:"reachability"`
+}
+
+func unverified() Status {
+	return Status{Ownership: Unverified, Name: Unverified, Addresses: Unverified, Approval: Unverified, Reachability: Unverified}
 }
 
 // reserved are endings no one can register: names for one machine or one home network, for tests and documentation,
@@ -35,8 +60,11 @@ var reserved = map[string]bool{
 var ours = []string{"openre.stream", "open.shoes", "simulator.rest"}
 
 // Domain checks a domain the owner says is theirs and returns it lower case with no trailing dot. It must be a
-// registrable kind of name (two labels or more, letters, digits and hyphens, written in its xn-- form when it has other
-// letters), not an address, not a reserved ending and not one of OpenVibe's own.
+// registrable kind of name: two labels or more of letters, digits and hyphens; hyphens in a label's third and fourth
+// places only for an xn-- label that is the real encoding of a name with other letters; ending in a top-level domain
+// the public suffix list (as this build carries it) lists as ICANN's; and the registered domain or a name under it,
+// never a public suffix itself (co.uk, github.io). Not an address, not a reserved ending and not one of OpenVibe's own.
+// Passing says only that someone could own the name, not that the owner does.
 func Domain(s string) (string, error) {
 	d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), ".")
 	if d == "" {
@@ -63,6 +91,12 @@ func Domain(s string) (string, error) {
 	}
 	if reserved[last] {
 		return "", fmt.Errorf("no one can own a name ending in .%s; use a domain you registered", last)
+	}
+	if _, icann := publicsuffix.PublicSuffix("x." + last); !icann {
+		return "", fmt.Errorf("%s does not end in a registered top-level domain (.%s is not one); use a domain you registered", d, last)
+	}
+	if _, err := publicsuffix.EffectiveTLDPlusOne(d); err != nil {
+		return "", fmt.Errorf("%s is a public suffix: no one owns it, names are registered under it; name the domain you registered", d)
 	}
 	second := labels[len(labels)-2]
 	if second == "example" && (last == "com" || last == "net" || last == "org") {
@@ -98,6 +132,20 @@ func checkLabel(l string) error {
 			return fmt.Errorf("%q may hold only letters, digits and hyphens", l)
 		}
 	}
+	// Hyphens in the third and fourth places are kept for encoded names (RFC 5891 4.2.3.1). The only such prefix in use
+	// is xn--, and then the label must be the exact encoding of a valid name with letters outside a to z.
+	if len(l) >= 4 && l[2:4] == "--" {
+		if !strings.HasPrefix(l, "xn--") {
+			return fmt.Errorf("%q has hyphens in its third and fourth places, which only an xn-- name may have", l)
+		}
+		u, err := idna.Registration.ToUnicode(l)
+		if err != nil || utf8.RuneCountInString(u) == len(u) {
+			return fmt.Errorf("%q is not a valid xn-- name", l)
+		}
+		if back, err := idna.Registration.ToASCII(u); err != nil || back != l {
+			return fmt.Errorf("%q is not a valid xn-- name", l)
+		}
+	}
 	return nil
 }
 
@@ -131,8 +179,8 @@ func Label(name string) (string, error) {
 	return l, nil
 }
 
-// Plan is the preview for this machine: its name and addresses on the owner's domain. lan is the machine's addresses
-// on its own networks, as specs.LAN reads them; Plan only copies them.
+// Plan is the preview for this machine: its proposed name on the owner's domain and the addresses on its own networks.
+// lan is those addresses as specs.LAN reads them; Plan only copies them. Every claim in it is marked unverified.
 func Plan(domain, name string, lan []string) (Preview, error) {
 	d, err := Domain(domain)
 	if err != nil {
@@ -142,5 +190,5 @@ func Plan(domain, name string, lan []string) (Preview, error) {
 	if err != nil {
 		return Preview{}, err
 	}
-	return Preview{Domain: d, Proof: "_openvibe." + d, Host: l + "." + d, Addresses: append([]string{}, lan...)}, nil
+	return Preview{Domain: d, Proof: "_openvibe." + d, Host: l + "." + d, Addresses: append([]string{}, lan...), Status: unverified()}, nil
 }

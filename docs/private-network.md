@@ -27,14 +27,20 @@ openvibe-link mesh preview --domain home.your-name.net            # this machine
 openvibe-link mesh preview --domain home.your-name.net --name nas --json
 ```
 
-It prints the name this machine would have (`nas.home.your-name.net`), the addresses on its own networks that your
-other machines would reach it at, and the TXT record name that would show the domain is yours
-(`_openvibe.home.your-name.net`). It only reads the hostname and the machine's own network addresses. It sends
-nothing, writes nothing and needs no pairing.
+It prints the name this machine would have (`nas.home.your-name.net`), the addresses on its own networks, and the TXT
+record name that would show the domain is yours (`_openvibe.home.your-name.net`). It only reads the hostname and the
+machine's own network addresses. It sends nothing, writes nothing and needs no pairing.
 
-It refuses a domain no one can own: a bare ending (`net`), an address, `.local`, `.lan`, `.home`, `.internal`,
-`.arpa`, `.test` and the other special endings, `example.com`, and OpenVibe's own domains. A name with other letters
-must be written in its `xn--` form.
+**Everything it prints is unverified**, and it says so on each line (and under `status` in `--json`): the domain's
+ownership (no TXT record is looked up), the name (proposed, not registered or answered anywhere), the addresses (read
+here, never tried from another machine), approval (no machine or agent is approved) and reachability (no connection
+is tried). Passing the domain check means someone could own the name, not that you do.
+
+It refuses a domain no one can own: a bare ending (`net`), a public suffix (`co.uk`, `github.io`), an ending that is
+not an ICANN top-level domain on the public suffix list this build carries, an address, `.local`, `.lan`, `.home`,
+`.internal`, `.arpa`, `.test` and the other special endings, `example.com`, and OpenVibe's own domains. A name with
+other letters must be written in its `xn--` form, and that form must be the real encoding of a valid name; a label with
+hyphens in its third and fourth places is refused unless it is one.
 
 ## The shape it would take
 
