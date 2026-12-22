@@ -361,6 +361,18 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   handle, never by name.
 - **Needs** Linux with `Xvfb` (Debian/Ubuntu: `apt install xvfb`), `xdotool` for input and ImageMagick `import` or `scrot`
   for screenshots. Not offered elsewhere; `allow_desk: false` turns it off.
+- **Before setup** (`openvibe-link desk check [--json]`), the Link says which routes this Linux computer can offer. It
+  is read-only: it looks at the session's variables and for programs on PATH, and starts, installs and writes nothing.
+  - **The routes.** It names the desktop and its compositor (Cinnamon's Muffin, GNOME's Mutter, KDE's KWin, sway…)
+    and lists three routes, each `ready`, `needs setup`, `unsupported` or `off`:
+    - `private`, the private desk: Xvfb, a window manager, `import` or `scrot`, `xdotool`;
+    - `screen`, your own screen: X11 under any window manager, or Wayland only on a wlroots compositor (`grim`, watch
+      only). Cinnamon, GNOME and KDE on Wayland are unsupported;
+    - `greeter`, the login screen: always off. It needs root, and the check gives no recipe for it.
+  - **What comes first.** The private desk is first wherever it can run, on Cinnamon too, so an agent never shares your
+    windows, mouse or keyboard.
+  - **What is left.** It ends with the `apt install` line for what is missing, and says when the computer plugin is not
+    configured or `allow_desk` is false.
 
 ### Browser desks (`"kind": "browser"`, Link v0.23.0)
 

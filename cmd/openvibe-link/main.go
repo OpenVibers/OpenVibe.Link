@@ -12,6 +12,7 @@
 //	openvibe-link resume          release the local kill switch (and a server stop)
 //	openvibe-link quit            end the running node cleanly: every actuator stops, nothing is latched
 //	openvibe-link plugins         list plugins and their capabilities
+//	openvibe-link desk check      the desk routes this computer can offer, and what each needs (read-only)
 //	openvibe-link memory scan [--tools a,b] [--project DIR …] [--json]
 //	                              read the memory files of the coding tools (read-only, local)
 //	openvibe-link skills sync [--tools a,b] [--project DIR …] [--dry-run]
@@ -91,6 +92,9 @@ Usage:
   openvibe-link panel                print Link's own window's address (loopback, this run's token)
   openvibe-link profile verify community.<name> [--server URL] [--key-id ID]
                     check a community robot profile against the signature Bot made when it was reviewed
+  openvibe-link desk check [--json]
+                    which desk routes this computer can offer an agent (a private workspace, your own screen, the
+                    login screen) and what each still needs; read-only, before any setup
   openvibe-link desk-sandbox [--memory-mb N] [--cpu-millis N] [--bind PATH]... [--egress public] -- PROGRAM [ARG]...
                     run one desk's browser confined (a desk host that serves other people; the computer plugin
                     calls it, with --remote-debugging-pipe on fds 3 and 4)
@@ -183,6 +187,9 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 	}
 	if cmd == "exchange" { // its own flags: serve, and the seller offer's
 		return cmdExchange(rest, stdout, stderr)
+	}
+	if cmd == "desk" { // its own flags: desk check, read-only
+		return cmdDesk(rest, stdout, stderr)
 	}
 	if cmd == "desk-sandbox" { // its own flags, up to "--": a browser's flags after it are never the Link's
 		return cmdDeskSandbox(rest, stderr)
