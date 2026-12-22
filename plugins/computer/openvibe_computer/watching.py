@@ -1,17 +1,9 @@
-"""What the agent is looking at, named the same way on every surface (item 16).
+"""Name the observed page, file or folder for the Now card.
 
-The Now card (Actor /you, the Dock tab) shows one line under the current step:
-what it is looking at — the page title, the post, the file, the native window.
-Each observation answer from this plugin therefore carries ``watching``:
-
-    {"surface": "page"|"file"|"folder"|"window", "label": <short name>, "detail": <where>}
-
-``label`` is the human name (a page or window title, a file's basename);
-``detail`` is where it lives (the page's host, a file's path). Both are clipped
-and stripped of control characters: titles come from other people's pages and
-windows, so they are display text, never trusted markup. A surface with no
-name (an untitled window, a page with neither title nor URL) answers ``None``
-and the caller leaves ``watching`` out rather than inventing one.
+A named observation carries ``watching`` with a surface, a short label, and
+detail (the page's host or the file's path). Labels and details are clipped
+and stripped of control characters for display. A screenshot carries no
+title because the capture backends return only the image and its dimensions.
 """
 from __future__ import annotations
 
@@ -64,11 +56,3 @@ def folder(path):
     if not label:
         return None
     return {"surface": "folder", "label": label, "detail": _short(path, MAX_DETAIL)}
-
-
-def window(title):
-    """Watching for a native window by its title; an untitled window names nothing."""
-    label = _short(title, MAX_LABEL)
-    if not label:
-        return None
-    return {"surface": "window", "label": label, "detail": ""}

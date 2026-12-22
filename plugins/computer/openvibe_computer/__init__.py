@@ -28,7 +28,7 @@ Command kinds and their answers (the ack's ``data``):
   ``content_b64``; ``write`` takes ``content_b64`` and ``mode`` (``create``, ``overwrite`` or ``append``). The read
   answers carry ``watching`` (``watching.py``): the file or folder, named for the Now card.
 * ``screen`` ``{"max_width"?}`` → ``{format, width, height, content_b64}`` (JPEG through Pillow when it is installed),
-  plus ``watching`` naming the active window when X11 can name it.
+  without a window title: a display capture does not identify a window.
 * ``screen_stream`` ``{"action": "start", "seconds"?, "fps"?}`` → ``{streaming, seconds, fps, tool}``, or ``{"action":
   "stop"}``: the screen shown live to the machine's owner. The plugin captures a JPEG frame ``fps`` times a second (at
   most 5) with the same tools as ``screen`` and hands each to the core as video (``stream: "screen"``), which publishes
@@ -132,7 +132,7 @@ from . import watching
 from .browser import PROFILE_MAX_BYTES, KEY_CODES, Browser, BrowserError, find_binary, find_headless_shell, profile_bytes
 from .origins import OriginError, allowed as origins_allow, parse_origins
 from .curtain import (Curtain, EnvPrintDetector, Hotkey, PasswordFieldDetector, SecretFileDetector, SiteDetector,
-                      _active_window, install_sigusr1, looks_secret_window)
+                      _active_window, install_sigusr1)
 from .desk import MAX_DESKS_CAP, BrowserDesk, Desks, PrivateDesk, default_max_desks
 from .sandbox_desk import SandboxDesktop
 from .egress import EgressProxy, not_public
@@ -1591,9 +1591,7 @@ class Computer(Plugin):
         b = self._desk_browser(desk, env=env)
         try:
             b.page()
-            shot = self._browser_result(b, b.screenshot(width))
-            named = self._page_watching(b)   # the captured page, named; omitted when it cannot be named
-            return dict(shot, watching=named) if named and isinstance(shot, dict) else shot
+            return self._browser_result(b, b.screenshot(width))
         except BrowserError as e:
             raise Fault(e.code, e.message)
 
@@ -2876,10 +2874,6 @@ class Computer(Plugin):
                             del value
                     elif action == "screenshot":
                         out = b.screenshot(width)
-                        if isinstance(out, dict):
-                            named = self._page_watching(b)   # label the captured page; omit when unnamed
-                            if named:
-                                out = dict(out, watching=named)
                     elif action == "click":
                         out = b.click(selector=selector, text=None if selector else text)
                     elif action == "fill":
@@ -3242,7 +3236,7 @@ class Computer(Plugin):
         # ov-desk (no `shot`) or any failure falls back to the tool.
         native = self._native_shot(tool, max_width, env)
         if native is not None:
-            return self._with_window_watching(native, env)
+            return native
         fd, out = tempfile.mkstemp(prefix="openvibe-screen-", suffix=".png")
         os.close(fd)
         proc = None
@@ -3256,41 +3250,12 @@ class Computer(Plugin):
                 raise Fault("hardware", "the screen capture did not finish in 15 s")
             if proc.returncode != 0 or not os.path.getsize(out):
                 raise Fault("hardware", "screen capture failed: %s" % (err or b"").decode("utf-8", "replace")[:200])
-            return self._with_window_watching(self._encode(out, max_width), env)
+            return self._encode(out, max_width)
         finally:
             if proc is not None:
                 self._forget(proc, "capture")
             if os.path.exists(out):
                 os.unlink(out)
-
-    def _with_window_watching(self, answer, env=None):
-        """Name the active window on a screen answer, when X11 can (curtain's reader); never fails the capture.
-
-        Only the captured surface is labelled, and only when it can be named for certain: on Wayland the X11
-        title may belong to another surface, and a title curtain would call secret (a password manager, a
-        credentials window) is omitted outright, never passed on as display metadata.
-        """
-        if not isinstance(answer, dict):
-            return answer
-        e = env or self.env
-        if e.get("WAYLAND_DISPLAY"):
-            return answer
-        try:
-            title, klass = _active_window(e)
-        except Exception:  # noqa: BLE001 - a look at the screen must not fail for want of a window name
-            return answer
-        if looks_secret_window(title, klass):
-            return answer
-        named = watching.window(title)
-        return dict(answer, watching=named) if named else answer
-
-    def _page_watching(self, b):
-        """The page a browser screenshot captured, named (its title); None when the page cannot be named."""
-        try:
-            summary = b.summary()
-        except Exception:  # noqa: BLE001 - a screenshot must not fail for want of its label
-            return None
-        return watching.page(summary) if isinstance(summary, dict) else None
 
     def _native_shot(self, tool, max_width, env=None):
         """The screen as ov-desk takes it, or None (not X11, no ov-desk, OPENVIBE_SCREEN_SHOT=0, or it failed)."""

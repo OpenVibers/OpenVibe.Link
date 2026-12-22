@@ -1,9 +1,4 @@
-"""Item 16: every observation answer names what the agent is looking at.
-
-The Now card reads ``watching`` ({surface, label, detail}) from the browser,
-file and screen answers. Pure naming rules here; the answers themselves are
-checked through the plugin, so this file fails on a tree without the change.
-"""
+"""The Now card labels named observations and omits unbound screenshot titles."""
 import base64
 import io
 import os
@@ -22,14 +17,6 @@ from openvibe_computer import Computer  # noqa: E402
 from openvibe_computer import watching  # noqa: E402
 from openvibe_plugin import Runtime  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
-
-def _png_frame(path):
-    try:
-        from PIL import Image
-    except ImportError:
-        return False
-    Image.new("RGB", (64, 48), (30, 90, 200)).save(path)
-    return True
 
 
 class WatchingHelpersTest(unittest.TestCase):
@@ -59,25 +46,22 @@ class WatchingHelpersTest(unittest.TestCase):
         self.assertEqual(watching.folder("/")["label"], "/")
         self.assertIsNone(watching.file(""))
 
-    def test_window_names_its_title_or_nothing(self):
-        self.assertEqual(watching.window("Editor — notes.txt")["surface"], "window")
-        self.assertIsNone(watching.window("  "))
-        self.assertIsNone(watching.window(None))
-
 
 class WatchingAnswersTest(unittest.TestCase):
-    """The plugin's answers carry watching: browser pages, files, folders, screens."""
+    """Check the observation metadata in the command acknowledgement."""
 
     def boot(self, level="observe", **config):
         self.dir = tempfile.mkdtemp(prefix="ov-watching-")
-        self.addCleanup(lambda: shutil.rmtree(self.dir, ignore_errors=True))
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         with open(os.path.join(self.dir, "notes.txt"), "w") as f:
             f.write("hello computer\n")
         os.mkdir(os.path.join(self.dir, "sub"))
         self.out = Out()
         self.plugin = Computer(env={}, platform="linux")
         self.rt = Runtime(self.plugin, infile=io.StringIO(""), outfile=self.out)
-        self.rt.dispatch({"op": "hello", "config": {"level": level, "roots": [self.dir], **config}})
+        self.rt.dispatch({"op": "hello", "config": {"level": level, "roots": [self.dir],
+                                                    "desk_dir": os.path.join(self.dir, "desks"),
+                                                    "browser_profile": os.path.join(self.dir, "browser"), **config}})
         self.n = 0
         return self.out.msgs()
 
@@ -85,7 +69,9 @@ class WatchingAnswersTest(unittest.TestCase):
         self.n += 1
         cid = "w%d" % self.n
         self.rt.dispatch({"op": "command", "id": cid, "kind": kind, "value": value, "deadline_ms": 30000})
-        return reply(self.out, cid)["data"]
+        answer = reply(self.out, cid)
+        self.assertEqual(answer["op"], "ack", answer)
+        return answer["data"]
 
     def test_fs_answers_name_the_file_and_folder(self):
         self.boot()
@@ -110,82 +96,84 @@ class WatchingAnswersTest(unittest.TestCase):
         self.assertEqual(d["watching"], {"surface": "page", "label": "Example", "detail": "example.org"})
         d = self.cmd("browser", {"action": "read"})
         self.assertEqual(d["watching"]["label"], "Example")
-        d = self.cmd("browser", {"action": "screenshot"})
-        self.assertEqual(d["watching"], {"surface": "page", "label": "Example", "detail": "example.org"},
-                         "a screenshot labels the page it captured")
 
-    def test_screen_answer_names_the_active_window(self):
-        self.boot()
-        src = os.path.join(self.dir, "frame.png")
-        if not _png_frame(src):
-            self.skipTest("pillow not installed")
-        tool = ("fake", lambda out: [sys.executable, "-c", "import shutil,sys; shutil.copy(sys.argv[1], sys.argv[2])", src, out])
-        self.plugin._screen_tool = lambda: tool
-        self.plugin.which = lambda n: "/usr/bin/xdotool" if n == "xdotool" else None
-        self.plugin.env = {"DISPLAY": ":0"}
+    def test_browser_screenshots_omit_the_tab_opened_after_capture(self):
+        from test_desk import FakePageBrowser
 
-        def fake_run(argv, **kw):
-            class R:
-                returncode = 0
-            r = R()
-            r.stdout = "12345\n" if argv[1:] == ["getactivewindow"] else "Editor — notes.txt\n"
-            return r
+        class SwitchingBrowser(FakePageBrowser):
+            title = "Captured tab"
 
-        with mock.patch("openvibe_computer.subprocess.run", fake_run):
-            d = self.cmd("screen", {})
-        self.assertEqual(d["watching"], {"surface": "window", "label": "Editor — notes.txt", "detail": ""})
+            def screenshot(self, max_width):
+                shot = super().screenshot(max_width)
+                self.title = "Different tab"
+                return shot
 
-    def test_page_watching_names_the_captured_page_and_omits_unknowns(self):
-        from test_browser import FakeBrowser
-        plugin = Computer(env={}, platform="linux")
-        self.assertEqual(plugin._page_watching(FakeBrowser("x", "y", True)),
-                         {"surface": "page", "label": "Example", "detail": "example.org"})
-
-        class Broken:
             def summary(self):
-                raise RuntimeError("page gone")
+                self.calls.append(("summary",))
+                return {"url": "https://example.org/", "title": self.title}
 
-        self.assertIsNone(plugin._page_watching(Broken()), "an unnamed capture omits watching")
-        self.assertIsNone(plugin._page_watching(object()))
+        for source in ("browser action", "owner desk", "shared desk"):
+            with self.subTest(source=source):
+                isolation = "sandbox" if source == "shared desk" else "none"
+                self.boot("trusted", desk_isolation=isolation, notify=False)
+                self.plugin._browser_binary = lambda: "/fixture/chromium"
+                browser = SwitchingBrowser("chromium", self.dir, True)
+                self.plugin.browser_factory = lambda *args, **kwargs: browser
+                if source == "browser action":
+                    shot = self.cmd("browser", {"action": "screenshot"})
+                else:
+                    desk = "desk-a"
+                    self.cmd("desk", {"action": "start", "kind": "browser", "desk": desk})
+                    try:
+                        shot = self.cmd("screen", {"desk": desk})
+                    finally:
+                        self.cmd("desk", {"action": "stop", "desk": desk})
+                self.assertEqual(shot["format"], "jpeg")
+                self.assertNotIn("watching", shot.keys())
+                self.assertNotIn(("summary",), browser.calls)
 
-    def _screen_with_title(self, title, extra_env=None):
+    def test_display_capture_does_not_borrow_x11_focus(self):
         self.boot()
-        src = os.path.join(self.dir, "frame.png")
-        if not _png_frame(src):
-            self.skipTest("pillow not installed")
-        tool = ("fake", lambda out: [sys.executable, "-c", "import shutil,sys; shutil.copy(sys.argv[1], sys.argv[2])", src, out])
-        self.plugin._screen_tool = lambda: tool
-        self.plugin.which = lambda n: "/usr/bin/xdotool" if n == "xdotool" else None
-        self.plugin.env = {"DISPLAY": ":0", **(extra_env or {})}
+        self.plugin.env = {"DISPLAY": ":7"}
+        # One black PNG pixel works with either encoder.
+        pixel = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC")
 
-        def fake_run(argv, **kw):
-            class R:
-                returncode = 0
-            r = R()
-            r.stdout = "12345\n" if argv[1:] == ["getactivewindow"] else title + "\n"
-            return r
+        def capture(argv, **kwargs):
+            with open(argv[-1], "wb") as output:
+                output.write(pixel)
+            process = mock.Mock(pid=None, returncode=0)
+            process.communicate.return_value = (None, b"")
+            return process
 
-        with mock.patch("openvibe_computer.subprocess.run", fake_run):
-            return self.cmd("screen", {})
+        self.plugin.popen = capture
+        for backend, title, klass in (
+            ("screencapture", "XQuartz editor", "Editor"),
+            ("scrot", "Unclassified window", ""),
+            ("scrot", "Newly focused window", "Editor"),
+            ("scrot", "Personal vault", "Bitwarden"),
+            ("scrot", "Bitwarden — vault", "Editor"),
+            ("grim", "XWayland window", "Editor"),
+        ):
+            with self.subTest(backend=backend, title=title):
+                self.plugin.env["WAYLAND_DISPLAY"] = "wayland-1" if backend == "grim" else ""
+                self.plugin.platform = "darwin" if backend == "screencapture" else "linux"
+                self.plugin.which = lambda name: "/fixture/" + name if name == backend else None
+                with mock.patch.object(self.plugin, "_native_shot", return_value=None), \
+                     mock.patch("openvibe_computer._active_window", return_value=(title, klass)) as focus:
+                    shot = self.cmd("screen", {})
+                self.assertTrue(shot["content_b64"])
+                self.assertNotIn("watching", shot.keys())
+                focus.assert_not_called()
 
-    def test_secret_window_title_is_never_labelled(self):
-        d = self._screen_with_title("Bitwarden — vault")
-        self.assertNotIn("watching", d, "a secret-classified title stays out of the metadata")
-
-    def test_wayland_screen_is_not_labelled_with_an_x11_title(self):
-        d = self._screen_with_title("Editor — notes.txt", {"WAYLAND_DISPLAY": "wayland-1"})
-        self.assertNotIn("watching", d, "unknown surface: omit")
-
-    def test_screen_answer_without_a_window_tool_stays_unchanged(self):
+    def test_ov_desk_frame_cannot_be_named_from_later_focus(self):
         self.boot()
-        src = os.path.join(self.dir, "frame.png")
-        if not _png_frame(src):
-            self.skipTest("pillow not installed")
-        tool = ("fake", lambda out: [sys.executable, "-c", "import shutil,sys; shutil.copy(sys.argv[1], sys.argv[2])", src, out])
-        self.plugin._screen_tool = lambda: tool
-        d = self.cmd("screen", {})
-        self.assertEqual(d["format"] in ("png", "jpeg"), True)
-        self.assertNotIn("watching", d)
+        self.plugin.env = {"DISPLAY": ":7"}
+        self.plugin._screen_tool = lambda: ("import", None)
+        frame = {"format": "jpeg", "width": 64, "height": 48, "content_b64": "/9j/"}
+        with mock.patch.object(self.plugin, "_native_shot", return_value=frame), \
+             mock.patch("openvibe_computer._active_window", return_value=("New window", "Editor")) as focus:
+            self.assertEqual(self.cmd("screen", {}), frame)
+            focus.assert_not_called()
 
 
 if __name__ == "__main__":

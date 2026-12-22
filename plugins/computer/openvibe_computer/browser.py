@@ -996,6 +996,7 @@ class Browser:
         return {"url": url, "title": str(first.get("title", ""))[:200], "views": views}
 
     def screenshot(self, max_width=1280):
+        """Return the image alone. A separate title lookup can follow a navigation or a newly opened tab."""
         self._need()
         self.used_at = time.monotonic()
         if self.relay:

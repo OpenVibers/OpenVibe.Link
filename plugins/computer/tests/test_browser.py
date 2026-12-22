@@ -340,10 +340,6 @@ class FakeBrowser:
         self.calls.append(("read",))
         return self._page()
 
-    def summary(self):
-        self.calls.append(("summary",))
-        return self._page()
-
     def click(self, selector=None, text=None):
         self.calls.append(("click", selector, text))
         return self._page()
@@ -473,7 +469,7 @@ class BrowserKindTest(unittest.TestCase):
         reply(self.out, self.cmd({"action": "screenshot", "max_width": 640}))
         b = self.made[0]
         self.assertEqual(len(self.made), 1, "one browser for the session")
-        self.assertEqual(b.calls, [("open", "https://example.org/a"), ("click", "a.next", None), ("press", "Enter"), ("back",), ("screenshot", 640), ("summary",)])
+        self.assertEqual(b.calls, [("open", "https://example.org/a"), ("click", "a.next", None), ("press", "Enter"), ("back",), ("screenshot", 640)])
         self.assertTrue(b.profile.endswith(os.path.join("openvibe-link", "browser")), b.profile)
 
     def test_addresses_and_values_it_refuses(self):
