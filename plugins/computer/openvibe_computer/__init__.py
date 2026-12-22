@@ -52,8 +52,10 @@ Command kinds and their answers (the ack's ``data``):
   of its own (``browser_profile``), over a pipe (no port is opened). ``open`` a ``http(s)`` URL, ``click`` a CSS
   ``selector`` or the button or link whose ``text`` it shows, ``fill`` a field (``selector`` and ``text``), ``press`` a
   ``key`` (Enter, Tab, Escape, arrows …), ``back`` → ``{url, title, text, truncated, links}``; ``read`` the page the same
-  way; ``screenshot`` → ``{format, width, height, content_b64}``; ``close``. Reading, screenshots and closing run at every
-  level; the rest are acting commands. Below level full, ``open`` refuses an address on the machine's own network and
+  way; ``screenshot`` → ``{format, width, height, content_b64}``; ``close``. ``guide`` (``selector``, ``why``,
+  ``expect``?) outlines one field for the person who takes over and says why, ``guide_check`` answers how far they got
+  (waiting, ready, wrong_crop, not_image, other_slot, gone) and ``guide_end`` takes the outline away (``guide.py``).
+  Reading, screenshots, closing and guiding run at every level; the rest are acting commands. Below level full, ``open`` refuses an address on the machine's own network and
   every download is denied; at full a desk's downloads folder is used only when it resolves inside the roots.
   Config ``allow_browser: false`` turns it off; ``browser_path``, ``browser_headless`` (default true);
   ``browser_headless_shell`` (``auto``, the default: chrome-headless-shell for a headless browser where it is installed
@@ -129,6 +131,7 @@ import urllib.parse
 from openvibe_plugin import Deferred, Fault, Plugin
 
 from . import watching
+from .guide import GuideError, clean_expect, clean_why
 from .browser import PROFILE_MAX_BYTES, KEY_CODES, Browser, BrowserError, find_binary, find_headless_shell, profile_bytes
 from .origins import OriginError, allowed as origins_allow, parse_origins
 from .curtain import (Curtain, EnvPrintDetector, Hotkey, PasswordFieldDetector, SecretFileDetector, SiteDetector,
@@ -192,7 +195,7 @@ RECEIPT_WIDTH = 960
 RECEIPT_SETTLE_S = 0.35
 RECEIPT_THRESHOLD = 24
 INPUT_ACTIONS = frozenset({"move", "click", "double_click", "right_click", "scroll", "type", "key"})
-BROWSER_READS = frozenset({"read", "screenshot", "close", "active_origin"})
+BROWSER_READS = frozenset({"read", "screenshot", "close", "active_origin", "guide", "guide_check", "guide_end"})
 # page_check (plan §AD.25): opens a page like open does (so it is an act at level ask) and answers it as a phone and a
 # desktop draw it, dark and light, with measured faults and pictures.
 BROWSER_ACTS = frozenset({"open", "page_check", "click", "fill", "press", "back", "blind_fill", "profile_export", "profile_import", "profile_sign_out"})
@@ -2801,6 +2804,14 @@ class Computer(Plugin):
                 raise Fault("bad_value", "blind fill grant is invalid")
         if action == "press" and key not in KEY_CODES:
             raise Fault("bad_value", "key is one of %s" % ", ".join(sorted(KEY_CODES)))
+        why = expect = None
+        if action == "guide":
+            if not isinstance(selector, str) or not selector or len(selector) > MAX_SELECTOR:
+                raise Fault("bad_value", "guide takes the selector of the one field the person should use")
+            try:
+                why, expect = clean_why(v.get("why")), clean_expect(v.get("expect"))
+            except GuideError as e:
+                raise Fault("bad_value", str(e))
         width = _int(v.get("max_width"), "max_width", 320, 2560, 1280)
 
         lock_key = desk if env else "main"
@@ -2874,6 +2885,12 @@ class Computer(Plugin):
                             del value
                     elif action == "screenshot":
                         out = b.screenshot(width)
+                    elif action == "guide":
+                        out = b.guide(selector, why, expect)
+                    elif action == "guide_check":
+                        out = b.guide_check()
+                    elif action == "guide_end":
+                        out = b.guide_end()
                     elif action == "click":
                         out = b.click(selector=selector, text=None if selector else text)
                     elif action == "fill":
@@ -2914,6 +2931,8 @@ class Computer(Plugin):
             summary = "press %s in the browser%s" % (_plain(key), where)
         elif action == "back":
             summary = "go back in the browser%s" % where
+        elif action == "guide":
+            summary = "outline %s for the person in the browser%s: %s" % (_plain(selector)[:200], where, why)
         else:
             summary = "%s the browser%s" % (action, where)
         return run, summary, action in BROWSER_ACTS

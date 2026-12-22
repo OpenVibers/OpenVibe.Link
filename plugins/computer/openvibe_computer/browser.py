@@ -27,6 +27,7 @@ import threading
 import time
 
 from openvibe_computer.fence import cap_text, fence as fence_text, parse_fenced
+from openvibe_computer.guide import GUIDE_CHECK_JS, GUIDE_END_JS, GUIDE_SAY_JS, GUIDE_SHOW_JS, verdict as guide_verdict
 from openvibe_computer.origins import origin_of, split_origin
 from openvibe_computer.watching import page as _watching_page
 
@@ -961,6 +962,33 @@ class Browser:
         self._eval("history.back()")
         self._settle()
         return self._with_receipt(before)
+
+    # ---- a person's takeover, guided to one field (plan item 24, guide.py) ------------------------------------------
+    GUIDE_REFUSALS = {"sign-in field": ("not_allowed", "a sign-in or code field is not guided here: hand the whole sign-in to the person")}
+
+    def guide(self, selector, why, expect=None):
+        """Outline one field for the person and say why; answers its state at once (guide_check)."""
+        self._need()
+        reason = self._eval(GUIDE_SHOW_JS % (json.dumps(selector), json.dumps(why)), sanitize_errors=True)
+        if reason:
+            code, message = self.GUIDE_REFUSALS.get(reason, ("bad_value", "%s: %s" % (reason, selector)))
+            raise BrowserError(code, message)
+        self.guide_expect = expect
+        return dict(self.guide_check(), selector=selector)
+
+    def guide_check(self):
+        """How far the person got in the outlined field; the words on the page follow the state."""
+        self._need()
+        out = guide_verdict(self._eval(GUIDE_CHECK_JS, sanitize_errors=True), getattr(self, "guide_expect", None))
+        if out["state"] != "gone":
+            self._eval(GUIDE_SAY_JS % (json.dumps(out["state"]), json.dumps(out["say"])), sanitize_errors=True)
+        return out
+
+    def guide_end(self):
+        """Take the outline away (the person handed back, or the agent moves on)."""
+        self._need()
+        self.guide_expect = None
+        return {"done": True, "was_shown": bool(self._eval(GUIDE_END_JS, sanitize_errors=True))}
 
     def page_check(self, url, widths=(390, 1280), themes=("dark", "light"), shots=True):
         """A page as a phone and a desktop draw it, dark and light (plan §AD.25, Design's eyes): for each view its measured

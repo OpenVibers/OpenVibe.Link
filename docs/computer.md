@@ -312,6 +312,21 @@ text and keys are passed to the tool as arguments, never through a shell, and `k
   - **Pictured.** With `shots` (the default), a JPEG of each view: a phone at its width, a desktop at most 900 px wide.
   - **Levels.** It opens a page, so it is an acting command like `open`: refused at `observe`, approved at `ask`. The
     egress guard and task origins apply.
+- **A guided takeover** (`guide`, plan item 24). When an agent hands its person one step on its browser, such as a
+  photo to upload, `{ "action": "guide", "selector", "why", "expect"? }` outlines that one field on the page and shows
+  `why` (one sentence, at most 160 characters) just above or below it.
+  - **Never covers it.** The ring sits just outside the field, and neither the ring nor the words take a click. A file
+    field the page hides behind its own button is outlined at that button.
+  - **The checks.** `expect` (`{ "image"?, "aspect"?: "1:1", "min_width"?, "min_height"? }`) is what the slot should
+    hold. `guide_check` answers `waiting`, `ready`, `wrong_crop` (with the picture's size), `not_image`, `other_slot`
+    (a file went into another file field) or `gone` (the page changed). The words and colour on the page change to
+    match: amber while waiting, green when ready, red when something is wrong.
+  - **Ending it.** `guide_end` takes the outline away.
+  - **What it reads.** Only facts: whether a file is there, whether it is a picture, and its pixel size. Never a file
+    name, the file's contents or a typed value.
+  - **What it refuses.** Password and one-time-code fields: sign-ins are handed over whole, not guided.
+  - **Levels.** Guiding draws but does not act on the site, so it runs at every level without an approval. The core
+    still refuses it while the stop is latched.
 - **Receipts.** `click`, `press` and `back` answer with a `receipt` of what they changed: `url_changed`, the first lines
   that `appeared` (up to 8) and how many lines are `gone`. An agent knows at once whether its click did anything,
   without another read.
