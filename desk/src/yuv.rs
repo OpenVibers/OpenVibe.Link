@@ -10,14 +10,17 @@ pub fn bgrx_to_i420(src: &[u8], w: usize, h: usize, y: &mut Vec<u8>, u: &mut Vec
 }
 
 /// Converts only the pixel rows in `rows` (widened to even bounds), leaving the rest of the planes as they were: the
-/// live screen's `-skip-still` converts just the rows that changed since the last frame (plan 306).
-pub fn bgrx_to_i420_rows(src: &[u8], w: usize, h: usize, rows: std::ops::Range<usize>, y: &mut Vec<u8>, u: &mut Vec<u8>, v: &mut Vec<u8>) {
+/// live screen's `-skip-still` converts just the rows that changed since the last frame (plan 306). Returns how many
+/// pixel rows it converted: whole 2-row chroma pairs, so one changed row is two.
+pub fn bgrx_to_i420_rows(src: &[u8], w: usize, h: usize, rows: std::ops::Range<usize>, y: &mut Vec<u8>, u: &mut Vec<u8>, v: &mut Vec<u8>) -> usize {
     debug_assert!(w % 2 == 0 && h % 2 == 0 && src.len() >= w * h * 4);
     let (cw, ch) = (w / 2, h / 2);
     y.resize(w * h, 0);
     u.resize(cw * ch, 0);
     v.resize(cw * ch, 0);
-    for j in rows.start / 2..rows.end.div_ceil(2).min(ch) {
+    let pairs = rows.start / 2..rows.end.div_ceil(2).min(ch);
+    let converted = pairs.len() * 2;
+    for j in pairs {
         let top = &src[2 * j * w * 4..(2 * j + 1) * w * 4];
         let bottom = &src[(2 * j + 1) * w * 4..(2 * j + 2) * w * 4];
         let (y0, rest) = y[2 * j * w..(2 * j + 2) * w].split_at_mut(w);
@@ -39,6 +42,7 @@ pub fn bgrx_to_i420_rows(src: &[u8], w: usize, h: usize, rows: std::ops::Range<u
             *vo = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
         }
     }
+    converted
 }
 
 #[inline(always)]
@@ -67,9 +71,20 @@ mod tests {
         bgrx_to_i420(&a, w, h, &mut y, &mut u, &mut v);
         // Change rows 5 to 7 (odd bounds: the pairs 4-5 and 6-7 are redone), then convert only them.
         for b in &mut a[5 * w * 4..8 * w * 4] { *b = b.wrapping_add(90); }
-        bgrx_to_i420_rows(&a, w, h, 5..8, &mut y, &mut u, &mut v);
+        assert_eq!(bgrx_to_i420_rows(&a, w, h, 5..8, &mut y, &mut u, &mut v), 4, "rows 5 to 7 are the pairs 4-5 and 6-7");
         let (mut y2, mut u2, mut v2) = (Vec::new(), Vec::new(), Vec::new());
         bgrx_to_i420(&a, w, h, &mut y2, &mut u2, &mut v2);
         assert_eq!((y, u, v), (y2, u2, v2));
+    }
+
+    #[test]
+    fn one_dirty_row_counts_as_its_whole_chroma_pair() {
+        let (w, h) = (16, 12);
+        let src = vec![40u8; w * h * 4];
+        let (mut y, mut u, mut v) = (Vec::new(), Vec::new(), Vec::new());
+        assert_eq!(bgrx_to_i420_rows(&src, w, h, 0..h, &mut y, &mut u, &mut v), 12);
+        for (rows, want) in [(5..6, 2), (4..5, 2), (11..12, 2), (0..0, 0), (3..9, 8)] {
+            assert_eq!(bgrx_to_i420_rows(&src, w, h, rows.clone(), &mut y, &mut u, &mut v), want, "{rows:?}");
+        }
     }
 }

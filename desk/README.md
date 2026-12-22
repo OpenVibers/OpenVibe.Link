@@ -37,10 +37,14 @@ ov-desk bench -display :99 -seconds 10 -fps 30     # the desk loop timed on a di
   changed pixels is kept;
 - only the changed rows are converted to YUV;
 - a still screen is encoded 5 times a second instead of at the full rate. This is the heartbeat the Go desk recipe keeps
-  (mpdecimate max=fps/5-1). A keyframe request is never skipped.
+  (mpdecimate max=fps/5-1);
+- as in that recipe, a keyframe still comes every 2 seconds of wall clock, however few frames were encoded, and a
+  keyframe request is never skipped: it is asked again until the encoder makes the IDR.
 
-When it ends, `ov-desk stream` writes one `done {…}` line to stderr with frames, encoded, still_skipped,
-rows_converted_pct, frame_ms_p50/p99 (capture to encoded frame), cpu_ms_per_frame and max_rss_kb. Measured on Xvfb
+When it ends, `ov-desk stream` writes one `done {…}` line to stderr with frames (taken), still_skipped, failed, encoded,
+and what became of the encoded ones: codec_skipped (the encoder's rate control made nothing), emitted, dropped (the
+publisher's queue was full) and unsent (the reader had gone). Then rows_converted_pct (whole 2-row chroma pairs),
+frame_ms_p50/p99 (capture to encoded frame, for the frames emitted), cpu_ms_per_frame and max_rss_kb. Measured on Xvfb
 1600×900 at 15 a second, 8 s each (2026-12-22, rust 1.100, release build):
 
 | screen | flag | CPU a frame | frame p50 / p99 | peak memory |

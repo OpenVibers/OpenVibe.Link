@@ -21,7 +21,7 @@
 //! It reconnects with backoff (1 s doubling to 30 s), says goodbye to the WHIP resource (DELETE) when it ends, and ends
 //! when stdin closes, on SIGTERM, or after -seconds. Exit 3: it never reached the server over UDP (the core falls back
 //! to its own publisher, which can relay through TURN).
-use crate::stream::{self, Options as StreamOptions};
+use crate::stream::{self, Delivery, Options as StreamOptions};
 use std::io::{BufRead, Write};
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -132,11 +132,11 @@ pub fn run(o: Options) -> Result<i32, String> {
         std::thread::spawn(move || {
             let flag = stream::keyframe_flag();
             let r = stream::produce(&so, flag, "publish", |au, at| {
-                if ctl.stop.load(Ordering::SeqCst) || TERM.load(Ordering::SeqCst) { return false; }
+                if ctl.stop.load(Ordering::SeqCst) || TERM.load(Ordering::SeqCst) { return Delivery::Stop; }
                 match tx.try_send((au.to_vec(), at)) {
-                    Ok(()) => true,
-                    Err(TrySendError::Full(_)) => { stream::request_keyframe(); true }
-                    Err(TrySendError::Disconnected(_)) => false,
+                    Ok(()) => Delivery::Sent,
+                    Err(TrySendError::Full(_)) => { stream::request_keyframe(); Delivery::Dropped }
+                    Err(TrySendError::Disconnected(_)) => Delivery::Stop,
                 }
             });
             if let Err(e) = r { eprintln!("ov-desk publish: {e}"); }
@@ -387,7 +387,7 @@ fn drive(o: &Options, ctl: &Control, rx: &Receiver<(Vec<u8>, Duration)>, frames:
 }
 
 /// Whether an access unit holds an IDR slice (NAL type 5).
-fn is_key(au: &[u8]) -> bool {
+pub(crate) fn is_key(au: &[u8]) -> bool {
     let mut i = 0;
     while i + 3 < au.len() {
         if au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1 {
