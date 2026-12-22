@@ -24,6 +24,7 @@ import network.openvibe.link.MainActivity
 import network.openvibe.link.R
 import network.openvibe.link.data.LinkController
 import network.openvibe.link.data.Api
+import network.openvibe.link.data.DeviceAccess
 import network.openvibe.link.data.Store
 import org.json.JSONObject
 
@@ -164,6 +165,12 @@ class StayConnectedService : Service() {
                 })
             }
         }
+
+        /** Whether Android lets the "Your agents" channel through now (DeviceAccess.channelAllowed holds the rule). */
+        fun agentChannelAllowed(context: Context): Boolean = DeviceAccess.channelAllowed(
+            Build.VERSION.SDK_INT,
+            context.getSystemService(NotificationManager::class.java)?.getNotificationChannel(AGENTS_CHANNEL)?.importance,
+        )
 
         fun start(context: Context) {
             ensureChannel(context)

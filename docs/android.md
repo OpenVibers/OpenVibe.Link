@@ -44,10 +44,14 @@ a key the Android Keystore holds, and nothing on the phone is backed up.
 The **This phone** card says, for each, what it is for and whether Android allows it now:
 - **Camera**: never held. The app has no camera permission; a photo request opens your camera app for one picture.
 - **Location**: shared once, approximate (about 1 km) unless you choose precise. On Android 13 and later the app gives
-  the permission back after every share (`revokeSelfPermissionsOnKill`), so it ends when the app closes even if
-  Android's prompt said "While using the app". While Android still allows it, **Turn off location** gives it back; before
-  Android 13 the button opens Android's settings page for the app instead.
-- **Notifications**: your agents' notices come only while **Stay connected** is on.
+  the permission back (`revokeSelfPermissionsOnKill`) as soon as Android's prompt answers, whatever it answered
+  (allowed, precise refused but approximate allowed, a request the screen lost, a share that failed), so it ends when
+  the app closes even if the prompt said "While using the app". Before Android 13 the app cannot, and says so after the
+  prompt. While Android still allows it, **Turn off location** turns it off in the app at once (a reading under way is
+  not sent, and new requests are refused until Android has removed it), then gives it back; before Android 13 it opens
+  Android's settings page for the app instead.
+- **Notifications**: your agents' notices come only while **Stay connected** is on and you are signed in, and only if
+  Android lets both the app's notifications and its **Your agents** channel through; the line says which one is missing.
 
 Approvals and Activity need your OpenVibe account as well as the pairing: tap **Sign in to OpenVibe**. That is a public
 OAuth client (`link`) with PKCE S256 and no secret in the APK. The sign-in returns to

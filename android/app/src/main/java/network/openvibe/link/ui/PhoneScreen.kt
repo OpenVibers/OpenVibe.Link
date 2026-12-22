@@ -170,7 +170,7 @@ fun PhoneScreen(previewInfo: JSONObject? = null, preview: Boolean = false) {
     }
 }
 
-/** What agents can use here: the camera is never held, location is given back, notices only with Stay connected. */
+/** What agents can use here: the camera is never held, location is given back, notices only with Stay connected and a session. */
 @Composable
 private fun AgentAccessCard(preview: Boolean) {
     val context = LocalContext.current
@@ -179,14 +179,15 @@ private fun AgentAccessCard(preview: Boolean) {
         checked++
         onPauseOrDispose { }
     }
-    val location = remember(checked, LocationGrant.ending) {
+    val location = remember(checked, LocationGrant.changes) {
         if (preview) DeviceAccess.Location.OFF else LocationGrant.state(context)
     }
-    val notices = remember(checked) { preview || NotificationManagerCompat.from(context).areNotificationsEnabled() }
+    val appNotices = remember(checked) { preview || NotificationManagerCompat.from(context).areNotificationsEnabled() }
+    val agentChannel = remember(checked) { preview || StayConnectedService.agentChannelAllowed(context) }
     LinkCard {
         Text("What agents can use", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
         AccessRow("Camera", DeviceAccess.CAMERA_LINE)
-        AccessRow("Location", DeviceAccess.locationLine(location, Store.stayConnected))
+        AccessRow("Location", DeviceAccess.locationLine(location, Store.stayConnected, Build.VERSION.SDK_INT))
         DeviceAccess.locationAction(location, Build.VERSION.SDK_INT)?.let { label ->
             OutlinedButton(
                 onClick = {
@@ -196,7 +197,12 @@ private fun AgentAccessCard(preview: Boolean) {
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
             ) { Text(label) }
         }
-        AccessRow("Notifications", DeviceAccess.notificationsLine(Store.stayConnected, notices))
+        AccessRow("Notifications", DeviceAccess.notificationsLine(
+            stayConnected = Store.stayConnected,
+            signedIn = Store.signedIn,
+            appAllowed = appNotices,
+            channelAllowed = agentChannel,
+        ))
     }
 }
 

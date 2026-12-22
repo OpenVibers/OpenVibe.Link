@@ -2,6 +2,7 @@ package network.openvibe.link.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -49,6 +50,8 @@ import network.openvibe.link.approval.ApprovalRules
 import network.openvibe.link.approval.Biometrics
 import network.openvibe.link.data.ActionItem
 import network.openvibe.link.data.Api
+import network.openvibe.link.data.ApiException
+import network.openvibe.link.data.DeviceAccess
 import network.openvibe.link.data.DeviceLocation
 import network.openvibe.link.data.LinkController
 import network.openvibe.link.data.LocationGrant
@@ -83,7 +86,7 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
     val scope = rememberCoroutineScope()
     var working by remember { mutableStateOf<String?>(null) }
     var capture by remember { mutableStateOf<Pair<ActionItem, File>?>(null) }
-    var locationRequest by remember { mutableStateOf<Pair<ActionItem, Boolean>?>(null) }
+    var locationRequest by remember { mutableStateOf<Triple<ActionItem, Boolean, Long>?>(null) }
 
     val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
         val pending = capture
@@ -110,32 +113,55 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
         }
     }
     val locationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
+        // Every answer to Android's prompt hands the grant back first: allowed, partly allowed, or arriving after the
+        // screen lost its pending request. The reading below still works; Android removes it when the app closes.
+        val stillAllowed = LocationGrant.afterPrompt(context)
         val pending = locationRequest
         locationRequest = null
-        if (pending != null) {
-            val (item, precise) = pending
-            val coarse = grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true ||
-                ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
-            val fine = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
-                ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-            if (!coarse || (precise && !fine)) {
-                Messages.show(if (precise) "Precise location was not allowed. You can choose approximate sharing." else "Location was not allowed.")
-            } else {
-                working = item.id
-                scope.launch {
-                    try {
-                        val point = DeviceLocation.once(context, precise)
-                        Api.answerDevice(item, Api.locationAnswer(point, precise))
-                        ActionsRepo.refresh()
-                        Messages.show("Your location was shared once.")
-                    } catch (e: Exception) {
-                        Messages.show(e.message ?: "The location was not shared.")
-                    } finally {
-                        LocationGrant.afterShare(context)
-                        working = null
-                    }
+        if (pending == null) {
+            Messages.show(stillAllowed)
+            return@rememberLauncherForActivityResult
+        }
+        val (item, precise, ticket) = pending
+        val coarse = grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val fine = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (!coarse || (precise && !fine)) {
+            LocationGrant.finish(ticket)
+            Messages.show(listOfNotNull(
+                if (precise) "Precise location was not allowed. You can choose approximate sharing." else "Location was not allowed.",
+                stillAllowed,
+            ).joinToString(" "))
+        } else {
+            working = item.id
+            scope.launch {
+                try {
+                    val point = DeviceLocation.once(context, precise, ticket)
+                    if (!LocationGrant.allows(ticket)) throw ApiException(DeviceLocation.TURNED_OFF)
+                    Api.answerDevice(item, Api.locationAnswer(point, precise))
+                    ActionsRepo.refresh()
+                    Messages.show(listOfNotNull("Your location was shared once.", stillAllowed).joinToString(" "))
+                } catch (e: Exception) {
+                    Messages.show(e.message ?: "The location was not shared.")
+                } finally {
+                    LocationGrant.finish(ticket)
+                    working = null
                 }
             }
+        }
+    }
+    // The person's tap on "Share … once": refused while their "Turn off location" waits for Android to finish.
+    val askLocation: (ActionItem, Boolean) -> Unit = { item, precise ->
+        val ticket = LocationGrant.begin(context)
+        if (ticket == null) {
+            Messages.show(DeviceAccess.refusedWhileOff(Build.VERSION.SDK_INT))
+        } else {
+            locationRequest = Triple(item, precise, ticket)
+            locationPermission.launch(
+                if (precise) arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION)
+                else arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION),
+            )
         }
     }
 
@@ -239,16 +265,10 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
                     Text("Shared once, about 1 km wide unless you choose precise.",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Button(enabled = working == null && (preview != null || LinkController.connected),
-                        onClick = {
-                            locationRequest = item to false
-                            locationPermission.launch(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION))
-                        }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Share where I am once") }
+                        onClick = { askLocation(item, false) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Share where I am once") }
                     if (item.preciseRequested) {
                         OutlinedButton(enabled = working == null && (preview != null || LinkController.connected),
-                            onClick = {
-                                locationRequest = item to true
-                                locationPermission.launch(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION))
-                            }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Share precise location once") }
+                            onClick = { askLocation(item, true) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Share precise location once") }
                     }
                 }
                 if (deviceKind != null) {
