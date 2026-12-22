@@ -7,12 +7,60 @@
 //!
 //! It ends when stdin closes (the plugin is gone), on `stop`, or after `-idle-seconds` (60) with no request, so an idle
 //! machine keeps no capture buffer. The plugin starts a new one when it next needs a picture.
+//!
+//! Every picture is of the screen as it is now: the display is asked its size before each one and opened again when
+//! the size changed since it was opened (a resolution change), when it cannot say (the X server went away) or after a
+//! failed picture, so a kept helper never answers with the old geometry where a fresh `ov-desk shot` would see the new.
 use crate::display::Display;
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::FromRawFd;
 use std::time::Duration;
+
+/// What the helper takes pictures of: an open display, the size it was opened at and the size it has now.
+pub trait Screen {
+    fn opened_size(&self) -> (usize, usize);
+    fn size_now(&self) -> Result<(usize, usize), String>;
+    fn shot(&mut self, max_width: usize, max_bytes: usize) -> Result<(Vec<u8>, usize, usize), String>;
+}
+
+impl Screen for Display {
+    fn opened_size(&self) -> (usize, usize) { (self.width, self.height) }
+    fn size_now(&self) -> Result<(usize, usize), String> { Display::size_now(self) }
+    fn shot(&mut self, max_width: usize, max_bytes: usize) -> Result<(Vec<u8>, usize, usize), String> { Display::shot(self, max_width, max_bytes) }
+}
+
+/// Whether the kept screen still has the size it was opened at (false when it cannot say).
+fn current<S: Screen>(s: &S) -> bool {
+    matches!(s.size_now(), Ok(now) if now == s.opened_size())
+}
+
+/// A picture of the screen as it is now. The kept display is opened again (the old one dropped first: its segment and
+/// connection go) when its size changed or cannot be read; a picture during which the size changed is taken once more
+/// on a display opened again; a failed picture drops the display, so the next request opens a fresh one.
+pub fn shoot_current<S, O>(kept: &mut Option<S>, open: &mut O, max_width: usize, max_bytes: usize) -> Result<(Vec<u8>, usize, usize), String>
+where
+    S: Screen,
+    O: FnMut() -> Result<S, String>,
+{
+    for _ in 0..2 {
+        if !matches!(kept.as_ref(), Some(s) if current(s)) {
+            *kept = None;
+            *kept = Some(open()?);
+        }
+        let Some(s) = kept.as_mut() else { continue };
+        match s.shot(max_width, max_bytes) {
+            Ok(pic) if current(&*s) => return Ok(pic),
+            Ok(_) => *kept = None,
+            Err(e) => {
+                *kept = None;
+                return Err(e);
+            }
+        }
+    }
+    Err("the screen kept changing size while it was taken".into())
+}
 
 /// One request line answered; None when it asks to stop. Widths and byte caps floor as `ov-desk shot`'s do.
 pub fn answer<F>(line: &str, shoot: &mut F) -> Option<Value>
@@ -94,7 +142,7 @@ pub fn run(args: &[String]) -> i32 {
     let idle = Duration::from_secs_f64(idle);
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    let mut d = match Display::open(&disp) {
+    let d = match Display::open(&disp) {
         Ok(d) => d,
         Err(e) => {
             let _ = writeln!(out, "{}", json!({"ready": false, "error": e}));
@@ -108,7 +156,9 @@ pub fn run(args: &[String]) -> i32 {
     }
     // fd 0 read directly: std's Stdin keeps a buffer of its own that poll cannot see.
     let input = unsafe { std::fs::File::from_raw_fd(0) };
-    let why = serve(input, &mut out, |r| ready(r, 0, idle), &mut |w, b| d.shot(w, b));
+    let mut kept = Some(d);
+    let mut open = || Display::open(&disp);
+    let why = serve(input, &mut out, |r| ready(r, 0, idle), &mut |w, b| shoot_current(&mut kept, &mut open, w, b));
     eprintln!("ov-desk shots: {why}");
     0
 }
@@ -135,6 +185,78 @@ mod tests {
         assert_eq!(lines[0], json!({"id": 1, "ok": true, "format": "jpeg", "width": 640, "height": 100, "content_b64": "/9g="}));
         assert_eq!(lines[2], json!({"id": 3, "ok": false, "err": "no picture"}));
         assert_eq!(lines[3]["ok"], json!(false));
+    }
+
+    /// A stand-in display: its size is the shared one at open, and a picture is that size.
+    struct Fake { opened: (usize, usize), now: std::rc::Rc<std::cell::Cell<Option<(usize, usize)>>>, fail: bool }
+    impl Screen for Fake {
+        fn opened_size(&self) -> (usize, usize) { self.opened }
+        fn size_now(&self) -> Result<(usize, usize), String> { self.now.get().ok_or_else(|| "gone".to_string()) }
+        fn shot(&mut self, _: usize, _: usize) -> Result<(Vec<u8>, usize, usize), String> {
+            if self.fail { Err("no picture".into()) } else { Ok((vec![0xff, 0xd8], self.opened.0, self.opened.1)) }
+        }
+    }
+
+    #[test]
+    fn geometry_change_opens_the_display_again() {
+        let now = std::rc::Rc::new(std::cell::Cell::new(Some((1280, 800))));
+        let mut opens = 0;
+        let mut kept: Option<Fake> = None;
+        let mut open = || -> Result<Fake, String> {
+            opens += 1;
+            let opened = now.get().ok_or("display gone")?;
+            Ok(Fake { opened, now: now.clone(), fail: false })
+        };
+        let size = |r: Result<(Vec<u8>, usize, usize), String>| r.map(|(_, w, h)| (w, h));
+        assert_eq!(size(shoot_current(&mut kept, &mut open, 640, 0)), Ok((1280, 800)));
+        assert_eq!(size(shoot_current(&mut kept, &mut open, 640, 0)), Ok((1280, 800)));
+        drop(open);
+        assert_eq!(opens, 1, "the same size: the kept display");
+        // The resolution changes: the next picture is of the new screen, from a display opened again.
+        now.set(Some((1920, 1080)));
+        let mut open = || -> Result<Fake, String> { opens += 1; Ok(Fake { opened: now.get().ok_or("display gone")?, now: now.clone(), fail: false }) };
+        assert_eq!(size(shoot_current(&mut kept, &mut open, 640, 0)), Ok((1920, 1080)));
+        assert_eq!(kept.as_ref().map(|k| k.opened), Some((1920, 1080)));
+        // The server is gone: no picture from the old connection, and nothing kept.
+        now.set(None);
+        assert!(shoot_current(&mut kept, &mut open, 640, 0).is_err());
+        assert!(kept.is_none());
+        now.set(Some((800, 600)));
+        assert_eq!(size(shoot_current(&mut kept, &mut open, 640, 0)), Ok((800, 600)));
+        drop(open);
+        assert_eq!(opens, 4);
+        // A failed picture drops the display: the next request opens a fresh one.
+        kept.as_mut().unwrap().fail = true;
+        let mut open = || -> Result<Fake, String> { opens += 1; Ok(Fake { opened: now.get().unwrap(), now: now.clone(), fail: false }) };
+        assert_eq!(size(shoot_current(&mut kept, &mut open, 640, 0)), Err("no picture".to_string()));
+        assert!(kept.is_none());
+        assert_eq!(size(shoot_current(&mut kept, &mut open, 640, 0)), Ok((800, 600)));
+        drop(open);
+        assert_eq!(opens, 5);
+    }
+
+    #[test]
+    fn a_picture_taken_while_the_size_changed_is_taken_again() {
+        // The size changes during the picture: that picture is dropped and one is taken from a display opened again.
+        struct Racy { opened: (usize, usize), now: std::rc::Rc<std::cell::Cell<Option<(usize, usize)>>>, to: Option<(usize, usize)> }
+        impl Screen for Racy {
+            fn opened_size(&self) -> (usize, usize) { self.opened }
+            fn size_now(&self) -> Result<(usize, usize), String> { self.now.get().ok_or_else(|| "gone".to_string()) }
+            fn shot(&mut self, _: usize, _: usize) -> Result<(Vec<u8>, usize, usize), String> {
+                if let Some(to) = self.to.take() { self.now.set(Some(to)); }
+                Ok((vec![], self.opened.0, self.opened.1))
+            }
+        }
+        let now = std::rc::Rc::new(std::cell::Cell::new(Some((1280, 800))));
+        let mut opens = 0;
+        let mut kept = None;
+        let mut open = || -> Result<Racy, String> {
+            opens += 1;
+            Ok(Racy { opened: now.get().unwrap(), now: now.clone(), to: if opens == 1 { Some((1024, 768)) } else { None } })
+        };
+        assert_eq!(shoot_current(&mut kept, &mut open, 640, 0).map(|(_, w, h)| (w, h)), Ok((1024, 768)));
+        drop(open);
+        assert_eq!(opens, 2);
     }
 
     #[test]

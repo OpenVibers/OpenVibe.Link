@@ -1,8 +1,10 @@
 """One kept `ov-desk shots` helper answers many screenshots (OPENVIBE_SCREEN_SHOTS_KEEP=1): no process per picture."""
+import io
 import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -10,11 +12,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 
+import openvibe_computer  # noqa: E402
 from openvibe_computer import Computer  # noqa: E402
+from openvibe_plugin import Fault, Runtime  # noqa: E402
 
-# A stand-in ov-desk: it logs each start, answers `shot` once, and `shots` (when it knows it) a line per request.
+# A stand-in ov-desk: it logs each start, answers `shot` once, and `shots` (when it knows it) a line per request, the
+# way the file `mode` next to it says at that request: a picture, or no answer at all, or a wrong one.
 FAKE = """#!%(python)s
-import json, sys
+import json, os, sys
 with open(%(log)r, "a") as f:
     f.write(" ".join(sys.argv[1:]) + "\\n")
 pic = {"format": "jpeg", "height": 400, "content_b64": "/9j/AAAA"}
@@ -26,7 +31,27 @@ if sys.argv[1] != "shots" or %(old)r:
 print(json.dumps({"ready": True, "helper": "ov-desk"}), flush=True)
 for line in sys.stdin:
     req = json.loads(line)
-    print(json.dumps(dict(pic, id=req["id"], ok=True, width=req["max_width"])), flush=True)
+    try:
+        with open(%(mode)r) as f:
+            mode = f.read().strip()
+    except OSError:
+        mode = "ok"
+    good = dict(pic, id=req["id"], ok=True, width=req["max_width"])
+    if mode == "hang":
+        continue
+    bad = {
+        "wrong-id": dict(good, id=req["id"] - 1),
+        "string-id": dict(good, id=str(req["id"])),
+        "not-ok": dict(good, ok=False),
+        "not-base64": dict(good, content_b64="not base64!"),
+        "not-jpeg": dict(good, content_b64="iVBORw0KGgo="),
+        "too-wide": dict(good, width=req["max_width"] + 1),
+        "bool-width": dict(good, width=True),
+        "two-lines": good,
+    }
+    print(json.dumps(bad.get(mode, good)), flush=True)
+    if mode == "two-lines":
+        print(json.dumps(good), flush=True)
 """
 
 
@@ -36,6 +61,7 @@ class KeptShots(unittest.TestCase):
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d, True)
         self.log = os.path.join(self.d, "starts")
+        self.mode_file = os.path.join(self.d, "mode")
         self.exe = os.path.join(self.d, "ov-desk")
         p = mock.patch.object(Computer, "_native_display", return_value=self.exe)
         p.start()
@@ -43,7 +69,7 @@ class KeptShots(unittest.TestCase):
 
     def fake(self, old=False):
         with open(self.exe, "w") as f:
-            f.write(FAKE % {"python": sys.executable, "log": self.log, "old": old})
+            f.write(FAKE % {"python": sys.executable, "log": self.log, "old": old, "mode": self.mode_file})
         os.chmod(self.exe, 0o755)
 
     def computer(self, keep):
@@ -58,6 +84,18 @@ class KeptShots(unittest.TestCase):
     def end(c):
         with c._shots_mu:
             c._end_kept_shots_locked()
+
+    def mode(self, mode):
+        with open(self.mode_file, "w") as f:
+            f.write(mode)
+
+    def assert_retired(self, c, proc):
+        """The helper is gone and nothing of it is kept: no process, no pipe, no capture entry."""
+        self.assertIsNone(c._shots)
+        self.assertIsNotNone(proc.poll(), "the helper process has ended")
+        self.assertTrue(proc.stdin.closed and proc.stdout.closed, "its pipes are closed")
+        self.assertNotIn(proc, c.captures)
+        self.assertNotIn(proc, c.procs)
 
     def starts(self):
         with open(self.log) as f:
@@ -91,6 +129,138 @@ class KeptShots(unittest.TestCase):
         self.assertEqual(c._native_shot(c._screen_tool(), 320)["width"], 320)
         self.assertEqual(self.starts(), ["shots", "shot", "shot"], "`shots` is not asked again")
         self.assertEqual(c.captures, set())
+
+    # ---- stop, expiry, exit, cleanup and the one deadline -----------------------------------------------------------
+    def test_a_stop_retires_the_helper(self):
+        self.fake()
+        c = self.computer(keep=True)
+        self.assertEqual(c._native_shot(c._screen_tool(), 640)["width"], 640)
+        proc = c._shots["proc"]
+        c.stop()
+        self.assert_retired(c, proc)
+        # After the stop a picture starts a helper of its own generation; the old one is never asked again.
+        self.assertEqual(c._native_shot(c._screen_tool(), 320)["width"], 320)
+        self.assertEqual(self.starts(), ["shots", "shots"])
+        self.assertEqual(c._shots["gen"], c.generation)
+
+    def test_a_stop_during_a_picture_drops_it_and_starts_nothing(self):
+        self.fake()
+        c = self.computer(keep=True)
+        self.assertEqual(c._native_shot(c._screen_tool(), 640)["width"], 640)
+        proc = c._shots["proc"]
+        real = Computer._kept_line
+
+        def stopped_meanwhile(srv, end):
+            if srv["id"] == 2:
+                c.stop()   # the request is written; the stop comes while its answer is awaited
+            return real(srv, end)
+        with mock.patch.object(Computer, "_kept_line", staticmethod(stopped_meanwhile)):
+            with self.assertRaises(Fault) as caught:
+                c._native_shot(c._screen_tool(), 320)
+        self.assertEqual(caught.exception.code, "local_stop")
+        self.assertEqual(self.starts(), ["shots"], "no new helper and no `ov-desk shot` after the stop")
+        self.assert_retired(c, proc)
+
+    def test_a_picture_answered_across_a_stop_is_dropped(self):
+        # The helper answered, but a stop came between the request and the answer: the picture is not given out.
+        self.fake()
+        c = self.computer(keep=True)
+        real = Computer._kept_line
+
+        def stop_counted(srv, end):
+            doc = real(srv, end)
+            if srv["id"] == 1:
+                with c.mu:
+                    c.generation += 1
+            return doc
+        with mock.patch.object(Computer, "_kept_line", staticmethod(stop_counted)):
+            with self.assertRaises(Fault) as caught:
+                c._native_shot(c._screen_tool(), 640)
+        self.assertEqual(caught.exception.code, "local_stop")
+        self.assertEqual(self.starts(), ["shots"])
+
+    def test_a_command_past_its_deadline_gets_no_picture_and_no_fallback(self):
+        self.fake()
+        c = self.computer(keep=True)
+        c._gate.expires, c._gate.clock = 10.0, lambda: 11.0
+        try:
+            with self.assertRaises(Fault) as caught:
+                c._native_shot(c._screen_tool(), 640)
+        finally:
+            del c._gate.expires, c._gate.clock
+        self.assertEqual(caught.exception.code, "expired")
+        self.assertFalse(os.path.exists(self.log), "nothing was started: neither a helper nor `ov-desk shot`")
+
+    def test_the_command_deadline_bounds_a_hung_helper(self):
+        # A helper that never answers is waited for only until the command's deadline, then retired: no picture, no
+        # restart and no fallback after it.
+        self.fake()
+        self.mode("hang")
+        c = self.computer(keep=True)
+        t0 = time.monotonic()
+        run = c._authorized(lambda: c._native_shot(c._screen_tool(), 640), expires=time.monotonic() + 1.0,
+                            clock=time.monotonic)
+        with self.assertRaises(Fault) as caught:
+            run()
+        self.assertEqual(caught.exception.code, "expired")
+        self.assertLess(time.monotonic() - t0, 5.0, "not 15 s twice and a fallback on top")
+        self.assertEqual(self.starts(), ["shots"])
+        self.assertIsNone(c._shots)
+        self.assertEqual(c.captures, set())
+
+    def test_one_deadline_for_the_whole_picture(self):
+        # Without a command deadline the picture still has one bound for everything (helper, restart and fallback);
+        # a hung helper uses it up and is retired, and the screen tool takes over as when `shot` fails.
+        self.fake()
+        self.mode("hang")
+        c = self.computer(keep=True)
+        t0 = time.monotonic()
+        with mock.patch.object(openvibe_computer, "SHOT_DEADLINE_S", 1.0):
+            self.assertIsNone(c._native_shot(c._screen_tool(), 640))
+        self.assertLess(time.monotonic() - t0, 5.0)
+        self.assertEqual(self.starts(), ["shots"], "no second helper and no `shot` past the deadline")
+        self.assertIsNone(c._shots)
+        self.assertEqual(c.captures, set())
+
+    def test_an_idle_helper_is_retired_by_the_plugin(self):
+        self.fake()
+        c = self.computer(keep=True)
+        c._native_shot(c._screen_tool(), 640)
+        proc = c._shots["proc"]
+        c._retire_kept_shots(idle=True)
+        self.assertIs(c._shots["proc"], proc, "used just now: kept")
+        c._shots["used"] -= openvibe_computer.SHOTS_IDLE_S
+        c.poll()
+        self.assert_retired(c, proc)
+
+    def test_a_plugin_exit_retires_the_helper(self):
+        self.fake()
+        c = self.computer(keep=True)
+        c._native_shot(c._screen_tool(), 640)
+        proc = c._shots["proc"]
+        Runtime(c, infile=io.StringIO(""), outfile=io.StringIO()).shutdown("eof")
+        self.assert_retired(c, proc)
+
+    # ---- replies -----------------------------------------------------------------------------------------------------
+    def test_an_invalid_reply_retires_the_helper(self):
+        # Anything but exactly this request's picture: the helper goes (its pipe is out of step or it is not ours),
+        # this picture comes from `ov-desk shot` once, and the next picture starts a fresh helper.
+        for mode in ("wrong-id", "string-id", "not-ok", "not-base64", "not-jpeg", "too-wide", "bool-width", "two-lines"):
+            with self.subTest(mode=mode):
+                if os.path.exists(self.log):
+                    os.unlink(self.log)
+                self.fake()
+                self.mode("ok")
+                c = self.computer(keep=True)
+                self.assertEqual(c._native_shot(c._screen_tool(), 640)["width"], 640)
+                proc = c._shots["proc"]
+                self.mode(mode)
+                self.assertEqual(c._native_shot(c._screen_tool(), 320),
+                                 {"format": "jpeg", "width": 320, "height": 400, "content_b64": "/9j/AAAA"})
+                self.assert_retired(c, proc)
+                self.mode("ok")
+                self.assertEqual(c._native_shot(c._screen_tool(), 480)["width"], 480)
+                self.assertEqual(self.starts(), ["shots", "shot", "shots"])
 
 
 if __name__ == "__main__":
