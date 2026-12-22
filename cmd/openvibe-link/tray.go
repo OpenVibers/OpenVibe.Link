@@ -121,7 +121,22 @@ func panelURL(server string) string {
 	return u.Scheme + "://" + u.Host + "/machines"
 }
 
-// slotLabel is one waiting request in the menu: its kind and what it would do, cut to fit a menu.
+// The tray's menu shows a waiting request whole before its Approve: the summary in lines of trayLineRunes, at most
+// trayDetailLines of them. A longer one offers no Approve there (only Deny and where to read it in full).
+const (
+	trayLineRunes   = 70
+	trayDetailLines = 24
+)
+
+// trayNoticeMax is the longest summary a desktop notification shows with an Approve button; a desktop may cut a longer
+// body, so a longer one is not approved from there.
+const trayNoticeMax = 300
+
+// trayFullView is where a request too long (or too private) for a surface is read in full and answered.
+const trayFullView = "the tray's menu or with openvibe-link approvals"
+
+// slotLabel is one waiting request in the menu: its kind and what it would do, cut to fit a menu line. It only names
+// the request; the whole text is in slotDetail, shown above the buttons.
 func slotLabel(a agent.Approval) string {
 	s := safety.DisplayText(a.Summary)
 	if len([]rune(s)) > 70 {
@@ -133,10 +148,78 @@ func slotLabel(a agent.Approval) string {
 	return s
 }
 
-// traySlot binds the rendered label and both buttons to one immutable approval.
+// slotDetail is the whole summary as menu lines (cut only between lines, never shortened) and whether it fits the
+// menu whole. When it does not, the only line says where to read it, and the slot offers no Approve.
+func slotDetail(a agent.Approval) (lines []string, whole bool) {
+	r := []rune(safety.DisplayText(a.Summary))
+	if len(r) > trayLineRunes*trayDetailLines {
+		return []string{"Too long to show whole here: read and answer it with openvibe-link approvals"}, false
+	}
+	for len(r) > 0 {
+		n := min(len(r), trayLineRunes)
+		lines = append(lines, string(r[:n]))
+		r = r[n:]
+	}
+	return lines, true
+}
+
+// traySlot binds the rendered label, the whole text and both buttons to one immutable approval. Approvable is false
+// when the menu cannot show the whole request: then only Deny is offered.
 type traySlot struct {
-	Label    string
-	Approval agent.Approval
+	Label      string
+	Detail     []string
+	Approvable bool
+	Approval   agent.Approval
+}
+
+// trayNotice is a desktop notification for a waiting request: Approvable only when its body shows the request whole
+// (and the request is not private: a shell line's detail never goes into a notification).
+type trayNotice struct {
+	Title, Body string
+	Approvable  bool
+	Yes, No     string
+}
+
+// noticeOf builds the notification for a request; actions says whether the desktop shows buttons. again marks a second
+// asking after a refused answer.
+func noticeOf(a agent.Approval, again string, actions bool) trayNotice {
+	n := trayNotice{Title: "OpenVibe: your agent asks", Yes: "Approve", No: "Deny", Approvable: true}
+	if a.Plugin == "machine-access" {
+		n.Yes = "Allow"
+	}
+	if a.Copilot {
+		n.Title, n.Yes, n.No = "OpenVibe: your agent proposes a step", "Accept", "Skip"
+	}
+	if a.Plugin == "machine-access" {
+		n.Title = a.Title
+		if n.Title == "" {
+			n.Title = "Machine asks for access"
+		}
+	}
+	body := safety.DisplayText(a.Summary)
+	switch {
+	case a.Private:
+		body = "Your agent asks to run a shell line. Its detail stays in the approval view: read it in full in " + trayFullView + ", and answer it there."
+		n.Approvable = false
+	case len([]rune(body)) > trayNoticeMax:
+		body = "This request is too long to show whole here. Read it in full in " + trayFullView + ", and answer it there."
+		n.Approvable = false
+	}
+	if again != "" {
+		body = again + "\n" + body
+	}
+	if !actions {
+		if n.Approvable {
+			body += "\nopenvibe-link approve " + safety.QuoteHint(a.ID) + "  (or deny " + safety.QuoteHint(a.ID) + ")"
+		} else {
+			body += "\nopenvibe-link deny " + safety.QuoteHint(a.ID) + " refuses it"
+		}
+	}
+	if a.Copilot && a.Editable && n.Approvable {
+		body += "\nOther text: openvibe-link edit " + safety.QuoteHint(a.ID) + " '<your text>'"
+	}
+	n.Body = body
+	return n
 }
 
 // trayUI is the notification-area side (systray on Linux and Windows; a fake in tests).
@@ -245,7 +328,8 @@ func (t *trayCore) tick() trayView {
 		if i == traySlots {
 			break
 		}
-		slots = append(slots, traySlot{Label: slotLabel(a), Approval: a})
+		detail, whole := slotDetail(a)
+		slots = append(slots, traySlot{Label: slotLabel(a), Detail: detail, Approvable: whole, Approval: a})
 	}
 	t.ui.SetIcon(v.State)
 	t.ui.SetTooltip(v.Tooltip)

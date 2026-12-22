@@ -845,3 +845,31 @@ func TestRedactApprovalEventSummary(t *testing.T) {
 		t.Fatalf("non-approval events untouched, got %v", other["summary"])
 	}
 }
+
+// A shell line's approval (the plugin marks it private) keeps its detail out of the general activity and the panel's
+// running list; the private approval view (Approvals, the tray's menu) still has the whole summary.
+func TestPrivateApprovalDetailStaysOutOfActivity(t *testing.T) {
+	const secret = "DECODED-SENTINEL-7f3a"
+	a := approvalFromEvent(map[string]any{"kind": "exec", "private": true, "expires_s": float64(60),
+		"summary": "run shell line (PowerShell): Remove-Item " + secret + "; executable pwsh"})
+	if !a.Private || !strings.Contains(a.Summary, secret) {
+		t.Fatalf("the approval view keeps the whole summary and the private mark: %+v", a)
+	}
+	if got := waitingActivity(a); strings.Contains(got, secret) || !strings.Contains(got, "shell line") {
+		t.Fatalf("waiting activity carries private detail: %q", got)
+	}
+	if got := answeredActivity(a, "approved"); strings.Contains(got, secret) || !strings.HasPrefix(got, "You approved: ") {
+		t.Fatalf("answer activity carries private detail: %q", got)
+	}
+	n := &Agent{approvals: map[string]Approval{"m1": {ID: "m1", Plugin: "machine-access", Kind: "exec", Private: true, Summary: a.Summary}}}
+	for _, r := range n.panelRunning(Status{}) {
+		if strings.Contains(r.Title+r.Detail, secret) {
+			t.Fatalf("panel running list carries private detail: %+v", r)
+		}
+	}
+	plain := approvalFromEvent(map[string]any{"kind": "exec", "summary": "run echo hi"})
+	if plain.Private || waitingActivity(plain) != "Your agent is waiting for you: run echo hi" ||
+		answeredActivity(plain, "denied") != "You denied: run echo hi" {
+		t.Fatalf("an ordinary approval reads as before: %+v %q", plain, waitingActivity(plain))
+	}
+}

@@ -240,12 +240,46 @@ class ComputerTest(unittest.TestCase):
         self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), "over-long PowerShell line refused unshown")
         r = reply(self.out, self.cmd("exec", {"argv": ["bash", "-c", "y" * 450]}))
         self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), "over-long POSIX line refused unshown")
-        # Detached builds its summary through the same gate (a desk is needed to reach it end to end).
-        with self.assertRaises(Fault) as caught:
-            self.plugin._exec_summary(["pwsh", "-Command", "x" * 450], self.dir, None, "main", detached=True)
-        self.assertEqual(caught.exception.code, "bad_value", "detached over-long line refused unshown")
+        # Detached builds its summary through the same place and is asked through the same _act gate (a desk is
+        # needed to reach it end to end): the summary carries the refusal and never a cut script.
+        summary = self.plugin._exec_summary(["pwsh", "-Command", "x" * 450], self.dir, None, "main", detached=True)
+        self.assertTrue(summary.refuse, "detached over-long line is refused at the ask")
+        self.assertTrue(summary.private)
+        self.assertIn("x" * 450, summary, "whole or refused, never a cut script")
         r = reply(self.out, self.cmd("exec", {"argv": ["pwsh"], "stdin": "z" * 250}))
         self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), "over-long stdin script refused unshown")
+
+    def test_display_cap_never_refuses_a_level_that_does_not_ask(self):
+        # Trusted never shows an approval, so the approval view's display limit must not refuse it. Inert on every
+        # platform: the program does not exist, so it fails to start instead of running anything.
+        self.boot("trusted")
+        missing = os.path.join(self.dir, "no-such-dir", "sh")
+        r = reply(self.out, self.cmd("exec", {"argv": [missing, "-c", "y" * 450]}))
+        self.assertNotIn("too long to show", r.get("message", ""), r)
+        missing = os.path.join(self.dir, "no-such-dir", "pwsh")
+        r = reply(self.out, self.cmd("exec", {"argv": [missing], "stdin": "z" * 250}))
+        self.assertNotIn("too long to show", r.get("message", ""), r)
+
+    def test_shell_line_approval_is_private_and_stays_out_of_desktop_notices(self):
+        self.boot("ask")
+        prompts = self.desktop()
+        cid = self.cmd("exec", {"argv": ["pwsh", "-Command", "Remove-Item DECODED-SENTINEL"]})
+        ev = self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
+        self.assertIn("DECODED-SENTINEL", ev["summary"], "the private approval view reads the whole script")
+        self.assertIs(ev.get("private"), True, "the core keeps it out of the general activity and notices")
+        self.assertEqual(len(prompts), 1)
+        shown = " ".join(prompts[0].argv)
+        self.assertNotIn("DECODED-SENTINEL", shown, "no shell detail in a desktop notice")
+        self.assertNotIn("--action=approve=Approve", shown, "no Approve on a notice that does not show the request")
+        self.assertIn("openvibe-link approvals", shown)
+        self.rt.dispatch({"op": "approval", "id": cid, "approved": False})
+        self.assertEqual(reply(self.out, cid)["fault_code"], "not_allowed")
+        prompts.clear()
+        cid = self.cmd("exec", {"argv": ["echo", "hi"]})
+        ev = self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
+        self.assertNotIn("private", ev, "an ordinary argv is not marked private")
+        self.rt.dispatch({"op": "approval", "id": cid, "approved": False})
+        reply(self.out, cid)
 
     def test_shell_detail_stays_out_of_plugin_logs(self):
         self.boot("ask")

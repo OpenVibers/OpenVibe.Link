@@ -279,6 +279,30 @@ def _digest(data):
     return hashlib.sha256(data).hexdigest()[:16]
 
 
+class _ShellSummary(str):
+    """An exec approval summary that shows a shell line (a decoded PowerShell command, `cmd /c`, `sh -c`).
+
+    `private`: its detail stays in the private approval view (the tray menu, `openvibe-link approvals`), never in a
+    desktop notice or the general activity. `refuse`: why it cannot be shown in full; checked only when an approval is
+    asked, so a level that never asks (trusted, full) is not refused for a display limit it never meets."""
+    private = True
+
+    def __new__(cls, text, refuse=None):
+        obj = super().__new__(cls, text)
+        obj.refuse = refuse
+        return obj
+
+
+# A shell line is shown whole for approval or not at all: longer than this (or a stdin script longer than
+# SHELL_STDIN_SHOWN_MAX) and the ask is refused rather than approved from a cut view.
+SHELL_SHOWN_MAX = 400
+SHELL_STDIN_SHOWN_MAX = 200
+SHELL_TOO_LONG = "the shell line is too long to show in full for approval, so it will not run unshown"
+SHELL_STDIN_TOO_LONG = "the PowerShell script from stdin is too long to show in full for approval"
+PRIVATE_NOTICE = ("Your agent asks to run a shell line. Its detail stays in the approval view: read it in full "
+                  "in the tray's menu or with `%s`, and answer it there." % FULL_VIEW_HINT)
+
+
 def _argv_text(argv):
     """A full argv, one shell-quoted argument at a time, control characters escaped."""
     return " ".join(shlex.quote(_plain(a)) for a in argv)
@@ -1787,14 +1811,19 @@ class Computer(Plugin):
             # expiry on the plugin's, so the time left on that deadline is what caps the approval.
             left = cmd.deadline - self._deadline_clock()()
             expires = self.clock() + min(self.approval_timeout_s, left)
+            refuse = getattr(summary, "refuse", None)
+            if refuse:
+                # Never asked from a cut view: a summary that cannot be shown in full is refused here, at the ask.
+                raise Fault("bad_value", refuse)
             with self.mu:
                 if cmd.id in self.pending or cmd.id in self.proposals:
                     raise Fault("not_ready", "an approval with id %s already waits on the machine" % _plain(cmd.id))
                 if len(set(self.pending) | set(self.proposals)) >= MAX_WAITING:
                     raise Fault("not_ready", "%d requests already wait for approval on the machine" % MAX_WAITING)
                 self.pending[cmd.id] = ((run, threaded), expires, summary)
-            self.emit_event("approval", id=cmd.id, kind=cmd.kind, summary=summary,
-                            expires_s=max(1, min(self.approval_timeout_s, int(round(expires - self.clock())))))
+            extra = {"private": True} if getattr(summary, "private", False) else {}
+            self.emit_event("approval", id=cmd.id, kind=cmd.kind, summary=str(summary),
+                            expires_s=max(1, min(self.approval_timeout_s, int(round(expires - self.clock())))), **extra)
             self._notify(cmd.id, summary)
             # The summary can carry a shell line or a stdin-fed script: full detail lives in the private
             # approval view only, never in the (shared) plugin log — here and at the denied/approved lines.
@@ -1820,6 +1849,22 @@ class Computer(Plugin):
         editable = copilot and prop.plan is not None and prop.plan.edit is not None
         yes, no = ("Accept", "Skip") if copilot else ("Approve", "Deny")
         title = "OpenVibe: your agent proposes a step" if copilot else "OpenVibe: your agent asks"
+        if getattr(summary, "private", False):
+            # A shell line's detail (a decoded command, a stdin script) is never put in a desktop notice: the notice
+            # says only that one waits, offers no button, and points at the private approval view.
+            if self.platform.startswith("linux") and (self.env.get("DISPLAY") or self.env.get("WAYLAND_DISPLAY")) and self.which("notify-send"):
+                argv = ["notify-send", "--app-name=OpenVibe Link", "--urgency=critical",
+                        "--expire-time=%d" % (self.approval_timeout_s * 1000), "--", title, _markup(PRIVATE_NOTICE)]
+            elif self.platform == "darwin" and self.which("osascript"):
+                argv = ["osascript", "-e", 'display notification "%s" with title "%s"' % (
+                    PRIVATE_NOTICE.replace("\\", "\\\\").replace('"', '\\"'), title)]
+            else:
+                return
+            try:
+                self.popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            except OSError:
+                pass
+            return
         summary = _plain(summary)
         q = shlex.quote(_plain(cid))
         hint = ("accept: openvibe-link approve %s, skip: openvibe-link deny %s" % (q, q) if copilot else
@@ -2333,12 +2378,13 @@ class Computer(Plugin):
     # ---- exec ------------------------------------------------------------------------------------------------------
     @staticmethod
     def _shell_line(argv, stdin):
-        """(shell name, shown script) when argv is a shell line in literal clothing, else None.
+        """(shell name, shown script, refusal) when argv is a shell line in literal clothing, else None.
 
         `powershell -Command <script>`, `-EncodedCommand <base64>`, `cmd /c <line>` and `sh -c <script>` pass the
         argv shape check but are shell lines: the whole script is one argument, quoted as an ordinary string in
         the summary. Shown verbatim (an encoded command decoded), so the approver reads what will run. An encoded
-        command that cannot be read is refused rather than run unshown."""
+        command that cannot be read is refused rather than run unshown. `refusal` names a script too long to show in
+        full; it refuses only an ask (see _ShellSummary), never a level that runs without one."""
         prog = argv[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
         if prog.endswith(".exe"):
             prog = prog[:-4]
@@ -2355,24 +2401,24 @@ class Computer(Plugin):
                         decoded = base64.b64decode(payload, validate=True).decode("utf-16le")
                     except Exception:
                         raise Fault("bad_value", "the encoded PowerShell command could not be read to show it for approval")
-                    return ("PowerShell", decoded)
+                    return ("PowerShell", decoded, None)
                 if len(name) >= 3 and "command".startswith(name):
                     script = " ".join(args[i + 1:]) if i + 1 < len(args) else ""
                     if script == "-":
-                        if len(stdin or "") > 200:
-                            raise Fault("bad_value", "the PowerShell script from stdin is too long to show in full for approval")
+                        if len(stdin or "") > SHELL_STDIN_SHOWN_MAX:
+                            return ("PowerShell", "", SHELL_STDIN_TOO_LONG)
                         script = "(script from stdin) " + (stdin or "")
-                    return ("PowerShell", script)
+                    return ("PowerShell", script, None)
             shown = _argv_text(args) if args else "(interactive shell)"
             if stdin:
-                if len(stdin) > 200:
-                    raise Fault("bad_value", "the PowerShell script from stdin is too long to show in full for approval")
+                if len(stdin) > SHELL_STDIN_SHOWN_MAX:
+                    return ("PowerShell", "", SHELL_STDIN_TOO_LONG)
                 shown += " (script from stdin: %s)" % stdin
-            return ("PowerShell", shown)
+            return ("PowerShell", shown, None)
         if prog == "cmd" and args and args[0].lower() == "/c":
-            return ("cmd", " ".join(args[1:]))
+            return ("cmd", " ".join(args[1:]), None)
         if prog in ("sh", "bash", "zsh") and args and args[0] == "-c":
-            return (prog, args[1] if len(args) > 1 else "")
+            return (prog, args[1] if len(args) > 1 else "", None)
         return None
 
     def _exec_summary(self, argv, cwd, stdin, desk, detached=False):
@@ -2388,23 +2434,25 @@ class Computer(Plugin):
         account = "%s with everything that account can reach, not only the folders %s" % (
             _account_name(), ", ".join(_plain(r) for r in self.roots) or "allowed")
         shell = self._shell_line(argv, None if detached else stdin)
-        if shell and len(_plain(shell[1])) > 400:
-            # Never approve from a cut view: the approver must read the whole script that will run — at
-            # the ask level and detached alike, both of which build their summary through here.
-            raise Fault("bad_value", "the shell line is too long to show in full for approval, so it will not run unshown")
-        lead = "shell line (%s): %s" % (shell[0], _plain(shell[1])[:400]) if shell else _argv_text(argv)
+        refuse = None
+        if shell:
+            refuse = shell[2] or (SHELL_TOO_LONG if len(_plain(shell[1])) > SHELL_SHOWN_MAX else None)
+        # Never approve from a cut view: a script too long to show whole is shown whole or refused at the ask (normal
+        # and detached alike, both built here); a level that runs it without asking never meets this limit.
+        lead = "shell line (%s): %s" % (shell[0], _plain(shell[1])) if shell and not refuse else _argv_text(argv)
+        wrap = (lambda text: _ShellSummary(text, refuse)) if shell else str
         if detached:
             where = "the private desk" if desk == "private" else "desk %s" % desk
-            return ("start %s on %s (it keeps running until the desk stops); executable %s; cwd %s; stdin none; "
-                    "runs as %s" % (lead, where, _plain(resolved), _plain(cwd or "none"), account))
+            return wrap("start %s on %s (it keeps running until the desk stops); executable %s; cwd %s; stdin none; "
+                        "runs as %s" % (lead, where, _plain(resolved), _plain(cwd or "none"), account))
         where = "" if desk == "main" else (" on the private desk" if desk == "private" else " on desk %s" % desk)
         if stdin is None:
             cinfo = "none"
         else:
             data = stdin.encode("utf-8")
             cinfo = "%d bytes, sha256 %s" % (len(data), _digest(data))
-        return ("run %s; executable %s; cwd %s%s; stdin %s; runs as %s"
-                % (lead, _plain(resolved), _plain(cwd or "none"), where, cinfo, account))
+        return wrap("run %s; executable %s; cwd %s%s; stdin %s; runs as %s"
+                    % (lead, _plain(resolved), _plain(cwd or "none"), where, cinfo, account))
 
     @staticmethod
     def _child_preexec(cwd_fd=None):

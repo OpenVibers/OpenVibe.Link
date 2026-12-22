@@ -69,6 +69,52 @@ func TestTraySlotLabel(t *testing.T) {
 	}
 }
 
+// The menu never approves from the cut label: the whole summary is in the slot, above its buttons, and a request too
+// long to show whole there offers only Deny.
+func TestTraySlotShowsTheWholeRequestBeforeApprove(t *testing.T) {
+	long := "run shell line (PowerShell): " + strings.Repeat("Remove-Item C:\\keep\\x; ", 30) + "TAIL-SENTINEL"
+	lines, whole := slotDetail(agent.Approval{Kind: "exec", Summary: long})
+	if !whole || strings.Join(lines, "") != safety.DisplayText(long) || !strings.Contains(lines[len(lines)-1], "TAIL-SENTINEL") {
+		t.Fatalf("the slot must carry the whole summary: whole=%v %q", whole, lines)
+	}
+	for _, l := range lines {
+		if n := len([]rune(l)); n > trayLineRunes {
+			t.Fatalf("a menu line of %d runes", n)
+		}
+	}
+	huge := strings.Repeat("x", trayLineRunes*trayDetailLines+1)
+	if lines, whole := slotDetail(agent.Approval{Summary: huge}); whole || len(lines) != 1 || strings.Contains(lines[0], "xxx") {
+		t.Fatalf("too long for the menu: whole=%v %q", whole, lines)
+	}
+}
+
+// A desktop notification shows a request whole with Approve, or without Approve and without its detail; a private
+// request (a shell line, a decoded command) never puts its detail in a notification.
+func TestTrayNoticeNeverApprovesCutOrPrivateText(t *testing.T) {
+	const secret = "DECODED-SENTINEL-7f3a"
+	short := noticeOf(agent.Approval{ID: "c1", Kind: "exec", Summary: "run echo hi"}, "", true)
+	if !short.Approvable || short.Body != "run echo hi" || short.Yes != "Approve" {
+		t.Fatalf("a short request: %+v", short)
+	}
+	private := agent.Approval{ID: "c2", Kind: "exec", Private: true, Summary: "run shell line (PowerShell): " + secret}
+	for _, actions := range []bool{true, false} {
+		n := noticeOf(private, "", actions)
+		if n.Approvable || strings.Contains(n.Body, secret) || !strings.Contains(n.Body, "openvibe-link approvals") {
+			t.Fatalf("a private request (actions %v): %+v", actions, n)
+		}
+		if !actions && strings.Contains(n.Body, "openvibe-link approve '") {
+			t.Fatalf("a private request's hint offers approve: %q", n.Body)
+		}
+	}
+	if again := noticeOf(private, "Not taken", true); again.Approvable || strings.Contains(again.Body, secret) {
+		t.Fatalf("asking again: %+v", again)
+	}
+	long := noticeOf(agent.Approval{ID: "c3", Kind: "exec", Summary: strings.Repeat("y", trayNoticeMax) + secret}, "", true)
+	if long.Approvable || strings.Contains(long.Body, secret) {
+		t.Fatalf("a request too long for a notification: %+v", long)
+	}
+}
+
 func TestTrayIcons(t *testing.T) {
 	for _, state := range []string{trayOK, trayWaiting, trayStopped, trayDown} {
 		img, err := png.Decode(bytes.NewReader(trayPNG(state)))
@@ -226,6 +272,9 @@ func TestTrayCoreAgainstANode(t *testing.T) {
 	core.tick()
 	if ui.state != trayWaiting || ui.level != "ask" || !ui.panel || len(ui.slots) != 1 || ui.slots[0] != "exec: run echo hi" {
 		t.Fatalf("ui after the first poll: %+v", ui)
+	}
+	if b := ui.bindings[0]; !b.Approvable || strings.Join(b.Detail, "") != "run echo hi" {
+		t.Fatalf("the slot shows the whole request before Approve: %+v", b)
 	}
 	if strings.Join(notes.asked, ",") != "c1" || len(f.tray) != 1 || !f.tray[0] {
 		t.Fatalf("asked %v, tray %v", notes.asked, f.tray)

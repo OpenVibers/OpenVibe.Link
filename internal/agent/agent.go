@@ -231,6 +231,22 @@ type Approval struct {
 	// Editable: its text may be changed with `openvibe-link edit` (a typing step). Both from the plugin's own event.
 	Copilot  bool `json:"copilot,omitempty"`
 	Editable bool `json:"editable,omitempty"`
+	// Private: the summary carries a shell line's detail (a decoded command, a stdin script). It is shown only where
+	// the owner reads and answers it (the tray's menu, `openvibe-link approvals`), never in a desktop notice, the
+	// panel's activity or its running list.
+	Private bool `json:"private,omitempty"`
+}
+
+// privateApprovalText is what a general surface says of a private approval instead of its summary.
+const privateApprovalText = "a shell line (read it in the tray's menu or with openvibe-link approvals)"
+
+// publicText is what a general surface (activity, the panel's running list) may say of an approval: its summary, or
+// for a private one only that it is a shell line.
+func (a Approval) publicText() string {
+	if a.Private {
+		return privateApprovalText
+	}
+	return strings.TrimSpace(a.Summary)
 }
 
 // New builds a Agent. Run starts it.
@@ -1814,7 +1830,6 @@ func (n *Agent) sendStatus() {
 	n.send(s)
 }
 
-// trackApproval keeps the list `openvibe-link approvals` shows from the computer plugin's approval events.
 // redactApprovalEvent keeps approval detail (a shell line can quote stdin or a decoded command) out of the
 // shared telemetry records: the full summary lives only in the private approval view (Approvals, the person
 // on this machine), never in events sent onward.
@@ -1827,6 +1842,7 @@ func redactApprovalEvent(name string, fields map[string]any) {
 	}
 }
 
+// trackApproval keeps the list `openvibe-link approvals` shows from the computer plugin's approval events.
 func (n *Agent) trackApproval(plugin, name string, data map[string]any, at time.Time, binding *plugins.ApprovalRequest) {
 	id, _ := data["id"].(string)
 	if id == "" || binding == nil || (name != "approval" && name != "approval_done") {
@@ -1850,7 +1866,15 @@ func (n *Agent) trackApproval(plugin, name string, data map[string]any, at time.
 	if len(n.approvals) >= 64 {
 		return
 	}
-	a := Approval{ID: binding.Nonce, CommandID: id, binding: binding, Plugin: plugin, At: at.UnixMilli()}
+	a := approvalFromEvent(data)
+	a.ID, a.CommandID, a.binding, a.Plugin, a.At = binding.Nonce, id, binding, plugin, at.UnixMilli()
+	n.approvals[id] = a
+	n.appendActivityLocked(waitingActivity(a))
+}
+
+// approvalFromEvent reads what the plugin's approval event says of a request.
+func approvalFromEvent(data map[string]any) Approval {
+	var a Approval
 	a.Kind, _ = data["kind"].(string)
 	a.Summary, _ = data["summary"].(string)
 	if e, ok := data["expires_s"].(float64); ok {
@@ -1859,12 +1883,17 @@ func (n *Agent) trackApproval(plugin, name string, data map[string]any, at time.
 	a.Copilot, _ = data["copilot"].(bool)
 	a.Editable, _ = data["editable"].(bool)
 	a.Editable = a.Editable && a.Copilot
-	n.approvals[id] = a
-	what := strings.TrimSpace(safety.DisplayText(a.Summary))
+	a.Private, _ = data["private"].(bool)
+	return a
+}
+
+// waitingActivity is the panel's activity line for a new request: never a private request's detail.
+func waitingActivity(a Approval) string {
+	what := strings.TrimSpace(safety.DisplayText(a.publicText()))
 	if what == "" {
 		what = strings.TrimSpace(safety.DisplayText(a.Kind))
 	}
-	n.appendActivityLocked("Your agent is waiting for you: " + what)
+	return "Your agent is waiting for you: " + what
 }
 
 // Approvals lists the computer commands waiting for an answer on the machine, oldest first.
