@@ -8,10 +8,12 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/config"
 	"github.com/OpenVibers/OpenVibe.Link/internal/deskready"
+	"github.com/OpenVibers/OpenVibe.Link/internal/safety"
 )
 
 const deskUsage = `usage: openvibe-link desk check [--json] [--home DIR]
@@ -31,6 +33,7 @@ func cmdDesk(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprint(stderr, deskUsage) }
 	home := fs.String("home", "", "config and state directory")
+	fs.String("log-level", "info", "log level (a global flag; desk check logs nothing)")
 	asJSON := fs.Bool("json", false, "print JSON")
 	var positional []string
 	for {
@@ -47,12 +50,29 @@ func cmdDesk(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	e := deskEnv()
-	cfg, err := config.Load(config.DefaultPaths(*home).ConfigFile())
+	paths := config.DefaultPaths(*home)
+	cfg, err := config.Load(paths.ConfigFile())
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
-	e.Computer = computerState(cfg)
+	var pluginEnv map[string]string
+	e.Policy, pluginEnv = computerPolicy(cfg)
+	if len(pluginEnv) > 0 { // the plugin sees its own env entries over the Link's, so the check reads them the same way
+		base := e.Getenv
+		e.Getenv = func(k string) string {
+			if v, ok := pluginEnv[k]; ok {
+				return v
+			}
+			return base(k)
+		}
+	}
+	// A latched stop (or a corrupt latch file, which counts as latched) holds the computer plugin at observe. Opening
+	// the latch only reads it.
+	if l, _ := safety.OpenLatch(paths.LatchFile()); l != nil {
+		st := l.State()
+		e.Policy.Stopped = st.Stopped() || st.Computer
+	}
 	r := deskready.Check(e)
 	if *asJSON {
 		if err := json.NewEncoder(stdout).Encode(r); err != nil {
@@ -64,18 +84,75 @@ func cmdDesk(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// computerState is "on", "desk off" (allow_desk: false) or "" (no computer plugin, or it is disabled).
-func computerState(cfg *config.Config) string {
-	for _, p := range cfg.Plugins {
-		if p.Disabled || p.Name != "computer" && p.Name != "computer.py" {
+// computerPolicy reads the computer plugin's entry the way the plugin reads its own config (plugins/computer
+// _configure): level defaults to observe, allow_desk and allow_input are on unless they are false, and a level or a
+// desk_isolation it would refuse leaves it offering nothing. It also returns the plugin's own env entries.
+func computerPolicy(cfg *config.Config) (deskready.Policy, map[string]string) {
+	p := deskready.Policy{Plugin: deskready.PluginMissing}
+	for _, pc := range cfg.Plugins {
+		if pc.Name != "computer" && pc.Name != "computer.py" {
 			continue
 		}
-		if on, ok := p.Config["allow_desk"].(bool); ok && !on {
-			return "desk off"
+		if pc.Disabled {
+			p.Plugin = deskready.PluginDisabled
+			continue
 		}
-		return "on"
+		p = deskready.Policy{Plugin: deskready.PluginOn, AllowDesk: pc.Config["allow_desk"] != false,
+			AllowInput: pc.Config["allow_input"] != false}
+		level, ok := pluginWord(pc.Config["level"], "observe")
+		switch {
+		case !ok || !slices.Contains([]string{"observe", "ask", "trusted", "full"}, level):
+			p.Plugin, p.Problem = deskready.PluginInvalid, "level is one of observe, ask, trusted, full"
+		default:
+			p.Level = level
+		}
+		switch iso, ok := pluginWord(pc.Config["desk_isolation"], "none"); {
+		case p.Plugin == deskready.PluginInvalid:
+		case !ok || iso != "none" && iso != "sandbox":
+			p.Plugin, p.Problem = deskready.PluginInvalid, "desk_isolation is none or sandbox"
+		case iso == "sandbox":
+			p.Shared = true
+		}
+		return p, pc.Env
 	}
-	return ""
+	return p, nil
+}
+
+// pluginWord is str(config.get(key) or fallback).strip().lower() for a string value: an unset, null or empty value
+// is the fallback (so are false and 0, which Python reads as empty); ok is false for any other value, which the plugin
+// refuses.
+func pluginWord(v any, fallback string) (string, bool) {
+	switch w := v.(type) {
+	case nil:
+		return fallback, true
+	case string:
+		if w == "" {
+			return fallback, true
+		}
+		return strings.ToLower(strings.TrimSpace(w)), true
+	case bool:
+		return fallback, !w
+	case float64:
+		return fallback, w == 0
+	}
+	return "", false
+}
+
+// leadingGlobals is the index of the first argument after the global flags (--home DIR, --log-level LVL, or their
+// =VALUE forms) at the start of args.
+func leadingGlobals(args []string) int {
+	i := 0
+	for i < len(args) && strings.HasPrefix(args[i], "-") {
+		name, _, inline := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(args[i], "-"), "-"), "=")
+		if name != "home" && name != "log-level" {
+			return i
+		}
+		i++
+		if !inline {
+			i++ // its value
+		}
+	}
+	return min(i, len(args))
 }
 
 func printDeskReport(w io.Writer, r deskready.Report) {
@@ -96,10 +173,19 @@ func printDeskReport(w io.Writer, r deskready.Report) {
 	}
 	if r.First != "" {
 		fmt.Fprintf(w, "  First:    %s\n", r.First)
+	} else {
+		fmt.Fprintln(w, "  First:    none: the Link's config offers no route now")
 	}
 	fmt.Fprintln(w)
 	for _, rt := range r.Routes {
 		fmt.Fprintf(w, "  %-8s %-12s %s\n", rt.Name, rt.State, rt.What)
+		// What the computer itself has, apart from what the Link's config allows.
+		if rt.Machine != "" && rt.Machine != rt.State && rt.Name != "greeter" {
+			fmt.Fprintf(w, "  %-8s %-12s this computer: %s\n", "", "", rt.Machine)
+		}
+		if rt.Access != "" {
+			fmt.Fprintf(w, "  %-8s %-12s %s\n", "", "", rt.Access)
+		}
 		var parts []string
 		for _, kv := range [][2]string{{"capture", rt.Capture}, {"input", rt.Input}, {"window manager", rt.WM}} {
 			if kv[1] != "" {
@@ -114,6 +200,9 @@ func printDeskReport(w io.Writer, r deskready.Report) {
 		}
 		if rt.Why != "" {
 			fmt.Fprintf(w, "  %-8s %-12s %s\n", "", "", rt.Why)
+		}
+		if rt.Policy != "" {
+			fmt.Fprintf(w, "  %-8s %-12s %s\n", "", "", rt.Policy)
 		}
 	}
 	if len(r.Setup) > 0 {

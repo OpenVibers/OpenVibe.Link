@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -31,9 +32,10 @@ func TestDeskCheckIsReadOnlyAndNamesTheRoutes(t *testing.T) {
 		t.Fatalf("exit %d: %s", code, errb.String())
 	}
 	text := out.String()
-	for _, want := range []string{"read-only", "cinnamon (x11, compositor muffin)", "First:    private",
-		"private  needs setup", "screen   needs setup", "greeter  off", "sudo apt install openbox xdotool",
-		"--computer ask"} {
+	// No computer plugin yet: nothing is offered, and each route says what the computer itself has.
+	for _, want := range []string{"read-only", "cinnamon (x11, compositor muffin)", "First:    none",
+		"private  off", "screen   off", "this computer: needs setup", "greeter  off", "sudo apt install openbox xdotool",
+		"--computer ask", "The private route would come first"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("missing %q in:\n%s", want, text)
 		}
@@ -67,5 +69,118 @@ func TestDeskWithoutCheckIsUsage(t *testing.T) {
 	var out, errb bytes.Buffer
 	if code := run([]string{"desk", "start"}, &out, &errb); code != 2 || !strings.Contains(errb.String(), "desk check") {
 		t.Errorf("exit %d, stderr %q", code, errb.String())
+	}
+}
+
+func deskJSON(t *testing.T, args ...string) deskready.Report {
+	t.Helper()
+	var out, errb bytes.Buffer
+	if code := run(args, &out, &errb); code != 0 {
+		t.Fatalf("%v: exit %d: %s", args, code, errb.String())
+	}
+	var r deskready.Report
+	if err := json.Unmarshal(out.Bytes(), &r); err != nil {
+		t.Fatalf("%v: %v in %q", args, err, out.String())
+	}
+	return r
+}
+
+func deskRoute(t *testing.T, r deskready.Report, name string) deskready.Route {
+	t.Helper()
+	for _, rt := range r.Routes {
+		if rt.Name == name {
+			return rt
+		}
+	}
+	t.Fatalf("no %s route in %+v", name, r.Routes)
+	return deskready.Route{}
+}
+
+// The global flags come before or after the command (the usage says so): both give the same read-only report, and
+// neither starts the guided first run (which would make the home's directories and files).
+func TestDeskCheckFlagPosition(t *testing.T) {
+	fakeCinnamon(t, "Xvfb", "openbox", "import", "xdotool")
+	home := t.TempDir()
+	cfg := `{"plugins": [{"name": "computer", "config": {"level": "ask", "allow_desk": false}}]}`
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	want := deskJSON(t, "desk", "check", "--json", "--home", home)
+	if want.First != "screen" || deskRoute(t, want, "private").State != deskready.Off {
+		t.Fatalf("after the command: %+v", want)
+	}
+	for _, args := range [][]string{
+		{"--home", home, "desk", "check", "--json"},
+		{"--home=" + home, "desk", "--json", "check"},
+		{"--log-level", "debug", "--home", home, "desk", "check", "--json"},
+	} {
+		if got := deskJSON(t, args...); !reflect.DeepEqual(got, want) {
+			t.Errorf("%v:\n got %+v\nwant %+v", args, got, want)
+		}
+	}
+	if entries, _ := os.ReadDir(home); len(entries) != 1 {
+		t.Errorf("desk check wrote into its home: %v", entries)
+	}
+}
+
+// The report is the Link's own policy, read as the plugin reads it, beside what the machine has: a plugin with no
+// level is at observe (watch only, no private workspace), allow_input false is watch only, the plugin's env entries are
+// the session it sees, and a latched stop holds it at observe.
+func TestDeskCheckReadsThePolicyAndTheStop(t *testing.T) {
+	fakeCinnamon(t, "Xvfb", "openbox", "import", "xdotool")
+	write := func(home, name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(home, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	home := t.TempDir()
+	write(home, "config.json", `{"plugins": [{"name": "computer", "config": {}}]}`)
+	r := deskJSON(t, "desk", "check", "--json", "--home", home)
+	if s := deskRoute(t, r, "screen"); s.State != deskready.Ready || s.Access != deskready.WatchOnly || s.Input != "" {
+		t.Errorf("default level observe: screen = %+v", s)
+	}
+	if p := deskRoute(t, r, "private"); p.State != deskready.Off || p.Machine != deskready.Ready {
+		t.Errorf("default level observe: private = %+v", p)
+	}
+
+	home = t.TempDir()
+	write(home, "config.json", `{"plugins": [{"name": "computer", "config": {"level": "ask", "allow_input": false}}]}`)
+	r = deskJSON(t, "desk", "check", "--json", "--home", home)
+	if s := deskRoute(t, r, "screen"); s.Access != deskready.WatchOnly || s.Input != "" {
+		t.Errorf("allow_input false: screen = %+v", s)
+	}
+
+	home = t.TempDir()
+	write(home, "config.json", `{"plugins": [{"name": "computer", "config": {"level": "Sudo"}}]}`)
+	r = deskJSON(t, "desk", "check", "--json", "--home", home)
+	if r.First != "" || deskRoute(t, r, "screen").State != deskready.Off {
+		t.Errorf("a level the plugin refuses: %+v", r)
+	}
+
+	home = t.TempDir()
+	write(home, "config.json", `{"plugins": [{"name": "computer", "disabled": true, "config": {"level": "full"}}]}`)
+	r = deskJSON(t, "desk", "check", "--json", "--home", home)
+	if r.First != "" || deskRoute(t, r, "private").State != deskready.Off || deskRoute(t, r, "private").Machine != deskready.Ready {
+		t.Errorf("a disabled plugin: %+v", r)
+	}
+
+	home = t.TempDir()
+	write(home, "config.json", `{"plugins": [{"name": "computer", "env": {"DISPLAY": ""}, "config": {"level": "ask"}}]}`)
+	r = deskJSON(t, "desk", "check", "--json", "--home", home)
+	if r.Session != deskready.Unknown || deskRoute(t, r, "screen").State != deskready.Unknown {
+		t.Errorf("the plugin's own env has no display: %+v", r)
+	}
+
+	home = t.TempDir()
+	write(home, "config.json", `{"plugins": [{"name": "computer", "config": {"level": "ask"}}]}`)
+	write(home, "latch.json", `{"remote": false, "local": true}`)
+	r = deskJSON(t, "desk", "check", "--json", "--home", home)
+	if s := deskRoute(t, r, "screen"); s.Access != deskready.WatchOnly || !strings.Contains(s.Policy, "stop") {
+		t.Errorf("a latched stop: screen = %+v", s)
+	}
+	if p := deskRoute(t, r, "private"); p.State != deskready.Off {
+		t.Errorf("a latched stop: private = %+v", p)
 	}
 }

@@ -155,6 +155,11 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 		fmt.Fprintf(stdout, usage, version)
 		return 0
 	}
+	// The global flags may come before the command ("openvibe-link --home DIR desk check"): desk parses its own flags,
+	// so they move after its name instead of starting the guided first run.
+	if i := leadingGlobals(args); i > 0 && i < len(args) && args[i] == "desk" {
+		args = append(append([]string{args[i]}, args[i+1:]...), args[:i]...)
+	}
 	// A bare `openvibe-link` (or flags with no command) is the guided first run; it needs its own flag set, because
 	// its flags include the pairing ones and there is no command word to hang them on.
 	if len(args) == 0 || args[0] == "first-run" || strings.HasPrefix(args[0], "-") {
