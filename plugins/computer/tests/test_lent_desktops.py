@@ -116,7 +116,8 @@ class LentDesktopTest(unittest.TestCase):
 
     def test_it_lends_desktops_when_its_owner_says_so(self):
         caps = self.boot(desk_shared_kinds=["browser", "desktop"], desk_desktop_memory_mb=3072)[0]["capabilities"]
-        self.assertEqual(list(caps), ["desk"], "still nothing of the machine itself")
+        self.assertEqual(list(caps), ["desk", "platform"], "still nothing of the machine itself")
+        self.assertEqual(sorted(caps["platform"]["surfaces"]), ["desk_browser", "desk_desktop"], "the lent desks only")
         desk = caps["desk"]
         self.assertEqual((desk["kinds"], desk["isolation"], desk["window_manager"]), (["browser", "desktop"], "sandbox", "openbox"))
         self.assertEqual(desk["desktop_limits"], {"memory_mb": 3072, "cpu_millis": 2000, "disk_mb": 1024, "pids": 1024})

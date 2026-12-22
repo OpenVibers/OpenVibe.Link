@@ -1,79 +1,161 @@
 """The platform block of describe (plan DESK-02): one exact status per surface for each OS, never a promise the OS
-does not keep (background work on the owner's own screen, or a macOS permission the plugin cannot see)."""
+does not keep (background work on the owner's own screen, a macOS permission the plugin cannot see, a phone).
+
+Hermetic: every tool comes from the fixture's which, and the macOS app and headless-shell paths the plugin would look
+for on this machine's disk are emptied, so a browser installed on the machine running the tests is never seen."""
 import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 
 from openvibe_computer import Computer  # noqa: E402
+from openvibe_computer import browser as browser_mod  # noqa: E402
 from openvibe_computer.support import STATUSES  # noqa: E402
 
 ALL = {"import", "xdotool", "grim", "Xvfb", "metacity", "chromium", "screencapture", "cliclick"}
+NODE = "/usr/local/bin/openvibe-link"
+REAL_ISFILE = os.path.isfile
+
+
+class FakeLentDesktop:
+    """A desk host's sandboxed desktop: available when nothing it needs is missing."""
+
+    def __init__(self, ok=True):
+        self.ok = ok
+
+    def available(self):
+        return self.ok
+
+    def window_manager(self):
+        return "openbox"
+
+
+def hermetic():
+    """No browser or headless shell from this machine's own disk: only what the fixture's which names."""
+    return mock.patch.multiple(browser_mod, MAC_APPS=(), HEADLESS_SHELL_PATHS=())
+
+
+def caps_for(platform, env, tools=ALL, lent_desktop=True, **config):
+    which = lambda name: "/usr/bin/" + name if name in tools else None  # noqa: E731
+    plugin = Computer(env=env, platform=platform, which=which,
+                      sandbox_desktop_factory=lambda: FakeLentDesktop(lent_desktop))
+    with hermetic():
+        return plugin.describe({"level": "trusted", "roots": [tempfile.gettempdir()], "notify": False, **config})
+
+
+def statuses(block):
+    for name, s in block["surfaces"].items():
+        assert s["status"] in STATUSES and s["why"], (name, s)
+    return {name: s["status"] for name, s in block["surfaces"].items()}
 
 
 def surfaces(platform, env, tools=ALL, **config):
-    which = lambda name: "/usr/bin/" + name if name in tools else None  # noqa: E731
-    plugin = Computer(env=env, platform=platform, which=which)
-    caps = plugin.describe({"level": "trusted", "roots": [tempfile.gettempdir()], "notify": False, **config})
+    caps = caps_for(platform, env, tools, **config)
     block = caps["platform"]
-    for name, s in block["surfaces"].items():
-        assert s["status"] in STATUSES and s["why"], (name, s)
-    return caps, block["session"], {name: s["status"] for name, s in block["surfaces"].items()}
+    return caps, block["session"], statuses(block)
 
 
 class PlatformSupportTest(unittest.TestCase):
+    def test_four_statuses_verified_native_limited_fallback_unknown_unavailable(self):
+        self.assertEqual(STATUSES, ("native", "limited", "unknown", "unavailable"))
+
     def test_linux_x11_drives_its_screen_and_works_in_the_background_on_a_desk(self):
         caps, session, st = surfaces("linux", {"DISPLAY": ":0"})
         self.assertEqual(session, "x11")
-        self.assertEqual(st, {"screen": "native", "input": "native", "background": "emulated",
-                              "desk_desktop": "emulated", "desk_browser": "emulated"})
+        self.assertEqual(st, {"screen": "native", "input": "native", "background": "limited",
+                              "desk_desktop": "limited", "desk_browser": "limited"})
         self.assertIn("screen", caps)
         self.assertIn("input", caps)
 
-    def test_wayland_has_no_input(self):
+    def test_wayland_has_no_input_and_its_screen_is_not_verified(self):
         caps, session, st = surfaces("linux", {"WAYLAND_DISPLAY": "wayland-0", "DISPLAY": ":0"})
-        self.assertEqual((session, st["screen"], st["input"]), ("wayland", "native", "unsupported"))
+        self.assertEqual((session, st["screen"], st["input"]), ("wayland", "unknown", "unavailable"),
+                         "grim works only on a compositor that allows screencopy: seen only by trying")
         self.assertNotIn("input", caps, "the capability and the status agree")
+        _, _, st = surfaces("linux", {"WAYLAND_DISPLAY": "wayland-0", "DISPLAY": ":0"}, tools={"import"})
+        self.assertEqual(st["screen"], "limited", "an X11 tool on Wayland sees only XWayland windows: a fallback")
+        _, _, st = surfaces("linux", {"WAYLAND_DISPLAY": "wayland-0"}, tools=set())
+        self.assertEqual(st["screen"], "unavailable")
 
     def test_macos_waits_on_permissions_it_cannot_see(self):
         _, session, st = surfaces("darwin", {})
         self.assertEqual(session, "macos")
         self.assertEqual((st["screen"], st["input"]), ("unknown", "unknown"))
-        self.assertEqual(st["desk_desktop"], "unsupported", "whole desks are Linux only")
+        self.assertEqual(st["desk_desktop"], "unavailable", "whole desks are Linux only")
         _, _, st = surfaces("darwin", {}, tools={"screencapture"})
-        self.assertEqual(st["input"], "unsupported", "no cliclick")
+        self.assertEqual(st["input"], "unavailable", "no cliclick")
 
     def test_windows_is_honest_about_what_is_missing(self):
         _, session, st = surfaces("win32", {})
         self.assertEqual(session, "windows")
-        self.assertEqual(st, {"screen": "unsupported", "input": "unsupported", "background": "unsupported",
-                              "desk_desktop": "unsupported", "desk_browser": "unsupported"})
+        self.assertEqual(st, {"screen": "unavailable", "input": "unavailable", "background": "unavailable",
+                              "desk_desktop": "unavailable", "desk_browser": "unavailable"})
 
-    def test_a_phone_is_presence_not_control(self):
-        _, session, st = surfaces("android", {})
-        self.assertEqual(session, "mobile")
-        self.assertEqual((st["screen"], st["input"]), ("unsupported", "unsupported"))
+    def test_a_phone_is_presence_not_control_whatever_is_installed(self):
+        for platform in ("android", "ios"):
+            caps, session, st = surfaces(platform, {"DISPLAY": ":0"})
+            self.assertEqual(session, "mobile")
+            self.assertEqual(set(st.values()), {"unavailable"}, (platform, st))
+            for key in ("screen", "input", "browser", "desk", "desk.stream"):
+                self.assertNotIn(key, caps, (platform, "an installed browser makes no desk on a phone"))
+            self.assertFalse(caps.get("terminal", {}).get("desks"), platform)
 
     def test_background_is_never_native_on_the_owners_screen(self):
         for platform, env in (("linux", {"DISPLAY": ":0"}), ("darwin", {}), ("win32", {})):
             _, _, st = surfaces(platform, env, tools={"import", "xdotool", "screencapture", "cliclick"})
-            self.assertEqual(st["background"], "unsupported", platform)
+            self.assertEqual(st["background"], "unavailable", platform)
 
-    def test_switches_do_not_change_what_the_os_allows(self):
+    def test_installed_helpers_alone_offer_nothing_the_owner_turned_off(self):
         caps, _, st = surfaces("linux", {"DISPLAY": ":0"}, allow_input=False, allow_desk=False)
         self.assertNotIn("input", caps)
         self.assertNotIn("desk", caps)
-        self.assertEqual((st["input"], st["desk_desktop"]), ("native", "emulated"))
+        self.assertEqual(st, {"screen": "native", "input": "unavailable", "background": "unavailable",
+                              "desk_desktop": "unavailable", "desk_browser": "unavailable"})
+        caps, _, st = surfaces("linux", {"DISPLAY": ":0"}, allow_browser=False)
+        self.assertEqual(caps["desk"]["kinds"], ["desktop"])
+        self.assertEqual((st["desk_desktop"], st["desk_browser"], st["background"]),
+                         ("limited", "unavailable", "limited"))
+        caps, _, st = surfaces("darwin", {}, allow_browser=False)
+        self.assertNotIn("desk", caps)
+        self.assertEqual((st["desk_browser"], st["background"]), ("unavailable", "unavailable"),
+                         "a browser installed but turned off is no background desk")
 
-    def test_no_display_is_unsupported(self):
+    def test_no_display_is_unavailable(self):
         _, session, st = surfaces("linux", {}, tools=set())
         self.assertEqual(session, "none")
-        self.assertEqual(st, {"screen": "unsupported", "input": "unsupported", "background": "unsupported",
-                              "desk_desktop": "unsupported", "desk_browser": "unsupported"})
+        self.assertEqual(st, {"screen": "unavailable", "input": "unavailable", "background": "unavailable",
+                              "desk_desktop": "unavailable", "desk_browser": "unavailable"})
+
+    def test_a_desk_host_for_other_people_describes_only_the_isolated_desks_it_lends(self):
+        env = {"DISPLAY": ":0", "OPENVIBE_LINK_EXE": NODE}
+        for kinds, lent_desktop, offered in ((None, True, {"desk_browser"}),
+                                             (["browser", "desktop"], True, {"desk_browser", "desk_desktop"}),
+                                             (["browser", "desktop"], False, {"desk_browser"}),
+                                             (["desktop"], True, {"desk_desktop"})):
+            config = {"desk_isolation": "sandbox"}
+            if kinds is not None:
+                config["desk_shared_kinds"] = kinds
+            caps = caps_for("linux", env, lent_desktop=lent_desktop, **config)
+            self.assertEqual(sorted(caps), ["desk", "platform"], kinds)
+            block = caps["platform"]
+            self.assertEqual((block["os"], block["session"], block["isolation"]), ("linux", "sandbox", "sandbox"),
+                             "nothing of the host's own session")
+            self.assertEqual(set(statuses(block).values()), {"limited"}, kinds)
+            self.assertEqual(set(block["surfaces"]), offered, kinds)
+            self.assertEqual({"desk_" + k for k in caps["desk"]["kinds"]}, offered, "the block and the desk agree")
+
+    def test_the_fixture_does_not_see_a_browser_installed_on_this_machine(self):
+        # As on a macOS runner with Google Chrome in /Applications: the fixture's which names no browser, so none.
+        seen = lambda path: path.startswith("/Applications/") or REAL_ISFILE(path)  # noqa: E731
+        with mock.patch("os.path.isfile", side_effect=seen):
+            caps, _, st = surfaces("darwin", {}, tools={"screencapture", "cliclick"})
+        self.assertNotIn("browser", caps)
+        self.assertEqual((st["desk_browser"], st["background"]), ("unavailable", "unavailable"))
 
 
 if __name__ == "__main__":

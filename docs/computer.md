@@ -328,15 +328,23 @@ text and keys are passed to the tool as arguments, never through a shell, and `k
 `describe` also carries `platform`: `os`, `session` (`x11`, `wayland`, `macos`, `windows`, `mobile` or `none`) and
 `surfaces`. Each surface (`screen`, `input`, `background`, `desk_desktop`, `desk_browser`) has one `status` and a short
 `why`:
-- `native`: the OS's own screen or input, with a tool found here (`import`, `xdotool`, ...).
-- `emulated`: on a desk the plugin made (Xvfb or a browser page of its own), not on your screen.
-- `unsupported`: this OS or session has no way the plugin uses: Windows screen and input, Wayland input, a phone.
+- `native`: verified native support. The OS's own screen or input, through a tool found here, on a session where that
+  tool works (X11 with `import`, `scrot` or `gnome-screenshot`, and `xdotool`).
+- `limited`: a limited fallback, with the limit in `why`. On a desk the plugin made (Xvfb or a browser page of its
+  own), never your screen or windows; or an X11 tool on Wayland, which sees only XWayland windows.
 - `unknown`: it depends on something checked only by trying. On macOS, screen and input need the Screen Recording and
-  Accessibility permissions.
+  Accessibility permissions; on Wayland, `grim` works only where the compositor allows screencopy.
+- `unavailable`: no way here: Windows screen and input, Wayland input, a missing tool, a phone, or your switch is off.
 
-`background` (a covered or minimized window, or while you use the machine) is never `native`: the plugin sees and
-clicks only the visible screen, so only a desk works in the background. The block says what the OS and the installed
-tools allow; your switches still decide what is offered.
+The statuses follow what `describe` offers: a tool or browser that is installed but turned off (`allow_input`,
+`allow_desk`, `allow_browser`) is `unavailable`, and says so. `background` (a covered or minimized window, or while
+you use the machine) is never `native`: the plugin sees and clicks only the visible screen, so background work is
+`limited` to a desk, and `unavailable` when no desk is offered. A phone is presence only: every surface is
+`unavailable`, and no browser or desk is offered there, whatever is installed.
+
+On a desk host for other people (`desk_isolation: sandbox`), `platform` describes only the isolated desks it lends:
+`session` and `isolation` are `sandbox`, and `surfaces` holds `desk_browser` and/or `desk_desktop` (`limited`, each in a
+sandbox of its own). Nothing of the machine's own session, screen or input is described, since none of it is offered.
 
 ### The private desk (`desk`, Link v0.15.0)
 

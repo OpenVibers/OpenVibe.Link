@@ -589,7 +589,8 @@ class Computer(Plugin):
             if "desktop" in kinds:
                 desk["window_manager"] = self.sandbox_desktop_factory().window_manager()
                 desk["desktop_limits"] = dict(self.desktop_limits)
-            return {"desk": desk}
+            # What this OS allows, for the lent desks only: each is isolated, and nothing of the machine is offered.
+            return {"desk": desk, "platform": support.describe_lent(self.platform, kinds)}
         caps = {"files": {"level": self.level, "roots": self.roots, "max_read_bytes": self.max_read}}
         if self.allow_exec:
             caps["terminal"] = {"level": self.level, "timeout_s": self.timeout_s, "max_output_bytes": self.max_output,
@@ -621,25 +622,29 @@ class Computer(Plugin):
                             "screen": page or (whole and bool(self._x11_tool())),
                             "named": True, "max_desks": self.desks.max_desks, "kinds": kinds,
                             "profiles": self._kept_profiles_supported()}
-        caps["platform"] = self._platform_support(tool)
+        caps["platform"] = self._platform_support(tool, kinds, caps.get("desk"))
         return caps
 
-    def _platform_support(self, tool):
-        """What this OS and its installed tools allow, surface by surface (support.py), switches aside."""
-        desks = []
-        if self.platform.startswith("linux") and self.desks.available():
-            desks.append("desktop")
-        if not self.platform.startswith("win") and find_binary(self.which, self.platform, self.browser_path):
-            desks.append("browser")
-        itool = self._input_tool()
-        return support.describe(self.platform, self.env, tool[0] if tool else None, itool, desks)
+    def _platform_support(self, tool, kinds, desk):
+        """What this OS allows, surface by surface (support.py), from what describe offers: the desks it offers (not
+        every helper installed here) and the owner's switches, which say why an installed tool is not offered."""
+        missing = []
+        if desk and "desktop" in kinds:
+            if not self.which("xdotool"):
+                missing.append(("xdotool", "clicked"))
+            if not self._x11_tool():
+                missing.append(("import or scrot", "seen"))
+        switches = {"allow_input": self.allow_input, "allow_desk": self.allow_desk, "allow_browser": self.allow_browser}
+        return support.describe(self.platform, self.env, tool[0] if tool else None, self._input_tool(), kinds,
+                                switches, missing)
 
     def _kept_profiles_supported(self):
         return self.platform.startswith("linux") or self.platform == "darwin"
 
     def _desk_kinds(self):
-        """The kinds of desk this machine runs: desktop (Linux with Xvfb) and browser (a Chromium-family browser)."""
-        if not self.allow_desk:
+        """The kinds of desk this machine runs: desktop (Linux with Xvfb) and browser (a Chromium-family browser). None
+        on a phone: it is presence only (support.py), whatever is installed."""
+        if not self.allow_desk or support.is_mobile(self.platform):
             return []
         if self._shared():
             # Lent desks only, each in its own sandbox: a browser, and a desktop when the owner lends them and this
@@ -2682,8 +2687,8 @@ class Computer(Plugin):
     # ---- input -----------------------------------------------------------------------------------------------------
     # ---- browser ---------------------------------------------------------------------------------------------------
     def _browser_binary(self):
-        if not self.allow_browser or self.platform.startswith("win"):
-            return None
+        if not self.allow_browser or self.platform.startswith("win") or support.is_mobile(self.platform):
+            return None   # no browser on Windows yet, and a phone is presence only (support.py)
         return find_binary(self.which, self.platform, self.browser_path)
 
     def _egress_blocked(self, ip, port):
