@@ -138,6 +138,7 @@ from .sandbox_desk import SandboxDesktop
 from .egress import EgressProxy, not_public
 from .stream import PageScreencast, capture_kinds, desktop_capture
 from .files import Files, Handles
+from .frames import Frames
 from . import copilot as _copilot
 from . import ocr as _ocr
 
@@ -447,6 +448,7 @@ class Computer(Plugin):
         self.allow_desk = True
         self.desk_browsers = {}    # desk name -> the agent's browser on that desk (its own profile, shown there)
         self.desk_used = {}        # desk name -> when a command last used it (clock), for desk_idle_s
+        self.desk_frames = Frames()  # desk name -> its last picture's digest and change counter (plan item 170)
         self.desk_profiles = {}    # desk name -> the kept profile it started with (Node v0.24.0)
         self.desk_restored = set() # desks whose browser started from their kept profile (so it is saved back on stop)
         self.profile_locks = {}    # profile name -> one copy in or out at a time
@@ -1097,7 +1099,7 @@ class Computer(Plugin):
         page = bool(desk_name) and self.desks.kind(desk_name) == "browser"   # a browser desk: its page is its screen
         if cmd.kind == "screen" and page:
             width = _int(v.get("max_width"), "max_width", 320, 3840, 1280)
-            return self._start(cmd, lambda: self._page_shot(desk_name, width, env=desk_env))
+            return self._start(cmd, lambda: self.desk_frames.note(desk_name, self._page_shot(desk_name, width, env=desk_env)))
         if cmd.kind == "screen":
             tool = self._x11_tool() if desk_env else self._screen_tool()
             if not tool:
@@ -1109,6 +1111,9 @@ class Computer(Plugin):
                 width = _int(v.get("max_width"), "max_width", 640, 3840, 2560)
                 return self._start(cmd, lambda: self._find_on_screen(tool, width, query, env=desk_env))
             width = _int(v.get("max_width"), "max_width", 320, 3840, 1280)
+            if desk_name:
+                # A desk's picture says whether it is new and whether it shows anything (plan item 170).
+                return self._start(cmd, lambda: self.desk_frames.note(desk_name, self._screen(tool, width, env=desk_env)))
             return self._start(cmd, lambda: self._screen(tool, width, env=desk_env))
         if cmd.kind == "screen_stream":
             return self._screen_stream(v, env=desk_env, desk=desk_name, page=page)
@@ -1487,6 +1492,7 @@ class Computer(Plugin):
         saved = self._end_desk_browser(name)
         self._end_desk_programs(name)
         out = self.desks.stop(name)
+        self.desk_frames.forget(name)
         self.desk_profiles.pop(name, None)
         self._release_writer(profile, name)
         return dict(out, profile_saved=saved) if saved is not None else out
