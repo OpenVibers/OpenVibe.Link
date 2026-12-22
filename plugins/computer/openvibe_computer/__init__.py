@@ -1741,8 +1741,9 @@ class Computer(Plugin):
 
     @staticmethod
     def _tab_receipt(b, out, action=None):
-        """Name on a browser answer the tab it acted on (`tab`, with what happened to that window's focus) and the tab in
-        front when it answered (`front`): see Browser.tab_receipt. Not on saved sign-ins, which belong to the profile."""
+        """Name on a browser answer the tab it acted on or read (`tab`, with what happened to that window's focus) and the
+        tab whose page the answer shows (`front`): see Browser.tab_receipt. Not on saved sign-ins, which belong to the
+        profile."""
         receipt = getattr(b, "tab_receipt", None)
         if isinstance(out, dict) and receipt is not None and not (action or "").startswith("profile_"):
             tabs = receipt()
@@ -2832,7 +2833,8 @@ class Computer(Plugin):
         width = _int(v.get("max_width"), "max_width", 320, 2560, 1280)
         # tab: the handle of the tab this command is meant for (an earlier answer's "front" or "tab"); it runs only while
         # that tab, of this browser process, is the one in front, so a popup that came forward, a restarted browser or
-        # another desk's tab never takes the step.
+        # another desk's tab never takes the step. A command that names none is bound the same way to the tab its first
+        # read finds (Browser._on): a click's link is checked against the task's origins on the tab it then clicks.
         want_tab = v.get("tab")
         if want_tab is not None and (action == "close" or action.startswith("profile_")
                                      or not isinstance(want_tab, str) or not TAB_HANDLE.fullmatch(want_tab)):

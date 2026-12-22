@@ -3,8 +3,10 @@ attaches to a tab the person opened or a tab of a browser process that ended, na
 across restarts, desks or plugin runs, runs a command that names a tab on that tab's own page session or not at all,
 and says on each answer which tab it acted on, which tab is in front now and, honestly, what happened to the focus."""
 import io
+import json
 import os
 import sys
+import threading
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -13,7 +15,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 sys.path.insert(0, HERE)
 
 from openvibe_computer import Computer  # noqa: E402
-from openvibe_computer.browser import TAB_HANDLE, Browser, BrowserError  # noqa: E402
+from openvibe_computer.browser import SUMMARY_JS, TAB_HANDLE, Browser, BrowserError  # noqa: E402
 from openvibe_plugin import Runtime  # noqa: E402
 from test_browser import PUBLIC, FakeBrowser  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
@@ -42,14 +44,23 @@ class Chrome:
         self.closed = set()        # sessions whose page closed
         self.on_click = {}         # session -> called when a click lands there
         self.on_frame_tree = None
+        self.after = {}            # method -> called once, after the browser answered it
 
     def browser(self):
         b = Browser("chromium", "/nonexistent")
         self.live = True
 
         def call(method, params=None, session=True, timeout_s=None, target_session=None):
-            sid = (target_session or b.session) if session else None
+            sid = b._address(session, target_session)   # the real addressing: a page of an ended process gets nothing
             self.sent.append((method, sid, params))
+            try:
+                return answer(method, params, sid)
+            finally:
+                hook = self.after.pop(method, None)
+                if hook:
+                    hook()
+
+        def answer(method, params, sid):
             if method == "Target.createTarget":
                 return {"targetId": next(self.targets)}
             if method == "Target.attachToTarget":
@@ -64,6 +75,9 @@ class Chrome:
                     return {"result": {"value": focus} if focus is not None else {"type": "undefined"}}
                 if "ov-click" in expression:
                     self.on_click.pop(sid, lambda: None)()
+                if expression == SUMMARY_JS:   # each page says which it is
+                    return {"result": {"value": {"url": "https://example.org/" + sid, "title": sid, "text": "",
+                                                 "links": [], "elements": []}}}
                 return {"result": {"value": {"ok": True} if "location.origin" in expression else True}}
             if method == "Page.getFrameTree":
                 if self.on_frame_tree:
@@ -72,6 +86,8 @@ class Chrome:
                 return {"frameTree": {"frame": {"url": "https://example.org/login", "id": "frame-" + sid}}}
             if method == "Page.createIsolatedWorld":
                 return {"executionContextId": 7}
+            if method == "Page.captureScreenshot":
+                return {"data": ""}
             return {}
 
         b.call = call
@@ -80,7 +96,6 @@ class Chrome:
         b._ready = lambda *a, **k: None
         b._settle = lambda *a, **k: None
         b._before = lambda: None
-        b.summary = lambda: (b._follow(), b._check_pin(), {"url": "https://example.org/", "title": "", "text": ""})[2]
         b._start()
         return b
 
@@ -272,6 +287,200 @@ class ReceiptTest(unittest.TestCase):
         r = b.tab_receipt()
         self.assertEqual((r["tab"]["kind"], r["tab"]["closed"], r["tab"]["focus"]), ("popup", True, "unknown"))
         self.assertEqual(r["front"], self.main)
+
+
+def popup_followed(b, target="T6", opener="T5"):
+    """Another caller (a desk's live view, on its own thread) follows a popup to the front."""
+    b.tab_events.append(created(target, opener=opener))
+    b._follow()
+
+
+class EveryStepBoundTest(unittest.TestCase):
+    """(1) Every read and check of a command (the page, the top origin, a screenshot, a link checked against the task's
+    origins, a desk point) and its action run on one tab of one browser process; the answer names the tab really read,
+    and an ordinary change elsewhere does not refuse it."""
+
+    def setUp(self):
+        self.chrome = Chrome(self)
+        self.b = self.chrome.browser()
+        self.main = self.b.tab_receipt()["front"]
+
+    def test_a_link_checked_against_the_origins_is_clicked_on_that_tab_or_not_at_all(self):
+        b, chrome = self.b, self.chrome
+        b.begin_command(None)   # the plugin's click with task origins: click_href, then click
+        b.click_href(selector="#go")
+        popup_followed(b)
+        with self.assertRaises(BrowserError) as e:
+            click(b)
+        self.assertEqual(e.exception.code, "not_ready")
+        self.assertEqual(chrome.clicks(), [], "the popup, whose link was never checked, got no click")
+        b.end_command()
+
+    def test_a_desk_point_scaled_on_one_tab_is_never_clicked_on_another(self):
+        b, chrome = self.b, self.chrome
+        b.begin_command(None)   # a browser desk's click: the page's size, then the click
+        b.viewport()
+        popup_followed(b)
+        with self.assertRaises(BrowserError) as e:
+            b.mouse("click", 10, 10)
+        self.assertEqual(e.exception.code, "not_ready")
+        self.assertEqual(chrome.to("Input.dispatchMouseEvent"), [])
+        self.assertEqual([s for s, _ in chrome.to("Page.getLayoutMetrics")], ["S-T5"])
+        b.end_command()
+
+    def test_a_read_an_origin_and_a_screenshot_name_the_tab_they_were_taken_on(self):
+        b, chrome = self.b, self.chrome
+        for name, run, method in (("read", b.read, "Runtime.evaluate"), ("origin", b.active_origin, "Page.getFrameTree"),
+                                  ("screenshot", b.screenshot, "Page.captureScreenshot")):
+            with self.subTest(name):
+                b.tab_events = [destroyed(t) for t in list(b.tabs) if t != "T5"]
+                b._follow()
+                chrome.sent.clear()
+                b.begin_command(None)
+                chrome.after[method] = lambda: popup_followed(b, target=min({"T6", "T7", "T8"} - set(b.tabs)))
+                out = run()
+                r = b.tab_receipt()
+                b.end_command()
+                self.assertNotEqual(b.tab_receipt()["front"]["id"], self.main["id"], "a popup is in front now")
+                self.assertEqual((r["tab"], r["front"]), (self.main, self.main), "the answer names the tab it was taken on")
+                sessions = {s for m, s, p in chrome.sent if m in ("Page.getFrameTree", "Page.captureScreenshot",
+                                                                  "Page.getLayoutMetrics")
+                            or (m == "Runtime.evaluate" and p["expression"] == SUMMARY_JS)}
+                self.assertEqual(sessions, {"S-T5"})
+                if name == "read":
+                    self.assertEqual(out["url"], "https://example.org/S-T5")
+
+    def test_ordinary_changes_elsewhere_do_not_refuse_a_bound_command(self):
+        b, chrome = self.b, self.chrome
+        for named in (self.main["id"], None):
+            b.begin_command(named)
+            b.click_href(selector="#go")
+            # The person opens and closes a tab of their own; the bound tab itself navigates (same tab, same session).
+            b.tab_events = [created("T9"), destroyed("T9")]
+            b.last_navigation = "https://example.org/next"
+            click(b)
+            r = b.tab_receipt()
+            b.end_command()
+            self.assertEqual((r["tab"]["id"], r["front"]), (self.main["id"], self.main))
+        self.assertEqual(chrome.clicks(), ["S-T5", "S-T5"])
+        self.assertNotIn("T9", chrome.attached)
+
+
+class SessionGenerationTest(unittest.TestCase):
+    """(1) Each call an action or a read makes is bound to its tab's browser process: after a restart nothing is sent to
+    the new process for it, and a call without a page never falls back to the page in front."""
+
+    def pipe(self, b, before_answer=None):
+        sent = []
+
+        class Pipe:
+            def write(self, raw):
+                msg = json.loads(raw.rstrip(b"\0").decode("utf-8"))
+                sent.append(msg["method"])
+                if before_answer:
+                    before_answer(msg["method"])
+                slot = b.waiting[msg["id"]]
+                slot[1] = {"id": msg["id"], "result": {}}
+                slot[0].set()
+        b.out = Pipe()
+        return sent
+
+    def browser(self):
+        b = Browser("chromium", "/nonexistent", timeout_s=1)
+        b.generation, b.target, b.session = 1, "T1", "S1"
+        b.tabs = {"T1": {"id": "tab-0000abcd-1", "kind": "main", "gen": 1}}
+        return b
+
+    def test_an_action_of_a_browser_that_restarted_sends_nothing_to_the_new_one(self):
+        b = self.browser()
+        sent = self.pipe(b)
+        acting = b._mark()
+        b.generation += 1   # the browser restarted after the check
+        with self.assertRaises(BrowserError) as e:
+            b.call("Input.insertText", {"text": "x"}, target_session=acting)
+        self.assertEqual(e.exception.code, "not_ready")
+        self.assertNotIn("Input.insertText", sent)
+
+    def test_an_answer_that_comes_after_a_restart_is_not_taken_for_the_tab(self):
+        b = self.browser()
+        acting = b._mark()
+        self.pipe(b, before_answer=lambda method: setattr(b, "generation", b.generation + 1))
+        with self.assertRaises(BrowserError) as e:
+            b.call("Page.getFrameTree", target_session=acting)
+        self.assertEqual(e.exception.code, "not_ready")
+
+    def test_a_call_for_no_page_never_goes_to_the_page_in_front(self):
+        b = self.browser()
+        sent = self.pipe(b)
+        with self.assertRaises(BrowserError) as e:
+            b.call("Input.insertText", {"text": "x"}, target_session="")
+        self.assertEqual(e.exception.code, "not_ready")
+        self.assertEqual(sent, [])
+
+
+class SettleTest(unittest.TestCase):
+    """(1) Settling after an action waits for the acted tab's own navigation: another tab's load never stands in."""
+
+    def test_another_tab_s_load_does_not_settle_an_action(self):
+        b = Browser("chromium", "/nonexistent")
+        events = [{"method": "Page.frameStartedLoading", "sessionId": "S-T6", "params": {}},
+                  {"method": "Page.loadEventFired", "sessionId": "S-T6", "params": {}}]
+        b._reader(io.BytesIO(b"".join(json.dumps(m).encode() + b"\0" for m in events)))
+        self.assertFalse(b._wait_for(("Page.loadEventFired",), 0.01, "S-T5"), "the opener did not load")
+        self.assertTrue(b._wait_for(("Page.loadEventFired",), 0.01, "S-T6"))
+        chrome = Chrome(self)
+        b = chrome.browser()
+        settled = []
+        b._settle = lambda *a: settled.append(a)
+        click(b)
+        self.assertEqual(settled, [(2.0, "S-T5")], "the click settles on the tab it clicked")
+
+
+class ResultTest(unittest.TestCase):
+    """(2) The receipt tells the tab acted on, the tab the answer shows and the focus apart, and never guesses."""
+
+    def setUp(self):
+        self.chrome = Chrome(self)
+        self.b = self.chrome.browser()
+        self.main = self.b.tab_receipt()["front"]
+
+    def test_front_is_the_page_the_answer_shows_even_if_the_front_moves_after(self):
+        b, chrome = self.b, self.chrome
+        chrome.on_click["S-T5"] = lambda: b.tab_events.append(created("T6", opener="T5"))
+        b.begin_command(None)
+        out = click(b)
+        b.tab_events.append(destroyed("T6"))   # the popup closes itself after the answer was read
+        b._follow()
+        r = b.tab_receipt()
+        b.end_command()
+        self.assertEqual(out["url"], "https://example.org/S-T6")
+        self.assertEqual((r["tab"]["id"], r["front"]["kind"]), (self.main["id"], "popup"), "front: the popup it showed")
+
+    def test_a_tab_whose_close_was_said_but_not_followed_is_closed_and_its_focus_unknown(self):
+        b, chrome = self.b, self.chrome
+        popup_followed(b)
+        chrome.focus.update({"S-T5": True, "S-T6": True})
+        chrome.on_click["S-T6"] = lambda: b.tab_events.append(destroyed("T6"))   # nobody has followed it yet
+        b.begin_command(None)
+        b.fill("#ov-click", "x")   # fill reads nothing after it acts
+        r = b.tab_receipt()
+        b.end_command()
+        self.assertEqual((r["tab"]["kind"], r["tab"].get("closed"), r["tab"]["focus"]), ("popup", True, "unknown"))
+        self.assertEqual(r["front"], self.main)
+
+    def test_the_page_in_front_that_is_not_the_agent_s_is_neither_acted_on_nor_named(self):
+        b, chrome = self.b, self.chrome
+        b.tab_events = [destroyed("T5")]   # the person closed the agent's page; nothing is behind it
+        b._follow()
+        b.begin_command(None)
+        with self.assertRaises(BrowserError) as e:
+            click(b)
+        b.end_command()
+        self.assertEqual(e.exception.code, "not_ready")
+        self.assertEqual(chrome.clicks(), [])
+        b.fill("#x", "y")   # outside a command (a direct caller), it acts but names no tab
+        r = b.tab_receipt()
+        self.assertEqual((r["tab"], r["front"]), (None, None))
 
 
 class TabBrowser(FakeBrowser):

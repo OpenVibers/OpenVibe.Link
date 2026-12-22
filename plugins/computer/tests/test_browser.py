@@ -550,9 +550,9 @@ class BlindFillCDPTest(unittest.TestCase):
         self.assertNotIn("secret", str(caught.exception))
 
     def test_blind_fill_refuses_when_the_active_top_origin_changed(self):
-        b=Browser("chromium", "/nonexistent"); b._need=lambda:None; b._follow=lambda:None
+        b=Browser("chromium", "/nonexistent"); b._need=lambda:None; b._follow=lambda:None; b.session="S1"
         b.call=lambda method, params=None, **kw: {"frameTree":{"frame":{"url":"https://other.example/login","id":"top"}},"executionContextId":7}
-        b._eval=lambda script: self.fail("changed origin must be refused before filling")
+        b._eval=lambda script, **kw: self.fail("changed origin must be refused before filling")
         self.assertEqual(b.blind_fill("fr_01JAB2C3D4E5F6G7H8J9K0MNPQ","https://example.org","u","p"),{"outcome":"failed","reason":"origin_changed"})
 
 
@@ -596,10 +596,11 @@ class PageKeysTest(unittest.TestCase):
 
     def browser(self):
         b = Browser("chromium", "/nonexistent")
+        b.session = "S1"   # the page the keys go to (each action is sent to its page's session)
         self.sent = []
-        b.call = lambda method, params=None, **kw: self.sent.append(params) or {}
+        b.call = lambda method, params=None, **kw: (self.sent.append(params) if method.startswith("Input.") else None) or {}
         b.start = lambda: None
-        b._eval = lambda expression: {"url": "https://a/", "text": ""}
+        b._eval = lambda expression, **kw: {"url": "https://a/", "text": ""}
         b._settle = lambda *a: None
         return b
 

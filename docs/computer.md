@@ -325,16 +325,22 @@ text and keys are passed to the tool as arguments, never through a shell, and `k
   tab a person opens in the same browser is never driven. A tab's handle (`tab-<8 hex>-<n>`) is drawn once in the
   plugin's life, across the main browser and every desk's, so it never names another desk's tab, a tab of a browser
   that was closed or restarted, or one from before the plugin restarted. Every page answer (not saved sign-ins) carries
-  `tab`, the tab the command acted on (or read), and `front`, the tab in front when it answered; they differ when the
-  action opened a popup (`front` is the popup, its `from` the tab it came from) or closed its own page (`tab` then says
-  `"closed": true`). Each has its handle and `kind` (`main` or `popup`). After an action `tab` also carries `focus`,
+  `tab`, the tab the command acted on (or, for a read, the tab it read), and `front`, the tab whose page the answer
+  shows (read after the action; without such a read, the tab in front when it answered); they differ when the action
+  opened a popup (`front` is the popup, its `from` the tab it came from) or closed its own page (`tab` then says
+  `"closed": true`). Each has its handle and `kind` (`main` or `popup`); an action on a page that is not one of the
+  agent's tabs answers `"tab": null`, never the front's name. After an action `tab` also carries `focus`,
   read before and after on that tab's own page: `kept`, `taken` (its window took the focus: DevTools never raises it, a
   page can), `lost`, or `unknown` when either reading could not be made (the tab closed, the browser restarted, the page
-  would not say). A command may name `tab` (a handle from an earlier `front`): it runs only while that tab, on the same
-  page session of the same browser process, is in front, up to the moment it acts, and is refused with `not_ready`
-  before the page is read or touched otherwise. The action itself is sent to that page only, so a popup that comes
-  forward meanwhile (a desk's live view follows it) never receives it; a step whose own page closes fails rather than
-  run again on the page behind it.
+  would not say). Every command is bound to one tab until it acts: the tab it names (`tab`, a handle from an earlier
+  `front`), else the tab its first read finds in front. Its reads and checks (the page, the top origin, a screenshot, a
+  click's link checked against the task's origins, a desk point scaled to the page) and its action all run on that
+  tab's page session in the same browser process, each addressed to that page explicitly; if another tab comes to the
+  front, that tab closes or the browser restarts in between, the step is refused with `not_ready` before the page is
+  touched. So a popup that comes forward meanwhile (a desk's live view follows it) never receives the step, and a call
+  for a tab of a browser that restarted is never sent to the new one. A step whose own page closes fails rather than
+  run again on the page behind it, and waiting for an action to settle waits for that tab's own navigation, never
+  another tab's.
 - **Closing.** It closes after `browser_idle_s` without a command and at the kill switch.
 - **Platforms.** Linux and macOS; not offered on Windows yet.
 
