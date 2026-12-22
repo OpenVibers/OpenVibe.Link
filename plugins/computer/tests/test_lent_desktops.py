@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 
 from openvibe_computer import Computer  # noqa: E402
-from openvibe_computer.sandbox_desk import HELPER, SandboxDesktop  # noqa: E402
+from openvibe_computer.sandbox_desk import HELPER, PROTO, SandboxDesktop  # noqa: E402
 from openvibe_plugin import Fault, Runtime  # noqa: E402
 from desk_measure import enabled as desk_measure_enabled, exercise_desks  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
@@ -279,6 +279,40 @@ class HelperPipeTest(unittest.TestCase):
         self.assertFalse(d.running())
         with self.assertRaises(Fault):
             d.shot()
+
+    def test_only_a_helper_of_its_own_protocol_on_the_asked_screen(self):
+        serve = """
+            for line in rd:
+                req = json.loads(line)
+                say({"id": req["id"], "ok": True})
+                if req["op"] == "stop":
+                    sys.exit(0)
+            """
+        d = self.stand_in('\n            say({"ready": True, "native": True, "proto": 1, "width": 800, "height": 600})' + serve)
+        self.assertEqual(d.start(800, 600)["width"], 800, "its own protocol on the screen asked for")
+        d.stop()
+        for hello, why in (({"proto": 2, "width": 800, "height": 600}, "desk protocol 2"),
+                           ({"proto": "1"}, "desk protocol 1 and this Link speaks 1"),
+                           ({"proto": 1, "width": 1280, "height": 800}, "opened a 1280x800 screen, not the 800x600")):
+            d = self.stand_in("\n            say(%r)" % dict(hello, ready=True) + serve)
+            with self.assertRaises(Fault) as e:
+                d.start(800, 600)
+            self.assertIn(why, e.exception.message)
+            self.assertFalse(d.running(), "a helper it cannot trust is ended: %r" % hello)
+            with self.assertRaises(Fault):
+                d.shot()
+
+    def test_every_helper_says_the_same_protocol(self):
+        self.assertEqual(PROTO, 1)
+        self.assertIn('"proto": 1', HELPER)
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..")
+        for path, line in (("internal/deskdisplay/serve.go", "const Proto = %d" % PROTO),
+                           ("desk/src/serve.rs", "pub const PROTO: u32 = %d;" % PROTO)):
+            full = os.path.join(root, path)
+            if not os.path.exists(full):
+                self.skipTest("the plugin runs outside the Link's tree")
+            with open(full, encoding="utf-8") as f:
+                self.assertIn(line, f.read(), path)
 
     def test_what_the_machine_lacks(self):
         d = SandboxDesktop(sandbox_argv=lambda: [], apps=lambda w, h: [], which=lambda n: None, exists=lambda p: False)

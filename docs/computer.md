@@ -554,6 +554,12 @@ only where both are on.
   round trip) is 0.04 ms either way. The same crate is where native capture goes next: Windows, macOS and Wayland. The plugin trusts
   nothing the helper answers beyond its shape, its size (32 MB) and its time. `browser` on a desktop is refused (its
   browser is a window there), as are `exec`, `fs`, `screen_stream` and everything else of the machine.
+- **One protocol, one screen.** Each helper's ready message names its protocol (`proto: 1`; a helper older than that
+  says nothing and speaks 1) and, for the Go and Rust helpers, the screen X opened (`width`, `height`). The plugin ends a
+  helper of another protocol ("install the Link and ov-desk from the same release") or one whose screen is not the size
+  it asked for, since every click is scaled to that size. A `desk start` on any desk that already runs takes it back only
+  at the size asked for: one without `width` and `height` takes it as it runs, and another size is refused
+  (`not_ready`, "stop it first") instead of quietly handing back the old screen.
 - **What `describe` says.** `desk.kinds` lists `desktop` when it is lent and the machine has everything a desktop needs
   (else only `browser`, and starting one says what is missing), with `window_manager` and `desktop_limits`. A desktop
   counts as a whole desk against `max_desks`.

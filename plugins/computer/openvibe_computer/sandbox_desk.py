@@ -13,6 +13,10 @@ sandbox's two pipe ends, fds 3 and 4, one JSON line each way:
     {"id": n, "op": "xdotool", "argv": [...]}  -> {"id": n, "ok": bool, "out": "...", "err": "..."}
     {"id": n, "op": "stop"}                    -> {"id": n, "ok": true}, and the desktop ends
 
+Its first line is the ready message. It names the protocol it speaks (``"proto": 1``; a helper older than that says
+nothing and speaks 1) and, where the helper opened the display itself, the screen it got (``width``, ``height``). The
+plugin drives only a helper of its own protocol on the screen it asked for: anything else is ended, never guessed at.
+
 The helper and what runs beside it belong to the person the desk is lent to: whatever it answers is theirs, so the
 plugin trusts none of it beyond its size (MAX_REPLY), its time (each call's timeout) and its shape.
 """
@@ -34,6 +38,7 @@ START_S = 60.0               # Xvfb, the window manager and the first frame in a
 MAX_REPLY = 32 << 20         # a 4K screen's PNG is a few MB; base64 adds a third
 SHOT_S = 20.0
 INPUT_S = 35.0               # the helper gives xdotool 30 s
+PROTO = 1                    # the desk-display protocol: the plugin, HELPER, `openvibe-link desk-display` and ov-desk
 
 # Runs inside the sandbox as `python3 -I -S -c HELPER <width> <height> <apps JSON>`. Its environment is only what the
 # sandbox was given (SANDBOX_ENV); the desktop's own is built here. Standard library only, Python 3.6 and later.
@@ -94,7 +99,7 @@ for name, argv in APPS:
             time.sleep(0.5)
     except OSError:
         pass
-say({"ready": True, "apps": started})
+say({"ready": True, "apps": started, "proto": 1})
 def run(argv, timeout):
     return subprocess.run(argv, env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=HOME, timeout=timeout)
 for line in rd:
@@ -268,10 +273,25 @@ class SandboxDesktop:
                 why = (hello or {}).get("error") or "it did not answer in %d s" % START_S
                 self._end()
                 raise Fault("hardware", "the lent desktop did not start: %s%s" % (why, self._tail()))
+            self._check_hello(hello, width, height)
             self.width, self.height, self.since = width, height, self.clock()
             self.paths = {k: hello[k] for k in ("capture", "encoder") if isinstance(hello.get(k), str)}
             self.helper = hello.get("helper") if isinstance(hello.get("helper"), str) else None
             return self.status()
+
+    def _check_hello(self, hello, width, height):
+        """End the helper unless it speaks PROTO and opened the screen asked for: input scaled to one size and sent to
+        another lands in the wrong place, and an answer of another protocol may not mean what it says."""
+        proto = hello.get("proto", PROTO)
+        if type(proto) is not int or proto != PROTO:
+            self._end()
+            raise Fault("unsupported", "the lent desktop's helper speaks desk protocol %s and this Link speaks %d: install "
+                                       "the Link and ov-desk from the same release" % (str(proto)[:16], PROTO))
+        got = (hello.get("width", width), hello.get("height", height))
+        if got != (width, height):
+            self._end()
+            raise Fault("hardware", "the lent desktop opened a %sx%s screen, not the %dx%d asked for"
+                        % (str(got[0])[:8], str(got[1])[:8], width, height))
 
     def stop(self):
         with self.mu:
