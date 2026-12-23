@@ -3,8 +3,9 @@
 # - for each platform install.sh supports, the file it downloads (its own name rule, run with a stand-in uname) is in
 #   DIST, has a SHA256SUMS line that matches, and is a program for that OS and CPU (read from its header);
 # - the Windows programs the site offers (and the one install.sh names) are Windows programs for their CPU;
-# - each .deb, .rpm and tarball names its CPU and holds that same program (byte for byte); a tarball holds it under
-#   the name `install.sh --local .` looks for, with the plugin bundle and this tree's install.sh;
+# - each .deb, .rpm and tarball names its CPU, matches its SHA256SUMS line, carries the version openvibe.link names it
+#   by for a release tag, and holds that same program (byte for byte); a tarball holds it under the name
+#   `install.sh --local .` looks for, with the plugin bundle and this tree's install.sh;
 # - the program built for this machine, and its copy in each package, runs and says VERSION.
 #   scripts/check-release-assets.sh DIST VERSION
 # OV_DESK_REQUIRED=1 also requires ov-desk; without rpmbuild here a missing .rpm is skipped, as package.sh skips it.
@@ -94,8 +95,12 @@ for a in amd64:elf64-x86_64 arm64:elf64-aarch64; do
 	fi
 done
 
-# The packages: one each per CPU, the same program inside, and it runs here when this is its CPU.
-pkgver=""
+# The packages: one each per CPU, each in SHA256SUMS (the site tells people to check every download against it), the
+# same program inside, and it runs here when this is its CPU. For a release tag vX.Y.Z the site (OpenVibe.Network's
+# server/link/page.js) links every package and tarball by the name X.Y.Z, so they must carry that version.
+site=""
+if printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then site="${VERSION#v}"; fi
+pkgver="$site"
 for pair in amd64:x86_64 arm64:aarch64; do
 	arch="${pair%%:*}" rpmarch="${pair#*:}"
 	bin="$DIST/openvibe-link-linux-$arch"
@@ -104,7 +109,9 @@ for pair in amd64:x86_64 arm64:aarch64; do
 		deb="$1"
 		[ "$(dpkg-deb -f "$deb" Package)" = openvibe-link ] || bad "$(basename "$deb") is not the openvibe-link package"
 		[ "$(dpkg-deb -f "$deb" Architecture)" = "$arch" ] || bad "$(basename "$deb") says Architecture $(dpkg-deb -f "$deb" Architecture)"
+		loose "$(basename "$deb")" "the site's .deb for $arch"
 		v="$(dpkg-deb -f "$deb" Version)"
+		[ -z "$site" ] || [ "$v" = "$site" ] || bad "$(basename "$deb") is version $v; openvibe.link links openvibe-link_${site}_$arch.deb for $VERSION"
 		[ -n "$pkgver" ] || pkgver="$v"
 		[ "$v" = "$pkgver" ] && [ "$(basename "$deb")" = "openvibe-link_${v}_$arch.deb" ] || bad "$(basename "$deb") says Version $v"
 		dpkg-deb -x "$deb" "$T/deb-$arch"
@@ -117,6 +124,7 @@ for pair in amd64:x86_64 arm64:aarch64; do
 	elif [ $# != 1 ] || [ ! -s "$1" ]; then bad "not one .rpm for $rpmarch"
 	elif [ -n "$pkgver" ] && [ "$(basename "$1")" != "openvibe-link-$pkgver-1.$rpmarch.rpm" ]; then bad "$(basename "$1") is not version $pkgver"
 	else
+		loose "$(basename "$1")" "the site's .rpm for $rpmarch"
 		mkdir "$T/rpm-$rpmarch"
 		rpm2cpio "$1" | (cd "$T/rpm-$rpmarch" && cpio -idm --quiet)
 		cmp -s "$bin" "$T/rpm-$rpmarch/usr/local/bin/openvibe-link" || bad "$(basename "$1") does not carry openvibe-link-linux-$arch"
@@ -127,6 +135,7 @@ for t in linux:amd64 linux:arm64 darwin:amd64 darwin:arm64; do
 	os="${t%%:*}" arch="${t#*:}"
 	name="openvibe-link_${pkgver}_${os}_$arch.tar.gz"
 	[ -s "$DIST/$name" ] || { bad "$name is missing"; continue; }
+	loose "$name" "the site's tarball for $os $arch"
 	mkdir "$T/tar-$os-$arch"
 	tar -xzf "$DIST/$name" -C "$T/tar-$os-$arch"
 	set -- "$T/tar-$os-$arch"/*/

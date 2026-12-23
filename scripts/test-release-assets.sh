@@ -60,6 +60,20 @@ tar -czf "$D/$tgz" -C "$T/tgz" "$top" && rm -rf "$T/tgz" && resum
 fails "a tarball whose program install.sh --local cannot find" "$tgz does not carry openvibe-link-linux-amd64 for install.sh --local"
 
 copy
+deb=$(cd "$D" && echo openvibe-link_*_amd64.deb)
+grep -v " $deb\$" "$D/SHA256SUMS" >"$T/sums" && mv "$T/sums" "$D/SHA256SUMS"
+fails "a .deb without its checksum" "$deb has no single line in SHA256SUMS"
+
+copy
+tgz=$(cd "$D" && echo openvibe-link_*_darwin_arm64.tar.gz)
+awk -v n="$tgz" '$2 == n { $1 = sprintf("%064d", 0) } { print $1 "  " $2 }' "$D/SHA256SUMS" >"$T/sums" && mv "$T/sums" "$D/SHA256SUMS"
+fails "a tarball whose checksum is wrong" "$tgz does not match SHA256SUMS"
+
+# A release tag the packages were not built for: openvibe.link links openvibe-link_0.0.0_amd64.deb for v0.0.0.
+copy
+fails "packages named for another version than the tag" "openvibe.link links openvibe-link_0.0.0_amd64.deb for v0.0.0" v0.0.0
+
+copy
 fails "a program that says another version" "not openvibe-link v999.0.0-not-built" v999.0.0-not-built
 
 echo "release asset checks: all $n faults caught"
