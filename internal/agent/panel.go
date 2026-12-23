@@ -324,6 +324,7 @@ func (n *Agent) startPanel(ctx context.Context) {
 		SendAccept:    transfer.accept,
 		SendDecline:   transfer.decline,
 		SendComplete:  transfer.complete,
+		Network:       n.panelNetwork,
 		Log:           n.log,
 	})
 	if err != nil {

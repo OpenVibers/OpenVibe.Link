@@ -21,6 +21,7 @@ fragment: `/panel/#t=<token>`. The page sends that token as `X-Link-Panel` on ev
 | `POST /panel/api/capabilities/:id` | `{ "on": false }` | Turns a capability on or off. Turning one on is the consent step. |
 | `POST /panel/api/shares` | `{ "port": 3000 }` | Shares a local port through Connect, behind the person's sign-in. |
 | `DELETE /panel/api/shares/:port` | — | Ends that share. |
+| `GET /panel/api/network` | — | Read-only "Your private network": `{ "machines": [{ "id", "name", "online", "not_listed", "grants": [{ "id", "direction": "out"\|"in", "scopes", "expires_at" }] }] }`, only current grants with this machine. Read every 30 s while visible; `503 { "error" }` when Network's lists could not be read, shown as that, never as "none". |
 | `GET /panel/api/send/targets` | — | The person's other paired machines with receive keys. |
 | `GET /panel/api/send/inbox` | — | Pending encrypted items, shown with Accept and Decline. |
 | `GET /panel/api/send/key` | — | This machine's Locker private key, returned only to the token-protected loopback window. |

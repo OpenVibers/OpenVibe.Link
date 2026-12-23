@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/OpenVibers/OpenVibe.Link/internal/mesh"
 )
 
 const testToken = "test-token-for-the-panel"
@@ -403,5 +405,72 @@ func TestTransferSwitchesStartOffAndCanBeTurnedOn(t *testing.T) {
 	}
 	if st := state(); !st.Clipboard || !st.AutoAccept {
 		t.Fatalf("the switches did not turn on: clipboard=%v auto_accept=%v", st.Clipboard, st.AutoAccept)
+	}
+}
+
+// "Your private network" is the same machines and grants as `mesh preview`, read-only: only current grants the
+// verifier would take, between this machine and another, with no key, address or token; a failed read is an error the
+// window shows, never an empty list.
+func TestNetworkListsTheMachinesAndCurrentGrantsReadOnly(t *testing.T) {
+	future := time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339)
+	past := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	calls := 0
+	dir := mesh.Directory{
+		Self:     "lnk_self",
+		Machines: []mesh.Machine{{ID: "lnk_self", Name: "This one"}, {ID: "lnk_pi", Name: "Pi"}, {ID: "lnk_nas", Name: "NAS", Online: true}},
+		Grants: []mesh.Grant{
+			{ID: "grt_out", From: "lnk_self", To: "lnk_nas", Scopes: []string{"send", "agent"}},
+			{ID: "grt_in", From: "lnk_nas", To: "lnk_self", Scopes: []string{"screen"}, ExpiresAt: &future},
+			{ID: "grt_revoked", From: "lnk_self", To: "lnk_pi", Scopes: []string{"send"}, RevokedAt: &past},
+			{ID: "grt_expired", From: "lnk_pi", To: "lnk_self", Scopes: []string{"computer"}, ExpiresAt: &past},
+			{ID: "grt_unknown", From: "lnk_pi", To: "lnk_self", Scopes: []string{"admin"}},
+			{ID: "grt_others", From: "lnk_pi", To: "lnk_nas", Scopes: []string{"send"}},
+			{ID: "grt_stranger", From: "lnk_other", To: "lnk_self", Scopes: []string{"desk"}},
+		},
+	}
+	var fail error
+	srv := testServer(t, Options{Network: func() (mesh.Directory, error) { calls++; return dir, fail }})
+	if w := do(t, srv, "GET", "/panel/api/network", "", "", ""); w.Code != http.StatusForbidden || calls != 0 {
+		t.Fatalf("without the token: %d, %d reads", w.Code, calls)
+	}
+	w := do(t, srv, "GET", "/panel/api/network", testToken, "", "")
+	if w.Code != http.StatusOK || calls != 1 {
+		t.Fatalf("network: %d %s", w.Code, w.Body)
+	}
+	var got Network
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	want := Network{Machines: []NetworkMachine{
+		{ID: "lnk_other", NotListed: true, Grants: []mesh.PeerGrant{{ID: "grt_stranger", Direction: "in", Scopes: []string{"desk"}}}},
+		{ID: "lnk_nas", Name: "NAS", Online: true, Grants: []mesh.PeerGrant{
+			{ID: "grt_out", Direction: "out", Scopes: []string{"send", "agent"}},
+			{ID: "grt_in", Direction: "in", Scopes: []string{"screen"}, ExpiresAt: &future},
+		}},
+		{ID: "lnk_pi", Name: "Pi", Grants: []mesh.PeerGrant{}},
+	}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("network:\n got %+v\nwant %+v", got, want)
+	}
+	if strings.Contains(w.Body.String(), `"host"`) || strings.Contains(w.Body.String(), "This one") {
+		t.Fatalf("a proposed name or this machine was listed: %s", w.Body)
+	}
+	for _, method := range []string{"POST", "PUT", "DELETE"} {
+		if w := do(t, srv, method, "/panel/api/network", testToken, "", "{}"); w.Code != http.StatusNotFound {
+			t.Fatalf("%s network: %d", method, w.Code)
+		}
+	}
+
+	fail = errors.New("Network returned an invalid machine list")
+	w = do(t, srv, "GET", "/panel/api/network", testToken, "", "")
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "invalid machine list") || strings.Contains(w.Body.String(), "machines\"") {
+		t.Fatalf("a failed read: %d %s", w.Code, w.Body)
+	}
+	fail, dir.Self = nil, ""
+	if w := do(t, srv, "GET", "/panel/api/network", testToken, "", ""); w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "own id") {
+		t.Fatalf("without this machine's id: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, testServer(t, Options{}), "GET", "/panel/api/network", testToken, "", ""); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("without a reader: %d %s", w.Code, w.Body)
 	}
 }

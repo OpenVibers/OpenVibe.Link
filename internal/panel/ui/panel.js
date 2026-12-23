@@ -152,7 +152,50 @@
 
         var earn = $('[data-lk-earn]');
         earn.hidden = !(s.earnings_today && s.earnings_today.coins);
+        if (net.data) drawNetwork();
         if (!earn.hidden) earn.textContent = 'Earned today: ' + Number(s.earnings_today.coins).toLocaleString() + ' OpenCoins';
+    }
+    // Your private network (read-only): the owner's other machines and the current grants with this one, read from
+    // Network every 30 s while visible. A failed read clears the list and says so: it is never shown as "none", and a
+    // late answer never replaces a newer one. A grant whose end passes between reads is dropped at the next draw.
+    var NET_SCOPE = { agent: 'message agents', send: 'send files', screen: 'watch the screen', desk: 'use a private desk', computer: 'control it', worker: 'run jobs' };
+    var net = { data: null, error: '', asked: 0, shown: 0, busy: false };
+    function netUntil(iso) {
+        if (iso == null) return 'until you take it back';
+        var left = (Date.parse(iso) - Date.now()) / 60000;
+        return left < 60 ? Math.ceil(left) + ' min left' : left < 1440 ? Math.floor(left / 60) + ' h ' + Math.floor(left % 60) + ' min left' : 'until ' + new Date(iso).toLocaleDateString();
+    }
+    function drawNetwork() {
+        var list = $('[data-lk-net]'), note = $('[data-lk-net-say]');
+        var machines = net.data && Array.isArray(net.data.machines) ? net.data.machines : [];
+        list.replaceChildren.apply(list, machines.map(function (m) {
+            var li = el('li', m.online && !m.not_listed ? 'is-on' : '');
+            li.append(el('b', '', m.not_listed ? 'A machine not on your list' : (m.name || 'A machine with no name')));
+            li.append(el('small', '', m.not_listed ? m.id + ' · a grant connects it' : (m.online ? 'Online' : 'Offline') + ' when Network last saw it'));
+            var grants = (Array.isArray(m.grants) ? m.grants : []).filter(function (g) { return g.expires_at == null || Date.parse(g.expires_at) > Date.now(); });
+            var ul = el('ul');
+            ul.append.apply(ul, grants.length ? grants.map(function (g) {
+                var what = (g.scopes || []).map(function (sc) { return NET_SCOPE[sc]; }).filter(Boolean).join(', ');
+                return el('li', '', (g.direction === 'in' ? 'It may use this computer: ' : 'This computer may use it: ') + what + ' · ' + netUntil(g.expires_at));
+            }) : [el('li', 'is-none', 'Not connected to this computer')]);
+            li.append(ul);
+            return li;
+        }));
+        note.hidden = machines.length > 0;
+        note.textContent = net.error ? 'Could not list your private network: ' + net.error
+            : !net.data ? 'Loading your machines…' : 'No other machine is on your list, and no grant connects this computer to another.';
+    }
+    function loadNetwork() {
+        if (net.busy) return;
+        net.busy = true;
+        var n = ++net.asked;
+        panelApi('network').then(function (body) {
+            if (n < net.shown) return;
+            net.shown = n; net.data = body || { machines: [] }; net.error = '';
+        }, function (e) {
+            if (n < net.shown) return;
+            net.shown = n; net.data = null; net.error = e.message || 'Link did not answer';
+        }).then(function () { net.busy = false; drawNetwork(); });
     }
     function down() {
         root.setAttribute('aria-busy', 'false');
@@ -283,6 +326,7 @@
             return sendPayload('clipboard.txt', 'text/plain;charset=utf-8', new TextEncoder().encode(text), 'clipboard');
         }).catch(function () { say('Link could not read the clipboard. Click the page and try again.'); });
     });
+    loadNetwork(); setInterval(function () { if (document.visibilityState === 'visible') loadNetwork(); }, 30000);
     loadTargets(); loadInbox(); setInterval(function () { if (document.visibilityState === 'visible') { loadTargets(); loadInbox(); } }, 3000);
     function tick() { if (document.visibilityState === 'visible') load(); }
     load();

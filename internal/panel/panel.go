@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/firstrun"
+	"github.com/OpenVibers/OpenVibe.Link/internal/mesh"
 )
 
 //go:embed ui/index.html ui/panel.css ui/panel.js
@@ -176,6 +177,23 @@ type IncomingSend struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
+// Network is GET /panel/api/network, the window's read-only "Your private network": the owner's other machines and the
+// current access grants between each and this one, from the same read as `openvibe-link mesh preview`. It connects
+// nothing and changes nothing.
+type Network struct {
+	Machines []NetworkMachine `json:"machines"`
+}
+
+// NetworkMachine is one of them. NotListed: Network did not list it among the owner's machines, but a current grant
+// connects it (only its id is known). Online is Network's last report. No grants: it is not connected to this one.
+type NetworkMachine struct {
+	ID        string           `json:"id"`
+	Name      string           `json:"name,omitempty"`
+	Online    bool             `json:"online"`
+	NotListed bool             `json:"not_listed,omitempty"`
+	Grants    []mesh.PeerGrant `json:"grants"`
+}
+
 // Options are what the daemon gives the panel: its state, and the actions the window can ask for.
 type Options struct {
 	// Token is the per-run secret the page sends as X-Link-Panel. Required.
@@ -207,7 +225,10 @@ type Options struct {
 	SendAccept   func(id string) (string, error)
 	SendDecline  func(id string) error
 	SendComplete func(id string) error
-	Log          *slog.Logger
+	// Network reads the owner's machines and grants for "Your private network" (two reads on Network, no write). An
+	// error is shown as such, never as "no machines".
+	Network func() (mesh.Directory, error)
+	Log     *slog.Logger
 }
 
 // Server is one running panel server.
@@ -318,6 +339,24 @@ func (s *Server) api() http.Handler {
 				st = s.opt.State()
 			}
 			writeJSON(w, http.StatusOK, st)
+		case path == "network" && r.Method == http.MethodGet:
+			if s.opt.Network == nil {
+				writeJSON(w, http.StatusServiceUnavailable, errBody("this Link cannot list your private network"))
+				return
+			}
+			dir, err := s.opt.Network()
+			if err == nil && dir.Self == "" {
+				err = errors.New("this machine's own id is not known yet")
+			}
+			if err != nil {
+				writeJSON(w, http.StatusServiceUnavailable, errBody(err.Error()))
+				return
+			}
+			out := Network{Machines: []NetworkMachine{}}
+			for _, p := range mesh.Peers(dir, "", "", time.Now()) {
+				out.Machines = append(out.Machines, NetworkMachine{ID: p.ID, Name: p.Name, Online: p.Online, NotListed: p.NotListed, Grants: p.Grants})
+			}
+			writeJSON(w, http.StatusOK, out)
 		case path == "send/key" && r.Method == http.MethodGet:
 			if s.opt.SendKey == nil {
 				writeJSON(w, http.StatusServiceUnavailable, errBody("receiving is not available on this machine"))

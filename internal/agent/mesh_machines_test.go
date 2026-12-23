@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -85,5 +86,45 @@ func TestAccessMachinesRefusesAnAnswerWithoutTheList(t *testing.T) {
 				t.Fatalf("%s answered %q: %+v %s", path, body, resp, resp.Data)
 			}
 		}
+	}
+}
+
+// Link's window reads "Your private network" through the same read as `mesh preview`: the same directory, and the
+// same refusal when this machine's own id is not known (without it every grant would be dropped and the list would say
+// that nothing connects this machine).
+func TestPanelNetworkIsTheSameReadAsMeshPreview(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/link/self/send/targets":
+			_, _ = w.Write([]byte(`{"machines":[{"id":"lnk_nas00001","name":"NAS","online":true,"public_key":{"x":"secret-key"}}]}`))
+		case "/api/v1/link/self/access-grants":
+			_, _ = w.Write([]byte(`{"grants":[{"id":"grt_1","from_principal":"lnk_nas00001","to_principal":"lnk_self0001","scopes":["computer"],"expires_at":null,"token":"grant-token"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	n := &Agent{accessClient: &access.Client{Origin: server.URL, Tokens: meshTokens{}}, opt: Options{Creds: &credentials.Credentials{Principal: "lnk_self0001"}}}
+	dir, err := n.panelNetwork()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := n.accessControl("machines", nil)
+	var cli mesh.Directory
+	if !resp.OK || json.Unmarshal(resp.Data, &cli) != nil || !reflect.DeepEqual(dir, cli) || dir.Self != "lnk_self0001" || len(dir.Grants) != 1 {
+		t.Fatalf("window %+v, preview %+v %s", dir, resp, resp.Data)
+	}
+	for _, creds := range []*credentials.Credentials{nil, {}} {
+		n.opt.Creds = creds
+		if _, err := n.panelNetwork(); err == nil || !strings.Contains(err.Error(), "own id") {
+			t.Fatalf("window without this machine's id: %v", err)
+		}
+		if resp := n.accessControl("machines", nil); resp.OK || !strings.Contains(resp.Error, "own id") {
+			t.Fatalf("preview without this machine's id: %+v", resp)
+		}
+	}
+	n.accessClient = nil
+	if _, err := n.panelNetwork(); err == nil || !strings.Contains(err.Error(), "pair this machine") {
+		t.Fatalf("not paired through Network: %v", err)
 	}
 }
