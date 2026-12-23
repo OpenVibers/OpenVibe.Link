@@ -7,6 +7,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -18,6 +19,23 @@ from openvibe_computer import Computer  # noqa: E402
 from openvibe_plugin import Fault, Runtime  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
 from test_desk import FakeDesk, FakePageBrowser  # noqa: E402
+
+
+class Gate:
+    """A desk's lifecycle lock the test holds, as a browser starting on that desk holds it for seconds: it says when a
+    step got past its first check and waits there."""
+
+    def __init__(self):
+        self.lock, self.waiting = threading.RLock(), threading.Event()
+
+    def __enter__(self):
+        if not self.lock.acquire(blocking=False):
+            self.waiting.set()
+            self.lock.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.lock.release()
 
 
 class DeskTakeoverTest(unittest.TestCase):
@@ -111,6 +129,56 @@ class DeskTakeoverTest(unittest.TestCase):
         self.assertIn("desk-a", self.plugin.desks.running_names(), "a desk the person has is never idle-stopped")
         self.cmd("screen_stream", action="stop")
         self.assertEqual(self.open("desk-a")["op"], "ack", "the live screen ended: the desk is the agent's again")
+
+
+    def waiting_on_the_desk(self, what, **value):
+        """Send an agent's step on desk-a that waits for the desk (its lifecycle lock is busy) past its first check, take
+        the desk over meanwhile, then let the step go on → its answer."""
+        gate = Gate()
+        self.plugin.desk_lifecycle_locks["desk-a"] = gate
+        gate.lock.acquire()
+        self.n += 1
+        cid = "t%d" % self.n
+        sent = threading.Thread(target=self.rt.dispatch, args=({"op": "command", "id": cid, "kind": what, "value": dict(value, desk="desk-a"), "deadline_ms": 30000},))
+        sent.start()
+        self.assertTrue(gate.waiting.wait(10), "the step waits for the desk")
+        self.take()
+        gate.lock.release()
+        r = reply(self.out, cid)
+        sent.join(10)
+        return r
+
+    def test_a_close_that_waited_for_the_desk_does_not_close_it_under_the_person(self):
+        self.assertEqual(self.open("desk-a")["op"], "ack")
+        a = self.made[0]
+        r = self.waiting_on_the_desk("browser", action="close")
+        self.assertEqual((r["op"], r.get("fault_code")), ("nack", "not_ready"), r)
+        self.assertTrue(a.alive(), "the person's browser is never closed under them")
+
+    def test_a_step_that_waited_for_the_browser_does_not_replace_it_under_the_person(self):
+        self.assertEqual(self.open("desk-a")["op"], "ack")
+        a = self.made[0]
+        a.allowed_origins = ()
+        self.plugin._set_task_origins = lambda b, origins: setattr(b, "allowed_origins", tuple(origins or ()))
+        r = self.waiting_on_the_desk("browser", action="open", url="https://example.org/task", origins=["https://example.org"])
+        self.assertEqual((r["op"], r.get("fault_code")), ("nack", "not_ready"), r)
+        self.assertTrue(a.alive(), "a step for other origins never replaces the person's browser")
+        self.assertEqual(len(self.made), 1, "no other browser was started on the person's desk")
+        self.assertNotIn(("open", "https://example.org/task"), a.calls)
+
+    def test_a_desk_stop_sent_before_the_takeover_never_acts(self):
+        self.plugin.level = "ask"
+        self.n += 1
+        cid = "t%d" % self.n
+        self.rt.dispatch({"op": "command", "id": cid, "kind": "desk", "value": {"action": "stop", "desk": "desk-a"}, "deadline_ms": 30000})
+        self.assertIn(cid, self.plugin.pending, "the stop waits for the person's approval")
+        self.take()
+        self.cmd("screen_stream", action="give", desk="desk-a")
+        self.rt.dispatch({"op": "approval", "id": cid, "approved": True})
+        r = reply(self.out, cid)
+        self.assertEqual((r["op"], r.get("fault_code")), ("nack", "not_ready"), r)
+        self.assertIn("after this step was sent", r["message"])
+        self.assertIn("desk-a", self.plugin.desks.running_names())
 
 
 if __name__ == "__main__":
