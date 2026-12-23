@@ -27,11 +27,16 @@ type fakeRelay struct {
 	completed  []string
 	sent       []sentItem
 	targetsErr error
+	// onTargets runs while the machines are listed, as a slow relay answer during which the window may act.
+	onTargets func()
 }
 
 type sentItem struct{ target, envelope string }
 
 func (f *fakeRelay) Targets(context.Context) ([]Machine, error) {
+	if f.onTargets != nil {
+		f.onTargets()
+	}
 	if f.targetsErr != nil {
 		return nil, f.targetsErr
 	}
@@ -82,9 +87,16 @@ type fakeClipboard struct {
 	text   string
 	writes []string
 	lose   bool
+	// onRead runs while the clipboard is read, as the window acting in the middle of that read.
+	onRead func()
 }
 
-func (f *fakeClipboard) Read(context.Context) (string, error) { return f.text, nil }
+func (f *fakeClipboard) Read(context.Context) (string, error) {
+	if f.onRead != nil {
+		f.onRead()
+	}
+	return f.text, nil
+}
 func (f *fakeClipboard) Write(_ context.Context, text string) error {
 	f.writes = append(f.writes, text)
 	if !f.lose {
@@ -98,6 +110,11 @@ func (f *fakeClipboard) Write(_ context.Context, text string) error {
 type countingClipboard struct {
 	fakeClipboard
 	count uint64
+	// onCount runs while the count is read; countErr makes every read after the first fail, as a count tool that
+	// times out after the write.
+	onCount  func()
+	countErr error
+	counted  int
 }
 
 func (f *countingClipboard) Write(ctx context.Context, text string) error {
@@ -109,7 +126,16 @@ func (f *countingClipboard) Write(ctx context.Context, text string) error {
 	}
 	return nil
 }
-func (f *countingClipboard) ChangeCount(context.Context) (uint64, error) { return f.count, nil }
+func (f *countingClipboard) ChangeCount(context.Context) (uint64, error) {
+	f.counted++
+	if f.onCount != nil {
+		f.onCount()
+	}
+	if f.countErr != nil && f.counted > 1 {
+		return 0, f.countErr
+	}
+	return f.count, nil
+}
 
 func lockerJWK(key JWK) lockeropen.JWK {
 	return lockeropen.JWK{Kty: key.Kty, Crv: key.Crv, X: key.X, Y: key.Y, D: key.D}
@@ -551,5 +577,87 @@ func TestClipboardHoldOutlastsASlowRelayOnlyWhileRenewed(t *testing.T) {
 	now = now.Add(clipboardHoldLease)
 	if service.RenewClipboard(lapsed) || service.clipboardHeld() {
 		t.Fatal("a hold that ran out was renewed back")
+	}
+}
+
+// A write that landed but could not be confirmed (the count tool failed after it) leaves the item waiting, and the text
+// it put on the clipboard is still known as received: the next sync does not send it back out to every machine.
+func TestUnconfirmedClipboardWriteIsNotSentBackOut(t *testing.T) {
+	key := serviceKey(t)
+	relay := clipboardItem(t, key, "from the desktop")
+	relay.targets = []Machine{{ID: peerMachine, Name: "Desktop", PublicKey: Public(serviceKey(t))}}
+	clip := &countingClipboard{fakeClipboard: fakeClipboard{text: "before"}, count: 7, countErr: errors.New("osascript timed out")}
+	service, _ := serviceFor(t, key, relay, nil, Settings{Clipboard: true}, clip)
+	ctx := context.Background()
+	service.syncClipboard(ctx)
+	service.poll(ctx)
+	if clip.text != "from the desktop" || len(relay.completed) != 0 {
+		t.Fatalf("clipboard %q completed %v", clip.text, relay.completed)
+	}
+	service.syncClipboard(ctx)
+	if len(relay.sent) != 0 {
+		t.Fatalf("received text was sent back out as a copy made here: %d sends", len(relay.sent))
+	}
+}
+
+// The window can take a hold while the daemon is already reading the clipboard or listing machines; the daemon checks
+// again before it sends, so the text the window is moving by hand does not go out twice.
+func TestHoldTakenDuringASyncStopsItsSend(t *testing.T) {
+	for _, during := range []string{"read", "targets"} {
+		t.Run(during, func(t *testing.T) {
+			relay := &fakeRelay{targets: []Machine{{ID: peerMachine, Name: "Desktop", PublicKey: Public(serviceKey(t))}}}
+			clip := &fakeClipboard{text: "before"}
+			service, _ := serviceFor(t, serviceKey(t), relay, nil, Settings{Clipboard: true}, clip)
+			ctx := context.Background()
+			service.syncClipboard(ctx)
+			clip.text = "sent by the window"
+			var hold string
+			take := func() {
+				if hold == "" {
+					hold, _ = service.HoldClipboard()
+				}
+			}
+			if during == "read" {
+				clip.onRead = take
+			} else {
+				relay.onTargets = take
+			}
+			service.syncClipboard(ctx)
+			if hold == "" || len(relay.sent) != 0 {
+				t.Fatalf("hold %q, sent %d during a manual transfer", hold, len(relay.sent))
+			}
+			clip.onRead, relay.onTargets = nil, nil
+			service.ReleaseClipboard(hold)
+			service.syncClipboard(ctx)
+			if len(relay.sent) != 0 {
+				t.Fatalf("the window's text was sent again after its hold: %d", len(relay.sent))
+			}
+		})
+	}
+}
+
+// The window can take a hold while the daemon reads the clipboard's count before a write; the daemon checks again and
+// does not write over what the window is putting there. The item is received after the hold.
+func TestHoldTakenBeforeAWriteStopsIt(t *testing.T) {
+	key := serviceKey(t)
+	relay := clipboardItem(t, key, "from the desktop")
+	clip := &countingClipboard{fakeClipboard: fakeClipboard{text: "before"}, count: 7}
+	service, _ := serviceFor(t, key, relay, nil, Settings{AutoAccept: true, Clipboard: true}, clip)
+	var hold string
+	clip.onCount = func() {
+		if hold == "" {
+			hold, _ = service.HoldClipboard()
+		}
+	}
+	ctx := context.Background()
+	service.poll(ctx)
+	if hold == "" || len(clip.writes) != 0 || len(relay.completed) != 0 {
+		t.Fatalf("hold %q: wrote %v completed %v during a manual transfer", hold, clip.writes, relay.completed)
+	}
+	clip.onCount = nil
+	service.ReleaseClipboard(hold)
+	service.poll(ctx)
+	if len(clip.writes) != 1 || len(relay.completed) != 1 {
+		t.Fatalf("after the hold: wrote %v completed %v", clip.writes, relay.completed)
 	}
 }

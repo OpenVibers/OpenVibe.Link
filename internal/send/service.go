@@ -261,11 +261,20 @@ func (s *Service) handle(ctx context.Context, settings Settings, item waiting) {
 		}
 		text := string(packed.Data)
 		before, countErr := ReadChangeCount(ctx, s.opt.Clipboard)
+		if s.clipboardHeld() {
+			// The window took a hold while the count was read: it is putting its own text there now.
+			return
+		}
 		if err := s.opt.Clipboard.Write(ctx, text); err != nil {
 			s.opt.Log.Warn("copied text could not be put on the clipboard", "err", err)
 			s.inspect(item, settings)
 			return
 		}
+		// Remembered as received even when the write cannot be confirmed below: if it landed after all, the next sync
+		// must not send it back out as a copy made here.
+		s.mu.Lock()
+		s.clipKnown = text
+		s.mu.Unlock()
 		if !s.landed(ctx, text, before, countErr) {
 			// The sender keeps waiting and the item stays in the window, rather than being reported as delivered.
 			s.opt.Log.Warn("copied text did not reach the clipboard", "id", item.id)
@@ -484,6 +493,10 @@ func (s *Service) syncClipboard(ctx context.Context) {
 		if err != nil {
 			s.opt.Log.Debug("a clipboard item could not be sealed", "machine", machine.ID, "err", err)
 			continue
+		}
+		if s.clipboardHeld() {
+			// The window took a hold while the clipboard was read or the machines were listed: this is its text.
+			break
 		}
 		if err := s.opt.Relay.Send(ctx, machine.ID, base64.StdEncoding.EncodeToString(sealed)); err != nil {
 			s.opt.Log.Debug("a clipboard item was not sent", "machine", machine.ID, "err", err)
