@@ -471,11 +471,14 @@ is a `copilot: true` click: it waits as a proposal, as on a real machine.
 | `pending` | a click the owner must accept; they accept after 2.5 s | `held: true` (nothing happened while it waited), then `landed_on: "fixture"` |
 | `refusal` | the owner skips the click | `answer: "skipped"`, `landed_on: null` |
 | `deadline` | nobody answers within the 1.5 s deadline; an accept comes later | `answer: "not_allowed"`, `landed_on: null` |
-| `offline` | the core goes quiet while the click waits, then comes back; an accept comes later | `answer: "local_stop"`, `windows_ended: true`, `landed_on: null` |
+| `offline` | the core goes quiet while the click waits, then comes back; an accept comes later | `answer: "local_stop"`, `answers: 1`, `windows_ended: true`, `landed_on: null` |
 | `owner_focus` | a second window, standing for the owner's work, holds the focus; the agent clicks the fixture | `focus_kept`: whether the owner's window still has the focus |
 | `accessibility` | the desk is asked for the window's name and box | `name`, `box`, `box_exact`, `box_shows_fixture`; `tree: "unsupported"` |
 
 - A click that should not run but reached the window makes the record `failed`.
+- `answers` counts what the machine answered for a click the owner must accept. More than one makes the record
+  `failed`: something ran after the first answer. After `offline` the stop has ended the window, so a late
+  accept that runs can no longer land on it. Only its second answer shows that it ran.
 - What nothing confirmed is `unknown`.
 - `window_changed` asks whether the change reaches inside the window. A window manager that focuses the window on a
   click repaints its frame, which is a change on the desk, not in the window. A window that moved during the click

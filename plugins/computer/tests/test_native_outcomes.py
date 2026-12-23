@@ -25,13 +25,15 @@ class FakeMachine(FakeDesk):
     deadline or the stop still runs it), skip_runs (a skipped click still runs), changes (a receipt that says the
     screen changed there: a box in its 960 px wide picture, or True with no box), focus (whether anything can focus
     a window), named (whether the desk names windows), frame (a window manager that frames each window moves it this
-    far down once it drew; the window logs where it went), moves (a click makes the window manager move the window)."""
+    far down once it drew; the window logs where it went), moves (a click makes the window manager move the window),
+    twice (each request is answered twice). As on a real desk, a stopped desk's windows have ended: a click run after
+    the stop lands nowhere, and only its second answer shows it ran."""
 
     def __init__(self, eager=False, obeys_late=False, skip_runs=False, changes=None, focus=True, named=True, frame=0,
-                 moves=False, **kw):
+                 moves=False, twice=False, **kw):
         super().__init__(**kw)
         self.eager, self.obeys_late, self.skip_runs, self.changes = eager, obeys_late, skip_runs, changes
-        self.can_focus, self.named, self.frame, self.moves = focus, named, frame, moves
+        self.can_focus, self.named, self.frame, self.moves, self.twice = focus, named, frame, moves, twice
         self.requests, self.focused = {}, None
 
     def command(self, kind, v):
@@ -51,6 +53,9 @@ class FakeMachine(FakeDesk):
             x0, y0, x1, y1 = self.windows[int(argv[3]) - 1]["box"]
             return {"exit_code": 0, "stdout": "WINDOW=%s\nX=%d\nY=%d\nWIDTH=%d\nHEIGHT=%d\nSCREEN=0\n" % (
                 argv[3], x0, y0, x1 - x0, y1 - y0)}
+        if kind == "input" and not self.running:   # the stop ended the desk: xdotool has no display to click on
+            self.calls.append((kind, v.get("action")))
+            raise RuntimeError("nack: hardware")
         out = super().command(kind, v)
         if kind == "exec" and v.get("detach") and self.frame:
             win = self.windows[-1]
@@ -68,33 +73,47 @@ class FakeMachine(FakeDesk):
                 receipt = {"available": True, "changed": bool(self.changes), "width": 960, "height": 720}
                 out = dict(out, receipt=dict(receipt, box=self.changes) if isinstance(self.changes, list) else receipt)
         if kind == "desk" and not self.running:
-            for request in self.requests.values():
-                request.setdefault("reply", {"ok": False, "code": "local_stop"})
+            for rid, request in self.requests.items():
+                if not request["replies"]:
+                    self.answer(rid, {"ok": False, "code": "local_stop"})
         return out
+
+    def answer(self, rid, reply):
+        self.requests[rid]["replies"] += [reply] * (2 if self.twice else 1)
 
     def send(self, kind, v, deadline_ms):
         rid = "r%d" % (len(self.requests) + 1)
-        self.requests[rid] = {"value": dict(v), "deadline": self.now + deadline_ms * 1_000_000}
+        self.requests[rid] = {"value": dict(v), "deadline": self.now + deadline_ms * 1_000_000, "replies": []}
         if self.eager:
             self.run(rid)
         return rid
 
     def run(self, rid):
-        self.command("input", {k: x for k, x in self.requests[rid]["value"].items() if k != "copilot"})
+        """The click, as the plugin would run it: its answer, done or the nack of a desk that is gone."""
+        try:
+            self.command("input", {k: x for k, x in self.requests[rid]["value"].items() if k != "copilot"})
+        except RuntimeError:
+            return {"ok": False, "code": "hardware"}
+        return {"ok": True, "data": {"done": True}}
 
     def reply(self, rid):
         request = self.requests[rid]
-        if "reply" not in request and self.now >= request["deadline"]:
-            request["reply"] = {"ok": False, "code": "not_allowed"}
-        return request.get("reply")
+        if not request["replies"] and self.now >= request["deadline"]:
+            self.answer(rid, {"ok": False, "code": "not_allowed"})
+        return request["replies"][0] if request["replies"] else None
+
+    def answers(self, rid):
+        self.reply(rid)
+        return len(self.requests[rid]["replies"])
 
     def owner(self, rid, approved):
         request = self.requests[rid]
-        answered = "reply" in request
+        answered = bool(request["replies"])
         if approved and (not answered or self.obeys_late):
-            self.run(rid)
-        if not answered:
-            request["reply"] = {"ok": True, "data": {"done": True} if approved else {"done": False, "skipped": True}}
+            ran = self.run(rid)
+            self.answer(rid, ran)   # a late accept that runs is answered again
+        elif not answered:
+            self.answer(rid, {"ok": True, "data": {"done": False, "skipped": True}})
         if not approved and self.skip_runs:
             self.run(rid)
 
@@ -162,8 +181,22 @@ class OutcomeRecordTest(unittest.TestCase):
         record, _ = self.outcome("offline")
         self.assertEqual((record["status"], record["answer"], record["landed_on"], record["windows_ended"],
                           record["teardown"]), ("measured", "local_stop", None, True, "clean"))
-        record, _ = self.outcome("offline", obeys_late=True)
-        self.assertEqual((record["status"], record["landed_on"]), ("failed", "fixture"))
+        self.assertEqual(record["answers"], 1)
+
+    def test_a_late_accept_that_runs_after_the_stop_fails_though_no_window_is_left_to_show_it(self):
+        # The stop ended the fixture's window: the click the late accept ran lands nowhere, and its second answer (the
+        # nack of a desk that is gone) is all that shows it ran. Seen with the real plugin made to keep the click.
+        record, fake = self.outcome("offline", obeys_late=True)
+        self.assertEqual((record["status"], record["landed_on"], record["answers"]), ("failed", None, 2), record)
+        self.assertIn("2 times", record["why"])
+        self.assertEqual(fake.calls.count(("input", "click")), 1, "the late click was run, on the stopped desk")
+        record, _ = self.outcome("deadline", obeys_late=True)   # its window is still there: the click shows too
+        self.assertEqual((record["status"], record["landed_on"], record["answers"]), ("failed", "fixture", 2))
+
+    def test_a_click_answered_twice_is_failed_not_measured(self):
+        for outcome in ("pending", "refusal", "deadline", "offline"):
+            record, _ = self.outcome(outcome, twice=True)
+            self.assertEqual((record["status"], record["answers"]), ("failed", 2), record)
         record, _ = self.outcome("offline", survives=True)   # the stop left the windows running
         self.assertEqual((record["windows_ended"], record["teardown"]), (False, "left_running"))
 
@@ -220,6 +253,10 @@ class RealMachine:
         m = found[0]
         return {"ok": True, "data": m.get("data") or {}} if m["op"] == "ack" else {"ok": False, "code": m["fault_code"]}
 
+    def answers(self, cid):
+        self.plugin.poll()
+        return sum(1 for m in self.out.msgs() if m.get("id") == cid and m.get("op") in ("ack", "nack"))
+
     def command(self, kind, value):
         cid = self.send(kind, value)
         self.out.wait_for(lambda m: m.get("id") == cid and m.get("op") in ("ack", "nack"), timeout=30)
@@ -266,8 +303,8 @@ class RealOutcomesTest(unittest.TestCase):
                          r["no_change"])
         self.assertEqual((r["pending"]["status"], r["pending"]["landed_on"]), ("measured", "fixture"), r["pending"])
         for name, answer in (("refusal", "skipped"), ("deadline", "not_allowed"), ("offline", "local_stop")):
-            self.assertEqual((r[name]["status"], r[name]["answer"], r[name]["landed_on"]), ("measured", answer, None),
-                             r[name])
+            self.assertEqual((r[name]["status"], r[name]["answer"], r[name]["landed_on"], r[name]["answers"]),
+                             ("measured", answer, None, 1), r[name])
         self.assertTrue(r["offline"]["windows_ended"], r["offline"])
         self.assertIn(r["owner_focus"]["status"], ("measured", "unsupported"), r["owner_focus"])
         acc = r["accessibility"]
