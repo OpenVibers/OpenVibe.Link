@@ -33,10 +33,15 @@ class Pipe:
         slot[1] = {"id": msg["id"], "result": {}}
         slot[0].set()
 
+    def close(self):
+        self.browser.proc.ended = True   # Chrome exits with its pipe
+
 
 class Running:
+    ended, stderr = False, None
+
     def poll(self):
-        return None
+        return 0 if self.ended else None
 
 
 class PipeBrowser(Browser):
@@ -149,6 +154,60 @@ class TakeoverTest(unittest.TestCase):
         self.assertEqual(done, [True])
         b.call("Page.captureScreenshot")   # another thread, outside any step: the person's live view keeps working
         self.assertEqual(b.out.sent, ["Page.captureScreenshot"])
+
+    def test_the_idle_close_waits_while_the_person_has_the_browser(self):
+        self.boot("trusted")
+        reply(self.out, self.cmd({"action": "read"}))
+        self.take(True)
+        self.made[0].used_at = 1.0   # the agent's last step was long ago: the person has been working in its tabs since
+        self.plugin.poll()
+        self.assertFalse(self.made[0].retired, "the idle close shut the person's browser under them")
+        self.assertIs(self.plugin.browser, self.made[0])
+        self.take(False)
+        self.plugin.poll()   # given back: the idle close counts from the hand back
+        self.assertIs(self.plugin.browser, self.made[0])
+        self.made[0].used_at = 1.0
+        self.plugin.poll()   # given back and idle since: closed as before
+        self.assertIsNone(self.plugin.browser)
+        self.assertTrue(self.made[0].retired)
+
+    def test_a_step_sent_while_the_person_had_it_never_runs_after_the_hand_back(self):
+        self.boot("ask")
+        self.take(True)
+        cid = self.cmd({"action": "click", "selector": "#go"})
+        self.out.wait_for(lambda m: m.get("op") == "event" and m.get("name") == "approval" and m.get("id") == cid)
+        self.take(False)
+        self.plugin.on_approval(cid, True)
+        r = reply(self.out, cid)
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_ready"))
+        self.assertEqual(self.inputs(), [])
+
+    def test_a_step_waiting_to_replace_the_browser_does_not_close_it_after_the_takeover(self):
+        # A step for a task with other origins replaces the browser. It waits for the browser lock (a desk's browser
+        # starting holds it); the person takes over meanwhile: their browser stays, the step is refused.
+        self.boot("trusted")
+        reply(self.out, self.cmd({"action": "read"}))
+        real, waiting = threading.Lock(), threading.Event()
+
+        class Contended:
+            def __enter__(self):
+                if not real.acquire(blocking=False):
+                    waiting.set()
+                    real.acquire()
+
+            def __exit__(self, *exc):
+                real.release()
+        self.plugin.browser_mu = Contended()
+        real.acquire()   # a desk's browser is starting
+        cid = self.cmd({"action": "read", "origins": ["https://example.org"]})
+        self.assertTrue(waiting.wait(10))
+        self.take(True)
+        real.release()
+        r = reply(self.out, cid)
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_ready"))
+        self.assertFalse(self.made[0].retired, "the person's browser was closed under them")
+        self.assertIs(self.plugin.browser, self.made[0])
+        self.assertEqual(len(self.made), 1, "no browser was started in its place")
 
 
 if __name__ == "__main__":

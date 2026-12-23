@@ -129,10 +129,12 @@ Link's window lists the agent's browser on this machine under Running now, with 
 over** makes those tabs the person's:
 
 - every new `browser` step on this machine's own browser is refused with `not_ready` ("the person took over this
-  browser"), `close` too, so the browser is never closed under them;
-- a step already running stops at its next message to the browser, so it cannot click or type again;
-- a step sent before the takeover (waiting for its approval, or for the browser) is refused even after the hand back:
-  the agent sends it again, against the page as the person left it.
+  browser"), `close` too, and the idle close waits, so the browser is never closed under them (its idle time counts
+  again from the hand back);
+- a step already running stops at its next message to the browser, so it cannot click or type again, and one waiting
+  to replace the browser for another task's origins leaves it alone;
+- a step sent before the takeover or during it (waiting for its approval, or for the browser) is refused even after
+  the hand back: the agent sends it again, against the page as the person left it.
 
 **Give back** lets new steps run. The window sends the takeover to the plugin as the Node's own `takeover` message,
 never as a command, so nothing from the network can take the browser over or give it back. The plugin's sensors carry

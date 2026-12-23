@@ -923,7 +923,8 @@ class Computer(Plugin):
     def poll(self):
         now = self.clock()
         b = self.browser
-        if b is not None and b.alive() and b.used_at and time.monotonic() - b.used_at > self.browser_idle_s:
+        # While the person has the agent's browser (on_takeover) its tabs are theirs: it is never idle-closed under them.
+        if b is not None and not self.browser_held and b.alive() and b.used_at and time.monotonic() - b.used_at > self.browser_idle_s:
             self._close_browser()
         # A desk no command used for desk_idle_s is stopped: an agent that crashed or restarted mid-task never ran its
         # own stop, and a desk left running would hold its share of the machine and its browser's sessions.
@@ -2243,9 +2244,14 @@ class Computer(Plugin):
         browser step on this machine's own browser is refused, and a step already queued or running stops at its next
         message to the browser. Desks are not affected: a person takes one over through its live screen."""
         with self.mu:
-            if taken and not self.browser_held:
+            # Both changes raise the epoch: a step sent while the person had the browser was meant for a page they may
+            # have changed, so it never runs after the hand back either.
+            if bool(taken) != self.browser_held:
                 self.browser_epoch += 1
             self.browser_held = bool(taken)
+        b = self.browser
+        if not taken and b is not None and getattr(b, "used_at", None):
+            b.used_at = time.monotonic()   # the idle close counts from the hand back, not from the agent's last step
         self.log("the person %s the agent's browser", "took over" if taken else "gave back")
 
     def _browser_fence(self, epoch):
@@ -2255,7 +2261,7 @@ class Computer(Plugin):
         if held:
             raise BrowserError("not_ready", "the person took over this browser: wait until they give it back in Link")
         if epoch != now:
-            raise BrowserError("not_ready", "the person took over this browser after this step was sent: send it again")
+            raise BrowserError("not_ready", "the person took over this browser after this step was sent, or while it was sent: send it again")
 
     def on_tray(self, attached, ttl_s):
         try:
@@ -2837,6 +2843,11 @@ class Computer(Plugin):
             if env:   # on a desk: its own browser (shown on a whole desk, headless on a browser desk)
                 return self._desk_browser(desk, binary, env, origins)
             with self.browser_mu:
+                # It may have waited for this lock while the person took over: never replace or start their browser then.
+                try:
+                    self._browser_fence(epoch)
+                except BrowserError as e:
+                    raise Fault(e.code, e.message)
                 if getattr(self.browser, "retired", False):
                     raise Fault("not_ready", "close this browser again before reopening it")
                 if self.browser is not None and self.browser.alive() and origins is not None and self.browser.allowed_origins != tuple(origins):
