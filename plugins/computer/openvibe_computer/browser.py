@@ -269,13 +269,19 @@ PICK_JS = """
 STATE_JS = """
   const blocked = (e) => (e.matches(':disabled') || e.closest('[inert]') || e.closest('[aria-disabled="true"]')) ? 'disabled'
     : (shown(e) ? '' : 'hidden');
+  // On top when a person's pointer reaches it at the middle of any of its boxes: a link that wraps onto a second line
+  // has two boxes, and the middle of both together is often the plain words between them.
   const onTop = (e) => {
-    const r = e.getBoundingClientRect();
-    const x = (Math.max(0, r.left) + Math.min(innerWidth, r.right)) / 2, y = (Math.max(0, r.top) + Math.min(innerHeight, r.bottom)) / 2;
-    const top = document.elementFromPoint(x, y);
-    const label = top && top.closest ? top.closest('label') : null;
-    if (top === e || (top && e.contains(top)) || (label && label.control === e)) return null;
-    return top ? { tag: top.tagName.toLowerCase(), role: top.getAttribute('role') || '' } : { tag: '', role: '' };   // nothing there: off the page
+    const mine = (top) => { const label = top && top.closest ? top.closest('label') : null;
+      return top === e || (top && e.contains(top)) || (label && label.control === e); };
+    let first;
+    for (const r of [...e.getClientRects()].slice(0, 16).concat([e.getBoundingClientRect()])) {
+      if (r.right <= 0 || r.bottom <= 0 || r.left >= innerWidth || r.top >= innerHeight) continue;
+      const top = document.elementFromPoint((Math.max(0, r.left) + Math.min(innerWidth, r.right)) / 2, (Math.max(0, r.top) + Math.min(innerHeight, r.bottom)) / 2);
+      if (mine(top)) return null;
+      if (first === undefined) first = top;
+    }
+    return first ? { tag: first.tagName.toLowerCase(), role: first.getAttribute('role') || '' } : { tag: '', role: '' };   // nothing there: off the page
   };
 """
 
@@ -291,22 +297,33 @@ CLICK_JS = """((selector, text) => {""" + PICK_JS + STATE_JS + """
 })(%s, %s)"""
 
 # A field takes typed words only when it is shown, enabled, editable, and holds the keyboard focus once focused: typed
-# words go wherever the focus is, so a field that did not take it would send them to another field.
-FOCUS_JS = """((selector) => {
-  const el = document.querySelector(selector);
-  const shown = (e) => { const r = e.getClientRects(); if (!r.length) return false; const cs = getComputedStyle(e); return cs.visibility !== 'hidden' && cs.display !== 'none'; };""" + STATE_JS + """
+# words go wherever the focus is, so a field that did not take it would send them to another field. It is picked the way
+# a click picks (the first shown match). A custom element (a design system's <sl-input> or <md-filled-text-field>) hands
+# its focus to a field inside it: that inner field is the one checked and cleared, since it takes the words.
+FOCUS_JS = """((selector) => { const text = '';""" + PICK_JS + STATE_JS + """
   if (!el) return { state: 'not_found' };
   const no = blocked(el);
   if (no) return { state: no };
-  const typed = el.isContentEditable || el.tagName === 'TEXTAREA'
-    || (el.tagName === 'INPUT' && !['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'image', 'range', 'color', 'hidden'].includes(el.type));
-  if (!typed) return { state: 'not_text' };
-  if (el.readOnly) return { state: 'read_only' };
+  const typed = (e) => e.isContentEditable || e.tagName === 'TEXTAREA'
+    || (e.tagName === 'INPUT' && !['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'image', 'range', 'color', 'hidden'].includes(e.type));
+  const custom = el.tagName.includes('-');
+  if (!custom && !typed(el)) return { state: 'not_text' };
+  if (!custom && el.readOnly) return { state: 'read_only' };
   el.scrollIntoView({ block: 'center' });
   el.focus();
-  if (!(document.activeElement === el || el.contains(document.activeElement))) return { state: 'not_focused' };
-  if ('value' in el) { el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); }
-  else el.textContent = '';
+  let at = document.activeElement;
+  while (at && at.shadowRoot && at.shadowRoot.activeElement) at = at.shadowRoot.activeElement;
+  const within = (n) => { for (; n; n = n.parentNode || n.host) if (n === el) return true; return false; };
+  if (!within(at)) return { state: 'not_focused' };
+  // Inside a custom element: the focused inner field, unless its inside is closed to the page (then the element itself).
+  const field = custom && at !== el ? at : el;
+  if (field !== el) {
+    if (field.matches(':disabled')) return { state: 'disabled' };
+    if (!typed(field)) return { state: 'not_text' };
+    if (field.readOnly) return { state: 'read_only' };
+  }
+  if ('value' in field) { field.value = ''; field.dispatchEvent(new Event('input', { bubbles: true, composed: true })); }
+  else if (field.isContentEditable) field.textContent = '';   // never a custom element's own children
   return { state: 'done' };
 })(%s)"""
 

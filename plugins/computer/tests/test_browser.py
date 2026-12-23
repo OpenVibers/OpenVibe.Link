@@ -710,6 +710,18 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                     b"<input id=thief><input id=other><input id=ok>"
                     b"<script>for (const b of document.querySelectorAll('button')) b.addEventListener('click', () => { log.textContent += b.id + ' '; });"
                     b"thief.addEventListener('focus', () => other.focus());</script>",
+        # Controls a person can use that the first checks refused: a link that wraps onto a second line (the middle of
+        # its two boxes together is the paragraph's own words), a field whose first match is a closed menu's hidden
+        # copy, and a design system's custom field that hands its focus to an input inside it.
+        "/reachable": b"<!doctype html><title>Reachable</title><p id=log></p>"
+                      b"<p style='width:20ch;font:16px/20px monospace;margin:0'>aaaaaaaaaaaaaa <a id=wrap href='#w' "
+                      b"onclick=\"log.textContent += 'wrap '; return false\">Open next page</a> bbbbbbbbbb</p>"
+                      b"<div style='display:none'><input name=email id=mob></div><input name=email id=desk>"
+                      b"<my-field id=cf></my-field><my-field id=cfro ro></my-field>"
+                      b"<script>customElements.define('my-field', class extends HTMLElement { connectedCallback() {"
+                      b" const r = this.attachShadow({ mode: 'open', delegatesFocus: true });"
+                      b" r.innerHTML = this.hasAttribute('ro') ? '<input readonly value=kept>' : '<input>'; }"
+                      b" get inner() { return this.shadowRoot.querySelector('input').value; } });</script>",
     }
 
     def do_GET(self):
@@ -845,6 +857,32 @@ class RealBrowserTest(unittest.TestCase):
         b.click(selector="#save")
         self.assertEqual(b._eval("log.textContent"), "save ", "once uncovered, the same click lands")
         self.assertEqual(b.click(text="Next")["title"], "Two", "a text click follows the shown link")
+
+    def test_a_control_a_person_can_use_is_not_refused(self):
+        # The checks above must not refuse what a person can use: a wrapped link (two boxes; the middle of both is the
+        # paragraph), the shown one of two fields with one selector (the docs: the first shown match is the target, as
+        # for a click), and a custom field whose focus goes to its inner input (its inner field is what is checked).
+        srv = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        base = "http://127.0.0.1:%d" % srv.server_address[1]
+        profile = __import__("tempfile").mkdtemp(prefix="ov-browser-")
+        self.addCleanup(lambda: shutil.rmtree(profile, ignore_errors=True))
+        b = Browser(self.binary(), profile, extra_args=["--no-sandbox"] if os.environ.get("CI") else [])
+        self.addCleanup(b.close)
+        b.open(base + "/reachable")
+        self.assertEqual(b._eval("wrap.getClientRects().length"), 2, "the fixture's link wraps onto a second line")
+        b.click(selector="#wrap")
+        b.click(text="Open next page")
+        self.assertEqual(b._eval("log.textContent"), "wrap wrap ", "a wrapped link is clicked, by selector and by text")
+        self.assertEqual(b.fill("input[name=email]", "a@b.example")["receipt"], {"outcome": "input_sent"})
+        self.assertEqual(b._eval("[mob.value, desk.value]"), ["", "a@b.example"], "the shown field took the words")
+        self.assertEqual(b.fill("my-field#cf", "hello")["receipt"], {"outcome": "input_sent"})
+        self.assertEqual(b._eval("cf.inner"), "hello")
+        with self.assertRaises(BrowserError) as e:
+            b.fill("my-field#cfro", "typed words")
+        self.assertTrue(e.exception.message.startswith("read_only: my-field#cfro "), e.exception.message)
+        self.assertEqual(b._eval("[cfro.inner, cfro.childNodes.length]"), ["kept", 0], "nothing typed, nothing cleared")
 
     def test_a_page_check_draws_the_page_as_a_phone_and_a_desktop(self):
         # Plan §AD.25 (Design's eyes): one page at 390 and 1280 px, dark and light: what sticks out, small targets on a

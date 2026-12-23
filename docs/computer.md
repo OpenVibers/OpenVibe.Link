@@ -320,8 +320,10 @@ text and keys are passed to the tool as arguments, never through a shell, and `k
   list or a dialog over the Save button) is refused with `bad_value`. So is a field that is read-only, takes no typed
   words, or does not take the keyboard focus, since typed words go wherever the focus is. Nothing is clicked or typed.
   The message starts with the state: `disabled`, `hidden`, `covered` (with the covering element's tag and role, never
-  its words), `read_only`, `not_text` or `not_focused`. Among several matches, the first one shown is the target.
-  The origins check picks the same one.
+  its words), `read_only`, `not_text` or `not_focused`. Among several matches, the first one shown is the target, for
+  `click` and `fill` alike. The origins check picks the same one. A control counts as on top when any of its boxes is
+  (a link that wraps onto a second line has two), and a custom field that hands its focus to an input inside it is
+  checked by that input.
 - **Popups and new tabs** (Link v0.24.0). A page the page opens, such as a "Sign in with Google" popup or a link to a
   new tab, comes to the front. The agent reads and acts on it, and a browser desk shows it, with `"page": "opened"` in
   the receipt. When it closes (a sign-in popup closes itself), the page it came from is in front again
