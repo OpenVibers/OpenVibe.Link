@@ -271,6 +271,32 @@ FOCUS_JS = """((selector) => {
   return true;
 })(%s)"""
 
+# Sign-ins are the person's or the Companion's (blind_fill), never the agent's typing (plan 315). With a selector: is
+# that field a sign-in field ('signin', 'ok' or 'none'), asked before it is focused or cleared. With null: where typed
+# words would go now, followed into open shadow roots and same-origin frames; a frame from another site or a closed
+# component cannot be read, so it is 'unknown'. Run in an isolated world, so the page's own script cannot answer.
+SIGNIN_JS = """((selector) => {
+  const words = /passw(or)?d|passcode|one.?time.?(code|password)|\\botp\\b|verification.?code/i;
+  const signin = (e) => e.localName === 'input' && (e.type === 'password'
+    || /(^|\\s)(current-password|new-password|one-time-code)(\\s|$)/i.test(e.getAttribute('autocomplete') || '')
+    || words.test(['name', 'id', 'placeholder', 'aria-label'].map((a) => e.getAttribute(a) || '').join(' ')));
+  if (selector !== null) { let el = null; try { el = document.querySelector(selector); } catch (_) {} return !el ? 'none' : signin(el) ? 'signin' : 'ok'; }
+  let el = document.activeElement;
+  for (let depth = 0; depth < 16; depth++) {
+    if (!el) return 'ok';
+    if (signin(el)) return 'signin';
+    if (el.shadowRoot) { if (!el.shadowRoot.activeElement) return 'ok'; el = el.shadowRoot.activeElement; continue; }
+    if (el.localName === 'iframe' || el.localName === 'frame') {
+      let doc = null; try { doc = el.contentDocument; } catch (_) {}
+      if (!doc) return 'unknown';
+      el = doc.activeElement; continue;
+    }
+    if (el.localName.includes('-') && !el.isContentEditable) return 'unknown';
+    return 'ok';
+  }
+  return 'unknown';
+})(%s)"""
+
 # What a click would follow, read before it is clicked (the origins gate): the same match as CLICK_JS,
 # then the nearest link's address, or null when the target is no link. Read-only: nothing is clicked.
 TARGET_JS = """((selector, text) => {
@@ -934,11 +960,34 @@ class Browser:
         self._settle()
         return self._with_receipt(before)
 
+    def _signin_guard(self, selector=None):
+        """Refuse (not_allowed) typing into a sign-in field, or where the check cannot see. A failed check, a missing
+        world or an odd answer refuses too: never read as 'not a sign-in'."""
+        try:
+            frame_id = self.call("Page.getFrameTree").get("frameTree", {}).get("frame", {}).get("id")
+            world = self.call("Page.createIsolatedWorld", {"frameId": frame_id, "grantUniveralAccess": False}) if frame_id else {}
+            answer = self._eval(SIGNIN_JS % json.dumps(selector), context_id=world["executionContextId"], sanitize_errors=True)
+        except (BrowserError, KeyError, AttributeError, TypeError):
+            answer = None
+        if answer in ("ok", "none"):
+            return
+        if answer == "signin":
+            raise BrowserError("not_allowed", "that is a sign-in field (a password or a one-time code): the agent does "
+                               "not type there. Sign in yourself, or with a blind fill you approve in the Companion")
+        raise BrowserError("not_allowed", "nothing was typed: this cannot check the field the words would go to "
+                           "(a frame from another site, or a closed part of the page)")
+
+    def _type(self, text):
+        """Type text where the focus is, after the sign-in check (the twin of fill's: right before the words go)."""
+        self._signin_guard()
+        self.call("Input.insertText", {"text": text})
+
     def fill(self, selector, text):
         self._need()
+        self._signin_guard(selector)   # before it is focused and cleared: a person's typed password stays
         if not self._eval(FOCUS_JS % json.dumps(selector)):
             raise BrowserError("bad_value", "nothing on the page matches %s" % selector)
-        self.call("Input.insertText", {"text": text})
+        self._type(text)
         # Report dispatch, not whether the page accepted or saved the value. Do not read back even visible content:
         # script on the page may echo the filled value or update the active field with private information.
         return {"done": True, "selector": selector, "chars": len(text), "receipt": {"outcome": "input_sent"}}
@@ -946,6 +995,8 @@ class Browser:
     def press(self, key):
         self._need()
         code, text = KEY_CODES[key]
+        if text and text.isprintable():
+            self._signin_guard()   # Space types words; Enter and Tab move or send
         before = self._before()
         self._mark()
         base = {"key": key, "code": key if key != "Space" else "Space", "windowsVirtualKeyCode": code, "nativeVirtualKeyCode": code}
@@ -1065,7 +1116,7 @@ class Browser:
     def insert(self, text):
         """Type text where the page's focus is."""
         self.page()
-        self.call("Input.insertText", {"text": text})
+        self._type(text)
         return {"done": True}
 
     def keys(self, chord):
@@ -1079,6 +1130,8 @@ class Browser:
         if key is None:
             raise BrowserError("unsupported", "the key %s is not supported on a browser desk" % parts[-1])
         self.page()
+        if key[3] and key[3].isprintable() and not bits & 7:
+            self._signin_guard()   # a key that types words, checked before any key goes down
         before = self._before()
         self._mark()
         held = 0

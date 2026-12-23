@@ -556,6 +556,68 @@ class BlindFillCDPTest(unittest.TestCase):
         self.assertEqual(b.blind_fill("fr_01JAB2C3D4E5F6G7H8J9K0MNPQ","https://example.org","u","p"),{"outcome":"failed","reason":"origin_changed"})
 
 
+class SignInGuardTest(unittest.TestCase):
+    """Plan 315: the agent never types into a sign-in field. A check that fails or answers oddly refuses."""
+
+    def browser(self, answers):
+        b = Browser.__new__(Browser)
+        b._need = b.start = b._follow = b._mark = lambda: None
+        b.used_at = 0
+        self.sent, self.evals = [], []
+        b.call = lambda method, params=None, **kw: self.sent.append(method) or {"frameTree": {"frame": {"id": "top"}}, "executionContextId": 5}
+
+        def _eval(script, **kw):
+            self.evals.append((script[:40], kw))
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        b._eval = _eval
+        return b
+
+    def refused(self, fn):
+        with self.assertRaises(BrowserError) as caught:
+            fn()
+        self.assertEqual(caught.exception.code, "not_allowed")
+        self.assertNotIn("Input.insertText", self.sent, "nothing was typed")
+        return caught.exception.message
+
+    def test_a_failed_or_odd_check_refuses(self):
+        for answer in (BrowserError("bad_value", "the browser refused the page script"), None, "maybe", {"ok": True}):
+            b = self.browser([answer])
+            self.assertIn("cannot check", self.refused(lambda: b.insert("words")), answer)
+        b = self.browser(["ok"])
+        b.call = lambda method, params=None, **kw: self.sent.append(method) or {}
+        self.assertIn("cannot check", self.refused(lambda: b.insert("words")), "no frame or no isolated world")
+
+    def test_fill_asks_before_focusing_and_again_right_before_typing(self):
+        b = self.browser(["signin"])
+        self.assertIn("sign-in field", self.refused(lambda: b.fill("#pw", "words")))
+        self.assertEqual(len(self.evals), 1, "the field is never focused or cleared")
+        self.assertEqual(self.evals[0][1], {"context_id": 5, "sanitize_errors": True}, "asked in an isolated world")
+        # The field passes, then the focus moves to a password field: refused right before the words go.
+        b = self.browser(["ok", True, "signin"])
+        self.refused(lambda: b.fill("#name", "words"))
+        b = self.browser(["ok", True, "ok"])
+        self.assertTrue(b.fill("#name", "words")["done"])
+        self.assertEqual(self.sent.count("Input.insertText"), 1)
+
+    def test_keys_that_type_words_are_checked_and_others_are_not(self):
+        b = self.browser(["signin"])
+        b._before = lambda: {}
+        self.refused(lambda: b.press("Space"))
+        self.assertNotIn("Input.dispatchKeyEvent", self.sent)
+        self.refused(lambda: self.browser(["signin"]).keys("a"))
+        self.assertNotIn("Input.dispatchKeyEvent", self.sent, "no key went down, not even a modifier")
+        self.refused(lambda: self.browser(["signin"]).keys("shift+a"))
+        self.assertNotIn("Input.dispatchKeyEvent", self.sent)
+        for chord in ("Return", "Tab", "BackSpace", "ctrl+a"):
+            b = self.browser([])
+            b._before, b._settle, b._receipt_only = (lambda: {}), (lambda *a: None), (lambda before: {"done": True})
+            b.keys(chord)
+            self.assertEqual(self.evals, [], chord + " types no words")
+
+
 class DownloadPolicyTest(unittest.TestCase):
     def test_the_download_behavior_sent_to_the_browser(self):
         # F4: below full the browser's own download policy is replaced with deny; at full only a desk's own folder is used.
@@ -601,6 +663,7 @@ class PageKeysTest(unittest.TestCase):
         b.start = lambda: None
         b._eval = lambda expression: {"url": "https://a/", "text": ""}
         b._settle = lambda *a: None
+        b._signin_guard = lambda selector=None: None   # its own tests: SignInGuardTest
         return b
 
     def pressed(self):
@@ -688,6 +751,18 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 b"<input type='email' placeholder='Email'><input type='checkbox' checked><a href='/two'>Second page</a>"
                 b"<button style='display:none'>Hidden</button><div id='rows'></div>"
                 b"<script>document.getElementById('go').onclick = () => { document.getElementById('rows').insertAdjacentHTML('beforeend', '<p>Row added</p>'); document.querySelector('p').remove(); };</script>",
+        # Plan 315: sign-in fields, one behind a focus thief, in shadow roots and in frames, on a page whose script
+        # lies about input types (the check runs in an isolated world).
+        "/signin": b"<!doctype html><title>Sign in</title><input id=user name=user><input id=pw type=password value=kept>"
+                   b"<input id=shown autocomplete=current-password><input id=otp autocomplete=one-time-code>"
+                   b"<input id=thief onfocus=\"document.getElementById('pw').focus()\"><div id=host></div><my-field id=closed></my-field>"
+                   b"<iframe id=same src=/pwframe></iframe><iframe id=other></iframe><script>"
+                   b"document.getElementById('host').attachShadow({mode: 'open'}).innerHTML = '<input id=inner type=password>';"
+                   b"customElements.define('my-field', class extends HTMLElement { constructor() { super();"
+                   b" this.attachShadow({mode: 'closed', delegatesFocus: true}).innerHTML = '<input>'; } });"
+                   b"document.getElementById('other').src = 'http://localhost:' + location.port + '/two';"
+                   b"Object.defineProperty(HTMLInputElement.prototype, 'type', {get() { return 'text'; }});</script>",
+        "/pwframe": b"<!doctype html><title>Frame</title><input id=p type=password>",
     }
 
     def do_GET(self):
@@ -784,6 +859,43 @@ class RealBrowserTest(unittest.TestCase):
         self.assertTrue(shot["content_b64"])
         b.close()
         self.assertFalse(b.alive())
+
+    def test_the_agent_never_types_into_a_sign_in_field(self):
+        # Plan 315: sign-ins are the person's or the Companion's blind fill. fill, typing and keys that type words are
+        # refused on a sign-in field, and where the check cannot see; nothing is typed and a typed password stays.
+        srv = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        profile = __import__("tempfile").mkdtemp(prefix="ov-browser-")
+        self.addCleanup(lambda: shutil.rmtree(profile, ignore_errors=True))
+        b = Browser(self.binary(), profile, extra_args=["--no-sandbox"] if os.environ.get("CI") else [])
+        self.addCleanup(b.close)
+        b.open("http://127.0.0.1:%d/signin" % srv.server_address[1])
+
+        def refused(fn, words):
+            with self.assertRaises(BrowserError) as caught:
+                fn()
+            self.assertEqual(caught.exception.code, "not_allowed")
+            self.assertIn(words, caught.exception.message)
+        for selector in ("#pw", "#shown", "#otp", "#thief"):
+            refused(lambda: b.fill(selector, "typed"), "sign-in field")
+        values = "[...document.querySelectorAll('input')].map(e => e.value).join('|')"
+        self.assertEqual(b._eval(values), "|kept|||", "nothing typed, the password the person typed is kept")
+        self.assertTrue(b.fill("#user", "me")["done"])
+        for focus, words in (("document.getElementById('host').shadowRoot.getElementById('inner')", "sign-in field"),
+                             ("document.getElementById('same').contentDocument.getElementById('p')", "sign-in field"),
+                             ("document.getElementById('closed')", "cannot check"),
+                             ("document.getElementById('other')", "cannot check")):
+            b._eval(focus + ".focus()")
+            refused(lambda: b.insert("typed"), words)
+            refused(lambda: b.keys("a"), words)
+            refused(lambda: b.press("Space"), words)
+        self.assertEqual(b._eval("document.getElementById('host').shadowRoot.getElementById('inner').value + "
+                                 "document.getElementById('same').contentDocument.getElementById('p').value"), "")
+        b._eval("document.getElementById('user').focus()")
+        b.insert("!")
+        b.keys("a")
+        self.assertEqual(b._eval("document.getElementById('user').value"), "me!a", "an ordinary field still types")
 
     def test_a_page_check_draws_the_page_as_a_phone_and_a_desktop(self):
         # Plan §AD.25 (Design's eyes): one page at 390 and 1280 px, dark and light: what sticks out, small targets on a
