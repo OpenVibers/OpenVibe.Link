@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -47,7 +48,7 @@ func TestDeskFirstOpenLoadsAPage(t *testing.T) {
 		t.Fatal(err)
 	}
 	sites := map[string]string{"example.com:443": strings.TrimPrefix(secure.URL, "https://"), "example.com:80": strings.TrimPrefix(plain.URL, "http://")}
-	exit := httptest.NewServer(&Endpoint{Client: &Client{Base: network.URL}, Link: node, Budget: budget, Pause: func() bool { return false },
+	endpoint := &Endpoint{Client: &Client{Base: network.URL}, Link: node, Budget: budget, Pause: func() bool { return false },
 		Dial: func(ctx context.Context, address string) (net.Conn, error) {
 			to, ok := sites[address]
 			if !ok {
@@ -55,8 +56,28 @@ func TestDeskFirstOpenLoadsAPage(t *testing.T) {
 				return nil, net.ErrClosed
 			}
 			return (&net.Dialer{}).DialContext(ctx, "tcp", to)
-		}})
+		}}
+	// httptest's Close does not wait for a hijacked (WebSocket) handler, and the exit still counts the last bytes of a
+	// closing tunnel (TLS close_notify) into the usage file. Without this wait that write raced t.TempDir's removal
+	// and CI failed with "TempDir RemoveAll cleanup: directory not empty".
+	var tunnels sync.WaitGroup
+	exit := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tunnels.Add(1)
+		defer tunnels.Done()
+		endpoint.ServeHTTP(w, r)
+	}))
 	defer exit.Close()
+	// Runs after the browser has closed its connections (deferred later, so run earlier): every tunnel on the
+	// person's computer must end once the desk lets go of it.
+	defer func() {
+		ended := make(chan struct{})
+		go func() { tunnels.Wait(); close(ended) }()
+		select {
+		case <-ended:
+		case <-time.After(5 * time.Second):
+			t.Error("a tunnel on the person's computer stayed open after the desk closed its connections")
+		}
+	}()
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
