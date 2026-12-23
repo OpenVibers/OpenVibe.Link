@@ -42,9 +42,11 @@ a key the Android Keystore holds, and nothing on the phone is backed up.
 **Stop agents on this phone** is off until you turn it on. While it is on, the app sends no photo and no location to
 any agent: the buttons are greyed out, and the app refuses the answer itself before anything is sent. **Decline**
 still works. The switch is saved as soon as you flip it, so closing the app, a crash or a reboot leaves it on until
-you turn it off; the Stay connected notification says "Agents stopped" meanwhile. While it is on (or while the phone is
-offline), each photo or location request has **Answer in a browser**, which opens the same request on
-`https://openvibe.actor/me/approvals/<id>`. The app builds that address itself and never follows a link from the request.
+you turn it off; if the phone cannot save it, the switch stays as it was and says so. While it is on, the phone stops
+telling Actor it is online, so within a minute Actor refuses a camera or location request aimed at this phone instead
+of making the agent wait for it. The Stay connected notification says "Agents stopped" meanwhile. While it is on (or
+while the phone is offline), each photo or location request has **Answer in a browser**, which opens the same request
+on `https://openvibe.actor/me/approvals/<id>`. The app builds that address itself and never follows a link from the request.
 
 Approvals and Activity need your OpenVibe account as well as the pairing: tap **Sign in to OpenVibe**. That is a public
 OAuth client (`link`) with PKCE S256 and no secret in the APK. The sign-in returns to

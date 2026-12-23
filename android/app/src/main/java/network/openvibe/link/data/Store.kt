@@ -96,11 +96,9 @@ object Store {
         prefs.edit().putBoolean("stay_connected", on).apply()
     }
 
-    /** Written synchronously: a stop must be on disk before the switch says it is on. */
-    fun stopAgents(on: Boolean) {
-        prefs.edit().putBoolean("agents_stopped", on).commit()
-        agentsStopped = on
-    }
+    /** Written synchronously, and changed only once it is on disk; false when the write failed and nothing changed. */
+    fun stopAgents(on: Boolean): Boolean =
+        PhoneStop.turn(on, save = { prefs.edit().putBoolean("agents_stopped", it).commit() }, show = { agentsStopped = it })
 
     /** Non-secret Action Center cursor: a local notification is raised at most once per item. */
     fun noticeCursor(): String = prefs.getString("notice_cursor", null)

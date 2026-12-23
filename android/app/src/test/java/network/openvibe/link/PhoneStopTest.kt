@@ -3,8 +3,11 @@ package network.openvibe.link
 import network.openvibe.link.data.ActionItem
 import network.openvibe.link.data.PhoneStop
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 /** "Stop agents on this phone": no camera or location answer leaves the app until the person resumes. */
 class PhoneStopTest {
@@ -47,5 +50,38 @@ class PhoneStopTest {
         assertNull(PhoneStop.browserPage(photo.copy(id = "")))
         assertEquals("https://openvibe.actor/me/approvals/apr_camera1",
             PhoneStop.browserPage(photo.copy(href = "https://evil.test/me/approvals/apr_camera1")))
+    }
+
+    @Test fun aStopThatCannotBeSavedIsNotShownAsOn() {
+        var shown = false
+        assertFalse(PhoneStop.turn(true, save = { false }, show = { shown = it }))
+        assertFalse("a write that failed must not make the switch say on", shown)
+        assertTrue(PhoneStop.turn(true, save = { true }, show = { shown = it }))
+        assertTrue(shown)
+        assertFalse(PhoneStop.turn(false, save = { false }, show = { shown = it }))
+        assertTrue("a resume that was not saved leaves the stop on", shown)
+    }
+
+    @Test fun theStopIsOnDiskBeforeItIsShown() {
+        val steps = mutableListOf<String>()
+        PhoneStop.turn(true, save = { steps += "save $it"; true }, show = { steps += "show $it" })
+        assertEquals(listOf("save true", "show true"), steps)
+    }
+
+    @Test fun aStoppedPhoneDoesNotTellActorItIsOnline() {
+        val device = "dev_01HZX5V8Q3K9J2M4N6P7R8S9T0"
+        assertTrue(PhoneStop.sendsPresence(false, device))
+        assertFalse(PhoneStop.sendsPresence(true, device))
+        assertFalse(PhoneStop.sendsPresence(false, "dev_short"))
+        assertFalse(PhoneStop.sendsPresence(false, ""))
+    }
+
+    @Test fun theAppUsesTheseRules() {
+        val data = File("src/main/java/network/openvibe/link/data")
+        val presence = File(data, "Api.kt").readText().substringAfter("suspend fun devicePresence(").substringBefore("Session.token()")
+        assertTrue("the heartbeat asks the stop first", presence.contains("PhoneStop.sendsPresence(Store.agentsStopped, deviceId)"))
+        val store = File(data, "Store.kt").readText().substringAfter("fun stopAgents(").substringBefore("\n\n")
+        assertTrue("the switch changes only through PhoneStop.turn", store.contains("PhoneStop.turn(") && store.contains(".commit()"))
+        assertFalse("the switch is not set beside the write", store.contains("agentsStopped = on"))
     }
 }

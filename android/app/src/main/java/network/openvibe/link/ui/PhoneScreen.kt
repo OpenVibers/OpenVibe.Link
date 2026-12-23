@@ -121,8 +121,11 @@ fun PhoneScreen(previewInfo: JSONObject? = null, preview: Boolean = false) {
                 Switch(
                     checked = Store.agentsStopped,
                     onCheckedChange = { on ->
-                        if (!preview) Store.stopAgents(on)
-                        Messages.show(if (on) "Agents are stopped on this phone." else "Agents can ask this phone again.")
+                        if (preview || Store.stopAgents(on)) {
+                            Messages.show(if (on) "Agents are stopped on this phone." else "Agents can ask this phone again.")
+                        } else {
+                            Messages.show("This phone could not save the change, so nothing changed. Try again.")
+                        }
                     },
                 )
             }

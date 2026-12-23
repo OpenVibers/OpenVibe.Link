@@ -105,9 +105,12 @@ object Api {
         }
     }
 
-    /** A short heartbeat only while Link's paired connection is live; Actor treats it as offline after 60 seconds. */
+    /**
+     * A short heartbeat only while Link's paired connection is live and agents are not stopped on this phone; Actor
+     * treats the phone as offline after 60 seconds without one.
+     */
     suspend fun devicePresence(deviceId: String) = withContext(Dispatchers.IO) {
-        if (!deviceId.matches(Regex("dev_[0-9A-HJKMNP-TV-Z]{26}"))) return@withContext
+        if (!PhoneStop.sendsPresence(Store.agentsStopped, deviceId)) return@withContext
         val token = Session.token() ?: return@withContext
         val body = JSONObject().put("device_id", deviceId).toString()
         val request = Request.Builder().url("$ACTOR/api/v1/me/devices/presence")

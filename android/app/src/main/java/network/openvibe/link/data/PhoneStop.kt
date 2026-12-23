@@ -21,5 +21,24 @@ object PhoneStop {
         return "${Api.ACTOR}/me/approvals/${item.id}"
     }
 
+    /**
+     * Turns the stop on or off. [save] writes it to disk and says whether that worked; only then does [show] change what
+     * the app enforces and shows. A write that fails changes nothing, so a switch that says "on" is on after a restart
+     * too, and a resume that could not be saved leaves the stop on.
+     */
+    fun turn(on: Boolean, save: (Boolean) -> Boolean, show: (Boolean) -> Unit): Boolean {
+        if (!save(on)) return false
+        show(on)
+        return true
+    }
+
+    /**
+     * Whether this phone tells Actor it is online. Actor sends a camera or location request to a named phone only while
+     * it hears from it, so a stopped phone stays silent: Actor then tells the agent the phone is not there, instead of
+     * parking the agent for hours on a request this app will refuse.
+     */
+    fun sendsPresence(stopped: Boolean, deviceId: String): Boolean = !stopped && DEVICE.matches(deviceId)
+
     private val ID = Regex("[A-Za-z0-9_-]{1,80}")
+    private val DEVICE = Regex("dev_[0-9A-HJKMNP-TV-Z]{26}")
 }
