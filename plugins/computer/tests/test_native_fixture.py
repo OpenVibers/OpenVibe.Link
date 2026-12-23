@@ -26,13 +26,17 @@ def _pillow():
         return False
 
 
+COUNTED = object()   # FakeDesk's own window ids (1, 2, …), as X11 names them; anything else is what the log says
+
+
 class FakeDesk:
     """Windows stacked in start order; a click goes to the top mapped window under it, as on X11."""
 
     ROOT = 1271
 
-    def __init__(self, wm="metacity", draws=True, survives=False, deaf=False, pointer=True, pid=True, fails=None):
-        self.wm, self.draws, self.survives, self.deaf = wm, draws, survives, deaf
+    def __init__(self, wm="metacity", draws=True, survives=False, deaf=False, pointer=True, pid=True, fails=None,
+                 names=COUNTED):
+        self.wm, self.draws, self.survives, self.deaf, self.names = wm, draws, survives, deaf, names
         self.pointer, self.pid, self.fails = pointer, pid, fails
         self.now, self.windows, self.calls, self.running, self.at = 10 ** 12, [], [], False, None
 
@@ -60,7 +64,9 @@ class FakeDesk:
             win = {"log": a["--log"], "colour": a["--color"], "box": (x, y, x + w, y + h), "mapped": True}
             self.windows.append(win)
             if self.draws:
-                self.note(win["log"], "drawn", window=len(self.windows), x=x, y=y, w=w, h=h)
+                named = {"window": len(self.windows)} if self.names is COUNTED else \
+                    ({} if self.names is None else {"window": self.names})
+                self.note(win["log"], "drawn", x=x, y=y, w=w, h=h, **named)
             return {"started": True, "pid": len(self.windows)} if self.pid else {"started": True}
         if kind == "exec" and v["argv"][1] == "getmouselocation":
             if not self.pointer:
@@ -160,6 +166,16 @@ class FixtureRecordTest(unittest.TestCase):
         self.assertIn(("exec", "xdotool"), fake.calls[-2:], "the desk was asked where the pointer is")
         record, _ = self.run_state("minimized", pointer=False)
         self.assertEqual((record["status"], record["landed_on"], record["visible"]), ("unknown", "unknown", False))
+
+    def test_a_fixture_window_without_a_logged_id_never_makes_a_silent_click_nothing(self):
+        # The desk names the window under the pointer (the fixture's own), but the fixture's "drawn" line gave no
+        # whole-number id to compare it with: nothing confirms that the click missed every window of the fixture's.
+        for names in (None, "1", True, 1.0):
+            record, _ = self.run_state("foreground", deaf=True, names=names)
+            self.assertEqual((record["status"], record["landed_on"], record["click_ms"]), ("unknown", "unknown", None),
+                             (names, record))
+        record, _ = self.run_state("covered", deaf=True)   # named windows still compare as before
+        self.assertEqual((record["status"], record["landed_on"]), ("unknown", "unknown"))
 
     def test_a_window_without_a_pid_has_an_unknown_teardown(self):
         record, _ = self.run_state("foreground", pid=False)

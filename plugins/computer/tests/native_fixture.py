@@ -164,8 +164,10 @@ def measure(state, command, workdir, *, desk="private", python=None, clock=time.
                                                     "desk": desk, "timeout_s": 5}))
         except Exception:   # noqa: BLE001 - an unanswered question leaves the click unconfirmed
             under = None
-        ours = {w.get("window") for w in (drawn, cover) if w}
-        if under is None or under in ours:
+        # Our windows by their logged ids: one that logged no whole-number id could be the one under the pointer.
+        ours = [w.get("window") for w in (drawn, cover) if w]
+        named = all(isinstance(i, int) and not isinstance(i, bool) for i in ours)
+        if under is None or not named or under in ours:
             record["landed_on"] = "unknown"
             return stop_here("unknown", "no window confirmed the click and the desk did not say where it landed")
         record["landed_on"] = "nothing"   # the desk's background, not a window of the fixture's
