@@ -102,6 +102,8 @@ type Agent struct {
 	camWHIP   string
 	camKey    credentials.Secret
 	camNative atomic.Pointer[video.NativePublisher]
+	// browsing is what this Agent's own browsing exit carried (plan 386); nil until startPanel offers its connection.
+	browsing atomic.Pointer[egress.Activity]
 	// screen is the owner's live view of the machine's screen (screen.go), apart from a robot's camera.
 	screen screenState
 	// deskStream is the agent's desk stream (stream.go, Agent Streams S1); one at a time.
@@ -1821,8 +1823,9 @@ func (n *Agent) Status() Status {
 // browsingStatus is what this computer's browsing exit carried; a shared desk host says it is off (startPanel never
 // starts the exit there), a machine that never offered its connection shows nothing.
 func (n *Agent) browsingStatus() *egress.ActivityStatus {
-	if b := egress.LiveStatus(); b != nil {
-		return b
+	if a := n.browsing.Load(); a != nil {
+		b := a.Status()
+		return &b
 	}
 	if n.sharesDesks() {
 		return &egress.ActivityStatus{State: "off", Problem: "a shared desk host never offers its connection"}

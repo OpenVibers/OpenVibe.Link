@@ -2,7 +2,6 @@ package egress
 
 import (
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -42,17 +41,6 @@ const (
 	RefusedLimit        = "the month's limit is used"
 	RefusedSite         = "the site is not allowed or did not answer"
 )
-
-var live atomic.Pointer[Activity]
-
-// LiveStatus is the running exit's activity; nil when this Link never offered its connection.
-func LiveStatus() *ActivityStatus {
-	if a := live.Load(); a != nil {
-		s := a.Status()
-		return &s
-	}
-	return nil
-}
 
 func (a *Activity) now() time.Time {
 	if a.Now != nil {

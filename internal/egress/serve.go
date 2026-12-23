@@ -136,13 +136,11 @@ func (r *relayState) heartbeat(ctx context.Context, client *Client, relayURL str
 }
 
 // A transient service failure retries without taking down the person's Link. Errors contain no response bodies.
-// `openvibe-link status` shows its Activity (LiveStatus) once this machine offers its connection.
-func Run(ctx context.Context, creds *credentials.Credentials, stateDir string) {
+// act (the caller's own, may be nil) is what `openvibe-link status` shows once this machine offers its connection.
+func Run(ctx context.Context, creds *credentials.Credentials, stateDir string, act *Activity) {
 	if creds == nil || !creds.NetworkPaired() {
 		return
 	}
-	act := &Activity{}
-	live.Store(act)
 	for {
 		act.setReady(false, plainProblem(Serve(ctx, creds, stateDir, act)))
 		select {
