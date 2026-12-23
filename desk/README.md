@@ -39,7 +39,11 @@ ov-desk bench -display :99 -seconds 10 -fps 30     # the desk loop timed on a di
 - a still screen is encoded 5 times a second instead of at the full rate. This is the heartbeat the Go desk recipe keeps
   (mpdecimate max=fps/5-1);
 - as in that recipe, a keyframe still comes every 2 seconds of wall clock, however few frames were encoded, and a
-  keyframe request is never skipped: it is asked again until the encoder makes the IDR.
+  keyframe request is never skipped: it is asked again until the encoder makes the IDR;
+- OpenH264's rate control goes by the frames' timestamps (its timestamp mode) instead of draining its buffer per frame
+  given (its bitrate mode, used without the flag), as libx264 does in the Go recipe. Fed 5 frames a second, the bitrate
+  mode held the next change back: at 600 kbit/s and 30 a second, 266 ms after 1.5 s of still screen, against 0 ms with
+  every frame encoded. The table below was measured with the bitrate mode.
 
 When it ends, `ov-desk stream` writes one `done {…}` line to stderr with frames (taken), still_skipped, failed, encoded,
 and what became of the encoded ones: codec_skipped (the encoder's rate control made nothing), emitted, dropped (the

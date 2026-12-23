@@ -17,7 +17,8 @@
 //! changed rows are converted to YUV, and a still screen is encoded 5 times a second instead of at the full rate, the
 //! same heartbeat the Go desk recipe keeps (mpdecimate max=fps/5-1, internal/stream/encode.go). As there, a keyframe
 //! still comes every 2 seconds of wall clock (-force_key_frames), and a keyframe request is never skipped: it is
-//! repeated until the codec makes the IDR.
+//! repeated until the codec makes the IDR. OpenH264's rate control then goes by the frames' timestamps, not by their
+//! count (see encoder()).
 use crate::display::Display;
 use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, RateControlMode, UsageType};
 use openh264::formats::YUVSlices;
@@ -225,21 +226,31 @@ pub fn run(o: &Options) -> Result<(), String> {
 pub fn request_keyframe() { KEYFRAME.store(true, Ordering::SeqCst); }
 pub fn keyframe_flag() -> &'static AtomicBool { &KEYFRAME }
 
+/// The encoder `stream` and `publish` use. OpenH264's bitrate mode drains its buffer by kbps/fps for each frame it is
+/// given, not by the time that passed, so `-skip-still`, which gives it 5 frames a second on a still screen, would leave
+/// that buffer fuller and the next change would wait for it (at 600 kbit/s and 30 a second, 266 ms after 1.5 s of still
+/// screen where every frame encoded showed it at once; OpenH264 itself warns "suggest to use other rate control modes"
+/// when the input rate differs). With `-skip-still` the rate control goes by the frames' timestamps instead, as libx264
+/// does in the Go recipe (-fps_mode vfr), and a left-out still frame changes nothing for the next one.
+fn encoder(o: &Options) -> Result<Encoder, String> {
+    let config = EncoderConfig::new()
+        .usage_type(UsageType::ScreenContentRealTime)
+        .rate_control_mode(if o.skip_still { RateControlMode::Timestamp } else { RateControlMode::Bitrate })
+        .bitrate(BitRate::from_bps(o.kbps * 1000))
+        .max_frame_rate(FrameRate::from_hz(o.fps as f32))
+        .intra_frame_period(IntraFramePeriod::from_num_frames(o.fps * 2))
+        .skip_frames(true)
+        .scene_change_detect(true);
+    Encoder::with_api_config(OpenH264API::from_source(), config).map_err(|e| format!("encoder: {e}"))
+}
+
 /// The screen, captured and encoded at the paced rate: each access unit goes to `sink` with its time since the start
 /// (the capture's); the loop ends when `sink` says Stop, after -seconds, or on a capture or encoder error. `stream` and
 /// `publish` share it.
 pub fn produce(o: &Options, keyframe: &AtomicBool, what: &str, mut sink: impl FnMut(&[u8], Duration) -> Delivery) -> Result<(), String> {
     let mut d = Display::open(&o.display)?;
     let (capture, _) = d.paths();
-    let config = EncoderConfig::new()
-        .usage_type(UsageType::ScreenContentRealTime)
-        .rate_control_mode(RateControlMode::Bitrate)
-        .bitrate(BitRate::from_bps(o.kbps * 1000))
-        .max_frame_rate(FrameRate::from_hz(o.fps as f32))
-        .intra_frame_period(IntraFramePeriod::from_num_frames(o.fps * 2))
-        .skip_frames(true)
-        .scene_change_detect(true);
-    let mut enc = Encoder::with_api_config(OpenH264API::from_source(), config).map_err(|e| format!("encoder: {e}"))?;
+    let mut enc = encoder(o)?;
     let mut packed: Vec<u8> = Vec::new();
     let start = Instant::now();
     let end = if o.seconds > 0.0 { Some(start + Duration::from_secs_f64(o.seconds)) } else { None };
@@ -418,6 +429,43 @@ mod tests {
         assert_eq!(got.last(), Some(&(7, true)), "the refresh came on the very next frame: {got:?}");
         assert!(!f.key_wanted);
         assert_eq!(f.tally.codec_skipped, 1);
+    }
+
+    /// With the encoder `-skip-still` uses (the real OpenH264): 2 s of noise (its rate control's buffer fills), `still`
+    /// still frames, then one small change. Answers how many frames after the change the first access unit came out,
+    /// the loop leaving still frames out (`leave_out`) or encoding every one.
+    fn change_shown_after(fps: u32, kbps: u32, still: u32, leave_out: bool) -> Option<u32> {
+        const SW: usize = 320;
+        const SH: usize = 240;
+        let mut enc = encoder(&Options { kbps, ..opts(fps, true) }).unwrap();
+        let mut f = Frames::new(&Options { kbps, ..opts(fps, leave_out) });
+        let tick = Duration::from_nanos(1_000_000_000 / fps as u64);
+        let mut src = vec![40u8; SW * SH * 4];
+        let change = 2 * fps + still;
+        let mut shown = None;
+        for i in 0..change + 2 * fps {
+            if i < 2 * fps {
+                let mut x = (i + 1).wrapping_mul(2_654_435_761);
+                for b in src.iter_mut() { x ^= x << 13; x ^= x >> 17; x ^= x << 5; *b = x as u8; }
+            }
+            if i == change { for p in &mut src[(10 * SW + 10) * 4..(10 * SW + 20) * 4] { *p = 7; } }
+            let mut sink = |_: &[u8], _: Duration| { if i >= change && shown.is_none() { shown = Some(i - change); } Delivery::Sent };
+            assert!(f.step(&src, SW, SH, Instant::now(), tick * i, false, &mut enc, &mut sink).unwrap());
+        }
+        shown
+    }
+
+    #[test]
+    fn leaving_still_frames_out_does_not_hold_back_the_next_change() {
+        // OpenH264's bitrate mode drained its buffer per frame given: left-out still frames kept it full, and the change
+        // after 1.5 s of still screen came 8 frames (266 ms) late at 600 kbit/s and 30 a second.
+        for (fps, kbps, still) in [(30, 600, 45), (30, 600, 30), (15, 200, 22)] {
+            let all = change_shown_after(fps, kbps, still, false);
+            let skipping = change_shown_after(fps, kbps, still, true);
+            assert!(all.is_some() && skipping.is_some(), "{fps}/s {kbps} kbit/s: the change never came out ({all:?}, {skipping:?})");
+            assert!(skipping.unwrap() <= all.unwrap() + 1,
+                "{fps}/s {kbps} kbit/s, {still} still frames: shown {skipping:?} frames after the change with still frames left out, {all:?} with all encoded");
+        }
     }
 
     #[test]
