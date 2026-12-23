@@ -160,10 +160,12 @@ different choices. Turning one on never turns on another. `status.capabilities.a
 | `sharing` | `offer.enabled` only | `off`, `ready`, `closed` (outside its hours), `paused` (the machine is in use), `offline`, `waiting` (a pool) |
 | `desktop` | always `false` | `separate`: this plugin never grants the screen, keyboard, files or browser; the computer plugin has its own permission |
 
-`own.where` says where your prompts go, from the model server's address alone: `this machine` (loopback),
-`your network` (a private or link-local address) or `elsewhere`; a screen must not say "on this machine" unless it
-says `this machine`. `own.models` are the models you use; `sharing.models` are only the ones offered (empty while
-sharing is off). Every state comes from what was observed: a server that answered, replies running now, the clock and
+`own.where` says where your prompts go, from the model server's address (no name lookup) and from the proxy they pass
+through, if any: the Link's `http_proxy`/`https_proxy` (or the system's) carries even a loopback server's requests
+unless `no_proxy` names it, and the farther of the two counts. It is `this machine` (loopback), `your network` (a
+private or link-local address) or `elsewhere`; a screen must not say "on this machine" unless it says `this machine`.
+`own.models` are the models that answer now (only the `extra_endpoints` ones while the main server is down);
+`sharing.models` are only the ones offered (empty while sharing is off). Every state comes from what was observed: a server that answered, replies running now, the clock and
 the busy check. Nothing in `ai.uses` is a switch: it changes nothing on the machine.
 
 ## Where your models answer

@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -613,6 +614,40 @@ class AiPluginTest(unittest.TestCase):
         r = self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "x"}]})
         self.assertEqual(r["fault_code"], "not_ready")
         self.assertTrue(tried and all(u.startswith(self.endpoint + "/") for u in tried), tried)
+
+    def test_own_use_where_counts_the_proxy_on_the_way(self):
+        """AW-03: the plugin inherits the Link's environment, and urllib sends even a loopback model server's requests
+        through http_proxy unless no_proxy names it. A prompt that leaves through a proxy elsewhere is never called
+        "this machine". (The injected opener connects directly, so the test reaches no proxy.)"""
+        direct = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+        quiet = {k: "" for k in ("no_proxy", "NO_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")}
+        with unittest.mock.patch.dict(os.environ, {**quiet, "http_proxy": "http://proxy.example:3128", "HTTP_PROXY": ""}):
+            own = self.boot(opener=direct)[0]["capabilities"]["ai"]["uses"]["own"]
+            self.assertEqual((own["state"], own["where"]), ("ready", "elsewhere"))
+            self.assertNotIn("this machine,", own["says"])
+            self.assertIn("proxy", own["says"])
+            os.environ["http_proxy"] = "http://192.168.1.1:3128"
+            self.assertEqual(self.p.describe({"endpoint": self.endpoint})["ai"]["uses"]["own"]["where"], "your network")
+            os.environ["no_proxy"] = "127.0.0.1"   # the owner exempted the local server: it is this machine again
+            own = self.p.describe({"endpoint": self.endpoint})["ai"]["uses"]["own"]
+            self.assertEqual((own["where"], own["says"]), ("this machine", "Your own requests use the models on this machine."))
+        with unittest.mock.patch.dict(os.environ, {**quiet, "http_proxy": "http://127.0.0.1:3128", "HTTP_PROXY": ""}):
+            self.assertEqual(self.p.describe({"endpoint": self.endpoint})["ai"]["uses"]["own"]["where"], "this machine")
+
+    def test_own_use_is_ready_while_an_extra_server_answers(self):
+        """AW-03: with the main server down, an embedding for an extra server's model still goes to its own server, so
+        own use is not "offline, refused"; it lists only the models that answer. With no server at all it is offline."""
+        closed = socketserver.TCPServer(("127.0.0.1", 0), FakeServer)
+        down = "http://127.0.0.1:%d" % closed.server_address[1]
+        closed.server_close()
+        extra = self.serve()
+        caps = self.boot(endpoint=down, extra_endpoints=[extra])[0]["capabilities"]["ai"]
+        own = caps["uses"]["own"]
+        self.assertEqual((own["state"], own["where"]), ("ready", "this machine"))
+        self.assertEqual(own["models"], ["llama3.1:8b", "qwen2.5:7b", "broken", "slow"])
+        r = self.ask({"model": "llama3.1:8b", "input": ["hello"]})
+        self.assertEqual(r["op"], "ack", r)
+        self.assertEqual(self.p.describe({"endpoint": down})["ai"]["uses"]["own"]["state"], "offline")
 
     def test_no_server_answers(self):
         self.srv.shutdown()

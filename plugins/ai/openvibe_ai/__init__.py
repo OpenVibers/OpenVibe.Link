@@ -80,6 +80,7 @@ VERSION = "0.6.0"
 DEFAULT_ENDPOINTS = ("http://127.0.0.1:11434", "http://127.0.0.1:1234", "http://127.0.0.1:8080")
 # A private or link-local address: a model server on the owner's own network, not this machine and not elsewhere.
 _OWN_NETWORKS = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10"))
+_WHERE_ORDER = ("this machine", "your network", "elsewhere")
 MAX_REPLY_CHARS = 200 * 1024     # well inside the core's answer limit (512 KB)
 MAX_MESSAGES = 200
 # A speed is current for 15 minutes after the answer that measured it; older, it is no longer shown (AW-03).
@@ -205,6 +206,23 @@ def _where(url):
     if any(ip.version == net.version and ip in net for net in _OWN_NETWORKS):
         return "your network"
     return "elsewhere"
+
+
+def _path_where(url):
+    """Where a request to a model server's base really goes, and whether a proxy carries it: the farthest of the server
+    and the proxy urllib sends it through (the environment's or the system's proxy settings, which the plugin inherits
+    from the Link; a proxy applies to a loopback server too unless no_proxy names it). An unreadable proxy setting
+    counts as elsewhere."""
+    where = _where(url)
+    try:
+        req = urllib.request.Request(url)
+        proxy = urllib.request.getproxies().get(req.type)
+        if not proxy or urllib.request.proxy_bypass(req.host):
+            return where, False
+    except Exception:
+        return "elsewhere", True
+    via = _where(proxy if "://" in proxy else "http://" + proxy)
+    return max(where, via, key=_WHERE_ORDER.index), True
 
 
 def _amount(v, name):
@@ -731,13 +749,21 @@ class Ai(Plugin):
         return view
 
     def _own_where(self):
-        """Where the owner's own prompts go, from the servers that answer them: the farthest of them counts."""
+        """Where the owner's own prompts go, from the servers that answer them and any proxy on the way: the farthest of
+        them counts. Returns (where, whether a proxy carries them)."""
         if self.cfg.get("pool_directory"):
-            return "your network"   # the pool's head may be another of the owner's machines on the same network
-        bases = [self.endpoint] if self.endpoint else ([] if self.serve_specs else list(DEFAULT_ENDPOINTS))
-        bases += list(getattr(self, "extra", {}).values())
-        order = ("this machine", "your network", "elsewhere")
-        return max((_where(b) for b in bases), key=order.index, default="this machine")
+            return "your network", False   # the pool's head may be another of the owner's machines on the same network
+        if self.serve_specs:
+            bases = ["http://127.0.0.1"]   # the models this machine runs itself listen on loopback only (serve.py)
+        else:
+            bases = [self.endpoint] if self.endpoint else list(DEFAULT_ENDPOINTS)
+            bases += list(self._answering_extra().values())
+        paths = [_path_where(b) for b in bases]
+        return (max((w for w, _ in paths), key=_WHERE_ORDER.index, default="this machine"), any(p for _, p in paths))
+
+    def _answering_extra(self):
+        """The extra servers' models that are among the models now (a mode without extra servers leaves none)."""
+        return {m: e for m, e in getattr(self, "extra", {}).items() if m in self.models}
 
     def _uses_view(self, offer):
         """Three separate things, each with its own status and words (AW-03): the owner's own use of these models,
@@ -748,11 +774,20 @@ class Ai(Plugin):
         with self.lock:
             capacity = self.offer["concurrency"] if self.offer["enabled"] else 1
             answering = self.active >= capacity
-        where = self._own_where()
-        if not (self.reachable and self.models):
+        where, proxied = self._own_where()
+        # The models that answer now: the main server's while it answers, else only the extra servers' (an embedding
+        # for one of their models goes to its own server even while the main one is down).
+        own_models = list(self.models) if self.reachable else list(self._answering_extra())
+        if not own_models:
             own_state, own_says = "offline", "No model answers now. Your requests are refused until one does; they are sent nowhere else."
+            own_models = list(self.models)
         elif answering:
             own_state, own_says = "busy", "A model here is answering now. A new request is refused until it is done, not sent elsewhere."
+        elif proxied:
+            own_state = "ready"
+            own_says = {"this machine": "Your own requests use the models on this machine, through a proxy on this machine.",
+                        "your network": "Your own requests go through your own network, by a proxy, to the model server.",
+                        }.get(where, "Your own requests pass through a proxy or a model server that is not on this machine or your network.")
         else:
             own_state = "ready"
             own_says = {"this machine": "Your own requests use the models on this machine.",
@@ -771,7 +806,7 @@ class Ai(Plugin):
         else:
             share_state, share_says = "waiting", "On, but waiting for this machine's pool."
         return {
-            "own": {"on": True, "state": own_state, "where": where, "models": list(self.models), "says": own_says},
+            "own": {"on": True, "state": own_state, "where": where, "models": own_models, "says": own_says},
             "sharing": {"on": offer["enabled"], "state": share_state,
                         "models": list(offer["models"]) if offer["enabled"] else [], "says": share_says},
             "desktop": {"on": False, "state": "separate",
