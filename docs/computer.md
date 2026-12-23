@@ -222,13 +222,15 @@ address: the page must already be on the routine's one exact `https` origin, ins
   disabled or covered element, or a link to another origin holds the routine where it is.
 - **An approved revision never changes:** a revision is the sha256 of the routine's canonical JSON. The first time a
   revision runs on this machine the person at the machine approves it, at every level (the approval shows its
-  revision, steps and input lengths); after that it runs at the level. The same `name` and `version` with any other
-  step is refused: a change is a new version. Approved revisions are kept while the Link runs; after a restart a
-  routine asks again. What runs is the copy that was checked.
+  revision, steps and input lengths); after that it runs at the level, except with the owner's `copilot: true`, where
+  every run asks the person at the machine (a routine is many browser steps under one command). The same `name` and
+  `version` with any other step is refused: a change is a new version. Approved revisions are kept while the Link
+  runs; after a restart a routine asks again. What runs is the copy that was checked.
 - **Checked before every effect:** right before each click, fill or key the Link looks again at its stop, the level
   (an approved run needs `ask`, one that ran at `trusted` or `full` needs that level still), the command's deadline,
   the page in front (the same tab) and its origin; the page script checks the origin again as it acts. Any of them
-  holds the routine before anything is sent.
+  holds the routine before anything is sent. An effect is not started with less than 5 s left of the deadline: the
+  core stops waiting at the deadline, so the hold (`expired`) is answered while its receipt and `resume` still arrive.
 - **Confirmed, sent or uncertain:** `expect` is `{"text": ...}` the page shows or `{"url": ...}` it starts with, on the
   routine's origin; every click and press and the last step need one. A step whose `expect` shows is `verified`; a
   fill with no `expect` is `sent`. A step that acted but whose `expect` did not show, or whose browser failed while it

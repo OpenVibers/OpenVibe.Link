@@ -184,6 +184,23 @@ class ReplayTest(unittest.TestCase):
             with self.assertRaises(R.RoutineError):
                 check(r, inputs, confirmed=confirmed)
 
+    def test_a_value_of_the_wrong_type_is_refused_not_a_crash(self):
+        # A list where a key or a step id belongs was a TypeError out of the handler; the runtime answers that by stopping
+        # everything the plugin runs. It is a routine that cannot be honored, like any other.
+        press = [{"id": "k", "do": "press", "key": ["Enter"], "expect": {"text": "x"}}]
+        for r, inputs, confirmed in ((routine(steps=press, inputs=[]), {}, None), (routine(), None, [["send"]]),
+                                     (routine(), None, [{"id": "send"}])):
+            with self.assertRaises(R.RoutineError):
+                check(r, inputs, confirmed=confirmed)
+
+    def test_only_a_fill_types_a_stray_input_on_a_click_is_not_an_uncertain_click(self):
+        r = routine()
+        r["steps"][1].update(confirm=False, input=["note"])
+        page = Page()
+        out = R.replay(check(r), {"note": SECRET}, page)
+        self.assertEqual(out["state"], "done", "nothing failed: the click was sent once and verified")
+        self.assertEqual(page.acts, [("type", 0, SECRET), ("send", 0, None)])
+
     def test_approval_checkpoint_what_runs_is_the_checked_copy(self):
         r = routine()
         plan = check(r)
@@ -314,6 +331,49 @@ class PluginTest(unittest.TestCase):
             self.assertEqual((out["data"]["hold"], out["data"]["at"]), (why, "send"), cause)
             self.assertEqual([a[0] for a in page.acts], ["type"], "nothing is sent after the %s" % cause)
             self.assertNotIn("uncertain", out["data"])
+
+    def test_a_malformed_routine_is_bad_value_and_stops_nothing_else(self):
+        self.boot("trusted")
+        waiting = self.cmd({"action": "routine", "routine": routine(), "inputs": {"note": SECRET}})
+        self.approval(waiting)
+        press = routine(inputs=[], steps=[{"id": "k", "do": "press", "key": ["Enter"], "expect": {"text": "x"}}])
+        for value in ({"action": "routine", "routine": routine(), "inputs": {"note": SECRET}, "confirm": [["send"]]},
+                      {"action": "routine", "routine": press, "inputs": {}}):
+            r = reply(self.out, self.cmd(value))
+            self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"))
+        self.assertNotIn("handler_error", self.rt.stop_reasons, "a bad command is not a stop")
+        self.assertIn(waiting, self.plugin.pending, "another request's approval still waits")
+
+    def test_the_owners_copilot_asks_for_a_known_revision_too(self):
+        self.boot("trusted")
+        self.plugin.copilot = True   # config copilot: true: a person's yes in front of every browser step
+        r = routine()
+        r["steps"][1]["confirm"] = False
+        _, first = self.run_approved({"action": "routine", "routine": r, "inputs": {"note": SECRET}})
+        self.assertEqual(first["data"]["state"], "done")
+        cid = self.cmd({"action": "routine", "routine": r, "inputs": {"note": SECRET}})
+        self.approval(cid)   # the same revision again still waits for the person
+        self.assertEqual([a[0] for a in self.made[0].page.acts], ["type", "send"], "nothing more runs before the yes")
+        self.plugin.on_approval(cid, False)
+        self.assertEqual(reply(self.out, cid)["fault_code"], "not_allowed")
+        self.assertEqual([a[0] for a in self.made[0].page.acts], ["type", "send"])
+
+    def test_context_cancel_deadline_it_holds_while_its_answer_can_still_arrive(self):
+        # The core stops waiting at the deadline (plugin_timeout, and it stops the plugin): a hold answered after it is
+        # lost with its receipt and resume token. With less than a step's time left, the click is not started.
+        self.boot("full")
+        r = routine()
+        r["steps"][1]["confirm"] = False
+        page = Page()
+        self.pages.append(page)
+        page.on_act = lambda step: self.now.__setitem__(0, self.now[0] + 29) if step["id"] == "type" else None
+        _, out = self.run_approved({"action": "routine", "routine": r, "inputs": {"note": SECRET}})
+        self.assertEqual((out["data"]["state"], out["data"]["hold"], out["data"]["at"]), ("held", "expired", "send"))
+        self.assertEqual([a[0] for a in page.acts], ["type"], "the click is not started 1 s before the deadline")
+        self.assertIn("resume", out["data"])
+        page.on_act = None
+        done = reply(self.out, self.cmd({"action": "routine", "routine": r, "inputs": {"note": SECRET}, "resume": out["data"]["resume"]}))
+        self.assertEqual((done["data"]["state"], [a[0] for a in page.acts]), ("done", ["type", "send"]))
 
     def test_uncertain_receipt_through_the_plugin(self):
         self.boot("trusted")

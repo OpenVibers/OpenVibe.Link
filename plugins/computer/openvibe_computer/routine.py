@@ -84,7 +84,9 @@ def check(routine, inputs, origin_ok, keys, max_type, start=0, confirmed=None):
             _selectors(step.get("match"), where)
         if do == "fill" and step.get("input") not in declared:
             raise RoutineError("%s: fill types one of the routine's declared inputs" % where)
-        if do == "press" and step.get("key") not in keys:
+        # Each value is checked for its type before it is looked up: a list where a name belongs is refused here, never
+        # a TypeError out of the handler (which the runtime answers with a stop of everything the plugin runs).
+        if do == "press" and not (isinstance(step.get("key"), str) and step["key"] in keys):
             raise RoutineError("%s: key is one of %s" % (where, ", ".join(sorted(keys))))
         expect = step.get("expect")
         if expect is None and (do != "fill" or i == len(steps) - 1):
@@ -104,7 +106,8 @@ def check(routine, inputs, origin_ok, keys, max_type, start=0, confirmed=None):
     if not isinstance(start, int) or isinstance(start, bool) or not 0 <= start < len(steps):
         raise RoutineError("from is a step index of this routine")
     confirmed = [] if confirmed is None else confirmed
-    if not isinstance(confirmed, list) or not set(confirmed) <= {s["id"] for s in steps[start:] if s.get("confirm")}:
+    if not isinstance(confirmed, list) or not all(isinstance(c, str) for c in confirmed) or not set(confirmed) <= {
+            s["id"] for s in steps[start:] if s.get("confirm")}:
         raise RoutineError("confirm names steps still ahead that ask for it")
     # A copy of its own, taken from the canonical form: what was checked (and what the person approves) is what runs,
     # whatever happens to the command's value afterwards.
@@ -190,8 +193,9 @@ def replay(routine, inputs, driver, start=0, confirmed=(), guard=lambda: None, u
                 why = guard() or "lost"
             if why:
                 return held(i, why, tries=tries)
+            value = inputs[step["input"]] if step["do"] == "fill" else None   # only a fill types (checked: declared)
             try:
-                acted = driver.act(step, pick, origin, inputs.get(step.get("input")))
+                acted = driver.act(step, pick, origin, value)
             except Exception:   # noqa: BLE001 - it may have clicked or typed before the browser failed: uncertain
                 return unsure(i, tries, pick)
             if acted in ("not_found", "ambiguous") and tries < limit:   # the page script refused: nothing was sent

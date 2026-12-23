@@ -164,6 +164,10 @@ ROUTINE_HOLD_S = 3600
 MAX_ROUTINE_HELD = 32
 MAX_ROUTINE_REVISIONS = 256
 ROUTINE_RESUME = re.compile(r"[A-Za-z0-9_-]{22,64}")
+# A routine's effect is not started with less than this left of the command's deadline: the effect, its settle and the
+# look for its expect take a few seconds on an ordinary page, and the core stops waiting at the deadline (it answers
+# plugin_timeout and stops the plugin). A hold answered after that reaches nobody: its receipt and resume token are lost.
+ROUTINE_STEP_S = 5.0
 # An approval from the desktop (the notification's button or the macOS dialog) is not taken while the agent drives the
 # mouse or keyboard, nor this many seconds after: an approved click must not land on another request's Approve button.
 INPUT_GUARD_S = 2.0
@@ -2880,7 +2884,9 @@ class Computer(Plugin):
             if held is not None and not (hmac.compare_digest(held["revision"], revision) and hmac.compare_digest(
                     held["inputs"], fingerprint) and held["desk"] == (desk if env else "main")):
                 raise Fault("not_allowed", "the held routine was another revision, other inputs or another desk")
-            person_first = bool(v.get("confirm")) or not self._routine_known(plan, revision)
+            # The owner's copilot (config copilot: true) puts a person's yes in front of every browser step: a routine
+            # (many steps under one command) then asks the person at the machine every time, a known revision too.
+            person_first = bool(v.get("confirm")) or not self._routine_known(plan, revision) or self.copilot
         width = _int(v.get("max_width"), "max_width", 320, 2560, 1280)
 
         lock_key = desk if env else "main"
@@ -2997,8 +3003,8 @@ class Computer(Plugin):
                     return "stopped"
                 if RANK[now] < authorized:
                     return "level"
-                if deadline is not None and deadline[1]() >= deadline[0]:
-                    return "expired"
+                if deadline is not None and deadline[1]() >= deadline[0] - ROUTINE_STEP_S:
+                    return "expired"   # held while its answer can still reach the core, never after the deadline
                 return None
 
             out = _routine.replay(plan, v.get("inputs", {}), b.routine_driver(), held["start"] if held else 0,
