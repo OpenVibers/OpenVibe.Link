@@ -69,7 +69,8 @@ waiting or answered, a pause, a share, a capability), newest first, at most 30.
 `roles` are the machine's roles from the hub (`codes.worker`, `desks.host`, `ai.host`, `bot.robot`), as the owner picked
 them on OpenVibe.Network, each in one of five states with a plain note: `assigned` (nothing for it is set up on this
 computer), `configured` (set up here but not verified ready now: the plugin is starting, down or faulted, no model is
-ready, or jobs cannot run in a sandbox), `on` (only when it is verified ready now: the job worker started, a ready
+ready, jobs cannot run in a sandbox, or a restarted computer plugin has not said its level yet), `on` (only when it is
+verified ready now: the job worker started, a ready
 computer plugin offering desks, a ready model server, a ready robot driver), `off` (off in this computer's settings: the
 worker is off, the window's desk or AI models switch is off, or the computer is at level observe for desks; or the
 computer is paused or stopped from OpenVibe.Bot) and `unknown` (a role this version does not know, or, with

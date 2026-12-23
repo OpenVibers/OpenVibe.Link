@@ -522,6 +522,10 @@ func (n *Agent) panelRole(id string, st Status, working bool, off map[string]boo
 			r.State, r.Note = panel.RoleOff, "Off in this computer's settings: the desk switch is off here"
 		} else if level == "observe" {
 			r.State, r.Note = panel.RoleOff, "Off here: this computer is at level observe, so no desk can start"
+		} else if level == "" && r.State == panel.RoleOn {
+			// Ready, but its level is not known yet (a restarted plugin before its first telemetry): it may be at
+			// observe, and the desk switch (panelCapabilities) shows off until it says, so the role is not on either.
+			r.State, r.Note = panel.RoleConfigured, "Set up here, but the computer has not said its level yet"
 		}
 	case RoleAIHost:
 		r.Name = "Serves your own AI models"

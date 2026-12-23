@@ -253,6 +253,8 @@ func TestPanelStateShowsTheRolesAndWhetherTheyAreOnHere(t *testing.T) {
 			n.mu.Unlock()
 			st := n.Status()
 			st.Plugins, st.Latch = c.plugins, c.latch
+			// The computer plugin has said its level (a desk host's role waits for it: TestPanelDeskRoleWaitsForTheComputersLevel).
+			st.Telemetry.Sensors = map[string]any{"computer_level": "ask"}
 			got := n.panelRoles(st)
 			n.mu.Lock()
 			n.worker = nil
@@ -368,6 +370,51 @@ func TestPanelRolesFollowTheWindowsSwitchesAndTheLevel(t *testing.T) {
 	}
 	if r := roles("ask")[RoleDesksHost]; r.State != panel.RoleOn {
 		t.Fatalf("desks at level ask with the switch back on: %+v", r)
+	}
+}
+
+// The desk role and the window's desk switch say the same thing: a computer plugin that came back ready but has not
+// said its level yet (its first telemetry after a restart) may be at level observe, where no desk can start, so the
+// desk switch shows off and the role is not "On here" until the level is known.
+func TestPanelDeskRoleWaitsForTheComputersLevel(t *testing.T) {
+	dir, err := os.MkdirTemp("", "ovp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	n := panelTestNode(t, config.HomePaths(dir))
+	n.opt.Config.Plugins = []config.PluginConfig{{Name: "computer", Config: map[string]any{"allow_desk": true}}}
+	n.mu.Lock()
+	n.roles, n.configured = []string{RoleDesksHost}, true
+	n.mu.Unlock()
+	view := func() (panel.Role, bool) {
+		st := n.Status()
+		st.Plugins = []PluginStatus{{Name: "computer", State: plugins.StateReady, Capabilities: map[string]any{"desk": map[string]any{}}}}
+		deskOn := false
+		for _, c := range n.panelCapabilities(st) {
+			if c.ID == "desk" {
+				deskOn = c.On
+			}
+		}
+		return n.panelRoles(st)[0], deskOn
+	}
+	n.output(plugins.Output{Plugin: "computer", Kind: plugins.OutTelemetry, Data: map[string]any{"sensors": map[string]any{"computer_level": "ask"}}})
+	if r, desk := view(); r.State != panel.RoleOn || !desk {
+		t.Fatalf("level ask: role %+v, desk switch on %v", r, desk)
+	}
+	// The plugin restarts: its last process's frame is retired, and the new one is ready before it reports.
+	n.output(plugins.Output{Plugin: "computer", Kind: plugins.OutState, Data: map[string]any{"state": plugins.StateStarting}})
+	r, desk := view()
+	if desk {
+		t.Fatal("the desk switch says on with the level not known")
+	}
+	if r.State == panel.RoleOn || r.On || r.State != panel.RoleConfigured ||
+		r.Note != "Set up here, but the computer has not said its level yet" {
+		t.Fatalf("level not known yet: the desk role says %+v, want configured, not on", r)
+	}
+	n.output(plugins.Output{Plugin: "computer", Kind: plugins.OutTelemetry, Data: map[string]any{"sensors": map[string]any{"computer_level": "observe"}}})
+	if r, desk := view(); r.State != panel.RoleOff || desk {
+		t.Fatalf("level observe: role %+v, desk switch on %v", r, desk)
 	}
 }
 
