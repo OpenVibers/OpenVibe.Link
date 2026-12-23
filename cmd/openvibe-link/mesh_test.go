@@ -286,3 +286,37 @@ func TestMeshPreviewNamesTheGrantAMachineWithNoneWouldNeed(t *testing.T) {
 		t.Fatalf("a command without this machine's id: %v\n%s", err, out.String())
 	}
 }
+
+// Network lists only a machine's newest 100 grants. From a full list the preview does not say a machine with none in
+// it "would not connect", and proposes no request for it: an older grant that is still current may be missing.
+func TestMeshPreviewDoesNotReadACutGrantListAsNone(t *testing.T) {
+	var grants []string
+	for i := 0; i < 100; i++ {
+		grants = append(grants, `{"id":"grt_ended","from_principal":"lnk_self0001","to_principal":"lnk_nas00001","scopes":["send"],"expires_at":"2026-12-01T00:00:00Z"}`)
+	}
+	g := reviewSocket(t, func(localctl.Request) localctl.Response {
+		return localctl.Response{OK: true, Data: json.RawMessage(`{"self":"lnk_self0001","machines":[{"id":"lnk_desk0001","name":"Desktop"}],"grants":[` + strings.Join(grants, ",") + `]}`)}
+	})
+	var out bytes.Buffer
+	if err := cmdMeshPreview("home.ada.net", "Dell Laptop", nil, meshLister(g), false, &out); err != nil {
+		t.Fatal(err)
+	}
+	text := out.String()
+	if strings.Contains(text, "it would not connect") || strings.Contains(text, "access request") ||
+		!strings.Contains(text, "    no current grant among the 100 newest Network listed; an older one may still connect it\n") {
+		t.Fatalf("a cut grant list read as none:\n%s", text)
+	}
+	out.Reset()
+	if err := cmdMeshPreview("home.ada.net", "Dell Laptop", nil, meshLister(g), true, &out); err != nil {
+		t.Fatal(err)
+	}
+	var p struct {
+		GrantsCut bool `json:"grants_cut"`
+		Machines  []struct {
+			Ask string `json:"ask"`
+		} `json:"machines"`
+	}
+	if json.Unmarshal(out.Bytes(), &p) != nil || !p.GrantsCut || len(p.Machines) != 1 || p.Machines[0].Ask != "" {
+		t.Fatalf("json: %s", out.String())
+	}
+}

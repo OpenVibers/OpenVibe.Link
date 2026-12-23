@@ -24,7 +24,8 @@ const Unverified = "unverified"
 // trailing dot), the TXT name Network would check to see the owner holds it, this machine's proposed name on it, and
 // the addresses read from this machine's own networks. None of it is checked: Status marks every claim unverified.
 // Machines is the owner's other paired machines and the grants that would connect each to this one, when the running
-// Link could list them; Unlisted says why not otherwise. Changed is always false: a preview sets nothing up.
+// Link could list them; Unlisted says why not otherwise. GrantsCut marks a grant list Network may have cut (see
+// GrantsCut): a machine with no grant in it may still have one. Changed is always false: a preview sets nothing up.
 type Preview struct {
 	Domain    string   `json:"domain"`
 	Proof     string   `json:"proof"`
@@ -32,6 +33,7 @@ type Preview struct {
 	Addresses []string `json:"addresses"`
 	Machines  []Peer   `json:"machines"`
 	Unlisted  string   `json:"machines_unlisted,omitempty"`
+	GrantsCut bool     `json:"grants_cut,omitempty"`
 	Status    Status   `json:"status"`
 	Changed   bool     `json:"changed"`
 }

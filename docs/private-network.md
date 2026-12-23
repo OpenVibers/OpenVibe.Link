@@ -43,8 +43,11 @@ For a listed machine with no current grant it also prints the command that would
 `openvibe-link access request lnk_… --scope agent,send --for 1h` (`ask` in `--json`). It prints the command and never
 runs it. It only ever proposes `agent` and `send` (message its agents, send it files) for the default hour, never
 screen, desk, computer or worker; you can change the scopes before you run it. It gives no command when this machine's
-own id is not known (then it cannot tell that there is no grant), or when the machine's id is not one plain word a shell
-reads as it is.
+own id is not known (then it cannot tell that there is no grant), or when the machine's id is not a machine id
+(`lnk_…`, one plain word a shell reads as it is): `access request` would look any other word up as a machine's name and
+could ask for a different machine. Network lists only a machine's newest 100 grants, ended ones included; from a list
+that long a machine with no grant in it may still have an older one, so the preview says so (`grants_cut` in `--json`)
+and proposes no command.
 
 **Everything it prints is unverified**, and it says so on each line (and under `status` in `--json`): the domain's
 ownership (no TXT record is looked up), the names (proposed, not registered or answered anywhere), the addresses (read

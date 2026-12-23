@@ -1,9 +1,16 @@
 package mesh
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/OpenVibers/OpenVibe.Link/internal/access"
+	"github.com/OpenVibers/OpenVibe.Link/internal/credentials"
 )
 
 func at(s string) *string { return &s }
@@ -177,5 +184,95 @@ func TestPeersAskOnlyForAListedMachineWithNoGrant(t *testing.T) {
 		if p.Ask != "" {
 			t.Fatalf("an ask without this machine's id: %+v", p)
 		}
+	}
+}
+
+type askTokens struct{}
+
+func (askTokens) Invalidate() {}
+func (askTokens) Token(context.Context) (credentials.Secret, error) {
+	return credentials.NewSecret("test-node-token"), nil
+}
+
+// The command printed under a machine must ask for that machine. `access request` reads an argument without "lnk_"
+// as a machine name and looks it up, so an id from Network without that prefix ("backup0001") would ask for the
+// machine named "backup0001" instead. Such an id gets no command; a principal is sent as it is.
+func TestAskCommandAsksForThatMachineAndNoOther(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	listed := []Machine{{ID: "backup0001", Name: "Laptop"}, {ID: "lnk_01J8Z4M2Q0R7T9YV3K6N8P1W2Y", Name: "backup0001"}, {ID: "lnk_01J8Z4M2Q0R7T9YV3K6N8P1W2Z", Name: "Desktop"}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/link/self/send/targets":
+			_ = json.NewEncoder(w).Encode(map[string]any{"machines": listed})
+		case "/api/v1/link/self/access-requests":
+			var body struct {
+				Target string `json:"target"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = json.NewEncoder(w).Encode(map[string]any{"target": body.Target})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client := &access.Client{Origin: server.URL, Tokens: askTokens{}}
+	d := Directory{Self: "lnk_01J8Z4M2Q0R7T9YV3K6N8P1W2X", Machines: listed}
+	asked := 0
+	for _, p := range Peers(d, "home.ada.net", "dell.home.ada.net", now) {
+		if p.Ask == "" {
+			continue
+		}
+		asked++
+		words := strings.Fields(p.Ask)
+		if len(words) < 4 || words[1] != "access" || words[2] != "request" {
+			t.Fatalf("not an access request: %q", p.Ask)
+		}
+		raw, err := client.Request(context.Background(), words[3], AskScopes, 3600, "", "")
+		if err != nil {
+			t.Fatalf("%s: %v", p.Ask, err)
+		}
+		var sent struct{ Target string }
+		if json.Unmarshal(raw, &sent) != nil || sent.Target != p.ID {
+			t.Fatalf("the command printed under %q (%s) asks for %q", p.Name, p.ID, sent.Target)
+		}
+	}
+	if asked != 2 {
+		t.Fatalf("want a command for the two principals, got %d", asked)
+	}
+	if AskCommand("backup0001") != "" || AskCommand("lnk_") != "" || AskCommand("LNK_desk0001") != "" {
+		t.Fatal("an id that is not a principal gets a command")
+	}
+}
+
+// Network lists only a machine's newest GrantListLimit grants, ended ones too. A full list may have left out an older
+// grant that is still current, so a machine with none in it gets no command to ask for one, and the list says so.
+func TestPeersAskNothingWhenNetworkCutTheGrantList(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	d := Directory{Self: "lnk_self0001", Machines: []Machine{{ID: "lnk_desk0001", Name: "Desktop"}, {ID: "lnk_nas00001", Name: "NAS"}}}
+	// The newest 100: hour-long grants with the NAS, all ended. The Desktop's grant until revoked is older, so Network
+	// left it out.
+	for i := 0; i < GrantListLimit; i++ {
+		d.Grants = append(d.Grants, Grant{ID: "grt_old" + strings.Repeat("x", i%7), From: "lnk_self0001", To: "lnk_nas00001", Scopes: []string{"send"}, ExpiresAt: at("2026-12-01T00:00:00Z")})
+	}
+	if !GrantsCut(d) {
+		t.Fatal("a full list is not marked as possibly cut")
+	}
+	for _, p := range Peers(d, "home.ada.net", "dell.home.ada.net", now) {
+		if p.Ask != "" {
+			t.Fatalf("an ask from a list Network may have cut: %+v", p)
+		}
+	}
+	d.Grants = d.Grants[:GrantListLimit-1]
+	if GrantsCut(d) {
+		t.Fatal("a shorter list is marked as cut")
+	}
+	asked := 0
+	for _, p := range Peers(d, "home.ada.net", "dell.home.ada.net", now) {
+		if p.Ask != "" {
+			asked++
+		}
+	}
+	if asked != 2 {
+		t.Fatalf("want both machines asked for from a whole list, got %d", asked)
 	}
 }

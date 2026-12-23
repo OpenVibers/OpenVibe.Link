@@ -35,6 +35,7 @@ func cmdMeshPreview(domain, name string, lan []string, list func() (mesh.Directo
 		p.Unlisted = err.Error()
 	} else {
 		p.Machines = mesh.Peers(dir, p.Domain, p.Host, time.Now())
+		p.GrantsCut = mesh.GrantsCut(dir)
 	}
 	if asJSON {
 		enc := json.NewEncoder(stdout)
@@ -95,7 +96,10 @@ func printMeshMachines(stdout io.Writer, p mesh.Preview) {
 			}
 			fmt.Fprintln(stdout, line)
 		}
-		if len(m.Grants) == 0 {
+		if len(m.Grants) == 0 && p.GrantsCut {
+			// Network listed only its newest grants: an older one that is still current may be missing.
+			fmt.Fprintf(stdout, "    no current grant among the %d newest Network listed; an older one may still connect it\n", mesh.GrantListLimit)
+		} else if len(m.Grants) == 0 {
 			fmt.Fprintln(stdout, "    no current grant: it would not connect to this machine")
 			if m.Ask != "" {
 				fmt.Fprintln(stdout, "    to ask its owner for one (printed, not run): "+m.Ask)

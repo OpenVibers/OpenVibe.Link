@@ -58,13 +58,15 @@ type Peer struct {
 // preview never proposes screen, desk, computer or worker.
 var AskScopes = []string{"agent", "send"}
 
-// safeID is an id a shell reads as one plain word: it starts with a letter or digit (never "-", so never a flag) and
-// has nothing a shell would expand, split or quote.
-var safeID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+// safeID is a machine principal a shell reads as one plain word: it starts with "lnk_" (never "-", so never a flag) and
+// has nothing a shell would expand, split or quote. `access request` looks an argument without "lnk_" up as a machine
+// name, so an id without it would ask for whichever machine has that name, not this one.
+var safeID = regexp.MustCompile(`^lnk_[A-Za-z0-9_-]{1,124}$`)
 
 // AskCommand is the command that would ask a machine's owner for a grant to it: for AskScopes, for the request's
-// default hour. A preview prints it and never runs it. It is "" for an id a shell would not read as one plain word, so a
-// machine id from Network can never put other text into a command a person pastes.
+// default hour. A preview prints it and never runs it. It is "" for an id that is not a principal a shell reads as one
+// plain word, so a machine id from Network can never put other text into a command a person pastes or make the
+// command ask for another machine.
 func AskCommand(id string) string {
 	if !safeID.MatchString(id) {
 		return ""
@@ -108,11 +110,20 @@ func (g Grant) Usable() bool {
 	return true
 }
 
+// GrantListLimit is the most grants Network lists for a machine: its newest, ended and revoked ones included
+// (OpenVibe.Network server/link/access.js, GET /api/v1/link/self/access-grants). A list that long may have left out an
+// older grant that is still current.
+const GrantListLimit = 100
+
+// GrantsCut says whether Network's grant list may be missing some: then "no current grant" is not known for a machine.
+func GrantsCut(d Directory) bool { return len(d.Grants) >= GrantListLimit }
+
 // Peers lists the owner's other machines under domain (already checked by Domain) with the current grants between
 // each and this machine (host is this machine's proposed name, for clashes). A current grant with a machine Network did
 // not list is never dropped: that machine is added, marked NotListed, since the grant still connects it. Without Self
 // no grant can be placed, so none is shown and no request is proposed. A listed machine with no current grant gets Ask,
-// the request a person could run for one. Machines come sorted by name.
+// the request a person could run for one, unless Network's list may have been cut (GrantsCut). Machines come sorted by
+// name.
 func Peers(d Directory, domain, host string, now time.Time) []Peer {
 	peers := []Peer{}
 	seen := map[string]int{host: 1}
@@ -158,9 +169,10 @@ func Peers(d Directory, domain, host string, now time.Time) []Peer {
 	}
 	for i := range peers {
 		peers[i].NameClash = peers[i].Host != "" && seen[peers[i].Host] > 1
-		// Only a listed machine with no current grant gets the command. Without Self no grant could be placed, so
-		// "none" is not known and nothing is proposed.
-		if d.Self != "" && !peers[i].NotListed && len(peers[i].Grants) == 0 {
+		// Only a listed machine with no current grant gets the command. Without Self no grant could be placed, and from
+		// a list Network may have cut an older current grant may be missing, so then "none" is not known and nothing
+		// is proposed.
+		if d.Self != "" && !GrantsCut(d) && !peers[i].NotListed && len(peers[i].Grants) == 0 {
 			peers[i].Ask = AskCommand(peers[i].ID)
 		}
 	}
