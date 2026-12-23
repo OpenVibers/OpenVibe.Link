@@ -153,6 +153,9 @@ MAX_ARG_LEN = 4096
 MAX_STDIN = 64 * 1024
 MAX_LIST = 1000
 MAX_RUNNING = 2
+# An approved request that only changes who has the agent's browser (Actor's Take over / Give it back): it runs nothing,
+# so it takes none of the MAX_RUNNING slots, and an agent busy with its own steps cannot hold off the person's yes.
+STATE_CHANGE = "state"
 MAX_WAITING = 8
 # An approval from the desktop (the notification's button or the macOS dialog) is not taken while the agent drives the
 # mouse or keyboard, nor this many seconds after: an approved click must not land on another request's Approve button.
@@ -1814,9 +1817,9 @@ class Computer(Plugin):
             self.log("waiting for approval %s: %s", cmd.id, summary)
             raise Deferred()
         self.log("%s %s: %s", cmd.kind, cmd.id, summary)
-        if threaded:
+        if threaded is True:
             return self._start(cmd, run, generation=generation)
-        with self._slot():
+        with (contextlib.nullcontext() if threaded == STATE_CHANGE else self._slot()):
             return self._authorized(run, cmd.deadline, generation, clock=self._deadline_clock())()
 
     def _notify(self, cid, summary):
@@ -2303,7 +2306,8 @@ class Computer(Plugin):
         with self.mu:
             self.takeover_asks.add(cmd.id)
         try:
-            return self._act(cmd, "ask", run, summary, threaded=False)   # "ask": the person's yes, at every level
+            # "ask": the person's yes, at every level. STATE_CHANGE: the yes needs no running slot, like Link's window.
+            return self._act(cmd, "ask", run, summary, threaded=STATE_CHANGE)
         except Fault:
             with self.mu:
                 self.takeover_asks.discard(cmd.id)
@@ -2364,14 +2368,14 @@ class Computer(Plugin):
             return
         self.log("approved %s: %s", cid, summary)
         gated = self._authorized(run, expires, generation)
-        if threaded:
+        if threaded is True:
             try:
                 self._thread(cid, gated)
             except Fault as f:
                 self.fail(cid, f.code, f.message)
             return
         try:
-            with self._slot():
+            with (contextlib.nullcontext() if threaded == STATE_CHANGE else self._slot()):
                 self.complete(cid, gated())
         except Fault as f:
             self.fail(cid, f.code, f.message)

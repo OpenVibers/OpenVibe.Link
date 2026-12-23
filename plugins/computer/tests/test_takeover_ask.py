@@ -4,6 +4,7 @@ to is checked again at that moment. Nothing from the network takes the browser o
 import io
 import os
 import sys
+import threading
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -11,7 +12,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 sys.path.insert(0, HERE)
 
-from openvibe_computer import Computer  # noqa: E402
+from openvibe_computer import MAX_RUNNING, Computer  # noqa: E402
 from openvibe_plugin import Runtime  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
 from test_takeover import PipeBrowser  # noqa: E402
@@ -139,6 +140,34 @@ class TakeoverAskTest(unittest.TestCase):
         self.assertEqual(reply(self.out, self.cmd({"action": "take"}))["data"], {"held": True, "tabs": 1, "changed": False})
         events = [m for m in self.out.msgs() if m.get("op") == "event" and m.get("name") == "approval"]
         self.assertEqual([e["id"] for e in events], [first], "only one question was put to the person")
+
+    def test_the_persons_yes_is_not_held_off_by_an_agent_busy_with_its_steps(self):
+        # The agent keeps every running slot busy (one click stopped between its two messages, another queued behind
+        # it). The person's yes still takes the browser over, as Link's window would, and the click in the middle
+        # stops at its next message.
+        self.boot()
+        self.open_tab()
+        go, entered = threading.Event(), threading.Event()
+
+        def between():
+            entered.set()
+            go.wait(10)
+        self.made[0].between = between
+        first = self.cmd({"action": "click", "selector": "#a"})
+        self.assertTrue(entered.wait(10))
+        second = self.cmd({"action": "click", "selector": "#b"})
+        self.assertEqual(self.plugin.running, MAX_RUNNING)
+        take = self.cmd({"action": "take"})
+        self.asked(take)
+        self.plugin.on_approval(take, True)
+        r = reply(self.out, take)
+        self.assertEqual((r["op"], r.get("data")), ("ack", {"held": True, "tabs": 1, "changed": True}), r)
+        go.set()
+        for cid in (first, second):
+            r = reply(self.out, cid)
+            self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_ready"), cid)
+        self.assertEqual(self.made[0].out.sent.count("Input.dispatchMouseEvent"), 1, "only the press sent before the yes")
+        self.assertTrue(self.held())
 
     def test_refused_from_another_machine_a_desk_or_at_observe(self):
         self.boot()
