@@ -599,3 +599,36 @@ func TestComputerApprovalNonceSurvivesFloodReplay(t *testing.T) {
 		t.Fatal("old nonce reused")
 	}
 }
+
+// A latched stop holds the computer plugin's requests too: Approve, Accept and an edit are refused at once, whether or
+// not the plugin has denied the request yet, and Deny still goes.
+func TestComputerApproveHeldByALatchedStop(t *testing.T) {
+	e, _ := startComputer(t, "ask")
+	b, _ := json.Marshal(map[string]any{"argv": []string{"echo", "held"}})
+	if err := e.conn.Command(protocol.Command{ID: "h1", Kind: protocol.KindExec, Value: b}, 20000); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline) && len(e.node.Approvals()) == 0; {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if len(e.node.Approvals()) != 1 {
+		t.Fatal("no approval")
+	}
+	a := e.node.Approvals()[0]
+	if _, err := e.node.latch.SetLocalWith("a stop pressed while it waited"); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []localctl.Request{{Cmd: localctl.CmdApprove, ID: a.ID}, {Cmd: localctl.CmdEdit, ID: a.ID, Text: "x"}} {
+		if got := e.node.control(r); got.OK || got.Error != errStoppedApprove.Error() {
+			t.Fatalf("%s while stopped: %+v", r.Cmd, got)
+		}
+	}
+	if got := e.node.control(localctl.Request{Cmd: localctl.CmdDeny, ID: a.ID}); !got.OK && !strings.Contains(got.Error, "waits for approval") {
+		t.Fatalf("deny while stopped: %+v", got)
+	}
+	if reply, err := e.conn.Reply("h1", 10*time.Second); err != nil {
+		t.Fatal(err)
+	} else if _, ran := reply.(protocol.AckData); ran {
+		t.Fatalf("the held request ran: %+v", reply)
+	}
+}

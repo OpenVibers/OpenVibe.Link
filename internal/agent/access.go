@@ -1268,6 +1268,9 @@ func (n *Agent) accessControl(action string, raw json.RawMessage) localctl.Respo
 			return responseJSON(map[string]any{"requests": publicJSON(requests), "grants": publicJSON(grants)})
 		}
 	case "approve", "deny":
+		if action == "approve" && n.approvalsHeld() {
+			return localctl.Response{Error: errStoppedApprove.Error()}
+		}
 		data, err = n.accessClient.Answer(ctx, args.ID, action == "approve", args.Scopes, args.Duration)
 	case "revoke":
 		data, err = n.accessClient.Revoke(ctx, args.ID)

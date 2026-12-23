@@ -122,6 +122,7 @@ type fakeNode struct {
 	answered []string
 	tray     []bool
 	stopped  bool
+	offline  bool
 }
 
 func (f *fakeNode) handle(r localctl.Request) localctl.Response {
@@ -129,7 +130,7 @@ func (f *fakeNode) handle(r localctl.Request) localctl.Response {
 	defer f.mu.Unlock()
 	switch r.Cmd {
 	case localctl.CmdStatus:
-		st := agent.Status{Server: "https://openvibe.bot", Link: agent.LinkStatus{Connected: true}, Latch: safety.LatchState{Local: f.stopped}}
+		st := agent.Status{Server: "https://openvibe.bot", Link: agent.LinkStatus{Connected: !f.offline}, Latch: safety.LatchState{Local: f.stopped}}
 		st.Telemetry.Sensors = map[string]any{"computer_level": "ask"}
 		b, _ := json.Marshal(st)
 		return localctl.Response{OK: true, Data: b}
@@ -318,5 +319,67 @@ func TestTrayClickRetainsRenderedNonce(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("click lost")
+	}
+}
+
+// TestTrayStopHoldsApproveAndHandsOver: a latched stop turns every Approve off (only Deny answers) and a new request's
+// notification says so; a machine's request gets "Answer in a browser" while stopped or offline, always the paired
+// Bot's machines page; after Resume and online, Approve is back and there is no hand-over.
+func TestTrayStopHoldsApproveAndHandsOver(t *testing.T) {
+	dir, err := os.MkdirTemp("", "ovt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	sock := filepath.Join(dir, "n.sock")
+	f := &fakeNode{stopped: true, list: []agent.Approval{
+		{ID: "c1", Kind: "exec", Summary: "run echo hi"},
+		{ID: "m1", Plugin: "machine-access", Kind: "Machine access", Summary: "Send you files, for 1 hour"},
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = localctl.Serve(ctx, sock, f.handle) }()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(sock); err == nil {
+			break
+		}
+	}
+	ui, notes := &fakeUI{}, &fakeNotes{}
+	core := newTrayCore(sock, ui, notes)
+	slots := func() map[string]traySlot {
+		core.tick()
+		out := map[string]traySlot{}
+		for _, s := range ui.bindings {
+			out[s.Approval.ID] = s
+		}
+		return out
+	}
+	const page = "https://openvibe.bot/machines"
+	got := slots()
+	if !got["c1"].Held || !got["m1"].Held || got["c1"].Browser != "" || got["m1"].Browser != page {
+		t.Fatalf("stopped: %+v", got)
+	}
+	if strings.Join(notes.asked, ",") != "c1 again,m1 again" {
+		t.Fatalf("a request raised while stopped says so: %v", notes.asked)
+	}
+	f.mu.Lock()
+	f.stopped = false
+	f.mu.Unlock()
+	if got = slots(); got["c1"].Held || got["m1"].Held || got["m1"].Browser != "" {
+		t.Fatalf("resumed and online: %+v", got)
+	}
+	f.mu.Lock()
+	f.offline = true
+	f.mu.Unlock()
+	if got = slots(); got["m1"].Held || got["m1"].Browser != page || got["c1"].Browser != "" {
+		t.Fatalf("offline: %+v", got)
+	}
+	opens := make(chan string, 1)
+	clicks := make(chan struct{}, 1)
+	forwardTrayOpens(clicks, opens, got["m1"].Browser)
+	clicks <- struct{}{}
+	close(clicks)
+	if u := <-opens; u != page {
+		t.Fatalf("Answer in a browser opened %q", u)
 	}
 }

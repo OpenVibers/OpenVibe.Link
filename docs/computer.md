@@ -77,6 +77,10 @@ desktop session, not in the service, and talks to the Link over the same local s
   (the kill switch), **Resume** and your machines page on openvibe.bot;
 - a new request raises a notification with **Approve** and **Deny** buttons (Linux, any desktop with
   org.freedesktop.Notifications; without buttons it names the command to answer with).
+- while a stop is latched, **Approve** (and **Allow**, **Accept**) is greyed out and says "(after Resume)": only
+  **Deny** answers, and a notification raised then says so. A machine's access request also gets **Answer in a
+  browser** while stopped or offline: it opens your machines page on the Bot this Link is paired with, never an address
+  the request carried. Link's window shows the same: "Stopped: you can only deny it until you resume".
 
 KDE, XFCE, Cinnamon and MATE show tray icons; GNOME needs the AppIndicator extension, and its notifications still ask.
 While the tray runs, the plugin's own prompts below stay quiet.
@@ -95,8 +99,10 @@ that a request is waiting on the machine.
 
 **Kill switch:** `openvibe-link stop` (and an owner's stop) drops the plugin to `observe`: what runs is killed, what
 waits is denied, the agent's browser is closed, and the core also refuses `exec`, file writes, `input` and the browser's
-acting actions until `openvibe-link resume`. `halt` kills what runs. An stop on this computer always needs that local
-resume: the owner's remote clear (`estop` `latched:false`, or a config without `estop_latched`) releases the robot's remote
+acting actions until `openvibe-link resume`. The stop also holds every answer on this machine: `approve`, `edit`, the
+tray's Approve and `openvibe-link access approve` are refused (nothing reaches Network) and `deny` still goes, across a
+restart until the local resume, like the phone's **Stop agents on this phone**. `halt` kills what runs. An stop on
+this computer always needs that local resume: the owner's remote clear (`estop` `latched:false`, or a config without `estop_latched`) releases the robot's remote
 latch, never this computer.
 
 ## What it does
