@@ -7,6 +7,7 @@ import base64
 import io
 import os
 import sys
+import threading
 import unittest
 from unittest import mock
 
@@ -49,6 +50,24 @@ def png(text=None, size=(640, 400), bar=None):
 
 def shot(data, fmt="jpeg", size=(640, 400)):
     return {"format": fmt, "width": size[0], "height": size[1], "content_b64": base64.b64encode(data).decode("ascii")}
+
+
+def faint(kind, width):
+    """A white page with only a faint divider (a 1 px line of 240) or a 1 px black dot, drawn at 1280 x 800, as the
+    plugin sends it at a max_width: a PNG at 1280, else shrunk and a JPEG at quality 75 (Computer._encode)."""
+    im = Image.new("RGB", (1280, 800), "white")
+    draw = ImageDraw.Draw(im)
+    if kind == "line":
+        draw.rectangle((0, 100, 1279, 100), fill=(240, 240, 240))
+    else:
+        draw.point((600, 400), fill="black")
+    buf = io.BytesIO()
+    if width == 1280:
+        im.save(buf, "PNG")
+        return shot(buf.getvalue(), "png", im.size)
+    size = (width, width * 5 // 8)
+    im.resize(size).save(buf, "JPEG", quality=75, optimize=True)
+    return shot(buf.getvalue(), size=size)
 
 
 class BlankTest(unittest.TestCase):
@@ -138,6 +157,37 @@ class FramesTest(unittest.TestCase):
                     for again in [b] + [c for c in then if c is not b]:
                         self.assertEqual(f.note("d", again)["frame"], {"seq": 2, "changed": False, "blank": not was},
                                          case + (again["format"], again["width"]))
+
+    def test_a_faint_line_or_dot_at_two_widths_is_not_fresh_at_every_look(self):
+        # Review of a081f90: a faint thing seen at 1280 is lost at 320, so the same page was blank at one width and not
+        # at the other; "blank flipped" counted as a new picture, and two viewers at two widths moved seq at every look.
+        for kind in ("line", "dot"):
+            big, small = faint(kind, 1280), faint(kind, 320)
+            self.assertFalse(frames.blank(base64.b64decode(big["content_b64"])), kind)
+            self.assertTrue(frames.blank(base64.b64decode(small["content_b64"])), kind)
+            for first, second in ((big, small), (small, big)):
+                f = frames.Frames()
+                self.assertEqual(f.note("d", first)["frame"]["seq"], 1)
+                for look in [second, first] * 3:
+                    frame = f.note("d", look, f.life("d"))["frame"]
+                    self.assertEqual(frame["seq"], 1, (kind, first["width"], frame))
+                    self.assertNotEqual(frame.get("changed"), True, (kind, first["width"], frame))
+                # A real change still counts.
+                self.assertEqual(f.note("d", shot(jpeg("Example Domain")))["frame"]["seq"], 2, kind)
+
+    def test_an_older_picture_that_comes_back_later_is_not_counted_as_newer(self):
+        # Review of a081f90: two looks at once, the first one slower: its older picture came back last and was counted
+        # as the newest (a higher seq, changed) although a newer picture had already been counted.
+        f = frames.Frames()
+        self.assertEqual(f.note("d", shot(jpeg("Old")), f.life("d"))["frame"]["seq"], 1)
+        older, newer = f.life("d"), f.life("d")
+        self.assertEqual(f.note("d", shot(jpeg("New")), newer)["frame"], {"seq": 2, "changed": True, "blank": False})
+        late = shot(jpeg("Old"))
+        self.assertEqual(f.note("d", late, older), late, "the slower, older picture carries no frame")
+        self.assertEqual(f.note("d", shot(jpeg("New")), f.life("d"))["frame"], {"seq": 2, "changed": False, "blank": False})
+        same = f.life("d")
+        f.note("d", shot(jpeg("New")), same)
+        self.assertEqual(f.note("d", shot(jpeg("New")), same)["frame"]["seq"], 2, "the same ticket again is counted")
 
     def test_without_pillow_another_size_is_not_called_fresh(self):
         f = frames.Frames()
@@ -248,6 +298,50 @@ class DeskScreenFramesTest(unittest.TestCase):
         self.assertEqual(self.look(320), {"seq": 2, "changed": True, "blank": False}, "the loading bar is a new picture")
         self.assertEqual(self.look(320), {"seq": 2, "changed": False, "blank": False})
         self.assertEqual(self.look(1280), {"seq": 2, "changed": False, "blank": False}, "the same bar at 1280 as PNG")
+        self.plugin.stop()
+
+    def test_a_faint_line_asked_at_two_widths_is_not_fresh_at_every_look(self):
+        # Review of a081f90, through the desk's screen: Run at 1280 and Computer at 320 looking at the same quiet page.
+        self.boot("trusted", max_desks=1)
+
+        class Page(test_desk.FakePageBrowser):
+            def screenshot(self, max_width):
+                return faint("line", max_width)
+        self.plugin.browser_factory = lambda binary, profile, headless, env=None: Page(binary, profile, headless, env)
+        self.assertEqual(reply(self.out, self.cmd("desk", {"action": "start", "desk": "desk-a", "kind": "browser"}))["op"], "ack")
+        self.assertEqual(self.look(1280), {"seq": 1, "changed": True, "blank": False})
+        for width in (320, 1280, 320, 1280):
+            frame = self.look(width)
+            self.assertEqual(frame["seq"], 1, (width, frame))
+            self.assertNotEqual(frame.get("changed"), True, (width, frame))
+        self.plugin.stop()
+
+    def test_two_looks_at_once_the_slower_older_one_is_not_newer(self):
+        # Review of a081f90: the first look's picture (the page before it changed) came back after the second's and was
+        # counted as the desk's newest picture.
+        self.boot("trusted", max_desks=1)
+        first_taken, second_back = threading.Event(), threading.Event()
+        looks = []
+
+        class Page(test_desk.FakePageBrowser):
+            def screenshot(self, max_width):
+                looks.append(max_width)
+                if len(looks) == 2:   # the first look: taken before the page changed, slow to come back
+                    first_taken.set()
+                    second_back.wait(10)
+                    return shot(jpeg("Old"))
+                return shot(jpeg("New" if len(looks) > 2 else "Old"))
+        self.plugin.browser_factory = lambda binary, profile, headless, env=None: Page(binary, profile, headless, env)
+        self.assertEqual(reply(self.out, self.cmd("desk", {"action": "start", "desk": "desk-a", "kind": "browser"}))["op"], "ack")
+        self.assertEqual(self.look()["seq"], 1)
+        slow = self.cmd("screen", {"desk": "desk-a", "max_width": 640})
+        self.assertTrue(first_taken.wait(10))
+        self.assertEqual(self.look(), {"seq": 2, "changed": True, "blank": False})
+        second_back.set()
+        late = reply(self.out, slow)
+        self.assertEqual(late["op"], "ack", late)
+        self.assertNotIn("frame", late["data"], "the older picture is not counted after the newer one")
+        self.assertEqual(self.look(), {"seq": 2, "changed": False, "blank": False})
         self.plugin.stop()
 
     def test_a_local_stop_starts_every_count_again(self):
