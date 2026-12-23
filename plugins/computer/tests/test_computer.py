@@ -855,6 +855,62 @@ class ComputerTest(unittest.TestCase):
             captured["run"]()
         self.assertEqual(e.exception.code, "local_stop")
 
+    def test_a_halt_expires_a_request_waiting_for_approval(self):
+        # Plan 13: the controlling turn ended while the request waited on the machine. It is answered expired (its
+        # controller is gone), never local_stop, and a late yes from the owner runs nothing for the next controller.
+        self.boot("ask")
+        target = os.path.join(self.dir, "after-halt")
+        cid = self.cmd("exec", {"argv": [sys.executable, "-c", "open(%r, 'w').write('x')" % target]})
+        self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
+        self.rt.dispatch({"op": "stop", "cause": "halt", "turn_epoch": 7})
+        r = reply(self.out, cid)
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "expired"), r)
+        self.assertIn("controller changed", r["message"])
+        self.assertIn("halt", r["message"])
+        self.plugin.on_approval(cid, True)
+        time.sleep(0.2)
+        self.assertFalse(os.path.exists(target), "the late approval ran nothing")
+        answers = [m for m in self.out.msgs() if m.get("id") == cid and m.get("op") in ("ack", "nack")]
+        self.assertEqual(len(answers), 1, "answered once")
+        r = reply(self.out, self.cmd("fs", {"op": "stat", "path": self.dir}))
+        self.assertEqual(r["op"], "ack", "the next controller's commands are taken: a halt latches nothing")
+
+    def test_work_authorized_before_the_controller_changed_is_expired(self):
+        # Plan 13: a halt command and the link dropping or restarting each fence work authorized before them; at
+        # delivery it is refused as expired, not as a stop on the machine, and it never starts.
+        for stop in ({"op": "command", "id": "h", "kind": "halt", "turn_epoch": 3},
+                     {"op": "stop", "cause": "link_lost"}, {"op": "stop", "cause": "link_restart"}):
+            with self.subTest(stop=stop):
+                self.boot("trusted")
+                captured = {}
+                self.plugin._thread = lambda cid, run: captured.setdefault("run", run)
+                target = os.path.join(self.dir, "late")
+                self.cmd("exec", {"argv": [sys.executable, "-c", "open(%r, 'w').write('x')" % target]})
+                self.rt.dispatch(stop)
+                with self.assertRaises(Fault) as e:
+                    captured["run"]()
+                self.assertEqual(e.exception.code, "expired", e.exception.message)
+                self.assertIn("never ran", e.exception.message)
+                self.assertFalse(os.path.exists(target))
+
+    def test_a_stop_on_the_machine_after_the_controller_changed_stays_local_stop(self):
+        # Plan 13: expired is only for work every later stop fenced as the controller's; a stop on the machine
+        # (the Link stopping, a timeout, an older core's plain stop, an emergency) after it is still local_stop.
+        for machine in ({"op": "stop", "cause": "shutdown"}, {"op": "stop", "cause": "timeout"}, {"op": "stop"},
+                        {"op": "estop", "cause": "local"}):
+            for order in ("halt first", "machine first"):
+                with self.subTest(machine=machine, order=order):
+                    self.boot("trusted")
+                    captured = {}
+                    self.plugin._thread = lambda cid, run: captured.setdefault("run", run)
+                    self.cmd("exec", {"argv": [sys.executable, "-c", "print('late')"]})
+                    stops = [{"op": "stop", "cause": "halt"}, machine]
+                    for s in (stops if order == "halt first" else stops[::-1]):
+                        self.rt.dispatch(s)
+                    with self.assertRaises(Fault) as e:
+                        captured["run"]()
+                    self.assertEqual(e.exception.code, "local_stop", e.exception.message)
+
     def test_stop_kills_an_input_driver(self):
         # F8: input subprocesses are tracked and killed by stop.
         self.boot_input("trusted")

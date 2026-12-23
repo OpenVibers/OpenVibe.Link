@@ -99,6 +99,12 @@ acting actions until `openvibe-link resume`. `halt` kills what runs. An stop on 
 resume: the owner's remote clear (`estop` `latched:false`, or a config without `estop_latched`) releases the robot's remote
 latch, never this computer.
 
+**When the controller changes:** a `halt` (the turn ended: a release, a handoff, a timeout, an unbind) or the link to Bot
+dropping or restarting also kills what runs and denies what waits. A request it caught waiting for approval, or approved
+but not yet started, is answered `nack expired` ("its controller changed before it ran (halt): it never ran"). It never
+runs for the next controller, and it is not reported as a stop on the machine. When a stop on the machine came after the
+request was authorized, the answer stays `nack local_stop`.
+
 ## What it does
 
 | kind     | value                                                                                         | answer (`ack.data`) |
@@ -186,6 +192,7 @@ it rather than type the agent's text.
 | edits      | the edited step's normal answer, plus `"edited": true` |
 | does not answer | as any approval: `nack not_allowed` "nobody answered on the machine in time", after `approval_timeout_s` (or the command's own deadline) |
 | stops (kill switch, remote stop) | `nack local_stop` |
+| the turn ends or the link drops (halt, link lost) | `nack expired`: it never ran |
 
 Each of the first three also carries `"outline": "not drawn: …"` when the place could not be outlined.
 
