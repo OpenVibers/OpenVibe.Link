@@ -56,6 +56,7 @@ import network.openvibe.link.data.DeviceLocation
 import network.openvibe.link.data.LinkController
 import network.openvibe.link.data.NotifyReach
 import network.openvibe.link.data.Store
+import network.openvibe.link.service.StayConnectedService
 
 /** Each category's tone and icon: money amber, deleting red, passwords violet, a new recipient blue. */
 private fun ApprovalCategory.tone(): Tone = when (this) {
@@ -226,8 +227,13 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
                 }
                 if (item.isNotifyRequest) {
                     // Read on every draw: Store.stayConnected is state, so flipping the switch changes the line at once.
+                    // LinkController.state is state too: an unpaired phone's Stay connected loop has stopped polling.
                     val reach = NotifyReach.reach(Store.stayConnected,
-                        androidAllows = preview != null || NotificationManagerCompat.from(context).areNotificationsEnabled())
+                        unpaired = preview == null && LinkController.state == "revoked",
+                        androidAllows = preview != null || NotificationManagerCompat.from(context).let {
+                            NotifyReach.androidAllows(it.areNotificationsEnabled(),
+                                it.getNotificationChannel(StayConnectedService.AGENTS_CHANNEL)?.importance)
+                        })
                     Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Icon(if (reach.reaches) Icons.Outlined.NotificationsActive else Icons.Outlined.NotificationsOff,
                             contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))

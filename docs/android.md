@@ -36,8 +36,8 @@ a key the Android Keystore holds, and nothing on the phone is backed up.
   new recipient ask for a fingerprint, a face or the device credential first** (BIOMETRIC_STRONG, with the device
   credential behind it on Android 11+), and the answer is only sent after it succeeds. A **Phone notification**
   request (Actor's `device.notify`) says before you answer whether it would pop up on this phone: phone
-  notifications come only while **Stay connected** is on and Android allows the app's notifications; otherwise the
-  notice shows in Activity only (`data/NotifyReach.kt`).
+  notifications come only while **Stay connected** is on, the phone is still paired, and Android allows the app's
+  notifications and its **Your agents** channel; otherwise the notice shows in Activity only (`data/NotifyReach.kt`).
 - **Activity**: the Dock's timeline, read-only.
 - **This phone**: what the phone is paired as, **Stay connected** (a foreground service with a notification you can
   always see and stop), sign-in, and **Unpair**.

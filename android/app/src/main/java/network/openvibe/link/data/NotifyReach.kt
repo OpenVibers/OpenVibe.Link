@@ -27,13 +27,32 @@ object NotifyReach {
     /** Whether an approved notice would reach this phone as a notification now, and the sentence that says so. */
     data class Reach(val reaches: Boolean, val line: String)
 
-    fun reach(stayConnected: Boolean, androidAllows: Boolean): Reach = when {
+    /**
+     * Whether Android lets the notice out: the app's notifications are on and the "Your agents" channel
+     * (StayConnectedService.AGENTS_CHANNEL) is not turned off. A channel at IMPORTANCE_NONE (0) drops the notice even
+     * while the app's notifications are on. No channel yet counts as allowed: Stay connected makes it, at the default
+     * importance, when it starts.
+     */
+    fun androidAllows(appEnabled: Boolean, agentsChannelImportance: Int?): Boolean =
+        appEnabled && agentsChannelImportance != IMPORTANCE_NONE
+
+    /** android.app.NotificationManager.IMPORTANCE_NONE, kept here so this file has no Android types. */
+    const val IMPORTANCE_NONE = 0
+
+    /**
+     * [unpaired]: the link reports this phone unpaired (LinkController.state "revoked"). The Stay connected service
+     * then stops its loop (StayConnectedService.watch), so it no longer checks for notices, even with the switch on.
+     */
+    fun reach(stayConnected: Boolean, unpaired: Boolean, androidAllows: Boolean): Reach = when {
         !stayConnected -> Reach(false,
             "Stay connected is off, so this will not pop up on this phone. It shows in Activity. " +
                 "Turn on Stay connected on This phone to get it as a notification.")
+        unpaired -> Reach(false,
+            "This phone was unpaired, so this will not pop up on this phone. It shows in Activity. " +
+                "Pair this phone again to get it as a notification.")
         !androidAllows -> Reach(false,
             "Android blocks this app's notifications, so this will not pop up on this phone. It shows in Activity. " +
-                "Allow them in Android's settings.")
+                "Allow them, and Your agents, in Android's settings.")
         else -> Reach(true,
             "Stay connected is on, so this will pop up on this phone. " +
                 "Phone notifications come only while Stay connected is on.")
