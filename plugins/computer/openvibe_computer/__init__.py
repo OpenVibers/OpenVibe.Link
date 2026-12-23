@@ -1152,7 +1152,8 @@ class Computer(Plugin):
             return self._act(cmd, level, self._driving(run), summary, threaded=True)
         if cmd.kind == "browser":
             copilot = self._copilot_wanted(v)
-            run, summary, acting = self._browser_op(v, level, env=desk_env, desk=desk_name)
+            epoch = self.browser_epoch   # when the step was sent: a takeover after this refuses it (_browser_fence)
+            run, summary, acting = self._browser_op(v, level, env=desk_env, desk=desk_name, epoch=epoch)
             action = v.get("action")
             if acting and action not in COPILOT_BROWSER and v.get("copilot") is True:
                 raise Fault("bad_value", "copilot proposes the browser's %s steps; %s keeps its own approval"
@@ -1164,7 +1165,7 @@ class Computer(Plugin):
                 # owner's approval; observe-only and the Node's stop still refuse it.
                 return self._act(cmd, "trusted", run, summary, threaded=True)
             if acting and copilot and action in COPILOT_BROWSER:
-                return self._propose(cmd, level, self._browser_plan(v, run, desk_env, desk_name))
+                return self._propose(cmd, level, self._browser_plan(v, run, desk_env, desk_name, epoch))
             if acting:
                 return self._act(cmd, level, run, summary, threaded=True)
             return self._start(cmd, run)
@@ -2151,8 +2152,9 @@ class Computer(Plugin):
                                  unplaced=unplaced, finish=finish)
         return prepare
 
-    def _browser_plan(self, v, run, env, desk):
-        """How a browser proposal is prepared: in words (the page itself is not outlined), its text editable for fill."""
+    def _browser_plan(self, v, run, env, desk, epoch):
+        """How a browser proposal is prepared: in words (the page itself is not outlined), its text editable for fill.
+        An edit is the same step sent at the same time (epoch): a takeover since refuses it as it refuses Accept."""
         action = v["action"]
         where = "" if not env else (" on the private desk" if desk == "private" else " on desk %s" % desk)
 
@@ -2160,7 +2162,7 @@ class Computer(Plugin):
             edit = None
             if action == "fill":
                 def edit(text):
-                    again, _, _ = self._browser_op(dict(v, text=text), self.effective_level(), env=env, desk=desk)
+                    again, _, _ = self._browser_op(dict(v, text=text), self.effective_level(), env=env, desk=desk, epoch=epoch)
                     return again
             say = _copilot.say_browser(action, v, where=where, digest=_digest, plain=_plain)
             unplaced = "a browser step is proposed in words: its page is not outlined" if action in ("click", "fill") else None
@@ -2782,8 +2784,9 @@ class Computer(Plugin):
             raise Fault("not_allowed", "%s is outside the task's origins" % u.hostname)
         return raw
 
-    def _browser_op(self, v, level, env=None, desk=None):
-        """(run, summary, acting) for one browser action; nothing is opened or clicked before run()."""
+    def _browser_op(self, v, level, env=None, desk=None, epoch=None):
+        """(run, summary, acting) for one browser action; nothing is opened or clicked before run(). epoch is
+        browser_epoch when the step was sent (now when None): a takeover after it refuses the step (_browser_fence)."""
         binary = self._browser_binary()
         if not binary:
             raise Fault("unsupported", "no browser on this machine (Chromium, Chrome, Edge or Brave), or this machine does not allow it")
@@ -2837,7 +2840,8 @@ class Computer(Plugin):
         width = _int(v.get("max_width"), "max_width", 320, 2560, 1280)
 
         lock_key = desk if env else "main"
-        epoch = self.browser_epoch   # when the step was sent: a takeover after this refuses it (_browser_fence)
+        if epoch is None:
+            epoch = self.browser_epoch
 
         def browser():
             if env:   # on a desk: its own browser (shown on a whole desk, headless on a browser desk)
@@ -2868,9 +2872,15 @@ class Computer(Plugin):
             with self.browser_mu:
                 return self.browser_locks.setdefault(lock_key, threading.Lock())
 
+        taken = []   # the fence refused this step: the person took the browser over before or while it ran
+
         def fence():
             if not env:   # this machine's own browser, the one the person can take over
-                self._browser_fence(epoch)
+                try:
+                    self._browser_fence(epoch)
+                except BrowserError:
+                    taken.append(True)
+                    raise
 
         def run():
             self._check_identity()
@@ -2887,9 +2897,10 @@ class Computer(Plugin):
                     self._close_browser()
                 return {"done": True}
             b = browser()
+            sent = None
             try:
                 step = b.step(fence) if hasattr(b, "step") else contextlib.nullcontext()
-                with lock(), step:   # one action at a time in each browser; two desks' browsers act in parallel
+                with lock(), step as sent:   # one action at a time in each browser; two desks' browsers act in parallel
                     fence()   # it may have waited for the lock while the person took over
                     if origins is not None and action == "click":
                         href = b.click_href(selector=selector, text=None if selector else text)
@@ -2943,8 +2954,14 @@ class Computer(Plugin):
                             raise Fault("not_allowed", "the browser left the task's origins")
                     return out
             except BrowserError as e:
+                if taken and acting and getattr(sent, "messages", 0):
+                    # The takeover stopped it part way: what it already sent (a click, a key, a navigation) may have
+                    # acted. "Send it again" would act twice after the hand back; the agent reads the page first.
+                    raise Fault("local_stop", "the person took over this browser while this step ran: it may have acted. "
+                                "Read the page once they give it back before sending it again")
                 raise Fault(e.code, e.message)
 
+        acting = action in BROWSER_ACTS
         where = "" if not env else (" on the private desk" if desk == "private" else " on desk %s" % desk)
         if action == "open":
             summary = "open %s in the browser%s" % (_plain(url), where)
@@ -2965,7 +2982,7 @@ class Computer(Plugin):
             summary = "go back in the browser%s" % where
         else:
             summary = "%s the browser%s" % (action, where)
-        return run, summary, action in BROWSER_ACTS
+        return run, summary, acting
 
     def _input_tool(self):
         """xdotool on an X11 session, cliclick on macOS, else None (Wayland has no general input tool yet)."""
