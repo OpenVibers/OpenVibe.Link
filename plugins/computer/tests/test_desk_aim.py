@@ -5,6 +5,7 @@ a width and height the agent guessed map it to the wrong place: so an input may 
 """
 import os
 import sys
+import threading
 import unittest
 from unittest import mock
 
@@ -17,11 +18,11 @@ from openvibe_plugin import Fault  # noqa: E402
 
 from openvibe_computer import frames  # noqa: E402
 from test_computer import reply  # noqa: E402
-from test_desk_frames import jpeg, shot  # noqa: E402
+from test_desk_frames import FromOne, jpeg, shot  # noqa: E402
 import test_desk  # noqa: E402
 
 
-class AimedTest(unittest.TestCase):
+class AimedTest(FromOne):
     def test_the_size_is_the_pictures_own_and_an_old_picture_is_refused(self):
         f = frames.Frames()
         with self.assertRaises(frames.Stale):
@@ -63,8 +64,33 @@ class AimedTest(unittest.TestCase):
                     f.aimed("d", old)
             self.assertEqual(f.aimed("d", seq), (640, 400))
 
+    def test_without_pillow_a_picture_it_cannot_compare_is_not_the_one_aimed_at(self):
+        # Review of aa172d8: without Pillow, picture A at 640 and then another picture B at 1280 kept the same number
+        # (they cannot be compared), so a click aimed at A with A's own size was mapped and sent onto B.
+        f = frames.Frames()
+        a, b = shot(jpeg("A")), shot(jpeg("B", size=(1280, 800)), size=(1280, 800))
+        with mock.patch.dict(sys.modules, {"PIL": None}):
+            seq = f.note("d", a)["frame"]["seq"]
+            self.assertEqual(f.aimed("d", seq), (640, 400))
+            now = f.note("d", b)["frame"]["seq"]
+            self.assertNotEqual(now, seq, "it may be another picture: it has a number of its own")
+            with self.assertRaises(frames.Stale):
+                f.aimed("d", seq, 640, 400)
+            self.assertEqual(f.aimed("d", now), (1280, 800))
 
-class DeskInputAimedTest(unittest.TestCase):
+    def test_a_picture_answered_after_a_later_one_is_not_the_current_one(self):
+        # Review of aa172d8: a picture asked for first and answered last (a slow capture) became the desk's newest
+        # picture, though the desk had shown another one since.
+        f = frames.Frames()
+        early, late = f.life("d"), f.life("d")
+        newer = f.note("d", shot(jpeg("B")), late)["frame"]["seq"]
+        old = shot(jpeg("A"))
+        self.assertEqual(f.note("d", old, early), old, "older than the current picture: no number")
+        self.assertEqual(f.aimed("d", newer), (640, 400))
+        self.assertEqual(f.note("d", shot(jpeg("B")), f.life("d"))["frame"], {"seq": newer, "changed": False, "blank": False})
+
+
+class DeskInputAimedTest(FromOne):
     boot = test_desk.DeskPluginTest.boot
     cmd = test_desk.DeskPluginTest.cmd
 
@@ -168,6 +194,44 @@ class DeskInputAimedTest(unittest.TestCase):
         self.assertEqual(self.mice(), [])
         self.plugin.stop()
 
+    def test_a_slow_answer_older_than_the_desks_picture_cannot_be_aimed_at(self):
+        # Review of aa172d8: the agent's screen was captured, the page changed, the viewer's screen was answered, and
+        # then the agent's (older) picture was: it was counted as the newest, and a click aimed at it was sent.
+        self.boot("trusted", max_desks=1)
+        pages = ["Example Domain"]
+        gate, entered = threading.Event(), threading.Event()
+        test = self
+
+        class Page(test_desk.FakePageBrowser):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                test.page = self
+
+            def screenshot(self, max_width):
+                content = pages[0]
+                if max_width == 800:   # the agent's slow capture
+                    entered.set()
+                    gate.wait(10)
+                size = (max_width, max_width * 5 // 8)
+                return shot(jpeg(content, size=size), size=size)
+        self.plugin.browser_factory = lambda binary, profile, headless, env=None: Page(binary, profile, headless, env)
+        self.assertEqual(reply(self.out, self.cmd("desk", {"action": "start", "desk": "desk-a", "kind": "browser"}))["op"], "ack")
+        self.assertEqual(self.look(640), 1)
+        slow = self.cmd("screen", {"desk": "desk-a", "max_width": 800})
+        self.assertTrue(entered.wait(10))
+        pages[0] = "Another page"
+        self.assertEqual(self.look(640), 2)   # the viewer's newer picture
+        gate.set()
+        r = reply(self.out, slow)
+        self.assertEqual(r["op"], "ack", r)
+        self.assertNotIn("frame", r["data"], "a picture older than the desk's current one has no number")
+        r = self.click(x=400, y=250, seq=3, width=800, height=500)
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "expired"), r)
+        self.assertEqual(self.mice(), [])
+        self.assertEqual(self.click(x=320, y=200, seq=2)["op"], "ack", "the newer picture is still the desk's")
+        self.assertEqual(self.mice(), [("mouse", "click", 640, 400)])
+        self.plugin.stop()
+
     def test_a_display_desk_maps_with_the_pictures_size_and_the_own_screen_has_no_seq(self):
         self.boot("trusted")
         reply(self.out, self.cmd("desk", {"action": "start", "width": 1000, "height": 500}))
@@ -187,6 +251,40 @@ class DeskInputAimedTest(unittest.TestCase):
         self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), "seq is for a point")
         self.plugin.stop()
 
+
+
+class RestartTest(unittest.TestCase):
+    # Review of aa172d8: every run of the Link (or of the plugin) counted its pictures from 1, so a click aimed at
+    # picture 1 before a restart matched picture 1 of the desk started again after it.
+    # The plugin harness of DeskInputAimedTest, with the real random start (not FromOne's).
+    boot, cmd = test_desk.DeskPluginTest.boot, test_desk.DeskPluginTest.cmd
+    browser_desk, look, click, mice = (DeskInputAimedTest.browser_desk, DeskInputAimedTest.look,
+                                       DeskInputAimedTest.click, DeskInputAimedTest.mice)
+
+    def test_a_number_from_before_a_restart_is_not_one_of_this_runs(self):
+        before, after = frames.Frames(), frames.Frames()   # the plugin before and after a restart: its own random start
+        seq = before.note("d", shot(jpeg("A")))["frame"]["seq"]
+        now = after.note("d", shot(jpeg("A")))["frame"]["seq"]
+        self.assertNotEqual(seq, now)
+        with self.assertRaises(frames.Stale):
+            after.aimed("d", seq)
+        self.assertEqual(after.aimed("d", now), (640, 400))
+        self.assertLess(max(seq, now), 1 << 53, "exact in a JSON number everywhere")
+
+    def test_a_click_aimed_before_the_plugin_restarted_is_refused(self):
+        self.boot("trusted", max_desks=1)
+        pages = ["Example Domain"]
+        self.browser_desk(pages)
+        seq = self.look(640)
+        self.plugin.stop()
+        self.boot("trusted", max_desks=1)   # a new plugin process: the desk is started again and shown
+        pages[0] = "Another page"
+        self.browser_desk(pages)
+        self.assertNotEqual(self.look(640), seq)
+        r = self.click(x=320, y=200, seq=seq)
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "expired"), r)
+        self.assertEqual(self.mice(), [], "nothing moved for the old run's picture")
+        self.plugin.stop()
 
 if __name__ == "__main__":
     unittest.main()

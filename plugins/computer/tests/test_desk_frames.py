@@ -47,11 +47,20 @@ def png(text=None, size=(640, 400), bar=None):
     return buf.getvalue()
 
 
+class FromOne(unittest.TestCase):
+    """A run of the Link starts its picture numbers at random (frames._first); here they start from 1, to be read."""
+
+    def setUp(self):
+        start = mock.patch.object(frames, "_first", return_value=0)
+        start.start()
+        self.addCleanup(start.stop)
+
+
 def shot(data, fmt="jpeg", size=(640, 400)):
     return {"format": fmt, "width": size[0], "height": size[1], "content_b64": base64.b64encode(data).decode("ascii")}
 
 
-class BlankTest(unittest.TestCase):
+class BlankTest(FromOne):
     def test_one_colour_is_blank_and_a_word_is_not(self):
         self.assertTrue(frames.blank(jpeg()))
         self.assertTrue(frames.blank(jpeg(colour="black", size=(1600, 900))))
@@ -74,7 +83,7 @@ class BlankTest(unittest.TestCase):
         self.assertEqual(out["frame"], {"seq": 1, "changed": True})
 
 
-class FramesTest(unittest.TestCase):
+class FramesTest(FromOne):
     def test_the_counter_moves_only_when_the_picture_does(self):
         f = frames.Frames()
         white, page = jpeg(), jpeg("Example Domain")
@@ -145,9 +154,10 @@ class FramesTest(unittest.TestCase):
         small, big, other = shot(jpeg("A")), shot(jpeg("A", size=(1280, 800)), size=(1280, 800)), shot(jpeg("B", size=(1280, 800)), size=(1280, 800))
         with mock.patch.dict(sys.modules, {"PIL": None}):
             self.assertEqual(f.note("d", small)["frame"], {"seq": 1, "changed": True})
-            self.assertEqual(f.note("d", big)["frame"], {"seq": 1},
-                             "it cannot compare the pixels, so it does not say the picture changed")
-            self.assertEqual(f.note("d", other)["frame"], {"seq": 2, "changed": True})
+            # It cannot compare the pixels, so it does not say the picture changed; but it may be another picture, so it
+            # has a number of its own (review of aa172d8: a number named both pictures).
+            self.assertEqual(f.note("d", big)["frame"], {"seq": 2})
+            self.assertEqual(f.note("d", other)["frame"], {"seq": 3, "changed": True})
 
     def test_a_picture_of_an_ended_run_is_not_counted(self):
         f = frames.Frames()
@@ -157,14 +167,14 @@ class FramesTest(unittest.TestCase):
         f.forget("d")    # the desk stopped (and maybe started again) while a picture was being taken
         late = shot(jpeg("C"))
         self.assertEqual(f.note("d", late, life), late, "a picture of the old run carries no count")
-        self.assertNotEqual(f.life("d"), life)
+        self.assertNotEqual(f.life("d")[0], life[0], "a new run")
         self.assertEqual(f.note("d", shot(jpeg("C")), f.life("d"))["frame"], {"seq": 3, "changed": True, "blank": False})
         self.assertEqual(f.note("e", shot(jpeg("C")))["frame"]["seq"], 4)
         f.forget_all()
         self.assertEqual(f.note("e", shot(jpeg("C")))["frame"], {"seq": 5, "changed": True, "blank": False})
 
 
-class DeskScreenFramesTest(unittest.TestCase):
+class DeskScreenFramesTest(FromOne):
     # The desk tests' harness (a fake display desk, recorded processes), without running their tests again here.
     boot = test_desk.DeskPluginTest.boot
     cmd = test_desk.DeskPluginTest.cmd
@@ -280,7 +290,7 @@ class DeskScreenFramesTest(unittest.TestCase):
         self.plugin.stop()
 
 
-class LentDesktopFramesTest(unittest.TestCase):
+class LentDesktopFramesTest(FromOne):
     # Review of 8d62a7f: a desktop lent to other people's agents answered screen without frame.
     boot = test_lent_desktops.LentDesktopTest.boot
     cmd = test_lent_desktops.LentDesktopTest.cmd

@@ -4,18 +4,23 @@ The live view of a desk is a still asked for about once a second (Run's session 
 with a width and a height is not yet a picture of anything: in the 12-13 checks the view loaded and stayed white. So
 every picture of a desk (a browser desk, a display desk, a lent desktop) says, beside its pixels:
 
-* ``seq``: the number of the picture. It moves (by one) only when the picture changes, so a viewer can tell a fresh
-  frame from the same one sent again. A new run of a desk goes on above every number handed out before (by any desk,
-  in this run of the Link), never from one again: a number names one picture, so input aimed at a picture of an
-  ended run can never match a picture of the next one.
+* ``seq``: the number of the picture. It moves (by one) only when the picture changes (or may have: see below), so a
+  viewer can tell a fresh frame from the same one sent again. A new run of a desk goes on above every number handed
+  out before (by any desk, in this run of the Link), never from one again, and a run of the Link (or of this plugin)
+  starts at a random number below 2**52, not at one: a number names one picture, so input aimed at a picture of an
+  ended run, or of the Link before it restarted, can never match a picture of the next one.
 * ``changed``: whether this picture differs from the desk's last one (the first one of a run always has). Its pixels
   are compared, not its bytes: the same picture at another size, in another format or encoded at another JPEG quality
   is the same picture. At the same size and encoding, any other pixel is another picture; across encodings, the two
   are compared on a small grid of averages, past the encoding's noise, and a picture that turns blank or stops being
   blank (a white page that shows a thin loading bar) is always another picture. Without Pillow a picture at another size or in
-  another format cannot be compared, so ``changed`` is left out and ``seq`` does not move.
+  another format cannot be compared, so ``changed`` is left out and ``seq`` moves: it may be another picture, and a
+  number names one.
 * ``blank``: every pixel is the same colour (a white page, a black display). Only with Pillow; an answer without
   Pillow leaves it out rather than guessing.
+
+A picture asked for before the desk's current one and answered after it (a slow capture beside a quick one) may show
+what the desk showed before: it is returned without ``frame`` and not counted, never made the current picture.
 
 It is bounded: one record per desk (a digest, a 64 x 40 thumbnail and the sizes its current picture was handed out
 at), at most ``MAX_DESKS`` desks, the oldest forgotten first.
@@ -31,6 +36,7 @@ import binascii
 import hashlib
 import io
 import itertools
+import secrets
 import threading
 from collections import OrderedDict
 
@@ -44,6 +50,12 @@ GRID = (64, 40)
 CHANGE_TOLERANCE = 24
 # The sizes one picture was handed out at (the same picture at several max_width), the newest kept.
 MAX_SIZES = 4
+
+
+def _first():
+    """The number a run of the Link starts its pictures above: at random, so a run before it (the Link or this plugin
+    restarted) never handed out this run's numbers, and below 2**52 so every number stays exact in a JSON number."""
+    return secrets.randbelow(1 << 52)
 
 
 class Stale(ValueError):
@@ -86,10 +98,11 @@ def blank(data):
 
 
 class _Seen:
-    __slots__ = ("life", "seq", "form", "digest", "grid", "flat", "sizes")
+    __slots__ = ("life", "seq", "form", "digest", "grid", "flat", "sizes", "asked")
 
     def __init__(self, life, seq=0):
         self.life, self.seq, self.form, self.digest, self.grid, self.flat = life, seq, None, None, None, None
+        self.asked = 0    # when the current picture was asked for (Frames.asks): an answer asked for earlier is older
         self.sizes = []   # (width, height) the current picture was answered at, oldest first
 
 
@@ -101,7 +114,8 @@ class Frames:
         self.max_desks = max_desks
         self.last = OrderedDict()   # desk -> _Seen
         self.lives = itertools.count(1)
-        self.top = 0                # the highest picture number handed out: a new run goes on above it
+        self.asks = itertools.count(1)   # the order pictures were asked for in
+        self.top = _first()         # the highest picture number handed out: a new run goes on above it
 
     def _seen(self, desk):
         seen = self.last.get(desk)
@@ -113,15 +127,17 @@ class Frames:
         return seen
 
     def life(self, desk):
-        """The current run of a desk: a picture asked for now is counted only if the desk is still in that run."""
+        """A picture of a desk asked for now: the desk's current run and the order it was asked in. It is counted
+        only if the desk is still in that run and no picture asked for after it has been counted."""
         with self.mu:
-            return self._seen(desk).life
+            return self._seen(desk).life, next(self.asks)
 
     def note(self, desk, shot, life=None):
         """Add ``frame`` to a picture answer ({content_b64, ...}) of a desk and return it.
 
-        ``life`` is the desk's run when the picture was asked for (``life``); a picture that comes back after that run
-        ended (the desk stopped, or stopped and started again) is returned as it is and not counted."""
+        ``life`` is what ``life`` said when the picture was asked for; a picture that comes back after that run ended
+        (the desk stopped, or stopped and started again), or after a picture asked for later, is returned as it is and
+        not counted."""
         if not isinstance(shot, dict) or not isinstance(shot.get("content_b64"), str):
             return shot
         try:
@@ -137,11 +153,15 @@ class Frames:
             flat = None
         with self.mu:
             if life is None:
-                seen = self._seen(desk)
+                seen, asked = self._seen(desk), next(self.asks)
             else:
+                run, asked = life
                 seen = self.last.get(desk)
-                if seen is None or seen.life != life:
+                if seen is None or seen.life != run:
                     return shot
+                if asked < seen.asked:
+                    return shot    # older than the desk's current picture: it may show what the desk showed before
+            seen.asked = asked
             self.last.move_to_end(desk)
             if seen.digest is None:
                 changed = True
@@ -155,7 +175,7 @@ class Frames:
                 changed = max(abs(a - b) for a, b in zip(grid, seen.grid)) > CHANGE_TOLERANCE
             else:
                 changed = None     # encoded otherwise, and no pixels to compare
-            if changed:
+            if changed is not False:   # another picture, or one that may be: a number names one picture
                 seen.seq += 1
                 self.top = max(self.top, seen.seq)
                 seen.sizes = []
