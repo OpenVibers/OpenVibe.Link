@@ -96,12 +96,27 @@ class DeviceAccessTest {
 
     @Test fun noticesNeedStayConnectedSignInAndTheAgentsChannel() {
         fun line(stay: Boolean = true, signedIn: Boolean = true, app: Boolean = true, channel: Boolean = true) =
-            DeviceAccess.notificationsLine(stay, signedIn, app, channel)
+            DeviceAccess.notificationsLine(stay, signedIn, linkRevoked = false, appAllowed = app, channelAllowed = channel)
         assertTrue(line(stay = false).startsWith("Off."))
         assertTrue(line(signedIn = false).startsWith("Off.") && line(signedIn = false).contains("Sign in"))
         assertTrue(line(app = false).contains("Android blocks this app"))
         assertTrue(line(channel = false).contains("\"Your agents\""))
         assertTrue(line().startsWith("On while Stay connected"))
+    }
+
+    @Test fun noticesAreOffOnceThePhoneWasUnpaired() {
+        // OpenVibe.Bot refused the pairing: Stay connected's tick, and the notice poll with it, has stopped.
+        val unpaired = DeviceAccess.notificationsLine(stayConnected = true, signedIn = true, linkRevoked = true, appAllowed = true, channelAllowed = true)
+        assertTrue(unpaired.startsWith("Off.") && unpaired.contains("pair it again"))
+        var reads = 0
+        val current = DeviceAccess.currentNotificationsLine(
+            stayConnected = true, signedIn = true, linkRevoked = true, sdk = 34,
+            appAllowed = { true }, ensureChannel = { }, channelImportance = { reads++; 3 },
+        )
+        assertEquals(unpaired, current)
+        assertEquals("an unpaired phone reads no channel", 0, reads)
+        assertTrue(DeviceAccess.notificationsLine(false, true, linkRevoked = true, appAllowed = true, channelAllowed = true)
+            .contains("only while Stay connected is on"))
     }
 
     @Test fun theAgentsChannelIsReadAsAndroidHasIt() {
@@ -167,6 +182,7 @@ class DeviceAccessTest {
         fun line() = DeviceAccess.currentNotificationsLine(
             stayConnected = stay,
             signedIn = signedIn,
+            linkRevoked = false,
             sdk = 34,
             appAllowed = { true },
             ensureChannel = { channels.putIfAbsent("your_agents", 3) },

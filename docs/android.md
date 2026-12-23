@@ -53,9 +53,10 @@ The **This phone** card says, for each, what it is for and whether Android allow
   they still hold after the app restarts while Android lists the grant (on 13+ the app asks Android again); a reading's
   consent is not kept: a prompt answer the screen can no longer match to a request reads nothing.
 - **Photos**: a photo taken for a request whose screen was lost before the camera came back is deleted, never shared.
-- **Notifications**: your agents' notices come only while **Stay connected** is on and you are signed in, and only if
-  Android lets both the app's notifications and its **Your agents** channel through; the line says which one is missing.
-  It is read again on every return to the screen and whenever Stay connected or the sign-in changes.
+- **Notifications**: your agents' notices come only while **Stay connected** is on, you are signed in and the phone is
+  still paired (once OpenVibe.Bot refuses the pairing, Stay connected stops polling), and only if Android lets both the
+  app's notifications and its **Your agents** channel through; the line says which one is missing. It is read again on
+  every return to the screen and whenever Stay connected, the sign-in or the link's state changes.
 
 Approvals and Activity need your OpenVibe account as well as the pairing: tap **Sign in to OpenVibe**. That is a public
 OAuth client (`link`) with PKCE S256 and no secret in the APK. The sign-in returns to

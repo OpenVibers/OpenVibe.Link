@@ -174,6 +174,8 @@ class StayConnectedService : Service() {
         fun noticesLine(context: Context): String = DeviceAccess.currentNotificationsLine(
             stayConnected = Store.stayConnected,
             signedIn = Store.signedIn,
+            // watch() stops its tick, and with it the notice poll, once the link is revoked.
+            linkRevoked = LinkController.state == "revoked",
             sdk = Build.VERSION.SDK_INT,
             appAllowed = { NotificationManagerCompat.from(context).areNotificationsEnabled() },
             ensureChannel = { ensureChannel(context) },

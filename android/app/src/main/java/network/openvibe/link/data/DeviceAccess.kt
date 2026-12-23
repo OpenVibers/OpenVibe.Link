@@ -181,22 +181,33 @@ object DeviceAccess {
     fun currentNotificationsLine(
         stayConnected: Boolean,
         signedIn: Boolean,
+        linkRevoked: Boolean,
         sdk: Int,
         appAllowed: () -> Boolean,
         ensureChannel: () -> Unit,
         channelImportance: () -> Int?,
     ): String {
-        if (!stayConnected || !signedIn) return notificationsLine(stayConnected, signedIn, appAllowed = true, channelAllowed = true)
+        if (!stayConnected || !signedIn || linkRevoked) {
+            return notificationsLine(stayConnected, signedIn, linkRevoked, appAllowed = true, channelAllowed = true)
+        }
         ensureChannel()
-        return notificationsLine(true, true, appAllowed(), channelAllowed(sdk, channelImportance()))
+        return notificationsLine(true, true, linkRevoked = false, appAllowed = appAllowed(), channelAllowed = channelAllowed(sdk, channelImportance()))
     }
 
     /**
      * Agent notices are polled with the person's session while Stay connected runs, and posted on the "Your agents"
-     * channel: each of those has to hold, or the line says which one does not.
+     * channel: each of those has to hold, or the line says which one does not. Stay connected's poll also ends once
+     * OpenVibe.Bot refuses this phone's pairing (the link is "revoked"), so no notice comes until the phone is paired again.
      */
-    fun notificationsLine(stayConnected: Boolean, signedIn: Boolean, appAllowed: Boolean, channelAllowed: Boolean): String = when {
+    fun notificationsLine(
+        stayConnected: Boolean,
+        signedIn: Boolean,
+        linkRevoked: Boolean,
+        appAllowed: Boolean,
+        channelAllowed: Boolean,
+    ): String = when {
         !stayConnected -> "Off. Your agents' notifications come only while Stay connected is on."
+        linkRevoked -> "Off. This phone was unpaired: pair it again to get your agents' notifications."
         !signedIn -> "Off. Sign in to your OpenVibe account to get your agents' notifications."
         !appAllowed -> "Android blocks this app's notifications. Allow them in Android's settings to see your agents' notices."
         !channelAllowed -> "Android blocks the \"Your agents\" notifications. Allow them in Android's settings to see your agents' notices."

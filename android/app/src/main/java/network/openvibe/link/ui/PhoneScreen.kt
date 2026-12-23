@@ -181,10 +181,11 @@ private fun AgentAccessCard(preview: Boolean) {
     val location = remember(checked, LocationGrant.changes) {
         if (preview) DeviceAccess.Location.OFF else LocationGrant.state(context)
     }
-    // Read again on every return to the screen and whenever Stay connected or the sign-in changes, so turning Stay
-    // connected on here shows what Android has for the app and the "Your agents" channel now.
-    val notices = remember(checked, Store.stayConnected, Store.signedIn) {
-        if (preview) DeviceAccess.notificationsLine(Store.stayConnected, Store.signedIn, appAllowed = true, channelAllowed = true)
+    // Read again on every return to the screen and whenever Stay connected, the sign-in or the link's state changes, so
+    // turning Stay connected on here shows what Android has for the app and the "Your agents" channel now, and a phone
+    // OpenVibe.Bot unpaired (its notice poll has stopped) does not read "On".
+    val notices = remember(checked, Store.stayConnected, Store.signedIn, LinkController.state) {
+        if (preview) DeviceAccess.notificationsLine(Store.stayConnected, Store.signedIn, linkRevoked = false, appAllowed = true, channelAllowed = true)
         else StayConnectedService.noticesLine(context)
     }
     LinkCard {
