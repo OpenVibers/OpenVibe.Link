@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/credentials"
@@ -63,21 +64,74 @@ func TestAssignmentReceiptPerHandoff(t *testing.T) {
 	}
 	n.jobs.admit = nil
 
-	// A job relayed from another of the owner's machines names that machine, and a reused id is refused there too.
+	// A job relayed through a grant names the machine and the grant, and a reused id is still refused.
 	fn := receiptCodesJob("job_01JAB2C3D4E5F6G7H8J9K00703", `{}`)
 	fn.Class, fn.Artifact = protocol.ClassFunction, &protocol.Artifact{Name: "thumbnail", Version: "1.2.0"}
 	src := relaySource{to: "lnk_sender", scope: "worker", relay: "rly_one", bodyID: "mrl_one"}
 	if err := n.jobRelayed(protocol.JobRequest{Job: fn, Relayed: true}, src); err != nil {
 		t.Fatal(err)
 	}
-	if want = "Job handed over by your machine lnk_sender · to " + host + " · thumbnail 1.2.0 · accepted"; n.activity[0].Text != want {
+	if want = "Job handed over by machine lnk_sender through a grant · to " + host + " · thumbnail 1.2.0 · accepted"; n.activity[0].Text != want {
 		t.Fatalf("relayed receipt %q, want %q", n.activity[0].Text, want)
 	}
 	if err := n.jobRelayed(protocol.JobRequest{Job: fn, Relayed: true}, src); err == nil {
 		t.Fatal("a reused job id was accepted")
 	}
-	if !strings.HasSuffix(n.activity[0].Text, "· refused: job id is already in use") || len(n.activity) != 4 {
-		t.Fatalf("refused relayed receipt: %+v", n.activity)
+}
+
+// TestRelayedReceiptDoesNotClaimTheSendersOwner: Network grants worker access to another person's machine too
+// (others_may_ask, anyone_may_ask), and the grant names only the machine, so the receipt must not call it "your
+// machine".
+func TestRelayedReceiptDoesNotClaimTheSendersOwner(t *testing.T) {
+	n := receiptAgent()
+	fn := receiptCodesJob("job_01JAB2C3D4E5F6G7H8J9K00711", `{}`)
+	fn.Class, fn.Artifact = protocol.ClassFunction, &protocol.Artifact{Name: "thumbnail", Version: "1.2.0"}
+	if err := n.jobRelayed(protocol.JobRequest{Job: fn, Relayed: true}, relaySource{to: "lnk_someone_else", scope: "worker"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := n.activity[0].Text; strings.Contains(got, "your machine") || !strings.Contains(got, "machine lnk_someone_else through a grant") {
+		t.Fatalf("relayed receipt %q claims whose machine sent it", got)
+	}
+}
+
+// TestRelayedResendWritesNoSecondReceipt: a sender that retries a worker run after its reply timed out, or sends it
+// twice at once, reuses the job id. The job runs once and the window keeps its one "accepted" receipt; a second line
+// saying "refused" would tell the person a running job was turned down.
+func TestRelayedResendWritesNoSecondReceipt(t *testing.T) {
+	n := receiptAgent()
+	fn := receiptCodesJob("job_01JAB2C3D4E5F6G7H8J9K00712", `{}`)
+	fn.Class, fn.Artifact = protocol.ClassFunction, &protocol.Artifact{Name: "thumbnail", Version: "1.2.0"}
+	src := relaySource{to: "lnk_sender", scope: "worker", relay: "rly_one", bodyID: "mrl_one"}
+	if err := n.jobRelayed(protocol.JobRequest{Job: fn, Relayed: true}, src); err != nil {
+		t.Fatal(err)
+	}
+	retry := src
+	retry.bodyID = "mrl_two"
+	if err := n.jobRelayed(protocol.JobRequest{Job: fn, Relayed: true}, retry); err == nil {
+		t.Fatal("a retried job id was accepted twice")
+	}
+	if len(n.activity) != 1 || !strings.HasSuffix(n.activity[0].Text, "· accepted") {
+		t.Fatalf("a retried relay wrote another receipt: %+v", n.activity)
+	}
+
+	// Two relays of one new job at once: one is accepted, and only that one writes a receipt.
+	other := receiptCodesJob("job_01JAB2C3D4E5F6G7H8J9K00713", `{}`)
+	other.Class, other.Artifact = protocol.ClassFunction, &protocol.Artifact{Name: "thumbnail", Version: "1.2.0"}
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i := range errs {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			errs[i] = n.jobRelayed(protocol.JobRequest{Job: other, Relayed: true}, src)
+		}(i)
+	}
+	wg.Wait()
+	if (errs[0] == nil) == (errs[1] == nil) {
+		t.Fatalf("two relays of one job at once: %v, %v; want exactly one accepted", errs[0], errs[1])
+	}
+	if len(n.activity) != 2 || !strings.HasSuffix(n.activity[0].Text, "· accepted") {
+		t.Fatalf("two relays of one job at once wrote %+v, want one accepted receipt", n.activity)
 	}
 }
 

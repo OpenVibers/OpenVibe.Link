@@ -23,7 +23,8 @@ func assignmentReceipt(r protocol.JobRequest, from, host string, answer protocol
 	who := "you"
 	switch {
 	case r.Relayed:
-		who = "your machine " + orUnknown(receiptName(from))
+		// A grant names the machine only, and Network grants worker access to other people's machines too.
+		who = "machine " + orUnknown(receiptName(from)) + " through a grant"
 	case r.For != "":
 		who = "another person"
 	}

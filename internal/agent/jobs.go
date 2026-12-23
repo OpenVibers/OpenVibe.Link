@@ -136,17 +136,10 @@ func (n *Agent) job(r protocol.JobRequest) {
 
 // jobRelayed accepts only a fresh worker job. Its owner is recorded before the
 // acknowledgement leaves Link, so status and cancel cannot reach Bot jobs or
-// jobs started by another machine. Every relayed handoff, accepted or refused, writes its receipt.
-func (n *Agent) jobRelayed(r protocol.JobRequest, source relaySource) (err error) {
-	defer func() {
-		handed := r
-		handed.Relayed = true
-		var answer protocol.Message = protocol.Ack{ID: r.Job.ID}
-		if err != nil {
-			answer = protocol.Nack{ID: r.Job.ID, Message: err.Error()}
-		}
-		n.addActivity(assignmentReceipt(handed, source.to, receiptHost(), answer))
-	}()
+// jobs started by another machine. Each relayed job answered now, accepted or refused, writes its receipt; a job id
+// already answered (a retry after a timeout, or the same run sent twice at once) is refused without one, as a
+// resent job frame from Bot is.
+func (n *Agent) jobRelayed(r protocol.JobRequest, source relaySource) error {
 	id := r.Job.ID
 	n.mu.Lock()
 	_, claimed := n.remoteJobs[id]
@@ -159,7 +152,12 @@ func (n *Agent) jobRelayed(r protocol.JobRequest, source relaySource) (err error
 			return errors.New("job id is already in use")
 		}
 	}
-	answer, accepted := n.jobs.request(r)
+	answer, accepted, fresh := n.jobs.decide(r)
+	if fresh {
+		handed := r
+		handed.Relayed = true
+		n.addActivity(assignmentReceipt(handed, source.to, receiptHost(), answer))
+	}
 	if !accepted {
 		if nk, ok := answer.(protocol.Nack); ok {
 			return errors.New(nk.Message)
