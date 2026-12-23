@@ -611,7 +611,8 @@ class DeskPluginTest(unittest.TestCase):
             self.plugin.on_approval(cid, True)
         self.assertEqual(reply(self.out, cid)["op"], "ack")
         asked = len(approvals())
-        for keys, code in [("Hello", "unsupported"), ("12", "unsupported"), ("F20", "unsupported"), ("hyper+s", "bad_value")]:
+        for keys, code in [("Hello", "unsupported"), ("12", "unsupported"), ("F20", "unsupported"), ("hyper+s", "bad_value"),
+                           ("alt+alt+w", "bad_value"), ("cmd+meta+a", "bad_value")]:
             r = reply(self.out, self.cmd("input", {"action": "key", "keys": keys, "desk": "desk-a"}))
             self.assertEqual((r["op"], r["fault_code"]), ("nack", code), keys)
         self.assertEqual(len(approvals()), asked, "refused before any approval")

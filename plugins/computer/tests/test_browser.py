@@ -623,6 +623,13 @@ class PageKeysTest(unittest.TestCase):
         for bad in ("hyper+a", "Menu"):
             with self.assertRaises(BrowserError):
                 b.keys(bad)
+        # A modifier named twice would add its bit twice: alt+alt+w would hold ctrl, cmd+meta+a shift. Refused, nothing sent.
+        self.sent.clear()
+        for bad in ("alt+alt+w", "cmd+meta+a", "ctrl+control+a", "shift+shift+a"):
+            with self.assertRaises(BrowserError) as e:
+                b.keys(bad)
+            self.assertEqual(e.exception.code, "bad_value", bad)
+        self.assertEqual(self.sent, [], "nothing pressed")
 
     def test_a_call_to_a_page_that_closed_fails_at_once(self):
         # A popup that closes itself: Chrome on macOS never answers a call still waiting on its session, which hung the

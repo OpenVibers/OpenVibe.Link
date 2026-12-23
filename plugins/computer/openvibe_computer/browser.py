@@ -197,6 +197,10 @@ def page_chord(chord):
     mods = [PAGE_MODIFIERS.get(p.lower()) for p in parts[:-1]]
     if None in mods:
         raise BrowserError("bad_value", "unknown modifier in %s" % chord)
+    if len({m[0] for m in mods}) != len(mods):
+        # Each modifier is a bit: named twice (alt+alt, cmd+meta) their sum would hold a different one (alt+alt+w is
+        # ctrl+w, cmd+meta+a is shift+a), a key the owner was never asked about.
+        raise BrowserError("bad_value", "a modifier is named twice in %s" % chord)
     bits = sum(m[0] for m in mods)
     key = page_key(parts[-1], shift=bool(bits & 8))
     if key is None:
