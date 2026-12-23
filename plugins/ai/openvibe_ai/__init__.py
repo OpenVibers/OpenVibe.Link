@@ -416,6 +416,7 @@ class Ai(Plugin):
         self.serve_lock = threading.Lock()
         # How room is measured (the disk, the memory free now, a server's resident memory); tests set their own.
         self.disk_free, self.memory_free, self.resident = served_models.disk_free, served_models.memory_free, served_models.resident
+        self.nice_scope = served_models.nice_scope   # where a served model's nice counts (AW-03)
 
     # ---- the model server -----------------------------------------------------------------------------------------
     def _get(self, url, timeout):
@@ -602,11 +603,14 @@ class Ai(Plugin):
                 state = self.serve_state.get(s["alias"]) or {"state": "waiting"}
             measured, fits = self.serve_fit.get(s["alias"], (None, False))
             fit = served_models.fit_view(measured, fits, running, rss=self.resident)
-            # How far below the person's programs its server runs, read from the system while it runs (AW-03).
+            # How far below the person's programs its server runs, read from the system while it runs (AW-03), and where
+            # that nice counts: in a CPU group of its own (the installed service) it does not rank it below the desktop.
             proc = getattr(running, "proc", None)
-            nice = served_models.priority(proc.pid) if running is not None and running.ready and proc is not None and proc.poll() is None else None
+            live = running is not None and running.ready and proc is not None and proc.poll() is None
+            nice = served_models.priority(proc.pid) if live else None
+            scope = self.nice_scope(proc.pid) if nice is not None else None
             out.append({"model": s["alias"], "embedding": s["embedding"], **state, **({"fit": fit} if fit else {}),
-                        **({"nice": nice} if nice is not None else {})})
+                        **({"nice": nice} if nice is not None else {}), **({"nice_scope": scope} if scope else {})})
         return out
 
     def _endpoint_for(self, model):

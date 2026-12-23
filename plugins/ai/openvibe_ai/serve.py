@@ -171,6 +171,33 @@ def priority(pid):
         return None
 
 
+def nice_scope(pid, proc="/proc", cgroups="/sys/fs/cgroup"):
+    """Where a process's nice value ranks it, read from the system: "machine" when no CPU group holds it apart, so its
+    nice (and its session group's) counts against every program here; "cgroup" when the cgroup cpu controller holds it
+    in a group of its own, where its nice counts only against the processes in that group. The installed service is
+    such a group: it runs in system.slice and the person's desktop in user.slice, and each gets an equal share whatever
+    the nice values inside. None when it cannot be read. As this process's cgroup namespace sees it."""
+    try:
+        with open(os.path.join(proc, str(pid), "cgroup")) as f:
+            lines = [line.split(":", 2) for line in f.read().splitlines()]
+    except OSError:
+        return None
+    for parts in lines:
+        if len(parts) == 3 and parts[0] != "0" and "cpu" in parts[1].split(","):   # cgroup v1's cpu hierarchy
+            return "machine" if parts[2] == "/" else "cgroup"
+    for parts in lines:
+        if len(parts) == 3 and parts[0] == "0" and parts[1] == "":                  # cgroup v2
+            if parts[2] == "/":
+                return "machine"
+            # Controllers are enabled from the top down: with cpu off at the root, no group below has it.
+            try:
+                with open(os.path.join(cgroups, "cgroup.subtree_control")) as f:
+                    return "cgroup" if "cpu" in f.read().split() else "machine"
+            except OSError:
+                return None
+    return None
+
+
 def check_memory(alias, model_path, free=memory_free):
     """Refuses a model whose file is larger than the memory free now: its weights would be read from the disk over and
     over, slower than no answer. Returns what was measured, for fit_view."""
