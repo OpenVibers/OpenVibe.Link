@@ -2,9 +2,11 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 	"github.com/OpenVibers/OpenVibe.Link/internal/config"
 	"github.com/OpenVibers/OpenVibe.Link/internal/deskready"
 	"github.com/OpenVibers/OpenVibe.Link/internal/safety"
+	"github.com/OpenVibers/OpenVibe.Link/internal/service"
 )
 
 const deskUsage = `usage: openvibe-link desk check [--json] [--home DIR]
@@ -26,6 +29,14 @@ var deskEnv = func() deskready.Env {
 	return deskready.Env{GOOS: runtime.GOOS, Getenv: os.Getenv,
 		LookPath: func(n string) bool { _, err := exec.LookPath(n); return err == nil }}
 }
+
+// deskServiceUnits are where the systemd unit of a Link installed as a system service is (openvibe-link install, and
+// the installer's --computer); tests replace them.
+var deskServiceUnits = []string{"/etc/systemd/system/" + service.Name + ".service",
+	"/usr/lib/systemd/system/" + service.Name + ".service", "/lib/systemd/system/" + service.Name + ".service"}
+
+// deskServicePath is the PATH systemd gives a system service whose unit sets none, as the Link's does.
+var deskServicePath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 // cmdDesk is `openvibe-link desk check`: a read-only report of the private workspace, the person's own screen and the
 // login screen. It runs nothing, installs nothing and writes nothing.
@@ -59,6 +70,20 @@ func cmdDesk(args []string, stdout, stderr io.Writer) int {
 	}
 	var pluginEnv map[string]string
 	e.Policy, pluginEnv = computerPolicy(cfg)
+	// The plugin runs with the Link's environment. A Link that runs as a system service (as the installer sets it up)
+	// is not this shell: it never gets the session's display, and its PATH is systemd's, so the check does not read
+	// those from here.
+	if e.GOOS == "linux" && linkServiceRuns(paths) {
+		e.Service = true
+		shell := e.Getenv
+		e.Getenv = func(k string) string {
+			switch k {
+			case "DISPLAY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE":
+				return ""
+			}
+			return shell(k)
+		}
+	}
 	if len(pluginEnv) > 0 { // the plugin sees its own env entries over the Link's, so the check reads them the same way
 		base := e.Getenv
 		e.Getenv = func(k string) string {
@@ -68,7 +93,11 @@ func cmdDesk(args []string, stdout, stderr io.Writer) int {
 			return base(k)
 		}
 	}
-	if path, ok := pluginEnv["PATH"]; ok { // and it finds its programs on that PATH, not the Link's
+	path, ok := pluginEnv["PATH"] // and it finds its programs on that PATH, not the Link's
+	if !ok && e.Service {
+		path, ok = deskServicePath, true
+	}
+	if ok {
 		e.LookPath = func(n string) bool { return onPath(n, path) }
 	}
 	// A latched stop (or a corrupt latch file, which counts as latched) holds the computer plugin at observe. Opening
@@ -86,6 +115,72 @@ func cmdDesk(args []string, stdout, stderr io.Writer) int {
 	}
 	printDeskReport(stdout, r)
 	return 0
+}
+
+// linkServiceRuns says whether a Link installed as a system service runs with the config the check reads: its unit is
+// there, and the --home on its ExecStart (none: the default directories) is the check's. A unit that cannot be read, or
+// has no ExecStart, counts as one that does: the check then never claims this shell's session for the plugin.
+func linkServiceRuns(paths config.Paths) bool {
+	for _, unit := range deskServiceUnits {
+		raw, err := os.ReadFile(unit)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return true
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			rest, ok := strings.CutPrefix(strings.TrimSpace(line), "ExecStart=")
+			if !ok {
+				continue
+			}
+			home, args := "", unitArgs(rest)
+			for i, a := range args {
+				if a == "--home" && i+1 < len(args) {
+					home = args[i+1]
+				} else if v, ok := strings.CutPrefix(a, "--home="); ok {
+					home = v
+				}
+			}
+			theirs, _ := filepath.Abs(config.DefaultPaths(home).ConfigDir)
+			ours, _ := filepath.Abs(paths.ConfigDir)
+			return theirs == ours
+		}
+		return true
+	}
+	return false
+}
+
+// unitArgs splits a systemd ExecStart line the way kardianos/service writes it: the program, then each argument in
+// double quotes (a quote inside one escaped as \").
+func unitArgs(line string) []string {
+	var args []string
+	var cur strings.Builder
+	quoted, escaped, in := false, false, false
+	for _, c := range line {
+		switch {
+		case escaped:
+			cur.WriteRune(c)
+			escaped = false
+		case quoted && c == '\\':
+			escaped = true
+		case c == '"':
+			quoted, in = !quoted, true
+		case !quoted && (c == ' ' || c == '\t'):
+			if in {
+				args = append(args, cur.String())
+				cur.Reset()
+				in = false
+			}
+		default:
+			cur.WriteRune(c)
+			in = true
+		}
+	}
+	if in {
+		args = append(args, cur.String())
+	}
+	return args
 }
 
 // computerPolicy reads the computer plugin's entry the way the plugin reads its own config (plugins/computer
@@ -313,6 +408,8 @@ func printDeskReport(w io.Writer, r deskready.Report) {
 		return
 	}
 	switch {
+	case r.Service && r.Session == "none":
+		fmt.Fprintln(w, "  Session:  none reaches the Link: it runs as a system service, without your session's display")
 	case r.Desktop == "" && r.Session == "none":
 		fmt.Fprintln(w, "  Session:  no graphical session")
 	case r.Compositor != "":

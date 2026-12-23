@@ -49,6 +49,9 @@ type Env struct {
 	Getenv   func(string) string
 	LookPath func(string) bool
 	Policy   Policy
+	// Service: the Link runs here as a system service, so Getenv and LookPath are the service's environment (the
+	// computer plugin's env entries over it), not the shell the check runs in. A service gets no session's display.
+	Service bool
 }
 
 // Route is one way an agent can see and use this computer.
@@ -73,7 +76,8 @@ type Report struct {
 	Session    string   `json:"session"`   // x11, wayland, none, or unknown when the session's variables disagree
 	Desktop    string   `json:"desktop,omitempty"`
 	Compositor string   `json:"compositor,omitempty"`
-	First      string   `json:"first,omitempty"` // the route an agent gets first now (empty: none is offered)
+	Service    bool     `json:"service,omitempty"` // the Link runs as a system service: its plugin sees the service's environment
+	First      string   `json:"first,omitempty"`   // the route an agent gets first now (empty: none is offered)
 	Routes     []Route  `json:"routes"`
 	Setup      []string `json:"setup,omitempty"` // what is left to do, in order
 }
@@ -101,7 +105,7 @@ func Check(e Env) Report {
 		r.Setup = []string{"Desk routes are checked on Linux only."}
 		return r
 	}
-	r.Supported = true
+	r.Supported, r.Service = true, e.Service
 	sess, sessWhy := session(e)
 	r.Session = sess
 	r.Desktop, r.Compositor = desktop(e)
@@ -312,6 +316,11 @@ func screenRoute(e Env, sess, sessWhy, comp string) Route {
 	switch {
 	case sess == Unknown:
 		rt.Machine, rt.Why = Unknown, "the session could not be verified: "+sessWhy
+		return rt
+	case sess == "none" && e.Service:
+		rt.Machine = Unsupported
+		rt.Why = "the Link runs as a system service, which never gets your session's DISPLAY or WAYLAND_DISPLAY: " +
+			"name them (and XAUTHORITY) in the computer plugin's env, or run the Link in your session (openvibe-link run)"
 		return rt
 	case sess == "none":
 		rt.Machine, rt.Why = Unsupported, "no signed-in graphical session here"

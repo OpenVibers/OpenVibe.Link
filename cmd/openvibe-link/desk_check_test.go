@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/OpenVibers/OpenVibe.Link/internal/config"
 	"github.com/OpenVibers/OpenVibe.Link/internal/deskready"
 )
 
@@ -22,6 +23,9 @@ func fakeCinnamon(t *testing.T, have ...string) {
 			LookPath: func(n string) bool { return slices.Contains(have, n) }}
 	}
 	t.Cleanup(func() { deskEnv = old })
+	units := deskServiceUnits
+	deskServiceUnits = []string{filepath.Join(t.TempDir(), "no-link.service")} // no Link service on this machine
+	t.Cleanup(func() { deskServiceUnits = units })
 }
 
 func TestDeskCheckIsReadOnlyAndNamesTheRoutes(t *testing.T) {
@@ -288,5 +292,87 @@ func TestDeskCheckLooksOnThePluginsPath(t *testing.T) {
 	r = deskJSON(t, "desk", "check", "--json", "--home", write(string(sway)))
 	if s := deskRoute(t, r, "screen"); s.Capture != "" || !slices.Contains(s.Install, "grim") {
 		t.Errorf("a folder named grim is not a program: screen = %+v", s)
+	}
+}
+
+// A Link installed as a system service (the installer's --computer) runs its plugin with the service's environment,
+// not the shell the check runs in: no session's DISPLAY or WAYLAND_DISPLAY, and systemd's PATH. The check then never
+// offers the person's own screen on the strength of this terminal's display, and looks for programs on that PATH.
+func TestDeskCheckUnderTheLinkService(t *testing.T) {
+	fakeCinnamon(t, "Xvfb", "openbox", "import", "scrot", "xdotool") // this terminal: an X11 Cinnamon session with every tool
+	bin := t.TempDir()
+	for _, n := range []string{"Xvfb", "openbox", "import"} { // the service's PATH: no xdotool
+		if err := os.WriteFile(filepath.Join(bin, n), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldPath := deskServicePath
+	deskServicePath = bin
+	t.Cleanup(func() { deskServicePath = oldPath })
+	newHome := func(env string) string {
+		t.Helper()
+		home := filepath.Join(t.TempDir(), "my home")
+		if err := os.Mkdir(home, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		body := `{"plugins": [{"name": "computer", "env": ` + env + `, "config": {"level": "ask"}}]}`
+		if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return home
+	}
+	unit := filepath.Join(t.TempDir(), "openvibe-link.service")
+	serviceFor := func(home string) {
+		t.Helper()
+		body := "[Service]\nExecStart=/usr/local/bin/openvibe-link \"run\" \"--home\" \"" + home + "\"\nUser=you\n"
+		if err := os.WriteFile(unit, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		deskServiceUnits = []string{filepath.Join(t.TempDir(), "absent.service"), unit}
+	}
+
+	home := newHome(`{}`)
+	serviceFor(home)
+	r := deskJSON(t, "desk", "check", "--json", "--home", home)
+	s, p := deskRoute(t, r, "screen"), deskRoute(t, r, "private")
+	if !r.Service || r.Session != "none" || s.State != deskready.Unsupported || s.Access != "" || !strings.Contains(s.Why, "system service") {
+		t.Errorf("the service gets no display: session %q, screen %+v", r.Session, s)
+	}
+	if r.First != "private" || p.State != deskready.NeedsSetup || !slices.Equal(p.Install, []string{"xdotool"}) {
+		t.Errorf("the service's PATH has no xdotool: first %q, private %+v", r.First, p)
+	}
+	var out, errb bytes.Buffer
+	if code := run([]string{"desk", "check", "--home", home}, &out, &errb); code != 0 || !strings.Contains(out.String(), "none reaches the Link") {
+		t.Errorf("exit %d, text:\n%s", code, out.String())
+	}
+
+	home = newHome(`{"DISPLAY": ":0"}`) // the plugin's own env names the display: that is what it sees
+	serviceFor(home)
+	r = deskJSON(t, "desk", "check", "--json", "--home", home)
+	if s := deskRoute(t, r, "screen"); r.Session != "x11" || s.Machine != deskready.NeedsSetup || s.Capture != "import" {
+		t.Errorf("a display in the plugin's env: session %q, screen %+v", r.Session, s)
+	}
+
+	home = newHome(`{}`)
+	serviceFor(filepath.Join(t.TempDir(), "another"))
+	r = deskJSON(t, "desk", "check", "--json", "--home", home) // a service with another home is not this Link
+	if s := deskRoute(t, r, "screen"); r.Service || s.State != deskready.Ready || s.Input != "xdotool" {
+		t.Errorf("a service for another home: %+v", r)
+	}
+
+	home = newHome(`{}`) // the installer's unit names no --home: the service reads the default config, as the check does
+	t.Setenv(config.EnvHome, home)
+	if err := os.WriteFile(unit, []byte("[Service]\nExecStart=/usr/local/bin/openvibe-link \"run\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r = deskJSON(t, "desk", "check", "--json")
+	if s := deskRoute(t, r, "screen"); !r.Service || s.State != deskready.Unsupported {
+		t.Errorf("the installer's unit: %+v", r)
+	}
+
+	deskServiceUnits = []string{t.TempDir()} // a unit the check cannot read counts as this Link's
+	r = deskJSON(t, "desk", "check", "--json", "--home", home)
+	if s := deskRoute(t, r, "screen"); !r.Service || s.State != deskready.Unsupported {
+		t.Errorf("an unreadable unit: %+v", r)
 	}
 }
