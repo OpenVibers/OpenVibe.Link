@@ -565,6 +565,32 @@ func requestedComputerLevel(raw json.RawMessage) string {
 	return "ask"
 }
 
+// withoutRelayLevel is a relayed computer action's data without the level the sender put in it (requestedComputerLevel
+// reads it there; every Link release does). The level belongs to the relay, which has already checked it against this
+// machine's own: it is no field of the command, and a plugin that refuses fields it does not know (exec) must not see
+// it. Data that is not an object goes on as it came, for the plugin to refuse.
+func withoutRelayLevel(raw json.RawMessage) json.RawMessage {
+	var object map[string]json.RawMessage
+	if json.Unmarshal(raw, &object) != nil || object == nil {
+		return raw
+	}
+	found := false
+	for key := range object {
+		if strings.EqualFold(key, "level") { // as encoding/json matched it for requestedComputerLevel
+			delete(object, key)
+			found = true
+		}
+	}
+	if !found {
+		return raw
+	}
+	out, err := json.Marshal(object)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
 func computerRank(level string) int {
 	switch level {
 	case "observe":
@@ -788,10 +814,14 @@ func (n *Agent) dispatchRelay(session *machineRelay, scope string, request relay
 		if !json.Valid(request.Data) {
 			return true, nil, errors.New("invalid command data")
 		}
+		value := request.Data
+		if scope == "computer" {
+			value = withoutRelayLevel(value)
+		}
 		n.mu.Lock()
 		n.relaySources[request.ID] = relaySource{to: session.Peer, scope: scope, relay: session.ID, bodyID: request.ID}
 		n.mu.Unlock()
-		n.command(protocol.Command{ID: request.ID, Kind: request.Action, Value: request.Data, Operator: &protocol.Operator{Subject: session.Peer, Role: "machine"}}, time.Now().UnixMilli(), 0, mono.Now())
+		n.command(protocol.Command{ID: request.ID, Kind: request.Action, Value: value, Operator: &protocol.Operator{Subject: session.Peer, Role: "machine"}}, time.Now().UnixMilli(), 0, mono.Now())
 		return false, nil, nil
 	}
 }
