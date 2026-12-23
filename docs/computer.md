@@ -271,7 +271,7 @@ text and keys are passed to the tool as arguments, never through a shell, and `k
 `-` and `_`. Each part of `keys` must name a key (a letter or digit, `Return`/`enter`, `Tab`, `Escape`, `BackSpace`,
 `Delete`, arrows, `Home`, `End`, `page_up`, `F1`–`F24`, `space`, `minus`, `plus` and the like) after modifiers (`ctrl`,
 `alt`/`option`, `shift`, `super`/`cmd`/`meta`/`win`); any other word, such as `Hello` or `12`, is refused before the
-approval is asked, on X11 as on macOS, because xdotool would skip it or read it as a raw keycode. Text is `type`. On X11
+approval is asked, on X11 (xdotool would skip it or read it as a raw keycode), on macOS and on a browser desk's page. Text is `type`. On X11
 the approval also shows what xdotool is given when it differs ("press cmd+enter (super+Return)").
 
 **The browser** (`browser`) is a Chromium-family browser (Chromium, Chrome, Edge or Brave) the agent drives:

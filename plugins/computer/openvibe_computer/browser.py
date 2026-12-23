@@ -188,6 +188,21 @@ def page_key(name, shift=False):
     return None
 
 
+
+def page_chord(chord):
+    """(modifiers, their bits, the key) a chord presses on a page, or a BrowserError when it names a modifier or a key
+    a page has not. The computer plugin checks it before any approval, so the owner is never asked to press a key that
+    would then be refused."""
+    parts = chord.split("+")
+    mods = [PAGE_MODIFIERS.get(p.lower()) for p in parts[:-1]]
+    if None in mods:
+        raise BrowserError("bad_value", "unknown modifier in %s" % chord)
+    bits = sum(m[0] for m in mods)
+    key = page_key(parts[-1], shift=bool(bits & 8))
+    if key is None:
+        raise BrowserError("unsupported", "the key %s is not supported on a browser desk" % parts[-1])
+    return mods, bits, key
+
 CANDIDATES = ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "microsoft-edge", "brave-browser")
 MAC_APPS = ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
             "/Applications/Chromium.app/Contents/MacOS/Chromium",
@@ -1071,13 +1086,7 @@ class Browser:
     def keys(self, chord):
         """One key or chord in xdotool's names (Return, ctrl+a, shift+Tab, F5), pressed on the page."""
         parts = chord.split("+")
-        mods = [PAGE_MODIFIERS.get(p.lower()) for p in parts[:-1]]
-        if None in mods:
-            raise BrowserError("bad_value", "unknown modifier in %s" % chord)
-        bits = sum(m[0] for m in mods)
-        key = page_key(parts[-1], shift=bool(bits & 8))
-        if key is None:
-            raise BrowserError("unsupported", "the key %s is not supported on a browser desk" % parts[-1])
+        mods, bits, key = page_chord(chord)
         self.page()
         before = self._before()
         self._mark()

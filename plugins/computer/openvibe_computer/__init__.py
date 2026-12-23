@@ -129,7 +129,8 @@ import urllib.parse
 from openvibe_plugin import Deferred, Fault, Plugin
 
 from . import watching
-from .browser import PROFILE_MAX_BYTES, KEY_CODES, Browser, BrowserError, find_binary, find_headless_shell, profile_bytes
+from .browser import (PROFILE_MAX_BYTES, KEY_CODES, Browser, BrowserError, find_binary, find_headless_shell, page_chord,
+                      profile_bytes)
 from .origins import OriginError, allowed as origins_allow, parse_origins
 from .curtain import (Curtain, EnvPrintDetector, Hotkey, PasswordFieldDetector, SecretFileDetector, SiteDetector,
                       _active_window, install_sigusr1)
@@ -3015,6 +3016,11 @@ class Computer(Plugin):
                 _x11_chord(keys)   # an unknown name is refused here, before any approval, not skipped by xdotool
             elif tool == "cliclick":
                 self._input_argv(tool, action, None, v)   # the same for macOS: refused before the approval
+            elif tool == "page":
+                try:
+                    page_chord(keys)   # and for a browser desk's page, which presses only the keys it has
+                except BrowserError as e:
+                    raise Fault(e.code, e.message)
 
         def run():
             nonlocal point
