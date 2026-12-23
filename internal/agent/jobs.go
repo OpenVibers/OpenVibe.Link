@@ -62,7 +62,7 @@ func (j *jobs) request(r protocol.JobRequest) (answer protocol.Message, accepted
 	} else {
 		answer, accepted = protocol.Ack{ID: id}, true
 	}
-	if !protocol.ValidJobID(id) {
+	if !protocol.ValidJobID(id) || (fault == protocol.FaultNotReady || fault == protocol.FaultShuttingDown) {
 		return answer, false
 	}
 	if len(j.order) >= jobSeenMax {
