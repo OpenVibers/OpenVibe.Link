@@ -323,7 +323,7 @@ text and keys are passed to the tool as arguments, never through a shell, and `k
     4.5:1; the ring has a dark edge so it shows on light and dark pages.
   - **The checks.** `expect` (`{ "image"?, "aspect"?: "1:1", "min_width"?, "min_height"? }`) is what the slot should
     hold; a shape within 2 % fits, the boundary included. `guide_check` answers `waiting`, `checking` (a picture is
-    still being read, or the person is still changing it: ask again), `ready`, `wrong_crop` (with the picture's size),
+    still being read, the person is still changing it, or the page is busy: ask again), `ready`, `wrong_crop` (with the picture's size),
     `not_image`, `unreadable` (an image file this browser cannot open, so it is never `ready`), `other_slot` (a file
     went into, or replaced one in, another file field) or `gone` (the page changed). An answer is only shown for the
     file it was read from: when the person picks another file while one is read, the new one is read.
@@ -333,7 +333,8 @@ text and keys are passed to the tool as arguments, never through a shell, and `k
   - **What it reads.** Only facts: whether a file is there, whether it is a picture, and its pixel size. Never a file
     name, the file's contents or a typed value. It runs in its own isolated world, so the page's scripts can neither
     read the agent's words nor change what the check reports.
-  - **What it refuses.** Password and one-time-code fields: sign-ins are handed over whole, not guided.
+  - **What it refuses.** Password and one-time-code fields, also named by their label or by what holds them (their
+    form): sign-ins are handed over whole, not guided. A box to tick is `ready` only once it is ticked.
   - **Levels.** Guiding draws but does not act on the site, so it runs at every level without an approval. The core
     still refuses it while the stop is latched.
 - **Receipts.** `click`, `press` and `back` answer with a `receipt` of what they changed: `url_changed`, the first lines

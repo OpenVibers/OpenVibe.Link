@@ -13,8 +13,9 @@ can neither read the agent's words nor change what the check reports. The words 
 ``guide_check`` answers how far the person got, and the words on the page change with it:
 
 * ``waiting``    the field is there and still empty;
-* ``checking``   a picture is still being read, or the person is still changing it: ask again;
-* ``ready``      an image is in the outlined slot and fits the asked crop (or a non-image field has something in it);
+* ``checking``   a picture is still being read, the person is still changing it, or the page is busy: ask again;
+* ``ready``      an image is in the outlined slot and fits the asked crop (or a non-image field has something in it,
+  a box to tick is ticked);
 * ``wrong_crop`` an image is in the slot but its shape or size is not the one asked for;
 * ``not_image``  the slot holds a file that is not an image;
 * ``unreadable`` the slot holds an image file that cannot be opened here, so its size cannot be checked;
@@ -25,8 +26,8 @@ can neither read the agent's words nor change what the check reports. The words 
 An answer is only shown for the file it was read from: a check that a newer check or a newer file overtook is read again.
 
 ``guide_end`` takes the outline away. The check reads facts, never content: whether a file is there, whether it is an
-image and its pixel size; never its name, its bytes or a typed value. Password and one-time-code fields are refused:
-sign-ins and challenges are not guided here.
+image and its pixel size; never its name, its bytes or a typed value. Password and one-time-code fields are refused,
+also by their label or by what holds them: sign-ins and challenges are not guided here.
 """
 
 import re
@@ -214,8 +215,11 @@ GUIDE_SHOW_JS = r"""((selector, why, style) => {
   if (all.length > 1) return 'more than one element matches: name exactly one';
   const field = all[0];
   const type = (field.getAttribute('type') || '').toLowerCase();
-  const ac = (field.getAttribute('autocomplete') || '').toLowerCase();
-  if (type === 'password' || /current-password|new-password|one-time-code/.test(ac)) return 'sign-in field';
+  const signIn = (el) => !!el && el.nodeType === 1 && ((el.getAttribute('type') || '').toLowerCase() === 'password'
+    || /current-password|new-password|one-time-code/.test((el.getAttribute('autocomplete') || '').toLowerCase()));
+  // A sign-in field is refused however it is named: itself, its label, or anything that holds one (its form).
+  if (signIn(field) || (field.tagName.toLowerCase() === 'label' && signIn(field.control))
+      || Array.from(field.querySelectorAll('[type],[autocomplete]')).some(signIn)) return 'sign-in field';
   if (type === 'hidden') return 'hidden field';
   let target = placeOf(field);
   if (!target) return 'hidden field';
@@ -297,6 +301,12 @@ GUIDE_SHOW_JS = r"""((selector, why, style) => {
     if (img) {
       const has = !!(img.currentSrc || img.src) && img.complete && img.naturalWidth > 0;
       return { seq, found: true, kind: 'img', has_file: has, is_image: has, width: has ? img.naturalWidth : 0, height: has ? img.naturalHeight : 0 };
+    }
+    if (field.tagName.toLowerCase() === 'input' && (type === 'checkbox' || type === 'radio')) {
+      return { seq, found: true, kind: 'text', has_value: field.checked };   // its value is there whether ticked or not
+    }
+    if (field.tagName.toLowerCase() === 'input' && /^(submit|button|reset|image)$/.test(type)) {
+      return { seq, found: true, kind: 'text', has_value: false };   // a button's value is its label, not the person's step
     }
     const value = 'value' in field ? String(field.value || '') : (field.isContentEditable ? field.textContent || '' : '');
     return { seq, found: true, kind: 'text', has_value: value.trim().length > 0 };

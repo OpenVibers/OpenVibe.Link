@@ -972,14 +972,16 @@ class Browser:
     }
     guide_decode_s = GUIDE_DECODE_S
     _guide = None   # {session, world, expect} of the one guide shown, or None
+    GUIDE_BUSY = object()   # the page did not answer in time: it is busy, not gone
 
     def _guide_eval(self, expression, where):
-        """Run in the guide's own isolated world on its own page; None when that page or world is gone."""
+        """Run in the guide's own isolated world on its own page; None when that page or world is gone, GUIDE_BUSY when
+        the page did not answer in time (its scripts hold it: the field and the guide are still there)."""
         try:
             r = self.call("Runtime.evaluate", {"expression": expression, "returnByValue": True, "awaitPromise": True,
                                                "contextId": where["world"]}, target_session=where["session"])
-        except BrowserError:
-            return None
+        except BrowserError as e:
+            return self.GUIDE_BUSY if e.code == "expired" else None
         if r.get("exceptionDetails"):
             return None
         return r.get("result", {}).get("value")
@@ -1014,6 +1016,8 @@ class Browser:
             reason = self._guide_eval(show, here)
             if reason is None:
                 raise BrowserError("bad_value", "the browser refused the page script")
+        if reason is self.GUIDE_BUSY:
+            raise BrowserError("expired", "the page is busy and did not answer in time: guide again")
         if reason:
             code, message = self.GUIDE_REFUSALS.get(reason, ("bad_value", "%s: %s" % (reason, selector)))
             raise BrowserError(code, message)
@@ -1030,6 +1034,8 @@ class Browser:
             return guide_verdict(None, None)
         for _ in range(3):
             seen = self._guide_eval(GUIDE_CHECK_JS % int(self.guide_decode_s * 1000), g)
+            if seen is self.GUIDE_BUSY:   # a busy page is not a changed one: the guide stays, ask again
+                return {"state": "checking", "say": GUIDE_CHECKING}
             out = guide_verdict(seen, g["expect"])
             if out["state"] == "gone":
                 self._guide_drop(g)
@@ -1039,6 +1045,8 @@ class Browser:
                                                        json.dumps(out["state"]), json.dumps(out["say"])), g)
             if painted == "ok":
                 return out
+            if painted is self.GUIDE_BUSY:
+                return {"state": "checking", "say": GUIDE_CHECKING}
             if painted != "stale":
                 self._guide_drop(g)
                 return guide_verdict(None, None)

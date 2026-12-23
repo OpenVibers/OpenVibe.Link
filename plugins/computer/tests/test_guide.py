@@ -137,6 +137,39 @@ class StaleAnswerTest(unittest.TestCase):
         self.assertEqual(b.guide_check()["state"], "gone", "the guide went between the check and the words")
         self.assertIsNone(b._guide)
 
+    def busy(self, answers):
+        """A Browser whose page answers from answers, a BrowserError for each the page did not answer in time."""
+        b = Browser.__new__(Browser)
+        b._guide = {"session": "s", "world": 7, "expect": SQUARE}
+
+        def call(method, params=None, session=True, timeout_s=None, *, target_session=None):
+            a = answers.pop(0)
+            if isinstance(a, BrowserError):
+                raise a
+            return {"result": {"value": a}}
+        b.call = call
+        return b
+
+    def test_a_busy_page_is_not_a_changed_one(self):
+        slow = BrowserError("expired", "the browser did not answer Runtime.evaluate in time")
+        b = self.busy([slow])
+        self.assertEqual(b.guide_check()["state"], "checking", "a page that did not answer in time is still there")
+        self.assertIsNotNone(b._guide, "the guide is kept for the next check")
+        b = self.busy([dict(VerdictTest.picture(600, 600), seq=1), slow])
+        self.assertEqual(b.guide_check()["state"], "checking", "the words could not be shown yet")
+        self.assertIsNotNone(b._guide)
+        b = self.busy([BrowserError("hardware", "the browser closed"), False])
+        self.assertEqual(b.guide_check()["state"], "gone", "a closed page is gone")
+        self.assertIsNone(b._guide)
+
+    def test_a_busy_page_refuses_a_new_guide_instead_of_drawing_twice(self):
+        b = self.busy([BrowserError("expired", "the browser did not answer Runtime.evaluate in time")])
+        b.session, b._need = "s", lambda: None
+        with self.assertRaises(BrowserError) as refused:
+            b.guide("#avatar", "Choose your profile photo", SQUARE)
+        self.assertEqual(refused.exception.code, "expired")
+        self.assertEqual(b._guide["world"], 7, "the guide shown stays the one known")
+
     def test_no_guide_and_no_browser_needed(self):
         b = Browser.__new__(Browser)
         self.assertEqual(b.guide_check()["state"], "gone")
@@ -244,6 +277,10 @@ PAGES = {
                        b"<p><input id=shown></p>"),
     "/tall": HEAD + (b"<title>Tall</title><p>About you</p><textarea id=bio style='width:96%;height:1500px'></textarea>"
                      b"<p>End</p><input id=last style='margin-bottom:2px'>"),
+    "/form": HEAD + (b"<title>Form</title><label><input id=terms type=checkbox> I agree</label>"
+                     b"<p><input id=yes type=radio name=r> Yes</p><p><input id=save type=submit value=Save></p>"
+                     b"<form id=login><label id=pwl for=pw>Password</label><input id=pw type=password>"
+                     b"<p id=otpbox><input id=otp autocomplete=one-time-code></p><input id=user></form>"),
 }
 LONG = ("Write two lines about what you build and for whom, so the people who find your profile know at once "
         "whether to follow you.")
@@ -507,6 +544,25 @@ class RealGuideTest(unittest.TestCase):
         self.assertTrue(self.geometry()["shown"])
         b._eval("document.getElementById('shown').style.display = 'none'")
         self.assertFalse(self.geometry()["shown"], "no ring drawn on nothing while the field is hidden")
+
+    def test_a_box_to_tick_is_ready_only_once_ticked(self):
+        b = self.open("/form")
+        for selector in ("#terms", "#yes"):
+            self.assertEqual(b.guide(selector, "Tick this box")["state"], "waiting", selector)
+            self.assertEqual(b.guide_check()["state"], "waiting", selector)
+            b._eval("document.querySelector(%s).click()" % json.dumps(selector))
+            self.assertEqual(b.guide_check()["state"], "ready", selector)
+        self.assertEqual(b.guide("#save", "Save when the rest is done")["state"], "waiting",
+                         "a button's own label is not something the person filled in")
+
+    def test_a_sign_in_field_is_refused_however_it_is_named(self):
+        b = self.open("/form")
+        for selector in ("#pw", "#pwl", "label[for=pw]", "#login", "#otp", "#otpbox"):
+            with self.assertRaises(BrowserError, msg=selector) as refused:
+                b.guide(selector, "Type your password here")
+            self.assertEqual(refused.exception.code, "not_allowed", selector)
+            self.assertEqual(self.overlays(), 0, selector)
+        self.assertEqual(b.guide("#user", "Your name")["state"], "waiting", "the form's other fields are still guided")
 
     def test_the_words_stay_on_screen_and_readable_at_phone_and_desktop_width(self):
         for width in (390, 1280):
