@@ -236,14 +236,26 @@
             var path = 'send/clipboard-hold/' + encodeURIComponent(h.hold);
             var renew = setInterval(function () { panelApi(path, 'POST', {}).catch(function () { clearInterval(renew); }); }, 10000);
             function done() { clearInterval(renew); return panelApi(path, 'DELETE').catch(function () {}); }
-            return Promise.resolve().then(work).then(function (v) { return done().then(function () { return v; }); },
+            return Promise.resolve(path).then(work).then(function (v) { return done().then(function () { return v; }); },
                 function (e) { return done().then(function () { throw e; }); });
         });
     }
     function downloadAccepted(item) {
-        return settings.clipboard ? withClipboardHold(function () { return openAccepted(item); }) : openAccepted(item);
+        return settings.clipboard ? withClipboardHold(function (hold) { return openAccepted(item, hold); }) : openAccepted(item, '');
     }
-    function openAccepted(item) {
+    // The window finishes a received clipboard item only when Link saw the clipboard change: the change count is read
+    // just before the write and checked after it (or, where the system keeps none, the text must read back the same).
+    // A browser that says "written" is not enough; without a yes the item stays waiting and the sender keeps waiting.
+    function writeClipboard(hold, text) {
+        return panelApi(hold + '/before', 'POST', {}).then(function () {
+            return navigator.clipboard.writeText(text).then(function () {
+                return panelApi(hold + '/landed', 'POST', { text: text }).then(function (r) {
+                    if (!r || r.landed !== true) throw new Error('Link could not see the text on this computer\'s clipboard. It is still waiting: try Accept again.');
+                });
+            }, function () { return 'refused'; });
+        });
+    }
+    function openAccepted(item, hold) {
         var path = 'files/' + encodeURIComponent(item.id);
         return Promise.all([moduleLocker(), panelApi('send/key'), panelApi(path + '/accept', 'POST', {})]).then(function (parts) {
             var locker = parts[0], own = parts[1], envelope = unbase64(parts[2].envelope || '');
@@ -253,13 +265,13 @@
             var view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes), n = new DataView(view.buffer, view.byteOffset, view.byteLength).getUint32(0);
             if (n < 2 || n > view.length - 4) throw new Error('The encrypted item is incomplete.');
             var info = JSON.parse(new TextDecoder().decode(view.subarray(4, 4 + n))), fileBytes = view.subarray(4 + n);
-            if (info.kind === 'clipboard' && settings.clipboard && navigator.clipboard && navigator.clipboard.writeText) {
-                var text = new TextDecoder().decode(fileBytes);
-                return navigator.clipboard.writeText(text).then(function () {
+            if (info.kind === 'clipboard' && hold && navigator.clipboard && navigator.clipboard.writeText) {
+                return writeClipboard(hold, new TextDecoder().decode(fileBytes)).then(function (refused) {
+                    if (refused) return saveFile(info, fileBytes, item.id);
                     return panelApi('files/' + encodeURIComponent(item.id) + '/complete', 'POST', {}).then(function () {
                         say('Copied text from ' + (item.sender_name || 'your machine') + ' to this computer\'s clipboard.');
                     });
-                }, function () { return saveFile(info, fileBytes, item.id); });
+                });
             }
             return saveFile(info, fileBytes, item.id);
         });

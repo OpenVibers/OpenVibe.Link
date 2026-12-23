@@ -91,7 +91,18 @@ type Service struct {
 // clipboardHold is one manual transfer's pause: until is when its lease ends, limit when it ends however it is renewed.
 type clipboardHold struct {
 	until, limit time.Time
+	// marked says the window is about to write clipboard text in this hold; before and countErr are the change count
+	// read just then (countErr set when the clipboard keeps none or it could not be read).
+	marked   bool
+	before   uint64
+	countErr error
 }
+
+// ErrHoldEnded is returned when a clipboard hold already ended, so a late check cannot finish anything.
+var ErrHoldEnded = errors.New("this clipboard transfer already ended")
+
+// errNotMarked is returned when the window checks a write it never announced.
+var errNotMarked = errors.New("the clipboard was not read before this write")
 
 func NewService(opt ServiceOptions) *Service {
 	if opt.Log == nil {
@@ -396,6 +407,64 @@ func (s *Service) RenewClipboard(id string) bool {
 	}
 	s.holds[id] = hold
 	return true
+}
+
+// MarkClipboard is called by the window inside its hold, just before it writes received text to the clipboard itself:
+// it reads the change count then, so ClipboardLanded can tell whether that write reached the clipboard.
+func (s *Service) MarkClipboard(ctx context.Context, id string) error {
+	if !s.holdRunning(id) {
+		return ErrHoldEnded
+	}
+	before, countErr := ReadChangeCount(ctx, s.opt.Clipboard)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneHoldsLocked()
+	hold, ok := s.holds[id]
+	if !ok {
+		return ErrHoldEnded
+	}
+	hold.marked, hold.before, hold.countErr = true, before, countErr
+	s.holds[id] = hold
+	return nil
+}
+
+// ClipboardLanded says whether the window's own write of text reached the clipboard, by the same rule the daemon uses
+// for its own writes (landed). It is fenced by the hold: once the hold ended, the daemon may have written the clipboard
+// itself, so a check that ends after that is ErrHoldEnded and never a yes.
+func (s *Service) ClipboardLanded(ctx context.Context, id, text string) (bool, error) {
+	s.mu.Lock()
+	s.pruneHoldsLocked()
+	hold, ok := s.holds[id]
+	s.mu.Unlock()
+	if !ok {
+		return false, ErrHoldEnded
+	}
+	if !hold.marked {
+		return false, errNotMarked
+	}
+	if s.opt.Clipboard == nil {
+		return false, nil
+	}
+	landed := s.landed(ctx, text, hold.before, hold.countErr)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneHoldsLocked()
+	if _, ok := s.holds[id]; !ok {
+		return false, ErrHoldEnded
+	}
+	if landed {
+		// Received text, not a copy made here: the sync after the hold must not send it back out.
+		s.clipKnown, s.clipLast = text, text
+	}
+	return landed, nil
+}
+
+func (s *Service) holdRunning(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneHoldsLocked()
+	_, ok := s.holds[id]
+	return ok
 }
 
 // ReleaseClipboard ends one hold. It is fenced by id: a late release of a hold that already ran out, or of another

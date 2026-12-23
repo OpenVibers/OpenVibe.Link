@@ -85,6 +85,8 @@ type panelSend struct {
 	hold     func() (string, error)
 	renew    func(string) bool
 	release  func(string) bool
+	before   func(string) error
+	landed   func(string, string) (bool, error)
 }
 
 func (n *Agent) panelSendOptions(ctx context.Context) panelSend {
@@ -211,6 +213,8 @@ func (n *Agent) panelSendOptions(ctx context.Context) panelSend {
 		hold:    service.HoldClipboard,
 		renew:   service.RenewClipboard,
 		release: service.ReleaseClipboard,
+		before:  func(id string) error { return service.MarkClipboard(ctx, id) },
+		landed:  func(id, text string) (bool, error) { return service.ClipboardLanded(ctx, id, text) },
 	}
 }
 
@@ -335,6 +339,8 @@ func (n *Agent) startPanel(ctx context.Context) {
 		SendClipboardHold:    transfer.hold,
 		SendClipboardRenew:   transfer.renew,
 		SendClipboardRelease: transfer.release,
+		SendClipboardBefore:  transfer.before,
+		SendClipboardLanded:  transfer.landed,
 	})
 	if err != nil {
 		n.log.Warn("Link's window off: cannot listen on 127.0.0.1", "err", err)

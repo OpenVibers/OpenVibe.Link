@@ -50,6 +50,8 @@ A restart makes a new port and a new token: an old link stops working.
 | `POST /panel/api/files/:id/complete` | Removes an accepted item after the browser download starts | Real |
 | `POST /panel/api/send/clipboard-hold` | Pauses automatic clipboard sync while the window sends or receives clipboard text by hand; returns `{ "hold": "clh_…" }` | Real; at most 8 at once (`409` beyond), each ends by itself 30 s after it was taken or last renewed, and after 2 min at most |
 | `POST /panel/api/send/clipboard-hold/:id` | Renews that pause for another 30 s while the window still works on the transfer (it does so every 10 s), so a slow relay does not end it early | `404` when that pause already ended; a renewal never starts it again |
+| `POST /panel/api/send/clipboard-hold/:id/before` | Reads the clipboard's change count in that pause, just before the window writes received text itself | `404` when that pause already ended |
+| `POST /panel/api/send/clipboard-hold/:id/landed` | Body `{ "text": "…" }`: whether the window's write reached the clipboard, by the daemon's own rule below; returns `{ "landed": true }` or `false` | `409` when that pause ended (or `before` was not called in it), never a yes: the window then leaves the item waiting |
 | `DELETE /panel/api/send/clipboard-hold/:id` | Ends that pause only; sync starts again from what is on the clipboard now, so the text just moved is not sent again | `404` when that pause already ended; it never ends another one |
 
 `state.clipboard` and `state.auto_accept` are the two per-machine switches; both are `false` until the person turns
@@ -59,7 +61,8 @@ the window: with auto-accept on it opens each item from this account's own machi
 the same for copied text, and seals each new clipboard change for the person's other machines. Clipboard text is
 capped at 64 KB and is never sent in clear. The daemon finishes a received clipboard item only when the clipboard
 really changed: on macOS and Windows its change count must have advanced, and with the X11 or Wayland tools the text
-must read back the same. Otherwise the item stays waiting in the window. An item granted by another account through machine access stays in
+must read back the same. Otherwise the item stays waiting in the window. The window's own Accept of clipboard text
+asks the daemon the same question (`before`, then `landed`) and finishes the item only on a yes. An item granted by another account through machine access stays in
 `send/inbox` for a person to answer, even when auto-accept is on.
 
 A direct transfer on the same network is queued in memory by this machine's listener and appears in `send/inbox`

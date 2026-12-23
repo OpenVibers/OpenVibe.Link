@@ -191,6 +191,13 @@ jobs:
       # Python SDK's own suite, verbose so the log shows each ran on this OS (and its clock readings), never skipped.
       - name: deadlines across the pipe (verbose)
         run: go test -count=1 -v -run "TestQPC|TestTheClock|TestUntilAndSince|TestPython|TestHelloNamesTheSharedClock|TestPipeDelay|TestWriterQueue|TestStrictTiming" ./internal/mono ./internal/plugins
+      # The clipboard's change count on a real macOS or Windows session (NSPasteboard through osascript, user32's
+      # sequence number through PowerShell), which Link Send checks before it finishes a received clipboard item. Asked
+      # for here only, because it writes the runner's clipboard; verbose, so the log shows the counts and their timing.
+      - name: clipboard change count (verbose)
+        env:
+          OPENVIBE_REAL_CLIPBOARD: "1"
+        run: go test -count=1 -v -run TestRealClipboardChangeCount ./internal/send
       # A plugin's own children must not outlive it on Windows (a Job Object, as the process group does on macOS):
       # verbose so the log shows this ran there rather than being skipped.
       - name: plugin process tree (verbose)
