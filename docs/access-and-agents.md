@@ -43,11 +43,11 @@ Set `agents_talk: true` in Link's config to turn on **Let my agents talk**. It i
 `machine_use_details` keeps the tool list short: an agent asks for the one operation it is about to run instead of
 reading every one up front. The `openvibe-link mcp` process answers it itself, from the same action list and the same
 limits the relay checks (no Link, no network), so its answer cannot list an operation the relay refuses. The answer
-(`version` `openvibe-link.machine_use_details@3`) says once how limits are counted (`units`: `maxLength` counts
+(`version` `openvibe-link.machine_use_details@4`) says once how limits are counted (`units`: `maxLength` counts
 characters, `x-max-bytes` and every `*_bytes` count UTF-8 bytes) and gives, for each operation:
 
 - `data`: a JSON Schema (2020-12) of every field the target takes, with its type, bounds and default, under a versioned
-  `$id` (`openvibe-link:machine_use/<scope>.<action>@3`), and its conditions in `allOf` (`if`/`then`): what one action
+  `$id` (`openvibe-link:machine_use/<scope>.<action>@4`), and its conditions in `allOf` (`if`/`then`): what one action
   needs or refuses, for example `screen_stream` start needs `whip_url` and `publish_key`, a point `input` takes `target`
   or `x` and `y` but not both, `exec` with `detach` needs a desk other than `main` and no `stdin`, a `function` or
   `code` job needs an `artifact`. A field the target counts in bytes (an agent task's text, an envelope, `stdin`,
@@ -55,8 +55,8 @@ characters, `x-max-bytes` and every `*_bytes` count UTF-8 bytes) and gives, for 
   (`platform.job@1` for a worker `run`, `live.agent-stream@1` for `desk.stream`);
 - `switch`: the target switch that refuses it (a test holds each one to the switch the target really checks);
 - `policy`: what the target checks, per operation and per action inside it. `screen_stream` and `desk.stream` start
-  with no level check (they run at `observe` without asking the owner); `screen_stream` publishes to the `whip_url` in
-  `data` and replaces any running screen stream; `desk.stream` opens a stream on OpenVibe.Live with the visibility in
+  with no level check (they run at `observe` without asking the owner); `screen_stream` always streams the target's main
+  screen (it takes no `desk`), publishes to the `whip_url` in `data` and replaces any running screen stream; `desk.stream` opens a stream on OpenVibe.Live with the visibility in
   `data` (`private` unless it says `unlisted` or `public`);
 - `limits` and the scope's `transport`, each saying what it counts: the call's JSON-RPC line at most 1,048,576 bytes,
   data's JSON at most 1,048,576 bytes, the request sent to the target at most 262,144 bytes of JSON, the answer's data

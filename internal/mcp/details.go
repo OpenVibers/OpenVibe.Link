@@ -16,7 +16,7 @@ const DetailsTool = "machine_use_details"
 
 // detailsRev is the revision of the answer's format, of each operation's contract and of its data schema. A change to a
 // field's meaning, or to the data an operation takes, gives them all a new one.
-const detailsRev = "3"
+const detailsRev = "4"
 
 // DetailsVersion names the format of a machine_use_details answer and of the data schemas in it.
 const DetailsVersion = "openvibe-link.machine_use_details@" + detailsRev
@@ -431,7 +431,6 @@ var details = map[string]map[string]Detail{
 				"publish_key": byteText(1, 256, "start: the key for that endpoint"),
 				"seconds":     integer(30, 1800, 600, "start: how long it streams; out-of-range values are clamped"),
 				"fps":         integer(1, 5, 2, "start: frames a second; out-of-range values are clamped"),
-				"desk":        deskField,
 			}, "action"),
 				when(is("action", "start"), has("whip_url", "publish_key")),
 			),
@@ -439,7 +438,8 @@ var details = map[string]map[string]Detail{
 			Policy: []string{
 				"the target's screen switch must be on, for stop too",
 				"start: the target's live screen (allow_screen_stream) must be on and a capture tool present; " + stopPolicy,
-				"start has no level check: it runs at every level, observe included, without asking the target's owner; the target shows a desktop notice that its screen is live when its notices are on (not for a private desk)",
+				"start always streams the target's main screen, its owner's own: the target takes no desk for it, and a desk in data is ignored, not refused",
+				"start has no level check: it runs at every level, observe included, without asking the target's owner; the target shows a desktop notice that its screen is live when its notices are on",
 				"start publishes to whip_url, which must be https: the target does not check whose endpoint it is",
 				"one screen stream at a time: a start replaces the one running, the owner's own included",
 				"stop ends whichever screen stream runs, at every level and while stopped",
