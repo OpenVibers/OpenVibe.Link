@@ -3,6 +3,7 @@ package panel
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net"
 	"net/http"
@@ -500,5 +501,25 @@ func TestTransferSwitchesStartOffAndCanBeTurnedOn(t *testing.T) {
 	}
 	if st := state(); !st.Clipboard || !st.AutoAccept {
 		t.Fatalf("the switches did not turn on: clipboard=%v auto_accept=%v", st.Clipboard, st.AutoAccept)
+	}
+}
+
+type uncheckedClipboard struct{}
+
+func (uncheckedClipboard) Error() string   { return "Link cannot read this computer's clipboard" }
+func (uncheckedClipboard) Unchecked() bool { return true }
+
+// When Link cannot look at this clipboard at all, landed says "checked": false (so the window saves the text as a
+// file), not a 409 that leaves the item waiting forever, and never "landed": true.
+func TestClipboardWriteLinkCannotCheckIsUnchecked(t *testing.T) {
+	srv := testServer(t, Options{
+		SendClipboardLanded: func(id, text string) (bool, error) { return false, fmt.Errorf("checking: %w", uncheckedClipboard{}) },
+	})
+	w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one/landed", testToken, "", `{"text":"hello"}`)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"checked":false`) || !strings.Contains(w.Body.String(), `"landed":false`) {
+		t.Fatalf("a write Link cannot check: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one/landed", "", "", `{"text":"hello"}`); w.Code != http.StatusForbidden {
+		t.Fatalf("without the token: %d", w.Code)
 	}
 }

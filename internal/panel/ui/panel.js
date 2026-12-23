@@ -246,10 +246,13 @@
     // The window finishes a received clipboard item only when Link saw the clipboard change: the change count is read
     // just before the write and checked after it (or, where the system keeps none, the text must read back the same).
     // A browser that says "written" is not enough; without a yes the item stays waiting and the sender keeps waiting.
+    // Where Link cannot look at the clipboard at all ("checked": false), the text is saved as a file instead, as when
+    // the browser refuses the write, so the item does not wait however often the person clicks Accept.
     function writeClipboard(hold, text) {
         return panelApi(hold + '/before', 'POST', {}).then(function () {
             return navigator.clipboard.writeText(text).then(function () {
                 return panelApi(hold + '/landed', 'POST', { text: text }).then(function (r) {
+                    if (r && r.checked === false) return 'unchecked';
                     if (!r || r.landed !== true) throw new Error('Link could not see the text on this computer\'s clipboard. It is still waiting: try Accept again.');
                 });
             }, function () { return 'refused'; });

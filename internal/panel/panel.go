@@ -215,7 +215,9 @@ type Options struct {
 	SendClipboardRelease func(id string) bool
 	// SendClipboardBefore reads the clipboard's change count inside that hold just before the window writes received
 	// text, and SendClipboardLanded says whether that write reached the clipboard; both fail with send.ErrHoldEnded
-	// once the hold ended. The window finishes a received clipboard item only on a yes.
+	// once the hold ended. The window finishes a received clipboard item only on a yes. An error with an Unchecked
+	// method that says true (send.ErrClipboardUnchecked) means Link cannot look at this clipboard at all: the answer
+	// is then "checked": false, and the window saves the text as a file instead of asking for another try.
 	SendClipboardBefore func(id string) error
 	SendClipboardLanded func(id, text string) (bool, error)
 	Log                 *slog.Logger
@@ -593,6 +595,11 @@ func (s *Server) api() http.Handler {
 				return
 			}
 			landed, err := s.opt.SendClipboardLanded(id, *body.Text)
+			var unchecked interface{ Unchecked() bool }
+			if errors.As(err, &unchecked) && unchecked.Unchecked() {
+				writeJSON(w, http.StatusOK, map[string]bool{"landed": false, "checked": false})
+				return
+			}
 			if err != nil {
 				// An ended hold or a write never announced is never a yes: the item stays waiting.
 				writeJSON(w, http.StatusConflict, errBody(err.Error()))
