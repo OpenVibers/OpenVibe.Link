@@ -104,7 +104,7 @@ jobs:
         run: |
           # A lent desktop (Link v0.65) needs its display, window manager, input, screenshots and terminal from /usr,
           # and encodes its pictures with libjpeg-turbo (v0.68).
-          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb openbox xdotool imagemagick xterm libturbojpeg
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb openbox xdotool imagemagick xterm libturbojpeg python3-pil
           d=$(mktemp -d) && chmod 755 "$d"
           go build -o "$d/openvibe-link" ./cmd/openvibe-link
           # Where a desk host installs it: under /usr the sandbox sees it, so a lent desktop runs a native helper rather
@@ -112,6 +112,9 @@ jobs:
           sudo install -m 0755 "$d/openvibe-link" /usr/local/bin/openvibe-link
           cargo build --quiet --release --locked --manifest-path desk/Cargo.toml
           sudo install -m 0755 desk/target/release/ov-desk /usr/local/bin/ov-desk
+          # The native desk fixture's window (DESK-02), where a lent desktop's sandbox sees it: its agent starts it from
+          # the desktop's terminal, and its records say "surface": "lent_desktop", apart from the private desk's.
+          sudo install -D -m 0644 plugins/computer/tests/native_fixture_app.py /usr/local/lib/openvibe-desk-fixture/native_fixture_app.py
           mkdir -m 700 "$d/config" "$d/state"
           echo '{"worker":{"enabled":true,"run_as":{"uid":65534,"gid":65534}}}' > "$d/config/config.json"
           sudo systemd-run --scope --quiet -p Delegate=yes env OPENVIBE_DESK_SANDBOX_TESTS=require \
@@ -121,6 +124,7 @@ jobs:
               echo "+memory +pids +cpu +io" > "$cg/cgroup.subtree_control"
               : | "$OPENVIBE_LINK_EXE" desk-sandbox --memory-mb 256 -- /bin/sh -c "echo desk-sandbox runs >&4" 3<&0 4>&1 | cat
               python3 plugins/computer/tests/test_shared_desks.py -v RealSharedDeskTest &&
+              python3 plugins/computer/tests/test_native_fixture.py -v RealLentNativeFixtureTest &&
               exec python3 plugins/computer/tests/test_lent_desktops.py -v RealLentDesktopTest'
 
   build:

@@ -461,6 +461,16 @@ person's desktop:
 OPENVIBE_EXPECT_X11=1 python3 plugins/computer/tests/test_native_fixture.py -v RealNativeFixtureTest
 ```
 
+**The same window on a lent desktop.** Each record says where it ran: `"surface": "private_desk"` (the machine's own
+desk) or `"surface": "lent_desktop"` (a desk host's desktop for other people, in its own `openvibe-link desk-sandbox`).
+A pass on one surface says nothing about the other. An agent on a lent desktop has no `exec`, so the fixture starts the
+window as that agent would: a click on the desktop's terminal, then the command typed there. The window must be
+installed where the sandbox can see it (`/usr/local/lib/openvibe-desk-fixture/`). The harness reads the window's log
+through the desktop's helper and checks that stopping the desk ended the whole sandbox. A desktop that is gone in the
+middle of a state makes that record `unknown`; it is never read as an empty log. A window over the terminal keeps the
+typing from reaching it, so that state is `unsupported`, not a pass. CI's root step runs it
+(`RealLentNativeFixtureTest`, which needs root, a delegated cgroup and the Node).
+
 **More outcomes of the same window (DESK-02, a test fixture only).** `plugins/computer/tests/native_outcomes.py` writes
 one `link.desk-native-outcome@1` record for each outcome below, each on a fresh desk. A click "the owner must accept"
 is a `copilot: true` click: it waits as a proposal, as on a real machine.

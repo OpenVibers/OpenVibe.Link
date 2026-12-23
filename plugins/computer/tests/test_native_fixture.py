@@ -9,13 +9,16 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 
-from native_fixture import STATES, measure, measure_all  # noqa: E402
+import shlex  # noqa: E402
+
+from native_fixture import HEIGHT, STATES, LentDesktop, measure, measure_all  # noqa: E402
 
 
 def _pillow():
@@ -239,6 +242,126 @@ class FixtureRecordTest(unittest.TestCase):
         self.assertEqual(records["foreground"]["landed_on"], "fixture")
 
 
+class FakeLentDesk:
+    """A desk host's lent desktop over FakeDesk's windows: no exec (the plugin nacks it there), a terminal along the
+    bottom that runs what is typed into it once it has the focus, and the desktop's helper for the harness (logs, the
+    pointer, the sandbox's process)."""
+
+    def __init__(self, home, survives=False, **desk):
+        self.inner, self.home, self.survives = FakeDesk(**desk), home, survives
+        self.calls, self.focus, self.line, self.gone = [], None, "", False
+
+    def command(self, kind, v):
+        self.calls.append((kind, v.get("action") or v.get("argv", [""])[0]))
+        if kind == "exec":
+            raise RuntimeError("nack: unsupported: a lent desktop is used through its screen, mouse and keyboard only")
+        if kind == "desk" and v["action"] == "start" and v.get("kind") != "desktop":
+            raise RuntimeError("nack: bad_value: this host lends desktop desks only")
+        if kind == "input" and v["action"] == "click":
+            on = any(w["mapped"] and w["box"][0] <= v["x"] < w["box"][2] and w["box"][1] <= v["y"] < w["box"][3]
+                     for w in self.inner.windows)
+            self.focus = "window" if on else "terminal" if v["y"] >= HEIGHT - 30 else None
+        elif kind == "input" and v["action"] == "type":
+            self.line += v["text"] if self.focus == "terminal" else ""
+            return {}
+        elif kind == "input" and v["action"] == "key":
+            line, self.line = self.line, ""
+            if self.focus == "terminal" and v["keys"] == "Return" and line:
+                argv = [a for a in shlex.split(line) if a != "&"]
+                if argv[0] == "xdotool":
+                    self.inner.command("exec", {"argv": argv})
+                else:   # the sandbox's /tmp/desk/.logs is this fake's home
+                    i = argv.index("--log") + 1
+                    argv[i] = os.path.join(self.home, os.path.basename(argv[i]))
+                    self.inner.command("exec", {"argv": argv, "detach": True})
+            return {}
+        return self.inner.command(kind, v)
+
+    # The desktop's helper, as the plugin's SandboxDesktop answers the harness.
+    def lookup(self, desk):
+        return None if self.gone or not self.inner.running else self
+
+    @property
+    def proc(self):
+        fake = self
+
+        class Proc:
+            def poll(self):
+                return None if fake.inner.running or fake.survives else 0
+        return Proc()
+
+    def logs(self):
+        tails = {}
+        for f in sorted(os.listdir(self.home)):
+            with open(os.path.join(self.home, f)) as fh:
+                tails[f[:-4]] = fh.read()[-2048:]
+        return {"logs": tails, "running": {}}
+
+    def xdotool(self, argv):
+        answer = self.inner.command("exec", {"argv": argv})
+        return {"ok": answer["exit_code"] == 0, "out": answer["stdout"], "err": ""}
+
+
+@unittest.skipUnless(_pillow(), "needs Pillow")
+class LentDesktopRecordTest(unittest.TestCase):
+    """The same states on a desk host's lent desktop: started from its terminal, never with exec, each record saying
+    it is the lent desktop's."""
+
+    def run_state(self, state, gone_after=None, lookup=None, **desk):
+        home = tempfile.mkdtemp(prefix="ov-lent-home-")
+        self.addCleanup(shutil.rmtree, home, True)
+        fake = FakeLentDesk(home, **desk)
+        via = LentDesktop(lookup or fake.lookup)
+        command = fake.command
+        if gone_after:
+            def command(kind, v):
+                out = fake.command(kind, v)
+                fake.gone = fake.gone or (kind, v.get("action")) == gone_after
+                return out
+        records = measure_all(command, "/nonexistent", states=(state,), desk="desk-fixture", clock=fake.inner.clock,
+                              sleep=lambda s: None, wait_s=0.5, via=via)
+        self.assertEqual(fake.calls[-1], ("desk", "stop"), "every state ends its desktop")
+        return records[state], fake
+
+    def test_each_state_is_measured_through_the_terminal_and_named_lent(self):
+        want = {"foreground": (True, "fixture"), "covered": (False, "cover"), "minimized": (False, "nothing")}
+        for state, (visible, landed) in want.items():
+            record, fake = self.run_state(state)
+            self.assertEqual((record["surface"], record["status"], record["visible"], record["landed_on"],
+                              record["teardown"]), ("lent_desktop", "measured", visible, landed, "clean"), record)
+            self.assertNotIn("exec", [k for k, _ in fake.calls], "an agent on a lent desktop has no exec")
+            self.assertIn(("input", "type"), fake.calls)
+            self.assertGreater(record["app_drawn_ms"], 0)
+
+    def test_the_private_desk_says_it_is_the_private_one(self):
+        fake = FakeDesk()
+        with tempfile.TemporaryDirectory() as tmp:
+            record = measure("foreground", fake.command, tmp, clock=fake.clock, sleep=lambda s: None,
+                             is_alive=fake.alive, wait_s=0.5)
+        self.assertEqual((record["surface"], record["status"]), ("private_desk", "measured"))
+
+    def test_a_sandbox_that_outlives_its_stop_is_left_running(self):
+        record, _ = self.run_state("foreground", survives=True)
+        self.assertEqual((record["status"], record["teardown"]), ("measured", "left_running"))
+        record, _ = self.run_state("foreground", lookup=lambda desk: None)   # nothing to read or to check
+        self.assertEqual((record["surface"], record["status"]), ("lent_desktop", "unknown"), record)
+        self.assertIn("gone", record["why"], "a desktop that is gone is no empty log")
+
+    def test_a_desktop_gone_before_the_click_is_unknown_not_failed(self):
+        record, _ = self.run_state("foreground", gone_after=("screen", None))
+        self.assertEqual((record["surface"], record["status"]), ("lent_desktop", "unknown"), record)
+        self.assertIn("RuntimeError", record["why"])
+
+    def test_a_window_on_the_terminal_keeps_the_typing_from_it(self):
+        # The fixture drawn where the terminal is: the click meant for the terminal reaches the window, so the typed
+        # minimize goes nowhere and the state is unsupported, never a pass.
+        import native_fixture
+        with mock.patch.object(native_fixture, "AT", (520, HEIGHT - 120)):
+            record, fake = self.run_state("minimized")
+        self.assertEqual(fake.focus, "window", "the terminal's click met the fixture")
+        self.assertEqual((record["status"], record["landed_on"]), ("unsupported", None), record)
+
+
 EXPECT = os.environ.get("OPENVIBE_EXPECT_X11") == "1"
 
 
@@ -284,6 +407,50 @@ class RealNativeFixtureTest(unittest.TestCase):
             self.assertNotEqual(mini["landed_on"], "fixture", mini)
         else:
             self.assertEqual(mini["status"], "unsupported", mini)
+
+
+@unittest.skipUnless(os.environ.get("OPENVIBE_DESK_SANDBOX_TESTS"),
+                     "a real lent desktop needs root, a delegated cgroup and the Node")
+class RealLentNativeFixtureTest(unittest.TestCase):
+    """CI's root step: the same states on a lent desktop in its own `openvibe-link desk-sandbox`, which installs the
+    window where the sandbox sees it (native_fixture.LENT_APP)."""
+
+    def test_each_state_on_a_real_lent_desktop(self):
+        from openvibe_computer import Computer
+        from openvibe_plugin import Runtime
+        from test_computer import Out
+        from native_fixture import LENT_APP
+        self.assertTrue(os.path.exists(LENT_APP), "CI's root step installs the fixture window at %s" % LENT_APP)
+        out = Out()
+        plugin = Computer(platform="linux")
+        tmp = tempfile.TemporaryDirectory(prefix="ov-desks-")
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(plugin.stop)
+        rt = Runtime(plugin, infile=io.StringIO(""), outfile=out)
+        rt.dispatch({"op": "hello", "config": {"level": "trusted", "notify": False, "desk_isolation": "sandbox",
+                                                "desk_egress": "none", "desk_shared_kinds": ["desktop"],
+                                                "desk_dir": tmp.name}})
+        self.assertEqual(out.msgs()[-1]["op"], "ready", out.msgs())
+        n = [0]
+
+        def command(kind, value):
+            n[0] += 1
+            cid = "n%d" % n[0]
+            rt.dispatch({"op": "command", "id": cid, "kind": kind, "value": value, "deadline_ms": 60000})
+            r = out.wait_for(lambda m: m.get("id") == cid and m.get("op") in ("ack", "nack"), timeout=120)
+            if r["op"] != "ack":
+                raise RuntimeError("%s nack: %s" % (kind, r))
+            return r.get("data") or {}
+
+        records = measure_all(command, tmp.name, desk="desk-fixture", via=LentDesktop(plugin.desks.get))
+        for record in records.values():
+            print(json.dumps(record, sort_keys=True))
+            self.assertEqual((record["surface"], record["teardown"]), ("lent_desktop", "clean"), record)
+        fg, cov, mini = records["foreground"], records["covered"], records["minimized"]
+        self.assertEqual((fg["status"], fg["visible"], fg["landed_on"]), ("measured", True, "fixture"), fg)
+        self.assertEqual((cov["status"], cov["visible"], cov["landed_on"]), ("measured", False, "cover"), cov)
+        self.assertIn(mini["status"], ("measured", "unsupported"), mini)
+        self.assertNotEqual(mini["landed_on"], "fixture", mini)
 
 
 if __name__ == "__main__":
