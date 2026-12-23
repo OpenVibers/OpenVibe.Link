@@ -18,8 +18,9 @@ enforces enabled, the local-time ``hours``, the ``models`` offered and ``concurr
 visible to this machine, so only requests that opt in ever come here, and every answer says so.
 
 Three separate things (AW-03): ``describe`` reports the owner's own use, sharing (the offer) and the desktop/browser
-apart, as ``ai.uses.own``, ``ai.uses.sharing`` and ``ai.uses.desktop``, each with its own state and words. One never
-turns on or implies another, and this plugin never grants the screen, keyboard, files or browser.
+apart, as ``ai.uses.own``, ``ai.uses.sharing`` and ``ai.uses.desktop``, each with its own words; what own use and
+sharing are doing now is in every telemetry (``ai_own``, ``ai_sharing``), since describe is read once, at start. One
+never turns on or implies another, and this plugin never grants the screen, keyboard, files or browser.
 
 Config (the plugin's block in config.json):
 
@@ -749,15 +750,17 @@ class Ai(Plugin):
         return view
 
     def _own_where(self):
-        """Where the owner's own prompts go, from the servers that answer them and any proxy on the way: the farthest of
-        them counts. Returns (where, whether a proxy carries them)."""
+        """Where the owner's own prompts go, from every server configured to answer them and any proxy on the way: the
+        farthest counts. An extra server counts whether or not it answered when this was read: a request for a model
+        not known yet reads the servers again and goes to the extra one that lists it. Returns (where, whether a proxy
+        carries them)."""
         if self.cfg.get("pool_directory"):
             return "your network", False   # the pool's head may be another of the owner's machines on the same network
         if self.serve_specs:
             bases = ["http://127.0.0.1"]   # the models this machine runs itself listen on loopback only (serve.py)
         else:
             bases = [self.endpoint] if self.endpoint else list(DEFAULT_ENDPOINTS)
-            bases += list(self._answering_extra().values())
+            bases += [e for e in (self.cfg.get("extra_endpoints") or []) if isinstance(e, str)]
         paths = [_path_where(b) for b in bases]
         return (max((w for w, _ in paths), key=_WHERE_ORDER.index, default="this machine"), any(p for _, p in paths))
 
@@ -765,50 +768,67 @@ class Ai(Plugin):
         """The extra servers' models that are among the models now (a mode without extra servers leaves none)."""
         return {m: e for m, e in getattr(self, "extra", {}).items() if m in self.models}
 
-    def _uses_view(self, offer):
-        """Three separate things, each with its own status and words (AW-03): the owner's own use of these models,
-        sharing them with the network (the offer), and the desktop/browser. Turning one on never turns on or implies
-        another: own use is this plugin being here, sharing is offer.enabled alone, and this plugin never grants the
-        screen, keyboard, files or browser (that is the computer plugin's own permission). States come only from what
-        was observed: a server that answered, replies running now, the clock and the busy probe."""
+    def _use_states(self, offer):
+        """What the owner's own use and sharing are doing now, from what was last observed: (own, sharing). Reported in
+        every telemetry (ai_own, ai_sharing), because describe is read once, when the plugin starts. Own is offline when
+        no server answered the last check (a request checks again, and is never sent elsewhere), busy while every slot
+        is answering, else ready. Sharing follows the offer: off, offline, closed (outside its hours), paused (the
+        machine in use), ready, or waiting (a pool)."""
         with self.lock:
             capacity = self.offer["concurrency"] if self.offer["enabled"] else 1
             answering = self.active >= capacity
-        where, proxied = self._own_where()
-        # The models that answer now: the main server's while it answers, else only the extra servers' (an embedding
-        # for one of their models goes to its own server even while the main one is down).
-        own_models = list(self.models) if self.reachable else list(self._answering_extra())
-        if not own_models:
-            own_state, own_says = "offline", "No model answers now. Your requests are refused until one does; they are sent nowhere else."
-            own_models = list(self.models)
+        # The models that answer: the main server's while it answers, else only the extra servers' (an embedding for
+        # one of their models goes to its own server even while the main one is down).
+        if not (self.models if self.reachable else self._answering_extra()):
+            own = "offline"
         elif answering:
-            own_state, own_says = "busy", "A model here is answering now. A new request is refused until it is done, not sent elsewhere."
-        elif proxied:
-            own_state = "ready"
+            own = "busy"
+        else:
+            own = "ready"
+        if not offer["enabled"]:
+            sharing = "off"
+        elif not (self.reachable and offer["models"]):
+            sharing = "offline"
+        elif not offer["open_now"]:
+            sharing = "closed"
+        elif offer["paused"]:
+            sharing = "paused"
+        elif offer["ready"]:
+            sharing = "ready"
+        else:
+            sharing = "waiting"
+        return own, sharing
+
+    def _uses_view(self, offer):
+        """Three separate things, each with its own words (AW-03): the owner's own use of these models, sharing them
+        with the network (the offer), and the desktop/browser. Turning one on never turns on or implies another: own use
+        is this plugin being here, sharing is offer.enabled alone, and this plugin never grants the screen, keyboard,
+        files or browser (that is the computer plugin's own permission). Only what the configuration fixes is here:
+        describe is read once, when the plugin starts, so what each is doing now is in the telemetry (ai_own,
+        ai_sharing), and ``states`` holds the words for each of those states."""
+        where, proxied = self._own_where()
+        if proxied:
             own_says = {"this machine": "Your own requests use the models on this machine, through a proxy on this machine.",
                         "your network": "Your own requests go through your own network, by a proxy, to the model server.",
                         }.get(where, "Your own requests pass through a proxy or a model server that is not on this machine or your network.")
         else:
-            own_state = "ready"
             own_says = {"this machine": "Your own requests use the models on this machine.",
                         "your network": "Your own requests use a model server on your own network.",
                         }.get(where, "Your own requests go to a model server that is not on this machine or your network.")
-        if not offer["enabled"]:
-            share_state, share_says = "off", "Off. Other people's requests never come here."
-        elif not (self.reachable and offer["models"]):
-            share_state, share_says = "offline", "On, but no offered model answers here now."
-        elif not offer["open_now"]:
-            share_state, share_says = "closed", "On, but outside its hours now."
-        elif offer["paused"]:
-            share_state, share_says = "paused", "On, but paused while this machine is in use."
-        elif offer["ready"]:
-            share_state, share_says = "ready", "On. Opted-in requests from other people may use the offered models. This machine sees those prompts."
-        else:
-            share_state, share_says = "waiting", "On, but waiting for this machine's pool."
         return {
-            "own": {"on": True, "state": own_state, "where": where, "models": own_models, "says": own_says},
-            "sharing": {"on": offer["enabled"], "state": share_state,
-                        "models": list(offer["models"]) if offer["enabled"] else [], "says": share_says},
+            "own": {"on": True, "where": where, "models": list(self.models), "says": own_says,
+                    "states": {"ready": "A model answers your requests here.",
+                               "busy": "A model here is answering now. A new request is refused until it is done, not sent elsewhere.",
+                               "offline": "No model answers now. Your requests are refused until one does; they are sent nowhere else."}},
+            "sharing": {"on": offer["enabled"], "models": list(offer["models"]) if offer["enabled"] else [],
+                        "says": ("On. Opted-in requests from other people may use the offered models. This machine sees those prompts."
+                                 if offer["enabled"] else "Off. Other people's requests never come here."),
+                        "states": {"off": "Off. Other people's requests never come here.",
+                                   "offline": "On, but no offered model answers here now.",
+                                   "closed": "On, but outside its hours now.",
+                                   "paused": "On, but paused while this machine is in use.",
+                                   "ready": "On. Opted-in requests from other people may use the offered models. This machine sees those prompts.",
+                                   "waiting": "On, but waiting for this machine's pool."}},
             "desktop": {"on": False, "state": "separate",
                         "says": "Using or sharing these models gives no one the screen, keyboard, files or browser. That is the computer plugin's own permission."},
         }
@@ -1157,14 +1177,17 @@ class Ai(Plugin):
             self.active = max(0, self.active - 1)
 
     def poll(self):
-        """Sensors: whether a model is answering now (ai_busy), the last model's speed here (ai_model,
-        ai_tokens_per_s) once one has answered, and what this machine served to the network (ai_community_*)."""
+        """Sensors: whether a model is answering now (ai_busy), what own use and sharing are doing now (ai_own,
+        ai_sharing: the states of describe's ai.uses), the last model's speed here (ai_model, ai_tokens_per_s) once one
+        has answered, and what this machine served to the network (ai_community_*)."""
         with self.lock:
             busy = 1 if self.active else 0
             served = dict(self.community)
             current = self._current_speed()
             last = self.last_model
         sensors = {"ai_busy": busy}
+        # What own use and sharing are doing now (AW-03): describe is read once, at start, so it cannot say this.
+        sensors["ai_own"], sensors["ai_sharing"] = self._use_states(self._offer_view())
         if last is not None and last in current:
             sensors["ai_model"] = last[:120]
             sensors["ai_tokens_per_s"] = round(current[last], 1)

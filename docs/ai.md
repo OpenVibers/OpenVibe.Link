@@ -152,21 +152,24 @@ buy queue priority and a bigger free limit, never cash. Cash payouts are a separ
 
 Using your own models, sharing them with the network and letting an agent use the screen or browser are three
 different choices. Turning one on never turns on another. `status.capabilities.ai` reports each one apart, as
-`ai.uses`, with its own state and a plain sentence (`says`) a screen can show as it is:
+`ai.uses`, with a plain sentence (`says`) a screen can show as it is. Describe is read once, when the plugin starts, so
+it holds only what the configuration fixes; what own use and sharing are doing now is in every telemetry, as `ai_own`
+and `ai_sharing`, and `ai.uses.own.states` / `ai.uses.sharing.states` give the sentence for each state:
 
-| key | `on` | states |
+| key | `on` | states (telemetry) |
 |---|---|---|
-| `own` | `true` while the plugin is here | `ready`, `busy` (a reply is running now), `offline` (no model answers; the request is refused, never sent elsewhere) |
-| `sharing` | `offer.enabled` only | `off`, `ready`, `closed` (outside its hours), `paused` (the machine is in use), `offline`, `waiting` (a pool) |
-| `desktop` | always `false` | `separate`: this plugin never grants the screen, keyboard, files or browser; the computer plugin has its own permission |
+| `own` | `true` while the plugin is here | `ai_own`: `ready`, `busy` (every slot is answering now), `offline` (no server answered the last check; a request checks again and is refused if none answers, never sent elsewhere) |
+| `sharing` | `offer.enabled` only | `ai_sharing`: `off`, `ready`, `closed` (outside its hours), `paused` (the machine is in use), `offline`, `waiting` (a pool) |
+| `desktop` | always `false` | `separate` (in describe): this plugin never grants the screen, keyboard, files or browser; the computer plugin has its own permission |
 
-`own.where` says where your prompts go, from the model server's address (no name lookup) and from the proxy they pass
-through, if any: the Link's `http_proxy`/`https_proxy` (or the system's) carries even a loopback server's requests
-unless `no_proxy` names it, and the farther of the two counts. It is `this machine` (loopback), `your network` (a
-private or link-local address) or `elsewhere`; a screen must not say "on this machine" unless it says `this machine`.
-`own.models` are the models that answer now (only the `extra_endpoints` ones while the main server is down);
-`sharing.models` are only the ones offered (empty while sharing is off). Every state comes from what was observed: a server that answered, replies running now, the clock and
-the busy check. Nothing in `ai.uses` is a switch: it changes nothing on the machine.
+`own.where` says where your prompts may go, from every model server configured for them (the endpoint and every
+`extra_endpoints` server, answering or not: a request for a model not known yet reads them again and goes to the one that
+lists it; no name lookup) and from the proxy they pass through, if any: the Link's `http_proxy`/`https_proxy` (or the
+system's) carries even a loopback server's requests unless `no_proxy` names it, and the farthest counts. It is `this
+machine` (loopback), `your network` (a private or link-local address) or `elsewhere`; a screen must not say "on this
+machine" unless it says `this machine`. `own.models` are the models known when the plugin started; `sharing.models` are
+only the ones offered (empty while sharing is off). Every state comes from what was observed: a server that answered,
+replies running now, the clock and the busy check. Nothing in `ai.uses` is a switch: it changes nothing on the machine.
 
 ## Where your models answer
 
@@ -192,7 +195,8 @@ When the machine is off or its model server is down, the request fails and says 
 - At most 200 messages of 64 KB each. A model the machine does not offer is refused (`bad_value`), and so is a request
   while another runs (`not_ready`).
 - When no model server answers, the command is `not_ready` and `describe` says `ai.ready: false`.
-- Its telemetry (Link v0.29.0) says whether a model is answering now (`ai_busy`). Once one has answered, it also gives
+- Its telemetry (Link v0.29.0) says whether a model is answering now (`ai_busy`), and what own use and sharing are doing
+  now (`ai_own`, `ai_sharing`, the states of `ai.uses` above). Once one has answered, it also gives
   how fast the last model answered here (`ai_model`, `ai_tokens_per_s`): the reply's tokens over the whole answer's
   time, averaged with the earlier answers, the latest counting most. openvibe.link/machines shows it beside the models.
   Only a current measurement is shown (ai plugin, AW-03): a speed goes after 15 minutes without a new answer, when its
