@@ -256,3 +256,75 @@ func TestBatchStopsWhenTheClientCancels(t *testing.T) {
 		t.Fatalf("the messages read during the batch were not answered: %s", out.String())
 	}
 }
+
+// queueingCaller, while the first step of a batch runs, has the client send
+// more lines (a call queued behind the batch, a cancellation) and waits until
+// the server has read them.
+type queueingCaller struct {
+	stepCaller
+	client *io.PipeWriter
+	during string
+	t      *testing.T
+	wrote  chan struct{}
+}
+
+func (c *queueingCaller) Call(name string, args json.RawMessage) (json.RawMessage, error) {
+	if len(c.calls) == 0 {
+		read := make(chan struct{})
+		go func() {
+			defer close(read)
+			_, _ = io.WriteString(c.client, c.during)
+			// This write returns only once the server has taken the lines above.
+			_, _ = io.WriteString(c.client, `{"jsonrpc":"2.0","id":99,"method":"ping"}`+"\n")
+		}()
+		select {
+		case <-read:
+		case <-time.After(5 * time.Second):
+			c.t.Error("the server did not read the lines sent while the batch ran")
+		}
+		close(c.wrote)
+	}
+	return c.stepCaller.Call(name, args)
+}
+
+// A call that waited behind a batch, and that the client cancelled while it
+// waited, must not start once the batch is done: the person pressed stop.
+func TestCallQueuedBehindABatchIsNotStartedOnceCancelled(t *testing.T) {
+	in, client := io.Pipe()
+	click := `{"machine":"` + machine + `","scope":"computer","action":"input","data":{"action":"click","x":10,"y":20}}`
+	c := &queueingCaller{client: client, t: t, wrote: make(chan struct{}), during: `{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"machine_use","arguments":` + click + `}}` + "\n" +
+		`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":8,"reason":"stopped"}}` + "\n"}
+	var out bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		done <- ServeOptions(in, &out, c, Options{Batch: true})
+	}()
+	if _, err := io.WriteString(client, `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"machine_use_batch","arguments":`+lookClickLook+`}}`+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	<-c.wrote
+	client.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if len(c.calls) != 3 {
+		t.Fatalf("the cancelled call ran after the batch: %v", c.calls)
+	}
+	var replies []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		var reply map[string]any
+		if err := json.Unmarshal([]byte(line), &reply); err != nil {
+			t.Fatalf("reply %q: %v", line, err)
+		}
+		replies = append(replies, reply)
+	}
+	if len(replies) != 3 || replies[1]["id"] != float64(8) {
+		t.Fatalf("replies: %s", out.String())
+	}
+	if result, _ := replies[1]["result"].(map[string]any); result == nil || result["isError"] != true || !strings.Contains(out.String(), "cancelled") {
+		t.Fatalf("the cancelled call is not answered as cancelled: %v", replies[1])
+	}
+	if a := combined(t, replies[0]); a.Ran != 3 || a.Stopped != "" {
+		t.Fatalf("the batch, not cancelled, stopped: %+v", a)
+	}
+}

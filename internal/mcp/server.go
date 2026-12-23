@@ -134,6 +134,12 @@ func ServeOptions(in io.Reader, out io.Writer, caller Caller, opt Options) error
 				code, msg = -32603, "local Link unavailable"
 				break
 			}
+			// A call read while an earlier one (a batch) ran may have been
+			// cancelled while it waited: it does not start.
+			if cancels.has(requestKey(req.ID)) {
+				result = map[string]any{"content": []any{map[string]any{"type": "text", "text": "the call was cancelled before it started"}}, "isError": true}
+				break
+			}
 			data, err := caller.Call(p.Name, p.Arguments)
 			if err != nil {
 				result = map[string]any{"content": []any{map[string]any{"type": "text", "text": err.Error()}}, "isError": true}
