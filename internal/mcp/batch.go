@@ -117,8 +117,10 @@ func parseBatch(raw json.RawMessage) (string, []batchStepArgs, [][]byte, error) 
 
 // runBatch runs the steps in order through the same machine_use call a single
 // step uses, and stops at the first refusal, when the time is up or when the
-// answers grow too big. It returns the tools/call result or a JSON-RPC error.
-func runBatch(caller Caller, raw json.RawMessage) (any, int, string) {
+// answers grow too big, or once the client cancels the request (a step that
+// already started finishes, but no new one starts). It returns the tools/call
+// result or a JSON-RPC error.
+func runBatch(caller Caller, raw json.RawMessage, cancelled func() bool) (any, int, string) {
 	if len(raw) == 0 {
 		raw = []byte("{}")
 	}
@@ -135,6 +137,11 @@ func runBatch(caller Caller, raw json.RawMessage) (any, int, string) {
 		res := &answer.Steps[i]
 		res.Step, res.Scope, res.Action = i+1, steps[i].Scope, steps[i].Action
 		if answer.Stopped != "" {
+			res.Skipped = true
+			continue
+		}
+		if cancelled != nil && cancelled() {
+			answer.Stopped = "the batch was cancelled"
 			res.Skipped = true
 			continue
 		}
