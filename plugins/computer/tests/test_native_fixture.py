@@ -35,9 +35,9 @@ class FakeDesk:
     ROOT = 1271
 
     def __init__(self, wm="metacity", draws=True, survives=False, deaf=False, pointer=True, pid=True, fails=None,
-                 names=COUNTED):
+                 names=COUNTED, remaps=None):
         self.wm, self.draws, self.survives, self.deaf, self.names = wm, draws, survives, deaf, names
-        self.pointer, self.pid, self.fails = pointer, pid, fails
+        self.pointer, self.pid, self.fails, self.remaps = pointer, pid, fails, remaps
         self.now, self.windows, self.calls, self.running, self.at = 10 ** 12, [], [], False, None
 
     def clock(self):
@@ -77,7 +77,10 @@ class FakeDesk:
             return {"exit_code": 0, "stdout": "X=%d\nY=%d\nSCREEN=0\nWINDOW=%d\n" % (self.at + (under,))}
         if kind == "exec":
             win = self.windows[int(v["argv"][2]) - 1]
-            if self.wm:
+            if self.remaps == "adopted":   # a window manager that only now takes the window over: unmapped, mapped again
+                self.note(win["log"], "unmapped")
+                self.note(win["log"], "mapped")
+            elif self.wm:
                 win["mapped"] = False
                 self.note(win["log"], "unmapped")
             return {"code": 0}
@@ -92,6 +95,11 @@ class FakeDesk:
             return {"content_b64": base64.b64encode(buf.getvalue()).decode(), "width": 800, "height": 600}
         if kind == "input":
             self.at = (v["x"], v["y"])
+            if self.remaps == "late":   # the minimized window is mapped again before the click reaches the desk
+                for win in self.windows:
+                    if not win["mapped"]:
+                        win["mapped"] = True
+                        self.note(win["log"], "mapped")
             for win in reversed(self.windows):
                 x0, y0, x1, y1 = win["box"]
                 if win["mapped"] and x0 <= v["x"] < x1 and y0 <= v["y"] < y1 and not self.deaf:
@@ -181,6 +189,17 @@ class FixtureRecordTest(unittest.TestCase):
         record, _ = self.run_state("foreground", pid=False)
         self.assertEqual((record["status"], record["landed_on"], record["teardown"]),
                          ("measured", "fixture", "unknown"))
+
+    def test_an_unmap_the_window_is_mapped_again_after_is_not_a_minimize(self):
+        # A window manager that starts after the fixture drew adopts it: the window is unmapped and mapped again at
+        # once (seen on Xvfb with metacity). That is no minimize: the state was never reached, so no click is sent.
+        record, fake = self.run_state("minimized", remaps="adopted")
+        self.assertEqual((record["status"], record["visible"], record["landed_on"]), ("unsupported", None, None), record)
+        self.assertNotIn(("input", "click"), fake.calls)
+        # Mapped again once it was minimized, before the click: what the click met is no minimized window's result.
+        record, _ = self.run_state("minimized", remaps="late")
+        self.assertEqual((record["status"], record["landed_on"]), ("unknown", "unknown"), record)
+        self.assertIn("mapped again", record["why"])
 
     # C2: a malformed or obsolete log line neither stops the record nor gives it a negative time.
 

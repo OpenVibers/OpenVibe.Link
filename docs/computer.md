@@ -448,7 +448,9 @@ Each record also has these times, in milliseconds from the launch:
 `click_ms` runs from the `input` command to the click reaching a window. `landed_on: "nothing"` needs the desk to
 say the pointer is over a window that is not the fixture's (`xdotool getmouselocation`). When no window logs the click
 and the desk does not say where it landed, the record is `status: "unknown"` with `landed_on: "unknown"`, never
-`measured`. `teardown` is `clean` when the desk's stop ended every window, and `unknown` when a window's start gave no
+`measured`. A minimized window counts only while it stays unmapped: a window manager that takes it over late unmaps
+it and maps it straight back, which is `unsupported`, and a window mapped again before the click is measured makes the
+record `unknown`. `teardown` is `clean` when the desk's stop ended every window, and `unknown` when a window's start gave no
 pid to check. The windows' logs are read as untrusted: a line that is not a whole record, or one from before this run's
 launch, is skipped, so it can't stop a record or give it a negative time. A state that can't be measured at all is an
 `unknown` record of its own and never costs the other states theirs. One passing state proves nothing about another. A covered or minimized window gets no click:
