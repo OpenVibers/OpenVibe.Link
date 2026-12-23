@@ -1,0 +1,193 @@
+package mcp
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+)
+
+// stepCaller records every machine_use call and answers from a script.
+type stepCaller struct {
+	calls  []string
+	refuse map[int]string
+	answer func(i int) string
+}
+
+func (s *stepCaller) Call(name string, args json.RawMessage) (json.RawMessage, error) {
+	s.calls = append(s.calls, name+" "+string(args))
+	i := len(s.calls)
+	if why, ok := s.refuse[i]; ok {
+		return nil, errors.New(why)
+	}
+	if s.answer != nil {
+		return json.RawMessage(s.answer(i)), nil
+	}
+	return json.RawMessage(`{"n":` + string(rune('0'+i)) + `}`), nil
+}
+
+const machine = "lnk_01J8Z4M2Q0R7T9YV3K6N8P1W2Z"
+
+func batchCall(t *testing.T, opt Options, c Caller, args string) map[string]any {
+	t.Helper()
+	input := `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"machine_use_batch","arguments":` + args + `}}` + "\n"
+	var out bytes.Buffer
+	if err := ServeOptions(strings.NewReader(input), &out, c, opt); err != nil {
+		t.Fatal(err)
+	}
+	var reply map[string]any
+	if err := json.Unmarshal(out.Bytes(), &reply); err != nil {
+		t.Fatalf("reply %q: %v", out.String(), err)
+	}
+	return reply
+}
+
+func combined(t *testing.T, reply map[string]any) batchAnswer {
+	t.Helper()
+	result, ok := reply["result"].(map[string]any)
+	if !ok {
+		t.Fatalf("no result: %v", reply)
+	}
+	text := result["content"].([]any)[0].(map[string]any)["text"].(string)
+	var a, structured batchAnswer
+	if err := json.Unmarshal([]byte(text), &a); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(result["structuredContent"].(map[string]any)["data"])
+	if err := json.Unmarshal(raw, &structured); err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := json.Marshal(structured); string(again) != text {
+		t.Fatalf("the text and the structured answer differ: %s / %s", text, again)
+	}
+	return a
+}
+
+const lookClickLook = `{"machine":"` + machine + `","steps":[` +
+	`{"scope":"screen","action":"screen","data":{"max_width":960}},` +
+	`{"scope":"computer","action":"input","data":{"action":"click","x":10,"y":20}},` +
+	`{"scope":"screen","action":"screen"}]}`
+
+func TestBatchIsOffByDefault(t *testing.T) {
+	var out bytes.Buffer
+	if err := Serve(strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`+"\n"), &out, &stepCaller{}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), BatchTool) {
+		t.Fatalf("offered without the switch: %s", out.String())
+	}
+	c := &stepCaller{}
+	reply := batchCall(t, Options{}, c, lookClickLook)
+	if reply["error"] == nil || len(c.calls) != 0 {
+		t.Fatalf("ran without the switch: %v, calls %v", reply, c.calls)
+	}
+}
+
+func TestBatchListedWhenOn(t *testing.T) {
+	var out bytes.Buffer
+	if err := ServeOptions(strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`+"\n"), &out, &stepCaller{}, Options{Batch: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), `"name":"`+BatchTool+`"`) || !strings.Contains(out.String(), `"maxItems":8`) {
+		t.Fatalf("not listed: %s", out.String())
+	}
+	for _, tool := range Tools {
+		if tool.Name == BatchTool {
+			t.Fatal("the batch tool is in the default list")
+		}
+	}
+}
+
+func TestBatchRunsEachStepAsMachineUse(t *testing.T) {
+	c := &stepCaller{}
+	reply := batchCall(t, Options{Batch: true}, c, lookClickLook)
+	want := []string{
+		`machine_use {"action":"screen","data":{"max_width":960},"machine":"` + machine + `","scope":"screen"}`,
+		`machine_use {"action":"input","data":{"action":"click","x":10,"y":20},"machine":"` + machine + `","scope":"computer"}`,
+		`machine_use {"action":"screen","machine":"` + machine + `","scope":"screen"}`,
+	}
+	if strings.Join(c.calls, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("calls:\n%s", strings.Join(c.calls, "\n"))
+	}
+	result := reply["result"].(map[string]any)
+	if result["isError"] != nil {
+		t.Fatalf("a clean batch is an error: %v", result)
+	}
+	a := combined(t, reply)
+	if a.Machine != machine || a.Ran != 3 || a.Of != 3 || a.Stopped != "" || len(a.Steps) != 3 {
+		t.Fatalf("answer: %+v", a)
+	}
+	for i, s := range a.Steps {
+		if !s.OK || s.Step != i+1 || string(s.Data) != `{"n":`+string(rune('1'+i))+`}` {
+			t.Fatalf("step %d: %+v", i+1, s)
+		}
+	}
+	if a.Steps[1].Scope != "computer" || a.Steps[1].Action != "input" {
+		t.Fatalf("step 2 named %s %s", a.Steps[1].Scope, a.Steps[1].Action)
+	}
+}
+
+func TestBatchStopsAtTheFirstRefusal(t *testing.T) {
+	c := &stepCaller{refuse: map[int]string{2: "the person said no"}}
+	reply := batchCall(t, Options{Batch: true}, c, lookClickLook)
+	if len(c.calls) != 2 {
+		t.Fatalf("ran after a refusal: %v", c.calls)
+	}
+	if reply["result"].(map[string]any)["isError"] != true {
+		t.Fatal("a refused step is not an error")
+	}
+	a := combined(t, reply)
+	if a.Ran != 2 || a.Stopped != "step 2 failed" || !a.Steps[0].OK || a.Steps[1].Error != "the person said no" || !a.Steps[2].Skipped || a.Steps[2].OK {
+		t.Fatalf("answer: %+v", a)
+	}
+}
+
+func TestBatchRefusedWholeBeforeAnyStep(t *testing.T) {
+	steps := func(n int) string {
+		s := make([]string, n)
+		for i := range s {
+			s[i] = `{"scope":"screen","action":"screen"}`
+		}
+		return strings.Join(s, ",")
+	}
+	for name, args := range map[string]string{
+		"too many":        `{"machine":"` + machine + `","steps":[` + steps(MaxBatchSteps+1) + `]}`,
+		"none":            `{"machine":"` + machine + `","steps":[]}`,
+		"no machine":      `{"steps":[` + steps(1) + `]}`,
+		"empty machine":   `{"machine":"","steps":[` + steps(1) + `]}`,
+		"bad last scope":  `{"machine":"` + machine + `","steps":[` + steps(2) + `,{"scope":"admin","action":"screen"}]}`,
+		"empty action":    `{"machine":"` + machine + `","steps":[` + steps(1) + `,{"scope":"computer","action":""}]}`,
+		"data not object": `{"machine":"` + machine + `","steps":[{"scope":"computer","action":"input","data":"click"}]}`,
+		"extra step key":  `{"machine":"` + machine + `","steps":[{"scope":"screen","action":"screen","grant":"x"}]}`,
+		"extra key":       `{"machine":"` + machine + `","steps":[` + steps(1) + `],"level":"full"}`,
+		"step not object": `{"machine":"` + machine + `","steps":["screen"]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := &stepCaller{}
+			reply := batchCall(t, Options{Batch: true}, c, args)
+			if reply["error"] == nil || len(c.calls) != 0 {
+				t.Fatalf("accepted: %v, calls %v", reply, c.calls)
+			}
+		})
+	}
+}
+
+func TestBatchTimeAndSizeBounds(t *testing.T) {
+	t.Cleanup(func() { now = time.Now })
+	clock := time.Unix(1000, 0)
+	now = func() time.Time { return clock }
+	c := &stepCaller{answer: func(int) string { clock = clock.Add(BatchBudget + time.Second); return `{}` }}
+	a := combined(t, batchCall(t, Options{Batch: true}, c, lookClickLook))
+	if len(c.calls) != 1 || a.Ran != 1 || a.Stopped != "the batch ran out of time" || !a.Steps[1].Skipped || !a.Steps[2].Skipped {
+		t.Fatalf("time: %+v, calls %d", a, len(c.calls))
+	}
+	now = time.Now
+	big := `"` + strings.Repeat("x", MaxBatchBytes/2-16) + `"`
+	c = &stepCaller{answer: func(int) string { return big }}
+	a = combined(t, batchCall(t, Options{Batch: true}, c, lookClickLook))
+	if a.Ran != 3 || a.Stopped != "step 3 answered too much" || !a.Steps[1].OK || a.Steps[2].OK || a.Steps[2].Data != nil || a.Steps[2].Error == "" {
+		t.Fatalf("size: stopped %q ran %d", a.Stopped, a.Ran)
+	}
+}

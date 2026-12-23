@@ -126,6 +126,9 @@ type Config struct {
 	// AgentsTalk lets this machine register its local CLIs and receive agent tasks.
 	// The owner must turn it on explicitly; the default is false.
 	AgentsTalk bool `json:"agents_talk,omitempty"`
+	// MCPBatch offers the local MCP tool machine_use_batch: a few machine_use steps on one machine in one call, each
+	// checked exactly like a single machine_use. The owner must turn it on explicitly; the default is false.
+	MCPBatch bool `json:"mcp_batch,omitempty"`
 }
 
 // PartyPoolConfig is this machine's part in OpenVibe's own computer pool: the Link asks Chat, as this machine, what

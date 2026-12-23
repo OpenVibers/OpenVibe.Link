@@ -60,6 +60,11 @@ func answer(id json.RawMessage, value any, errCode int, errText string) any {
 
 // Serve reads one JSON-RPC message per line. Stdout is only the protocol.
 func Serve(in io.Reader, out io.Writer, caller Caller) error {
+	return ServeOptions(in, out, caller, Options{})
+}
+
+// ServeOptions is Serve with the local owner's options.
+func ServeOptions(in io.Reader, out io.Writer, caller Caller, opt Options) error {
 	scan := bufio.NewScanner(in)
 	scan.Buffer(make([]byte, 4096), 1<<20)
 	enc := json.NewEncoder(out)
@@ -83,7 +88,7 @@ func Serve(in io.Reader, out io.Writer, caller Caller) error {
 		case "ping":
 			result = map[string]any{}
 		case "tools/list":
-			result = map[string]any{"tools": Tools}
+			result = map[string]any{"tools": listed(opt)}
 		case "tools/call":
 			var p struct {
 				Name      string          `json:"name"`
@@ -91,6 +96,10 @@ func Serve(in io.Reader, out io.Writer, caller Caller) error {
 			}
 			if json.Unmarshal(req.Params, &p) != nil {
 				code, msg = -32602, "invalid tool parameters"
+				break
+			}
+			if opt.Batch && p.Name == BatchTool {
+				result, code, msg = runBatch(caller, p.Arguments)
 				break
 			}
 			if err := validate(p.Name, p.Arguments); err != nil {

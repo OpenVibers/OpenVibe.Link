@@ -39,6 +39,14 @@ Set `agents_talk: true` in Link's config to turn on **Let my agents talk**. It i
 
 `machine_use` accepts `task` for `agent`, `offer` for `send`, `screen` or `screen_stream` for `screen`, `desk` or `desk.stream` for `desk`, `exec`, `fs`, `input`, `browser` or `probe` for `computer`, and `run`, `status` or `cancel` for `worker`. Its `data` is the existing local feature's JSON value, except an `offer` wraps an `envelope`, `run` carries a platform job, and worker `status`/`cancel` take `{ "id": "job_…" }`. The target checks the specific scope before dispatch. Agent tasks are queued; they do not silently start an agent CLI.
 
+Set `mcp_batch: true` in Link's config to add one more tool, `machine_use_batch`. It is off by default. It runs up to 8 `machine_use` steps on one machine in order (for example look, click, look again) and returns one combined answer, so the agent reads one result instead of one per step:
+
+```json
+{"machine":"lnk_…","steps":[{"scope":"screen","action":"screen"},{"scope":"computer","action":"input","data":{"action":"click","x":10,"y":20}},{"scope":"screen","action":"screen"}]}
+```
+
+Every step is checked as a `machine_use` call before any step runs; a batch with one bad step runs nothing. Each step then goes through the same path as a single `machine_use`: the grant, the target's switches and level, and the approval at `ask` all apply to each step, and the target records each step in its activity as usual. The batch stops at the first step that fails, after 5 minutes (no new step starts), or when the answers together pass 1 MiB. The steps after that are listed as skipped. A batch that stopped early is marked as an error, and it still carries the answers of the steps that ran.
+
 For a CLI that supports an MCP server, Link can print the configuration to add by hand, or offer to install it. Installing prompts before writing any tool configuration:
 
 ```sh
