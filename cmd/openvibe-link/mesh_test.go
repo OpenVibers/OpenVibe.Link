@@ -1,11 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/OpenVibers/OpenVibe.Link/internal/localctl"
 )
 
 // `openvibe-link mesh preview` shows the name and addresses a private network on the owner's domain would give this
@@ -20,7 +24,7 @@ func TestMeshPreview(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("code %d\n%s\n%s", code, out, errOut)
 	}
-	for _, want := range []string{"Preview only: nothing was set up, nothing was checked", "dell-laptop.home.ada-home.net", "192.168.1.20, fd12::5", "_openvibe.home.ada-home.net", "approve"} {
+	for _, want := range []string{"Preview only: nothing was set up and nothing was checked", "Your other machines: not listed (start OpenVibe Link", "dell-laptop.home.ada-home.net", "192.168.1.20, fd12::5", "_openvibe.home.ada-home.net", "approve"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("the preview does not say %q:\n%s", want, out)
 		}
@@ -50,9 +54,10 @@ func TestMeshPreview(t *testing.T) {
 		Host      string            `json:"host"`
 		Addresses []string          `json:"addresses"`
 		Changed   *bool             `json:"changed"`
+		Unlisted  string            `json:"machines_unlisted"`
 		Status    map[string]string `json:"status"`
 	}
-	if code != 0 || json.Unmarshal([]byte(out), &p) != nil || p.Host != "nas.ada-home.net" || len(p.Addresses) != 2 || p.Changed == nil || *p.Changed {
+	if code != 0 || json.Unmarshal([]byte(out), &p) != nil || p.Host != "nas.ada-home.net" || len(p.Addresses) != 2 || p.Changed == nil || *p.Changed || p.Unlisted == "" {
 		t.Fatalf("json: code %d %s", code, out)
 	}
 	for _, k := range []string{"ownership", "name", "addresses", "approval", "reachability"} {
@@ -78,5 +83,80 @@ func TestMeshPreview(t *testing.T) {
 	}
 	if out, _, _ := cli(t, "help"); !strings.Contains(out, "openvibe-link mesh preview --domain") {
 		t.Fatal("the help does not list mesh preview")
+	}
+}
+
+// With the Link running, the preview lists the owner's other machines and says which current grants would connect each
+// to this one, and which would not connect at all. It only reads: the one call it makes is the `machines` read.
+func TestMeshPreviewListsMachinesAndGrants(t *testing.T) {
+	soon := time.Now().Add(2*time.Hour + 10*time.Second).UTC().Format(time.RFC3339)
+	var calls []string
+	g := reviewSocket(t, func(r localctl.Request) localctl.Response {
+		calls = append(calls, r.Cmd+" "+r.ID)
+		if r.Cmd != localctl.CmdAccess || r.ID != "machines" {
+			return localctl.Response{Error: "unexpected"}
+		}
+		return localctl.Response{OK: true, Data: json.RawMessage(`{"self":"lnk_self0001","machines":[
+			{"id":"lnk_self0001","name":"Dell Laptop","online":true},
+			{"id":"lnk_nas00001","name":"NAS","online":true},
+			{"id":"lnk_desk0001","name":"Desktop","online":false}],
+			"grants":[
+			{"id":"grt_out","from_principal":"lnk_self0001","to_principal":"lnk_nas00001","scopes":["send","agent"],"expires_at":null},
+			{"id":"grt_in","from_principal":"lnk_nas00001","to_principal":"lnk_self0001","scopes":["screen"],"expires_at":"` + soon + `"},
+			{"id":"grt_gone","from_principal":"lnk_self0001","to_principal":"lnk_desk0001","scopes":["desk"],"expires_at":null,"revoked_at":"2026-12-01T00:00:00Z"}]}`)}
+	})
+	lan := []string{"192.168.1.20"}
+	var out bytes.Buffer
+	if err := cmdMeshPreview("home.ada.net", "Dell Laptop", lan, meshLister(g), false, &out); err != nil {
+		t.Fatal(err)
+	}
+	text := out.String()
+	for _, want := range []string{
+		"Your other machines (unverified: nothing was tried; a grant is what would connect them):",
+		"  desktop.home.ada.net  Desktop, offline when Network last saw it\n    no current grant: it would not connect to this machine\n",
+		"  nas.home.ada.net  NAS, online when Network last saw it\n",
+		"    this machine may: send it files, message its agents · until you take it back · grt_out\n",
+		"    NAS may: watch its screen · 2h 0m left · grt_in\n",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("the preview does not say %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "grt_gone") || strings.Contains(text, "dell-laptop.home.ada.net  Dell Laptop") {
+		t.Fatalf("a revoked grant or this machine listed as another:\n%s", text)
+	}
+
+	out.Reset()
+	if err := cmdMeshPreview("home.ada.net", "Dell Laptop", lan, meshLister(g), true, &out); err != nil {
+		t.Fatal(err)
+	}
+	var p struct {
+		Machines []struct {
+			Host   string `json:"host"`
+			Grants []struct {
+				ID        string `json:"id"`
+				Direction string `json:"direction"`
+			} `json:"grants"`
+			Reachability string `json:"reachability"`
+		} `json:"machines"`
+		Changed bool `json:"changed"`
+	}
+	if json.Unmarshal(out.Bytes(), &p) != nil || p.Changed || len(p.Machines) != 2 || p.Machines[1].Host != "nas.home.ada.net" ||
+		len(p.Machines[1].Grants) != 2 || p.Machines[1].Grants[1].Direction != "in" || p.Machines[0].Reachability != "unverified" {
+		t.Fatalf("json: %s", out.String())
+	}
+	if len(calls) != 2 || calls[0] != "access machines" || calls[1] != "access machines" {
+		t.Fatalf("the preview asked the Link for more than the read: %v", calls)
+	}
+
+	// The Link's own refusal is shown as it is, and the rest of the preview still prints.
+	g = reviewSocket(t, func(localctl.Request) localctl.Response {
+		return localctl.Response{Error: "pair this machine through OpenVibe.Network first"}
+	})
+	out.Reset()
+	if err := cmdMeshPreview("home.ada.net", "Dell Laptop", lan, meshLister(g), false, &out); err != nil ||
+		!strings.Contains(out.String(), "Your other machines: not listed (pair this machine through OpenVibe.Network first).") ||
+		!strings.Contains(out.String(), "dell-laptop.home.ada.net") {
+		t.Fatalf("refusal: %v\n%s", err, out.String())
 	}
 }

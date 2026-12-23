@@ -1,0 +1,59 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/OpenVibers/OpenVibe.Link/internal/access"
+	"github.com/OpenVibers/OpenVibe.Link/internal/credentials"
+	"github.com/OpenVibers/OpenVibe.Link/internal/mesh"
+)
+
+type meshTokens struct{}
+
+func (meshTokens) Invalidate() {}
+func (meshTokens) Token(context.Context) (credentials.Secret, error) {
+	return credentials.NewSecret("node-token"), nil
+}
+
+// The `machines` access action gives `mesh preview` the owner's machines and grants with this machine's id, and
+// nothing else Network sent: no receive key, address or token.
+func TestAccessMachinesForMeshPreview(t *testing.T) {
+	var writes int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writes++
+		}
+		switch r.URL.Path {
+		case "/api/v1/link/self/send/targets":
+			_, _ = w.Write([]byte(`{"machines":[{"id":"lnk_nas00001","name":"NAS","online":true,"public_key":{"kty":"OKP","x":"secret-key"},"lan":["192.168.1.9"]}]}`))
+		case "/api/v1/link/self/access-grants":
+			_, _ = w.Write([]byte(`{"grants":[{"id":"grt_1","from_principal":"lnk_self0001","to_principal":"lnk_nas00001","scopes":["send"],"expires_at":null,"token":"grant-token"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	n := &Agent{accessClient: &access.Client{Origin: server.URL, Tokens: meshTokens{}}, opt: Options{Creds: &credentials.Credentials{Principal: "lnk_self0001"}}}
+	resp := n.accessControl("machines", nil)
+	if !resp.OK {
+		t.Fatalf("machines: %+v", resp)
+	}
+	for _, leak := range []string{"secret-key", "192.168.1.9", "grant-token", "public_key", `"lan"`} {
+		if strings.Contains(string(resp.Data), leak) {
+			t.Fatalf("passed on %q: %s", leak, resp.Data)
+		}
+	}
+	var dir mesh.Directory
+	if json.Unmarshal(resp.Data, &dir) != nil || dir.Self != "lnk_self0001" || len(dir.Machines) != 1 || dir.Machines[0].Name != "NAS" ||
+		!dir.Machines[0].Online || len(dir.Grants) != 1 || dir.Grants[0].To != "lnk_nas00001" {
+		t.Fatalf("directory: %s", resp.Data)
+	}
+	if writes != 0 {
+		t.Fatalf("the preview's read wrote to Network %d times", writes)
+	}
+}

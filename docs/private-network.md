@@ -28,13 +28,19 @@ openvibe-link mesh preview --domain home.your-name.net --name nas --json
 ```
 
 It prints the name this machine would have (`nas.home.your-name.net`), the addresses on its own networks, and the TXT
-record name that would show the domain is yours (`_openvibe.home.your-name.net`). It only reads the hostname and the
-machine's own network addresses. It sends nothing, writes nothing and needs no pairing.
+record name that would show the domain is yours (`_openvibe.home.your-name.net`). When OpenVibe Link is running and
+paired through Network, it also lists your other paired machines, each with the name it would get, and says which of
+today's access grants would connect it to this machine and in which direction ("this machine may: send it files",
+"NAS may: watch its screen"), or that none would. Revoked and expired grants, and grants between two other machines,
+are left out; a name two machines would share is flagged. It reads the hostname and the machine's own network addresses,
+and asks the running Link (over its local socket) for the list, which the Link reads from Network: id, name and online
+for each machine and the grants without their tokens. It writes nothing, here or on Network. Without a running, paired
+Link the rest still prints and the list says why it is missing.
 
 **Everything it prints is unverified**, and it says so on each line (and under `status` in `--json`): the domain's
-ownership (no TXT record is looked up), the name (proposed, not registered or answered anywhere), the addresses (read
-here, never tried from another machine), approval (no machine or agent is approved) and reachability (no connection
-is tried). Passing the domain check means someone could own the name, not that you do.
+ownership (no TXT record is looked up), the names (proposed, not registered or answered anywhere), the addresses (read
+here, never tried from another machine), approval (no machine or agent is approved for the network; an access grant is
+not that approval) and reachability (no connection is tried, and "online" is only Network's last report). Passing the domain check means someone could own the name, not that you do.
 
 It refuses a domain no one can own: a bare ending (`net`), a public suffix (`co.uk`, `github.io`), an ending that is
 not an ICANN top-level domain on the public suffix list this build carries, an address, `.local`, `.lan`, `.home`,

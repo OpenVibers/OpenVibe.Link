@@ -14,6 +14,7 @@ import (
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/access"
 	"github.com/OpenVibers/OpenVibe.Link/internal/localctl"
+	"github.com/OpenVibers/OpenVibe.Link/internal/mesh"
 	"github.com/OpenVibers/OpenVibe.Link/internal/mono"
 	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
 	"github.com/OpenVibers/OpenVibe.Link/internal/send"
@@ -1266,6 +1267,24 @@ func (n *Agent) accessControl(action string, raw json.RawMessage) localctl.Respo
 		}
 		if err == nil {
 			return responseJSON(map[string]any{"requests": publicJSON(requests), "grants": publicJSON(grants)})
+		}
+	case "machines":
+		// `mesh preview` reads the owner's other machines and the grants between them and this one. Decoding into
+		// mesh.Directory keeps only id, name, online and the grant fields: no key, address or token goes on.
+		var machines, grants json.RawMessage
+		machines, err = n.accessClient.Machines(ctx)
+		if err == nil {
+			grants, err = n.accessClient.Grants(ctx)
+		}
+		if err == nil {
+			var dir mesh.Directory
+			if json.Unmarshal(machines, &dir) != nil || json.Unmarshal(grants, &dir) != nil {
+				return localctl.Response{Error: "Network returned an invalid machine list"}
+			}
+			if n.opt.Creds != nil {
+				dir.Self = n.opt.Creds.Principal
+			}
+			return responseJSON(dir)
 		}
 	case "approve", "deny":
 		data, err = n.accessClient.Answer(ctx, args.ID, action == "approve", args.Scopes, args.Duration)

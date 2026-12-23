@@ -23,19 +23,22 @@ const Unverified = "unverified"
 // Preview is what a private network on the owner's domain would give this machine: the domain (lower case, no
 // trailing dot), the TXT name Network would check to see the owner holds it, this machine's proposed name on it, and
 // the addresses read from this machine's own networks. None of it is checked: Status marks every claim unverified.
-// Changed is always false: a preview sets nothing up.
+// Machines is the owner's other paired machines and the grants that would connect each to this one, when the running
+// Link could list them; Unlisted says why not otherwise. Changed is always false: a preview sets nothing up.
 type Preview struct {
 	Domain    string   `json:"domain"`
 	Proof     string   `json:"proof"`
 	Host      string   `json:"host"`
 	Addresses []string `json:"addresses"`
+	Machines  []Peer   `json:"machines"`
+	Unlisted  string   `json:"machines_unlisted,omitempty"`
 	Status    Status   `json:"status"`
 	Changed   bool     `json:"changed"`
 }
 
 // Status says what a preview has checked: nothing. Ownership: no TXT record was looked up and Network was not asked.
 // Name: the name is proposed, not registered or answered anywhere. Addresses: read from this machine's own networks,
-// never tried from another machine. Approval: no machine or agent is approved and no grant exists. Reachability: no
+// never tried from another machine. Approval: no machine or agent is approved for the network (access grants are not that approval). Reachability: no
 // connection, tunnel or relay was tried. Each is Unverified.
 type Status struct {
 	Ownership    string `json:"ownership"`
@@ -190,5 +193,5 @@ func Plan(domain, name string, lan []string) (Preview, error) {
 	if err != nil {
 		return Preview{}, err
 	}
-	return Preview{Domain: d, Proof: "_openvibe." + d, Host: l + "." + d, Addresses: append([]string{}, lan...), Status: unverified()}, nil
+	return Preview{Domain: d, Proof: "_openvibe." + d, Host: l + "." + d, Addresses: append([]string{}, lan...), Machines: []Peer{}, Status: unverified()}, nil
 }

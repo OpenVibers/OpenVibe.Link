@@ -1,0 +1,72 @@
+package mesh
+
+import (
+	"testing"
+	"time"
+)
+
+func at(s string) *string { return &s }
+
+// Peers lists the owner's other machines with only the current grants between each and this machine, in the right
+// direction, and flags a name two machines would share.
+func TestPeersShowsCurrentGrantsBetweenThisMachineAndEachOther(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	d := Directory{
+		Self: "lnk_self0001",
+		Machines: []Machine{
+			{ID: "lnk_self0001", Name: "Dell Laptop"},
+			{ID: "lnk_nas00001", Name: "NAS", Online: true},
+			{ID: "lnk_desk0001", Name: "Desktop"},
+			{ID: "lnk_lap00002", Name: "dell-laptop"},
+			{ID: "lnk_dots0001", Name: "..."},
+		},
+		Grants: []Grant{
+			{ID: "grt_out", From: "lnk_self0001", To: "lnk_nas00001", Scopes: []string{"send"}},
+			{ID: "grt_in", From: "lnk_nas00001", To: "lnk_self0001", Scopes: []string{"screen"}, ExpiresAt: at("2026-12-22T13:00:00Z")},
+			{ID: "grt_revoked", From: "lnk_self0001", To: "lnk_desk0001", Scopes: []string{"agent"}, RevokedAt: at("2026-12-21T00:00:00Z")},
+			{ID: "grt_expired", From: "lnk_desk0001", To: "lnk_self0001", Scopes: []string{"agent"}, ExpiresAt: at("2026-12-22T11:00:00Z")},
+			{ID: "grt_unreadable", From: "lnk_self0001", To: "lnk_desk0001", Scopes: []string{"desk"}, ExpiresAt: at("soon")},
+			{ID: "grt_others", From: "lnk_desk0001", To: "lnk_nas00001", Scopes: []string{"send"}},
+		},
+	}
+	peers := Peers(d, "home.ada.net", "dell-laptop.home.ada.net", now)
+	if len(peers) != 4 {
+		t.Fatalf("want the four other machines, got %+v", peers)
+	}
+	byID := map[string]Peer{}
+	for _, p := range peers {
+		byID[p.ID] = p
+		if p.Reachability != Unverified {
+			t.Fatalf("%s reachability %q", p.ID, p.Reachability)
+		}
+	}
+	if _, self := byID["lnk_self0001"]; self {
+		t.Fatal("this machine is listed as another")
+	}
+	nas := byID["lnk_nas00001"]
+	if nas.Host != "nas.home.ada.net" || !nas.Online || len(nas.Grants) != 2 ||
+		nas.Grants[0].ID != "grt_out" || nas.Grants[0].Direction != "out" || nas.Grants[0].ExpiresAt != nil ||
+		nas.Grants[1].ID != "grt_in" || nas.Grants[1].Direction != "in" {
+		t.Fatalf("nas: %+v", nas)
+	}
+	if g := byID["lnk_desk0001"].Grants; len(g) != 0 {
+		t.Fatalf("revoked, expired, unreadable or other machines' grants shown: %+v", g)
+	}
+	if lap := byID["lnk_lap00002"]; !lap.NameClash || byID["lnk_nas00001"].NameClash {
+		t.Fatalf("name clash: %+v", peers)
+	}
+	if dots := byID["lnk_dots0001"]; dots.Host != "" || dots.NameClash {
+		t.Fatalf("a name with no letters: %+v", dots)
+	}
+	if peers[0].Name != "..." || peers[3].Name != "dell-laptop" {
+		t.Fatalf("not sorted by name: %+v", peers)
+	}
+
+	// Without this machine's own id no grant can be placed, so none is shown.
+	d.Self = ""
+	for _, p := range Peers(d, "home.ada.net", "x.home.ada.net", now) {
+		if len(p.Grants) != 0 {
+			t.Fatalf("grants shown without knowing this machine: %+v", p)
+		}
+	}
+}

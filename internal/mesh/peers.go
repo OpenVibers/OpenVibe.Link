@@ -1,0 +1,111 @@
+package mesh
+
+import (
+	"sort"
+	"time"
+)
+
+// Directory is what Network says about the owner's machines, as the running Link passes it to a preview: this
+// machine's principal, the owner's other paired machines (id, name, online; never a key or an address) and the access
+// grants this machine holds or gave (no token). A preview only reads it.
+type Directory struct {
+	Self     string    `json:"self"`
+	Machines []Machine `json:"machines"`
+	Grants   []Grant   `json:"grants"`
+}
+
+// Machine is one of the owner's paired machines. Online is Network's last report, not a check from here.
+type Machine struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Online bool   `json:"online"`
+}
+
+// Grant is one access grant as Network lists it: From may use To for Scopes until ExpiresAt (nil: until revoked).
+type Grant struct {
+	ID        string   `json:"id"`
+	From      string   `json:"from_principal"`
+	To        string   `json:"to_principal"`
+	Scopes    []string `json:"scopes"`
+	ExpiresAt *string  `json:"expires_at"`
+	RevokedAt *string  `json:"revoked_at"`
+}
+
+// Peer is another of the owner's machines as a private network would show it: its proposed name on the domain and
+// the current grants between it and this machine. Direction "out" means this machine may use the peer, "in" the
+// reverse. A peer with no grant would not be connected. NameClash marks a proposed name another machine would also get.
+// Reachability is always unverified: nothing is tried.
+type Peer struct {
+	ID           string      `json:"id"`
+	Name         string      `json:"name"`
+	Host         string      `json:"host"`
+	NameClash    bool        `json:"name_clash,omitempty"`
+	Online       bool        `json:"online"`
+	Grants       []PeerGrant `json:"grants"`
+	Reachability string      `json:"reachability"`
+}
+
+// PeerGrant is one current grant between this machine and a peer.
+type PeerGrant struct {
+	ID        string   `json:"id"`
+	Direction string   `json:"direction"`
+	Scopes    []string `json:"scopes"`
+	ExpiresAt *string  `json:"expires_at"`
+}
+
+// Current says whether a grant is in force at now: not revoked, and no expiry or one in the future. An expiry that
+// cannot be read counts as ended, so a preview never shows more access than there is.
+func (g Grant) Current(now time.Time) bool {
+	if g.RevokedAt != nil {
+		return false
+	}
+	if g.ExpiresAt == nil {
+		return true
+	}
+	at, err := time.Parse(time.RFC3339, *g.ExpiresAt)
+	return err == nil && at.After(now)
+}
+
+// Peers lists the owner's other machines under domain (already checked by Domain) with the current grants between
+// each and this machine (host is this machine's proposed name, for clashes). Without Self no grant can be placed, so
+// none is shown. Machines come sorted by name.
+func Peers(d Directory, domain, host string, now time.Time) []Peer {
+	peers := []Peer{}
+	seen := map[string]int{host: 1}
+	for _, m := range d.Machines {
+		if m.ID == "" || m.ID == d.Self {
+			continue
+		}
+		p := Peer{ID: m.ID, Name: m.Name, Online: m.Online, Grants: []PeerGrant{}, Reachability: Unverified}
+		if l, err := Label(m.Name); err == nil {
+			p.Host = l + "." + domain
+			seen[p.Host]++
+		}
+		for _, g := range d.Grants {
+			if d.Self == "" || !g.Current(now) {
+				continue
+			}
+			dir := ""
+			switch {
+			case g.From == d.Self && g.To == m.ID:
+				dir = "out"
+			case g.From == m.ID && g.To == d.Self:
+				dir = "in"
+			default:
+				continue
+			}
+			p.Grants = append(p.Grants, PeerGrant{ID: g.ID, Direction: dir, Scopes: append([]string{}, g.Scopes...), ExpiresAt: g.ExpiresAt})
+		}
+		peers = append(peers, p)
+	}
+	for i := range peers {
+		peers[i].NameClash = peers[i].Host != "" && seen[peers[i].Host] > 1
+	}
+	sort.SliceStable(peers, func(i, j int) bool {
+		if peers[i].Name != peers[j].Name {
+			return peers[i].Name < peers[j].Name
+		}
+		return peers[i].ID < peers[j].ID
+	})
+	return peers
+}
