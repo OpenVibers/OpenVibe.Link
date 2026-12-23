@@ -339,15 +339,17 @@ text and keys are passed to the tool as arguments, never through a shell, and `k
 The statuses follow what `describe` offers: a tool or browser that is installed but turned off (`allow_input`,
 `allow_desk`, `allow_browser`) is `unavailable`, and says so. `background` (a covered or minimized window, or while
 you use the machine) is never `native`: the plugin sees and clicks only the visible screen, so background work is
-`limited` to a desk, and `unavailable` when no desk is offered. `allow_input: false` holds on desks too: a desk is
-then seen only, its `input` is `false` and its `why` says so. A phone is presence only: every surface is `unavailable`,
-`describe` offers nothing but `platform` (no files, terminal, probe, browser or desk, whatever is installed or switched
-on) and every command is refused.
+`limited` to a desk, and `unavailable` when no desk is offered. `allow_input: false` holds on desks too: no mouse or
+keyboard command reaches one and its `input` is `false`. Its `why` says "seen only" only where nothing else acts on it;
+otherwise it names what still does: browser steps (`click`, `fill`, `press`) on a browser desk's page, or on a whole
+desk where a browser is offered, and programs (`exec`) on a whole desk's display while `allow_exec` is on. A phone is
+presence only: every surface is `unavailable`, `describe` offers nothing but `platform` (no files, terminal, probe,
+browser or desk, whatever is installed or switched on) and every command is refused.
 
 On a desk host for other people (`desk_isolation: sandbox`), `platform` describes only the isolated desks it lends:
 `session` and `isolation` are `sandbox`, and `surfaces` holds `desk_browser` and/or `desk_desktop` (`limited`, each in a
-sandbox of its own; seen only when `allow_input` is off). Nothing of the machine's own session, screen or input is
-described, since none of it is offered.
+sandbox of its own). With `allow_input` off a lent desktop is seen only, and a lent browser desk's page still takes
+browser steps. Nothing of the machine's own session, screen or input is described, since none of it is offered.
 
 ### The private desk (`desk`, Link v0.15.0)
 

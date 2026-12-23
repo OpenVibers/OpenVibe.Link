@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 
@@ -19,6 +20,9 @@ from openvibe_computer import Computer  # noqa: E402
 from openvibe_plugin import Fault  # noqa: E402
 from openvibe_computer import browser as browser_mod  # noqa: E402
 from openvibe_computer.support import STATUSES  # noqa: E402
+from openvibe_plugin import Runtime  # noqa: E402
+from test_computer import Out, reply  # noqa: E402
+from test_desk import FakeDesk, FakePageBrowser, FakeProc  # noqa: E402
 
 ALL = {"import", "xdotool", "grim", "Xvfb", "metacity", "chromium", "screencapture", "cliclick"}
 NODE = "/usr/local/bin/openvibe-link"
@@ -213,6 +217,112 @@ class PlatformSupportTest(unittest.TestCase):
             caps, _, st = surfaces("darwin", {}, tools={"screencapture", "cliclick"})
         self.assertNotIn("browser", caps)
         self.assertEqual((st["desk_browser"], st["background"]), ("unavailable", "unavailable"))
+
+
+class ActingPage(FakePageBrowser):
+    """A desk's browser that takes the browser steps, recorded."""
+
+    def click(self, selector=None, text=None):
+        self.calls.append(("click", selector, text))
+        return {"url": "https://example.org/", "title": "Example", "text": "", "links": []}
+
+    def fill(self, selector, text):
+        self.calls.append(("fill", selector, text))
+        return {"done": True, "selector": selector, "chars": len(text)}
+
+    def press(self, key):
+        self.calls.append(("press", key))
+        return {"url": "https://example.org/", "title": "Example", "text": "", "links": []}
+
+
+class InputOffDeskTest(unittest.TestCase):
+    """allow_input off refuses a desk's mouse and keyboard, not its browser steps or programs: the platform block says
+    "seen only" exactly where nothing acts on the desk, and names what still does elsewhere (run against handle)."""
+
+    def boot(self, env, **config):
+        self.out, self.made, self.started = Out(), [], []
+        desk_dir = tempfile.mkdtemp(prefix="ov-desks-")
+        self.addCleanup(lambda: __import__("shutil").rmtree(desk_dir, ignore_errors=True))
+
+        def browser(binary, profile, headless, env=None):
+            b = ActingPage(binary, profile, headless, env)
+            self.made.append(b)
+            return b
+
+        def popen(argv, **kw):
+            self.started.append((argv, (kw.get("env") or {}).get("DISPLAY")))
+            return FakeProc(argv, kw)
+        made = []
+        self.plugin = Computer(env=env, platform="linux", which=lambda n: "/usr/bin/" + n, browser_factory=browser,
+                               desk_factory=lambda: made.append(FakeDesk(display=92 + len(made))) or made[-1],
+                               popen=popen, resolve=lambda host: ["93.184.216.34"],
+                               sandbox_desktop_factory=lambda: FakeLentDesktop(True))
+        self.rt = Runtime(self.plugin, infile=__import__("io").StringIO(""), outfile=self.out)
+        self.rt.dispatch({"op": "hello", "config": {"level": "trusted", "roots": [tempfile.gettempdir()], "notify": False,
+                                                    "desk_dir": desk_dir, "allow_input": False, **config}})
+        self.n = 0
+        return self.out.msgs()[0]["capabilities"]
+
+    def cmd(self, kind, value):
+        self.n += 1
+        cid = "p%d" % self.n
+        self.rt.dispatch({"op": "command", "id": cid, "kind": kind, "value": value, "deadline_ms": 30000})
+        return reply(self.out, cid)
+
+    def browser_steps_act(self, desk):
+        self.assertEqual(self.cmd("browser", {"action": "open", "url": "https://example.org/", "desk": desk})["op"], "ack")
+        for step in ({"action": "click", "text": "More"}, {"action": "fill", "selector": "#q", "text": "hi"},
+                     {"action": "press", "key": "Enter"}):
+            self.assertEqual(self.cmd("browser", dict(step, desk=desk))["op"], "ack", step)
+        self.assertEqual([c[0] for c in self.made[-1].calls if c[0] in ("click", "fill", "press")],
+                         ["click", "fill", "press"], "the page was acted on with allow_input off")
+
+    def test_a_browser_desk_still_takes_browser_steps(self):
+        caps = self.boot({"DISPLAY": ":0"})
+        why = caps["platform"]["surfaces"]["desk_browser"]["why"]
+        self.assertEqual(self.cmd("desk", {"action": "start", "desk": "desk-b", "kind": "browser"})["op"], "ack")
+        self.assertEqual(self.cmd("input", {"action": "type", "text": "hi", "desk": "desk-b"})["fault_code"], "unsupported")
+        self.browser_steps_act("desk-b")
+        self.assertNotIn("seen only", why)
+        self.assertIn("allow_input", why)
+        self.assertIn("browser steps", why)
+
+    def test_a_whole_desk_still_takes_browser_steps_and_programs(self):
+        caps = self.boot({"DISPLAY": ":0"})
+        why = caps["platform"]["surfaces"]["desk_desktop"]["why"]
+        self.assertEqual(self.cmd("desk", {"action": "start", "desk": "desk-w", "kind": "desktop"})["op"], "ack")
+        self.assertEqual(self.cmd("input", {"action": "click", "x": 1, "y": 1, "desk": "desk-w"})["fault_code"], "unsupported")
+        self.assertEqual(self.cmd("exec", {"argv": ["xdotool", "click", "1"], "desk": "desk-w", "detach": True})["op"], "ack")
+        display = self.plugin.desks.env("desk-w")["DISPLAY"]
+        self.assertNotEqual(display, ":0")
+        self.assertIn((["xdotool", "click", "1"], display), self.started, "a program clicked on the desk's display")
+        self.browser_steps_act("desk-w")
+        self.assertNotIn("seen only", why)
+        self.assertIn("browser steps", why)
+        self.assertIn("programs", why)
+
+    def test_a_whole_desk_with_nothing_else_acting_is_seen_only(self):
+        caps = self.boot({"DISPLAY": ":0"}, allow_exec=False, allow_browser=False)
+        self.assertEqual(caps["desk"]["kinds"], ["desktop"])
+        why = caps["platform"]["surfaces"]["desk_desktop"]["why"]
+        self.assertEqual(self.cmd("desk", {"action": "start", "desk": "desk-w", "kind": "desktop"})["op"], "ack")
+        for kind, value in (("input", {"action": "click", "x": 1, "y": 1}), ("exec", {"argv": ["xdotool"], "detach": True}),
+                            ("browser", {"action": "open", "url": "https://example.org/"})):
+            self.assertEqual(self.cmd(kind, dict(value, desk="desk-w"))["fault_code"], "unsupported", kind)
+        self.assertEqual((self.started, self.made), ([], []))
+        self.assertIn("seen only", why)
+        caps = self.boot({"DISPLAY": ":0"}, allow_browser=False)
+        self.assertNotIn("browser steps", caps["platform"]["surfaces"]["desk_desktop"]["why"], "no browser is offered")
+
+    def test_a_lent_browser_desk_still_takes_browser_steps_and_a_lent_desktop_is_seen_only(self):
+        caps = self.boot({"DISPLAY": ":0", "OPENVIBE_LINK_EXE": NODE}, desk_isolation="sandbox",
+                         desk_shared_kinds=["browser", "desktop"])
+        lent = caps["platform"]["surfaces"]
+        self.assertEqual(self.cmd("desk", {"action": "start", "desk": "desk-b", "kind": "browser"})["op"], "ack")
+        self.browser_steps_act("desk-b")
+        self.assertNotIn("seen only", lent["desk_browser"]["why"])
+        self.assertIn("browser steps", lent["desk_browser"]["why"])
+        self.assertIn("seen only", lent["desk_desktop"]["why"], "a lent desktop takes no browser step or program")
 
 
 if __name__ == "__main__":

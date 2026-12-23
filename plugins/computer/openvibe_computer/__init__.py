@@ -640,7 +640,8 @@ class Computer(Plugin):
                 missing.append(("xdotool", "clicked"))
             if not self._x11_tool():
                 missing.append(("import or scrot", "seen"))
-        switches = {"allow_input": self.allow_input, "allow_desk": self.allow_desk, "allow_browser": self.allow_browser}
+        switches = {"allow_input": self.allow_input, "allow_desk": self.allow_desk, "allow_browser": self.allow_browser,
+                    "allow_exec": self.allow_exec}
         return support.describe(self.platform, self.env, tool[0] if tool else None, self._input_tool(), kinds,
                                 switches, missing)
 
