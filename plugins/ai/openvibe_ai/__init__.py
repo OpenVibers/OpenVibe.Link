@@ -17,6 +17,10 @@ enforces enabled, the local-time ``hours``, the ``models`` offered and ``concurr
 ``audience`` (everyone, followers, or one group) because only it can resolve a requester's followers. The prompt is
 visible to this machine, so only requests that opt in ever come here, and every answer says so.
 
+Three separate things (AW-03): ``describe`` reports the owner's own use, sharing (the offer) and the desktop/browser
+apart, as ``ai.uses.own``, ``ai.uses.sharing`` and ``ai.uses.desktop``, each with its own state and words. One never
+turns on or implies another, and this plugin never grants the screen, keyboard, files or browser.
+
 Config (the plugin's block in config.json):
 
 * ``endpoint``: the model server's OpenAI-compatible base, without ``/v1``. By default the first one that answers of
@@ -55,6 +59,7 @@ switch on any machine pause the whole pool; leaving the pool drops the link and 
 """
 
 import datetime
+import ipaddress
 import json
 import os
 import re
@@ -64,6 +69,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from openvibe_plugin import Deferred, Fault, Plugin
@@ -72,6 +78,8 @@ from openvibe_ai import serve as served_models
 
 VERSION = "0.6.0"
 DEFAULT_ENDPOINTS = ("http://127.0.0.1:11434", "http://127.0.0.1:1234", "http://127.0.0.1:8080")
+# A private or link-local address: a model server on the owner's own network, not this machine and not elsewhere.
+_OWN_NETWORKS = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10"))
 MAX_REPLY_CHARS = 200 * 1024     # well inside the core's answer limit (512 KB)
 MAX_MESSAGES = 200
 # A speed is current for 15 minutes after the answer that measured it; older, it is no longer shown (AW-03).
@@ -175,6 +183,28 @@ def _int(v, name, lo, hi, default):
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         raise Fault("bad_value", "%s must be a number" % name)
     return int(max(lo, min(hi, v)))
+
+
+def _where(url):
+    """Where a model server's base is, from its address alone (no lookup): "this machine" (loopback or localhost),
+    "your network" (a private or link-local address) or "elsewhere" (anything else, a host name included)."""
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    except (ValueError, AttributeError):
+        return "elsewhere"
+    if host == "localhost":
+        return "this machine"
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return "elsewhere"
+    if getattr(ip, "ipv4_mapped", None):
+        ip = ip.ipv4_mapped
+    if ip.is_loopback:
+        return "this machine"
+    if any(ip.version == net.version and ip in net for net in _OWN_NETWORKS):
+        return "your network"
+    return "elsewhere"
 
 
 def _amount(v, name):
@@ -700,6 +730,54 @@ class Ai(Plugin):
             view["ready"] = bool(view["ready"] and self._pool_serving())
         return view
 
+    def _own_where(self):
+        """Where the owner's own prompts go, from the servers that answer them: the farthest of them counts."""
+        if self.cfg.get("pool_directory"):
+            return "your network"   # the pool's head may be another of the owner's machines on the same network
+        bases = [self.endpoint] if self.endpoint else ([] if self.serve_specs else list(DEFAULT_ENDPOINTS))
+        bases += list(getattr(self, "extra", {}).values())
+        order = ("this machine", "your network", "elsewhere")
+        return max((_where(b) for b in bases), key=order.index, default="this machine")
+
+    def _uses_view(self, offer):
+        """Three separate things, each with its own status and words (AW-03): the owner's own use of these models,
+        sharing them with the network (the offer), and the desktop/browser. Turning one on never turns on or implies
+        another: own use is this plugin being here, sharing is offer.enabled alone, and this plugin never grants the
+        screen, keyboard, files or browser (that is the computer plugin's own permission). States come only from what
+        was observed: a server that answered, replies running now, the clock and the busy probe."""
+        with self.lock:
+            capacity = self.offer["concurrency"] if self.offer["enabled"] else 1
+            answering = self.active >= capacity
+        where = self._own_where()
+        if not (self.reachable and self.models):
+            own_state, own_says = "offline", "No model answers now. Your requests are refused until one does; they are sent nowhere else."
+        elif answering:
+            own_state, own_says = "busy", "A model here is answering now. A new request is refused until it is done, not sent elsewhere."
+        else:
+            own_state = "ready"
+            own_says = {"this machine": "Your own requests use the models on this machine.",
+                        "your network": "Your own requests use a model server on your own network.",
+                        }.get(where, "Your own requests go to a model server that is not on this machine or your network.")
+        if not offer["enabled"]:
+            share_state, share_says = "off", "Off. Other people's requests never come here."
+        elif not (self.reachable and offer["models"]):
+            share_state, share_says = "offline", "On, but no offered model answers here now."
+        elif not offer["open_now"]:
+            share_state, share_says = "closed", "On, but outside its hours now."
+        elif offer["paused"]:
+            share_state, share_says = "paused", "On, but paused while this machine is in use."
+        elif offer["ready"]:
+            share_state, share_says = "ready", "On. Opted-in requests from other people may use the offered models. This machine sees those prompts."
+        else:
+            share_state, share_says = "waiting", "On, but waiting for this machine's pool."
+        return {
+            "own": {"on": True, "state": own_state, "where": where, "models": list(self.models), "says": own_says},
+            "sharing": {"on": offer["enabled"], "state": share_state,
+                        "models": list(offer["models"]) if offer["enabled"] else [], "says": share_says},
+            "desktop": {"on": False, "state": "separate",
+                        "says": "Using or sharing these models gives no one the screen, keyboard, files or browser. That is the computer plugin's own permission."},
+        }
+
     # ---- a machine pool (pool.py, pool_runtime.py, pool_registry.py) ---------------------------------------------
     def _configure_pool(self, cfg):
         """Pool mode (``pool_directory`` set): this machine serves one model together with the other machines of its
@@ -842,10 +920,11 @@ class Ai(Plugin):
             self._configure(config)
         except Fault:
             return {}
+        offer = self._offer_view()
         out = {"ai": {"models": self.models, "ready": self.reachable and bool(self.models),
                       "max_tokens": self.max_tokens, "tools": True, "embed": True,
                       "speed": {m: round(r, 1) for m, r in self._speed_view().items()},
-                      "offer": self._offer_view()}}
+                      "offer": offer, "uses": self._uses_view(offer)}}
         if self.serve_specs:
             out["ai"]["serving"] = self._serve_view()
         if self.cfg.get("pool_directory"):

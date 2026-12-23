@@ -11,6 +11,9 @@ import sys
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -148,9 +151,9 @@ class AiPluginTest(unittest.TestCase):
         FakeServer.hold.set()
         self.srv.shutdown()
 
-    def boot(self, now=None, busy_probe=None, **config):
+    def boot(self, now=None, busy_probe=None, opener=None, **config):
         self.out = Out()
-        self.p = Ai(now=now, busy_probe=busy_probe)
+        self.p = Ai(opener=opener, now=now, busy_probe=busy_probe)
         self.p.log = lambda *a: None
         self.rt = Runtime(self.p, infile=io.StringIO(""), outfile=self.out)
         self.rt.feed_line(json.dumps({"op": "hello", "config": {"endpoint": self.endpoint, **config}}))
@@ -531,6 +534,85 @@ class AiPluginTest(unittest.TestCase):
         caps = self.p.describe({"endpoint": self.endpoint})["ai"]
         self.assertIn("llama3.1:8b", caps["speed"])
         self.assertGreater(caps["speed"]["llama3.1:8b"], 0)
+
+    def test_own_use_sharing_and_desktop_are_separate(self):
+        """AW-03: own model use, sharing with the network and the desktop/browser each have their own status and words;
+        turning one on never turns on or implies another. A sentinel transport refuses anything not on this machine
+        without contacting it, so a local answer is never confused with an outside one."""
+        tried = []
+
+        def sentinel(req, timeout=None):
+            url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+            tried.append(url)
+            if urllib.parse.urlsplit(url).hostname != "127.0.0.1":
+                raise urllib.error.URLError("sentinel: never contacted")
+            return urllib.request.urlopen(req, timeout=timeout)
+
+        noon = lambda: datetime.datetime(2026, 11, 6, 12, 0, tzinfo=datetime.timezone.utc)
+        busy = [(False, None)]
+        uses = self.boot(now=noon, busy_probe=lambda: busy[0], opener=sentinel)[0]["capabilities"]["ai"]["uses"]
+        base = {"endpoint": self.endpoint}
+        sharing = {**base, "offer": {"enabled": True, "models": ["llama3.1:8b"], "quiet_minutes": 0}}
+
+        # Own model configured: own use is ready and local; sharing and the desktop stay off.
+        own = uses["own"]
+        self.assertEqual((own["on"], own["state"], own["where"]), (True, "ready", "this machine"))
+        self.assertIn("qwen2.5:7b", own["models"])
+        self.assertEqual((uses["sharing"]["on"], uses["sharing"]["state"], uses["sharing"]["models"]), (False, "off", []))
+        self.assertEqual((uses["desktop"]["on"], uses["desktop"]["state"]), (False, "separate"))
+        self.assertIn("never come here", uses["sharing"]["says"])
+
+        # Asking for the desktop or browser in this plugin's config grants nothing and turns nothing on.
+        asked = self.p.describe({**base, "desktop": True, "computer": "full", "browser": True})["ai"]["uses"]
+        self.assertEqual(asked, uses)
+
+        # Sharing on: only the offered model is shared; own use and the desktop are exactly as before.
+        shared = self.p.describe(sharing)["ai"]["uses"]
+        self.assertEqual((shared["sharing"]["on"], shared["sharing"]["state"], shared["sharing"]["models"]), (True, "ready", ["llama3.1:8b"]))
+        self.assertEqual(shared["own"], own, "sharing changes nothing about the owner's own use")
+        self.assertEqual(shared["desktop"], uses["desktop"], "sharing never implies the desktop")
+        self.assertIn("sees those prompts", shared["sharing"]["says"])
+
+        # The machine in use pauses sharing only; the owner's own use stays ready.
+        busy[0] = (True, "keyboard")
+        self.p._busy_cache = (0.0, False, None)
+        paused = self.p.describe(sharing)["ai"]["uses"]
+        self.assertEqual((paused["sharing"]["state"], paused["own"]["state"]), ("paused", "ready"))
+
+        # Sharing revoked: off again, nothing shared, community work refused, own use untouched.
+        busy[0] = (False, None)
+        self.p._busy_cache = (0.0, False, None)
+        revoked = self.p.describe(base)["ai"]["uses"]
+        self.assertEqual(revoked, uses)
+        r = self.ask({"model": "community/llama3.1:8b", "messages": [{"role": "user", "content": "x"}]})
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_allowed"))
+
+        # The owner's model answering now: own use is busy (observed), sharing stays off.
+        self.start_held("held1", "hold this")
+        held = self.p.describe(base)["ai"]["uses"]
+        self.assertEqual((held["own"]["state"], held["sharing"]["state"], held["desktop"]["on"]), ("busy", "off", False))
+        FakeServer.hold.set()
+        self.assertEqual(self.out.wait_for(lambda m: m.get("id") == "held1" and m.get("op") in ("ack", "nack"))["op"], "ack")
+
+        # A model server on the owner's network or elsewhere is never called "this machine".
+        self.assertEqual(self.p.describe({"endpoint": "http://192.168.1.20:11434"})["ai"]["uses"]["own"]["where"], "your network")
+        far = self.p.describe({"endpoint": "http://203.0.113.10:11434"})
+        if far:   # a stricter build refuses such an endpoint outright; either way it is never shown as local
+            self.assertEqual(far["ai"]["uses"]["own"]["where"], "elsewhere")
+            self.assertNotIn("this machine", far["ai"]["uses"]["own"]["says"])
+
+        # The local server offline: visible as offline, for own use and sharing alike, with no fallback anywhere.
+        self.srv.shutdown()
+        self.srv.server_close()
+        tried.clear()
+        down = self.p.describe(sharing)["ai"]["uses"]
+        self.assertEqual((down["own"]["state"], down["own"]["where"], down["sharing"]["state"], down["desktop"]["on"]),
+                         ("offline", "this machine", "offline", False))
+        self.assertIn("nowhere else", down["own"]["says"])
+        self.p.cfg = base
+        r = self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "x"}]})
+        self.assertEqual(r["fault_code"], "not_ready")
+        self.assertTrue(tried and all(u.startswith(self.endpoint + "/") for u in tried), tried)
 
     def test_no_server_answers(self):
         self.srv.shutdown()

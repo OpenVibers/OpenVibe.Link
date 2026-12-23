@@ -148,6 +148,24 @@ openvibe.link/machines shows it when the offer is on.
 router as pending until the requester is charged; a volunteer (price 0) earns kudos instead, which never expire and
 buy queue priority and a bigger free limit, never cash. Cash payouts are a separate, later switch.
 
+## Three separate things: your use, sharing, the desktop
+
+Using your own models, sharing them with the network and letting an agent use the screen or browser are three
+different choices. Turning one on never turns on another. `status.capabilities.ai` reports each one apart, as
+`ai.uses`, with its own state and a plain sentence (`says`) a screen can show as it is:
+
+| key | `on` | states |
+|---|---|---|
+| `own` | `true` while the plugin is here | `ready`, `busy` (a reply is running now), `offline` (no model answers; the request is refused, never sent elsewhere) |
+| `sharing` | `offer.enabled` only | `off`, `ready`, `closed` (outside its hours), `paused` (the machine is in use), `offline`, `waiting` (a pool) |
+| `desktop` | always `false` | `separate`: this plugin never grants the screen, keyboard, files or browser; the computer plugin has its own permission |
+
+`own.where` says where your prompts go, from the model server's address alone: `this machine` (loopback),
+`your network` (a private or link-local address) or `elsewhere`; a screen must not say "on this machine" unless it
+says `this machine`. `own.models` are the models you use; `sharing.models` are only the ones offered (empty while
+sharing is off). Every state comes from what was observed: a server that answered, replies running now, the clock and
+the busy check. Nothing in `ai.uses` is a switch: it changes nothing on the machine.
+
 ## Where your models answer
 
 Once "Let my AI use this computer's models" is on for the machine, on openvibe.link/machines:
