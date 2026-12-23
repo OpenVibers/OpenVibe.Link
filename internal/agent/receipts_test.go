@@ -141,3 +141,66 @@ func TestReceiptNameKeepsOneShortLine(t *testing.T) {
 		t.Fatalf("receiptName: %q", got)
 	}
 }
+
+// TestRelayedIDReusedByAnotherSenderIsReceipted: only the machine that handed a job id over is retrying when it sends
+// that id again. Another machine sending an id that is already in use (one lnk_b runs, one Bot handed over, or one
+// refused for lnk_b) handed over a job of its own: it is refused, its receipt names it, and it does not get the other
+// job's answer.
+func TestRelayedIDReusedByAnotherSenderIsReceipted(t *testing.T) {
+	n := receiptAgent()
+	fn := func(id string) protocol.Job {
+		j := receiptCodesJob(id, `{}`)
+		j.Class, j.Artifact = protocol.ClassFunction, &protocol.Artifact{Name: "thumbnail", Version: "1.2.0"}
+		return j
+	}
+	b := relaySource{to: "lnk_b", scope: "worker"}
+	c := relaySource{to: "lnk_c", scope: "worker"}
+	const inUse = "Job handed over by machine lnk_c through a grant · to "
+	wantInUse := func(step string, want int) {
+		t.Helper()
+		if len(n.activity) != want || !strings.HasPrefix(n.activity[0].Text, inUse) ||
+			!strings.HasSuffix(n.activity[0].Text, "· thumbnail 1.2.0 · refused: job id is already in use") {
+			t.Fatalf("%s: activity %+v, want %d lines, lnk_c's refusal first", step, n.activity, want)
+		}
+	}
+
+	// A job lnk_b runs.
+	running := fn("job_01JAB2C3D4E5F6G7H8J9K00721")
+	if err := n.jobRelayed(protocol.JobRequest{Job: running, Relayed: true}, b); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.jobRelayed(protocol.JobRequest{Job: running, Relayed: true}, c); err == nil {
+		t.Fatal("lnk_c took over lnk_b's job id")
+	}
+	wantInUse("an id lnk_b runs", 2)
+
+	// A job Bot handed over.
+	bot := fn("job_01JAB2C3D4E5F6G7H8J9K00722")
+	n.job(protocol.JobRequest{Job: bot})
+	if err := n.jobRelayed(protocol.JobRequest{Job: bot, Relayed: true}, c); err == nil {
+		t.Fatal("lnk_c took over Bot's job id")
+	}
+	wantInUse("an id Bot handed over", 4)
+
+	// A job refused for lnk_b: lnk_b's retry gets its own reason again and no line; lnk_c gets neither its reason
+	// nor silence.
+	n.jobs.admit = func(protocol.Job, worker.Origin) (string, string) {
+		return protocol.FaultUnsupported, "the sandbox is busy with lnk_b's other job"
+	}
+	refused := fn("job_01JAB2C3D4E5F6G7H8J9K00723")
+	if err := n.jobRelayed(protocol.JobRequest{Job: refused, Relayed: true}, b); err == nil {
+		t.Fatal("the worker's refusal was not passed on")
+	}
+	n.jobs.admit = nil
+	if err := n.jobRelayed(protocol.JobRequest{Job: refused, Relayed: true}, b); err == nil || !strings.Contains(err.Error(), "busy") {
+		t.Fatalf("lnk_b's retry got %v, want its earlier refusal", err)
+	}
+	if len(n.activity) != 5 {
+		t.Fatalf("lnk_b's retry wrote another receipt: %+v", n.activity)
+	}
+	err := n.jobRelayed(protocol.JobRequest{Job: refused, Relayed: true}, c)
+	if err == nil || strings.Contains(err.Error(), "lnk_b") {
+		t.Fatalf("lnk_c got %v, want only that the id is in use", err)
+	}
+	wantInUse("an id refused for lnk_b", 6)
+}

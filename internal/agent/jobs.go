@@ -19,6 +19,7 @@ type jobs struct {
 	classes []string                    // runtime classes this Agent runs and advertises; empty: none
 	answers map[string]protocol.Message // job id → the ack or nack it got, or its job_exit once it ended
 	order   []string                    // ids in answers, oldest first
+	from    map[string]string           // id in answers → the machine that relayed it, "" for a job from Bot
 	// admit reserves an accepted job in the worker or returns the fault and reason to nack it with; nil accepts.
 	admit func(protocol.Job, worker.Origin) (fault, reason string)
 }
@@ -35,7 +36,7 @@ func originOf(r protocol.JobRequest) worker.Origin {
 }
 
 func newJobs(classes []string) *jobs {
-	return &jobs{classes: append([]string(nil), classes...), answers: map[string]protocol.Message{}}
+	return &jobs{classes: append([]string(nil), classes...), answers: map[string]protocol.Message{}, from: map[string]string{}}
 }
 
 func (j *jobs) runtimeClasses() []string {
@@ -47,12 +48,13 @@ func (j *jobs) runtimeClasses() []string {
 // request answers a job frame. A job id already answered gets the same answer again, never a second acceptance;
 // a job whose id is malformed is nacked but not remembered, so junk cannot evict real ids.
 func (j *jobs) request(r protocol.JobRequest) (answer protocol.Message, accepted bool) {
-	answer, accepted, _ = j.decide(r)
+	answer, accepted, _ = j.decide(r, "")
 	return answer, accepted
 }
 
-// decide is request, and fresh says the job was answered now rather than repeated from before.
-func (j *jobs) decide(r protocol.JobRequest) (answer protocol.Message, accepted, fresh bool) {
+// decide is request for a job handed over by from (the relaying machine, "" for Bot), and fresh says the job was
+// answered now rather than repeated from before.
+func (j *jobs) decide(r protocol.JobRequest, from string) (answer protocol.Message, accepted, fresh bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	id := r.Job.ID
@@ -74,9 +76,11 @@ func (j *jobs) decide(r protocol.JobRequest) (answer protocol.Message, accepted,
 	}
 	if len(j.order) >= jobSeenMax {
 		delete(j.answers, j.order[0])
+		delete(j.from, j.order[0])
 		j.order = j.order[1:]
 	}
 	j.answers[id] = answer
+	j.from[id] = from
 	j.order = append(j.order, id)
 	return answer, accepted, fresh
 }
@@ -98,6 +102,16 @@ func (j *jobs) accepted(id string) bool {
 	return ok
 }
 
+// handedBy is the machine that relayed the job id answered, "" for Bot's; ok is false for an id not remembered.
+func (j *jobs) handedBy(id string) (from string, ok bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if _, ok = j.answers[id]; ok {
+		from = j.from[id]
+	}
+	return from, ok
+}
+
 func (j *jobs) answer(id string) (protocol.Message, bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -114,7 +128,7 @@ func (n *Agent) job(r protocol.JobRequest) {
 			return
 		}
 	}
-	answer, accepted, fresh := n.jobs.decide(r)
+	answer, accepted, fresh := n.jobs.decide(r, "")
 	if fresh {
 		n.addActivity(assignmentReceipt(r, "", receiptHost(), answer))
 	}
@@ -136,33 +150,50 @@ func (n *Agent) job(r protocol.JobRequest) {
 
 // jobRelayed accepts only a fresh worker job. Its owner is recorded before the
 // acknowledgement leaves Link, so status and cancel cannot reach Bot jobs or
-// jobs started by another machine. Each relayed job answered now, accepted or refused, writes its receipt; a job id
-// already answered (a retry after a timeout, or the same run sent twice at once) is refused without one, as a
-// resent job frame from Bot is.
+// jobs started by another machine. Each relayed job answered now, accepted or refused, writes its receipt. A job id
+// already answered is refused: the machine that handed it over is retrying (a reply that timed out, or the same run
+// sent twice at once) and gets its answer without a second receipt, as a resent job frame from Bot does; any other
+// sender handed over a job of its own, and its refusal is written.
 func (n *Agent) jobRelayed(r protocol.JobRequest, source relaySource) error {
 	id := r.Job.ID
+	handed := r
+	handed.Relayed = true
+	inUse := errors.New("job id is already in use")
+	// refused writes the receipt of a refusal unless the same machine handed this id over before.
+	refused := func(err error, sameSender bool) error {
+		if !sameSender {
+			n.addActivity(assignmentReceipt(handed, source.to, receiptHost(), protocol.Nack{ID: id, Message: err.Error()}))
+		}
+		return err
+	}
+	sentBefore := func() bool {
+		by, ok := n.jobs.handedBy(id)
+		return ok && by == source.to
+	}
 	n.mu.Lock()
-	_, claimed := n.remoteJobs[id]
+	owner, claimed := n.remoteJobs[id]
 	n.mu.Unlock()
 	if claimed {
-		return errors.New("job id is already in use")
+		return refused(inUse, owner == source.to)
 	}
 	if n.worker != nil {
 		if _, known := n.worker.Known(id); known {
-			return errors.New("job id is already in use")
+			return refused(inUse, sentBefore())
 		}
 	}
-	answer, accepted, fresh := n.jobs.decide(r)
+	answer, accepted, fresh := n.jobs.decide(r, source.to)
 	if fresh {
-		handed := r
-		handed.Relayed = true
 		n.addActivity(assignmentReceipt(handed, source.to, receiptHost(), answer))
 	}
 	if !accepted {
+		if !fresh && !sentBefore() {
+			// Another sender's job holds this id: its answer is not this sender's to read.
+			return refused(inUse, false)
+		}
 		if nk, ok := answer.(protocol.Nack); ok {
 			return errors.New(nk.Message)
 		}
-		return errors.New("job id is already in use")
+		return inUse
 	}
 	n.mu.Lock()
 	n.remoteJobs[id] = source.to
