@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -225,7 +226,7 @@ func TestScreenNativeRunsOnlyOvDeskOnAnXDisplay(t *testing.T) {
 		{&screenNative{Exe: exe, Display: ":0; rm -rf /"}, false},
 		{&screenNative{Exe: exe, Display: ":0", XAuthority: "relative"}, false},
 	} {
-		argv, _, err := c.n.command(15)
+		argv, _, err := c.n.command(15, false)
 		if (err == nil) != c.ok {
 			t.Fatalf("%+v: err %v", c.n, err)
 		}
@@ -233,4 +234,75 @@ func TestScreenNativeRunsOnlyOvDeskOnAnXDisplay(t *testing.T) {
 			t.Fatalf("argv %q", argv)
 		}
 	}
+}
+
+// Plan 306: -skip-still reaches ov-desk, for stream and publish alike, only when this machine's screen.skip_still is
+// on; off (the default) the command is what it was.
+func TestScreenNativeSkipStillOnlyWhenTheSettingIsOn(t *testing.T) {
+	exe := filepath.Join(t.TempDir(), "ov-desk")
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	n := &screenNative{Exe: exe, Display: ":0"}
+	if (config.Config{}).Screen.SkipStill {
+		t.Fatal("screen.skip_still is on by default")
+	}
+	for _, on := range []bool{false, true} {
+		argv, _, err := n.command(15, on)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range [][]string{argv, publishArgv(argv, "https://live.example/whip")} {
+			if got := strings.Contains(strings.Join(a, " "), "-skip-still"); got != on {
+				t.Fatalf("setting %v: %q", on, a)
+			}
+		}
+	}
+}
+
+// The same through a running Link: with screen.skip_still on in its config, the core starts ov-desk publish, and the
+// stream it falls back to, with -skip-still.
+func TestScreenStreamPassesSkipStillWhenSet(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("ov-desk captures X11 on Linux; the plugin offers it nowhere else")
+	}
+	bin := t.TempDir()
+	argvFile := filepath.Join(bin, "argv")
+	fake := "#!/bin/sh\necho \"$@\" >> '" + argvFile + "'\n[ \"$1\" = publish ] && exit 2\nexec sleep 30\n"
+	exe := filepath.Join(bin, "ov-desk")
+	if err := os.WriteFile(exe, []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e, _ := startComputerWith(t, "observe", func(pc *config.PluginConfig, o *Options) {
+		pc.Env["DISPLAY"] = ":99"
+		pc.Env["OPENVIBE_DESK_EXE"] = exe
+		delete(pc.Env, "WAYLAND_DISPLAY")
+		pc.Config["notify"] = false
+		o.VideoLoopback = true
+		o.Config.Screen.SkipStill = true
+	})
+	_, url := screenWHIP(t)
+	if d := dataOf(t, e.computerCmd("n1", protocol.KindScreenStream, map[string]any{"action": "start", "whip_url": url, "publish_key": "ork_screen_test_key", "seconds": 60}, 20*time.Second)); d["native"] != true {
+		t.Fatalf("not the native screen: %+v", d)
+	}
+	want := []string{
+		"publish -whip " + url + " -display :99 -fps 15 -max-width 1600 -kbps 2500 -skip-still",
+		"stream -display :99 -fps 15 -max-width 1600 -kbps 2500 -skip-still",
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		got, _ := os.ReadFile(argvFile)
+		lines := strings.Split(strings.TrimSpace(string(got)), "\n")
+		if len(lines) >= 2 {
+			if lines[0] != want[0] || lines[1] != want[1] {
+				t.Fatalf("ov-desk ran with %q, want %q", lines, want)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("ov-desk ran with %q", got)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	dataOf(t, e.computerCmd("n2", protocol.KindScreenStream, map[string]any{"action": "stop"}, 10*time.Second))
 }

@@ -113,6 +113,8 @@ type Config struct {
 	Video      VideoConfig    `json:"video"`
 	Stream     StreamConfig   `json:"stream,omitzero"`
 	Voice      VoiceConfig    `json:"voice,omitempty"`
+	// Screen tunes the live screen ov-desk captures (screen_stream). Every switch in it is off unless set here.
+	Screen ScreenConfig `json:"screen,omitzero"`
 	// Limits are the local owner's caps, applied on top of the server's (the stricter value wins).
 	Limits LocalLimits `json:"limits"`
 	// Python is the interpreter for plugins without an explicit command (default: <state>/venv/bin/python, then python3).
@@ -406,6 +408,14 @@ func (c VoiceConfig) ChatSpeakURL() string {
 // ticket, curtain and frame calls go; the default is production.
 type StreamConfig struct {
 	LiveURL string `json:"live_url,omitempty"`
+}
+
+// ScreenConfig is this machine's own choice for the live screen through ov-desk; no network role or command sets it.
+type ScreenConfig struct {
+	// SkipStill passes -skip-still to `ov-desk stream`/`publish` (plan 306): ov-desk converts only the rows that
+	// changed and encodes a still screen 5 times a second instead of at the full rate. Off (the default), ov-desk
+	// runs as before. An ov-desk without the flag ignores it.
+	SkipStill bool `json:"skip_still,omitempty"`
 }
 
 // LiveOrigin is the agent-stream API origin, production unless configured.
