@@ -803,7 +803,13 @@ class ComputerTest(unittest.TestCase):
         self.assertEqual(out["receipt"], {"available": False, "method": out["method"]},
                          "a requested browser receipt with none behind it falls back without extra capture")
         run, _summary, _acting = p._browser_op({"action": "read"}, "trusted")
-        self.assertEqual(run(), {"url": "https://example.org/", "text": "page"}, "a plain read acknowledgement is unchanged")
+        out = run()
+        self.assertNotIn("method", out, "a plain read carries no method label")
+        self.assertNotIn("receipt", out, "a plain read gets no receipt it did not ask for")
+        # Exactly the page and main's Now-card name for it (watching, #252): nothing else added.
+        self.assertEqual(out, {"url": "https://example.org/", "text": "page",
+                               "watching": {"surface": "page", "label": "example.org", "detail": "example.org"}},
+                         "a plain read acknowledgement is unchanged")
 
     def test_observe_input_with_receipt_is_refused_without_a_method(self):
         self.boot_input("observe")
