@@ -229,10 +229,13 @@
         return panelApi('files/' + encodeURIComponent(id) + '/complete', 'POST', {}).then(function () { say('Accepted. Your browser saved ' + safeName + ' to Downloads.'); });
     }
     // While the window moves clipboard text by hand, the daemon's automatic sync waits, so the same text is not sent
-    // twice and nothing is written over it. The daemon ends the pause by itself after 30 seconds.
+    // twice and nothing is written over it. The window renews the pause every 10 seconds while it works, so a slow relay
+    // does not outlast it; the daemon ends it by itself 30 seconds after the last renewal, and after 2 minutes at most.
     function withClipboardHold(work) {
         return panelApi('send/clipboard-hold', 'POST', {}).then(function (h) {
-            function done() { return panelApi('send/clipboard-hold/' + encodeURIComponent(h.hold), 'DELETE').catch(function () {}); }
+            var path = 'send/clipboard-hold/' + encodeURIComponent(h.hold);
+            var renew = setInterval(function () { panelApi(path, 'POST', {}).catch(function () { clearInterval(renew); }); }, 10000);
+            function done() { clearInterval(renew); return panelApi(path, 'DELETE').catch(function () {}); }
             return Promise.resolve().then(work).then(function (v) { return done().then(function () { return v; }); },
                 function (e) { return done().then(function () { throw e; }); });
         });

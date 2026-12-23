@@ -208,8 +208,10 @@ type Options struct {
 	SendDecline  func(id string) error
 	SendComplete func(id string) error
 	// SendClipboardHold pauses automatic clipboard sync while the window moves clipboard text by hand, and returns the
-	// hold's id. SendClipboardRelease ends that hold only, and says false for one that already ended.
+	// hold's id. SendClipboardRenew extends that hold while the window still works on it, and SendClipboardRelease
+	// ends that hold only; both say false for one that already ended.
 	SendClipboardHold    func() (string, error)
+	SendClipboardRenew   func(id string) bool
 	SendClipboardRelease func(id string) bool
 	Log                  *slog.Logger
 }
@@ -561,6 +563,13 @@ func (s *Server) api() http.Handler {
 				return
 			}
 			writeJSON(w, http.StatusCreated, map[string]string{"hold": id})
+		case strings.HasPrefix(path, "send/clipboard-hold/") && r.Method == http.MethodPost:
+			id := strings.TrimPrefix(path, "send/clipboard-hold/")
+			if id == "" || strings.Contains(id, "/") || s.opt.SendClipboardRenew == nil || !s.opt.SendClipboardRenew(id) {
+				writeJSON(w, http.StatusNotFound, errBody("this clipboard transfer already ended"))
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
 		case strings.HasPrefix(path, "send/clipboard-hold/") && r.Method == http.MethodDelete:
 			id := strings.TrimPrefix(path, "send/clipboard-hold/")
 			if id == "" || strings.Contains(id, "/") || s.opt.SendClipboardRelease == nil || !s.opt.SendClipboardRelease(id) {

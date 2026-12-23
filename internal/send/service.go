@@ -25,9 +25,14 @@ const maxClipboardText = 64 << 10
 // just to learn that it is not clipboard text.
 const maxClipboardEnvelope = 160 << 10
 
-// clipboardHoldLease is how long a manual clipboard transfer may pause automatic sync. A window that is closed in the
-// middle of one never leaves sync paused for longer than this.
+// clipboardHoldLease is how long a manual clipboard transfer pauses automatic sync unless the window renews it. A window
+// that is closed in the middle of one never leaves sync paused for longer than this.
 const clipboardHoldLease = 30 * time.Second
+
+// clipboardHoldLimit bounds one hold however often it is renewed. The window's Accept makes two relay calls, each of
+// which may take the client's 45 s, so a slow relay outlasts one lease; a window whose transfer hangs still never pauses
+// sync for longer than this.
+const clipboardHoldLimit = 2 * time.Minute
 
 // maxClipboardHolds bounds how many manual transfers can pause sync at once.
 const maxClipboardHolds = 8
@@ -79,8 +84,13 @@ type Service struct {
 	clipPrimed bool
 	clipLast   string
 	clipKnown  string
-	// holds are the manual clipboard transfers running in the window, by id, with the time each lease ends.
-	holds map[string]time.Time
+	// holds are the manual clipboard transfers running in the window, by id.
+	holds map[string]clipboardHold
+}
+
+// clipboardHold is one manual transfer's pause: until is when its lease ends, limit when it ends however it is renewed.
+type clipboardHold struct {
+	until, limit time.Time
 }
 
 func NewService(opt ServiceOptions) *Service {
@@ -93,7 +103,7 @@ func NewService(opt ServiceOptions) *Service {
 	if opt.Clipboard == nil {
 		opt.Clipboard = SystemClipboard()
 	}
-	return &Service{opt: opt, handled: map[string]bool{}, inspected: map[string]Settings{}, failed: map[string]bool{}, holds: map[string]time.Time{}}
+	return &Service{opt: opt, handled: map[string]bool{}, inspected: map[string]Settings{}, failed: map[string]bool{}, holds: map[string]clipboardHold{}}
 }
 
 // Run polls the relay and the direct queue, and reads this machine's clipboard while the person has that switch on,
@@ -342,7 +352,7 @@ func (s *Service) landed(ctx context.Context, text string, before uint64, countE
 
 // HoldClipboard pauses automatic clipboard sync while the window moves clipboard text by hand, so the daemon neither
 // sends the same text a second time nor writes over what the window is putting there. It returns the hold's id; the
-// pause ends at ReleaseClipboard or after clipboardHoldLease, whichever comes first.
+// pause ends at ReleaseClipboard or when its lease runs out, whichever comes first (see RenewClipboard).
 func (s *Service) HoldClipboard() (string, error) {
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
@@ -355,8 +365,28 @@ func (s *Service) HoldClipboard() (string, error) {
 	if len(s.holds) >= maxClipboardHolds {
 		return "", ErrTooManyHolds
 	}
-	s.holds[id] = s.opt.Now().Add(clipboardHoldLease)
+	now := s.opt.Now()
+	s.holds[id] = clipboardHold{until: now.Add(clipboardHoldLease), limit: now.Add(clipboardHoldLimit)}
 	return id, nil
+}
+
+// RenewClipboard extends one running hold by another lease, so a transfer that waits on a slow relay stays paused while
+// the window still works on it, but never past clipboardHoldLimit. A hold that already ended is not started again: it
+// returns false.
+func (s *Service) RenewClipboard(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneHoldsLocked()
+	hold, ok := s.holds[id]
+	if !ok {
+		return false
+	}
+	hold.until = s.opt.Now().Add(clipboardHoldLease)
+	if hold.until.After(hold.limit) {
+		hold.until = hold.limit
+	}
+	s.holds[id] = hold
+	return true
 }
 
 // ReleaseClipboard ends one hold. It is fenced by id: a late release of a hold that already ran out, or of another
@@ -385,8 +415,8 @@ func (s *Service) pruneHoldsLocked() {
 		return
 	}
 	now := s.opt.Now()
-	for id, until := range s.holds {
-		if !now.Before(until) {
+	for id, hold := range s.holds {
+		if !now.Before(hold.until) {
 			delete(s.holds, id)
 		}
 	}

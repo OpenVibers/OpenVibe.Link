@@ -48,7 +48,8 @@ A restart makes a new port and a new token: an old link stops working.
 | `POST /panel/api/files/:id/accept` | Gets the pending envelope after you choose Accept | Real; the window opens it locally and downloads it |
 | `POST /panel/api/files/:id/decline` | Removes a pending item | Real |
 | `POST /panel/api/files/:id/complete` | Removes an accepted item after the browser download starts | Real |
-| `POST /panel/api/send/clipboard-hold` | Pauses automatic clipboard sync while the window sends or receives clipboard text by hand; returns `{ "hold": "clh_…" }` | Real; at most 8 at once (`409` beyond), each ends by itself after 30 s |
+| `POST /panel/api/send/clipboard-hold` | Pauses automatic clipboard sync while the window sends or receives clipboard text by hand; returns `{ "hold": "clh_…" }` | Real; at most 8 at once (`409` beyond), each ends by itself 30 s after it was taken or last renewed, and after 2 min at most |
+| `POST /panel/api/send/clipboard-hold/:id` | Renews that pause for another 30 s while the window still works on the transfer (it does so every 10 s), so a slow relay does not end it early | `404` when that pause already ended; a renewal never starts it again |
 | `DELETE /panel/api/send/clipboard-hold/:id` | Ends that pause only; sync starts again from what is on the clipboard now, so the text just moved is not sent again | `404` when that pause already ended; it never ends another one |
 
 `state.clipboard` and `state.auto_accept` are the two per-machine switches; both are `false` until the person turns

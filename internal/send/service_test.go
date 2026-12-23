@@ -497,3 +497,59 @@ func TestClipboardHoldIsLeasedFencedAndBounded(t *testing.T) {
 		t.Fatalf("hold past the limit: %v", err)
 	}
 }
+
+// The window's Accept may wait 45 s on each relay call, longer than one lease. While the window renews its hold, the
+// text it then puts on the clipboard is not synced to every other machine; a hung transfer still ends at the limit,
+// and a hold that ended cannot be renewed back.
+func TestClipboardHoldOutlastsASlowRelayOnlyWhileRenewed(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	targetKey := serviceKey(t)
+	relay := &fakeRelay{targets: []Machine{{ID: peerMachine, Name: "Desktop", PublicKey: Public(targetKey)}}}
+	clip := &fakeClipboard{text: "before"}
+	service := NewService(ServiceOptions{Relay: relay, Key: serviceKey(t), Principal: testMachine, Clipboard: clip,
+		Settings: func() Settings { return Settings{Clipboard: true} }, Now: func() time.Time { return now }})
+	ctx := context.Background()
+	service.syncClipboard(ctx)
+
+	hold, err := service.HoldClipboard()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ { // the relay answers the window's accept after 40 s; the window renews every 10 s
+		now = now.Add(10 * time.Second)
+		if !service.RenewClipboard(hold) {
+			t.Fatalf("renewal %d of a running hold was refused", i)
+		}
+		service.syncClipboard(ctx)
+	}
+	clip.text = "from the desktop"
+	service.syncClipboard(ctx)
+	if !service.ReleaseClipboard(hold) {
+		t.Fatal("the renewed hold had already ended")
+	}
+	service.syncClipboard(ctx)
+	if len(relay.sent) != 0 {
+		t.Fatalf("the text the window received was synced again: %d sends", len(relay.sent))
+	}
+
+	hung, err := service.HoldClipboard()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for elapsed := time.Duration(0); elapsed < clipboardHoldLimit; elapsed += 10 * time.Second {
+		now = now.Add(10 * time.Second)
+		service.RenewClipboard(hung)
+	}
+	if service.clipboardHeld() || service.RenewClipboard(hung) {
+		t.Fatal("a hold renewed forever outlived its limit")
+	}
+
+	lapsed, err := service.HoldClipboard()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(clipboardHoldLease)
+	if service.RenewClipboard(lapsed) || service.clipboardHeld() {
+		t.Fatal("a hold that ran out was renewed back")
+	}
+}
