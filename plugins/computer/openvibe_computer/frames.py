@@ -15,8 +15,12 @@ every picture of a desk (a browser desk, a display desk, a lent desktop) says, b
 * ``blank``: every pixel is the same colour (a white page, a black display). Only with Pillow; an answer without
   Pillow leaves it out rather than guessing.
 
-It is bounded: one record per desk (a digest and a 64 x 40 thumbnail), at most ``MAX_DESKS`` desks, the oldest
-forgotten first.
+It is bounded: one record per desk (a digest, a 64 x 40 thumbnail and the sizes its current picture was handed out
+at), at most ``MAX_DESKS`` desks, the oldest forgotten first.
+
+Input aimed at a picture (``aimed``): a click on a desk may name the ``seq`` of the picture it was aimed at. Its point
+is then mapped with that picture's own size, never a size the agent guessed, and it is refused when the desk has shown
+another picture since (or none in this run): a point on an old picture lands on whatever is there now.
 """
 from __future__ import annotations
 
@@ -36,6 +40,12 @@ BLANK_SPREAD = 2
 # 6 there (320 px at quality 50 against a 1280 px PNG), and a page that loads, navigates or scrolls moves it far more.
 GRID = (64, 40)
 CHANGE_TOLERANCE = 24
+# The sizes one picture was handed out at (the same picture at several max_width), the newest kept.
+MAX_SIZES = 4
+
+
+class Stale(ValueError):
+    """Input aimed at a picture the desk no longer shows (or never showed in this run)."""
 
 
 def _decode(data):
@@ -74,10 +84,11 @@ def blank(data):
 
 
 class _Seen:
-    __slots__ = ("life", "seq", "form", "digest", "grid", "flat")
+    __slots__ = ("life", "seq", "form", "digest", "grid", "flat", "sizes")
 
     def __init__(self, life):
         self.life, self.seq, self.form, self.digest, self.grid, self.flat = life, 0, None, None, None, None
+        self.sizes = []   # (width, height) the current picture was answered at, oldest first
 
 
 class Frames:
@@ -142,7 +153,13 @@ class Frames:
                 changed = None     # encoded otherwise, and no pixels to compare
             if changed:
                 seen.seq += 1
+                seen.sizes = []
             seen.form, seen.digest, seen.grid, seen.flat = form, digest, grid, flat
+            size = (shot.get("width"), shot.get("height"))
+            if all(isinstance(n, int) and n > 0 for n in size):
+                if size in seen.sizes:
+                    seen.sizes.remove(size)
+                seen.sizes = (seen.sizes + [size])[-MAX_SIZES:]
             seq = seen.seq
         frame = {"seq": seq}
         if changed is not None:
@@ -150,6 +167,27 @@ class Frames:
         if flat is not None:
             frame["blank"] = flat
         return dict(shot, frame=frame)
+
+    def aimed(self, desk, seq, width=None, height=None):
+        """The (width, height) of picture ``seq`` of a desk, for input aimed at it.
+
+        Stale when the desk has shown another picture since, or none with that number in this run; ValueError when the
+        size given is not one the picture was answered at, or it was answered at several and none is given."""
+        with self.mu:
+            seen = self.last.get(desk)
+            current = seen.seq if seen is not None else 0
+            sizes = list(seen.sizes) if seen is not None else []
+        if current == 0 or seq > current:
+            raise Stale("this desk has shown no picture %d: take a picture (screen) and aim at it" % seq)
+        if seq != current:
+            raise Stale("picture %d is out of date: the desk shows picture %d now; take a new one" % (seq, current))
+        if width is not None or height is not None:
+            if (width, height) not in sizes:
+                raise ValueError("picture %d was not %s×%s: give its own width and height, or none" % (seq, width, height))
+            return width, height
+        if len(sizes) != 1:
+            raise ValueError("picture %d was answered at several sizes: give the width and height of yours" % seq)
+        return sizes[0]
 
     def forget(self, desk):
         """A desk that stops (or starts again) starts its count again; a picture of its old run is not counted."""
