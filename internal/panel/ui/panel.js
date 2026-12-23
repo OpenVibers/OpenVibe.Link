@@ -228,7 +228,19 @@
         var a = document.createElement('a'); a.href = url; a.download = safeName; a.click(); setTimeout(function () { URL.revokeObjectURL(url); }, 30000);
         return panelApi('files/' + encodeURIComponent(id) + '/complete', 'POST', {}).then(function () { say('Accepted. Your browser saved ' + safeName + ' to Downloads.'); });
     }
+    // While the window moves clipboard text by hand, the daemon's automatic sync waits, so the same text is not sent
+    // twice and nothing is written over it. The daemon ends the pause by itself after 30 seconds.
+    function withClipboardHold(work) {
+        return panelApi('send/clipboard-hold', 'POST', {}).then(function (h) {
+            function done() { return panelApi('send/clipboard-hold/' + encodeURIComponent(h.hold), 'DELETE').catch(function () {}); }
+            return Promise.resolve().then(work).then(function (v) { return done().then(function () { return v; }); },
+                function (e) { return done().then(function () { throw e; }); });
+        });
+    }
     function downloadAccepted(item) {
+        return settings.clipboard ? withClipboardHold(function () { return openAccepted(item); }) : openAccepted(item);
+    }
+    function openAccepted(item) {
         var path = 'files/' + encodeURIComponent(item.id);
         return Promise.all([moduleLocker(), panelApi('send/key'), panelApi(path + '/accept', 'POST', {})]).then(function (parts) {
             var locker = parts[0], own = parts[1], envelope = unbase64(parts[2].envelope || '');
@@ -280,8 +292,9 @@
         if (!navigator.clipboard || !navigator.clipboard.readText) { say('This browser does not let Link read the clipboard.'); return; }
         navigator.clipboard.readText().then(function (text) {
             if (!text.trim()) { say('There is no text on this computer\'s clipboard.'); return; }
-            return sendPayload('clipboard.txt', 'text/plain;charset=utf-8', new TextEncoder().encode(text), 'clipboard');
-        }).catch(function () { say('Link could not read the clipboard. Click the page and try again.'); });
+            return withClipboardHold(function () { return sendPayload('clipboard.txt', 'text/plain;charset=utf-8', new TextEncoder().encode(text), 'clipboard'); })
+                .catch(function (e) { say(e.message || 'Link could not send the clipboard.'); });
+        }, function () { say('Link could not read the clipboard. Click the page and try again.'); });
     });
     loadTargets(); loadInbox(); setInterval(function () { if (document.visibilityState === 'visible') { loadTargets(); loadInbox(); } }, 3000);
     function tick() { if (document.visibilityState === 'visible') load(); }
