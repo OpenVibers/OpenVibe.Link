@@ -202,6 +202,10 @@ var ErrQuit = errors.New("quit by its owner")
 // InputGuard is how long after an input command `approve` stays refused.
 const InputGuard = 2 * time.Second
 
+// deadlineSlack is how long past a command's deadline_ms its id is still remembered: a repeat of it on a new
+// connection is judged on that connection's fresh estimate of Bot's clock, which may trail the old one.
+const deadlineSlack = 10 * time.Second
+
 // Headlights (Maticus's 2026-11-11 handoff, docs/hardware-looi.md): Bot mints a headlight with an original 300 ms
 // lifetime and a deadline of at most 250 ms; by the time it reaches this machine at least 50 ms of that original
 // lifetime must be left (0.62.0; it was 200 until Maticus, 11-12: P7's tray accepts a headlight with 50 ms or more, and
@@ -816,11 +820,18 @@ func (n *Agent) command(c protocol.Command, sentMS int64, seq uint64, received m
 		n.log.Warn("command without id ignored", "kind", c.Kind)
 		return
 	}
+	// A malformed id never came from Bot or a relay: it is not answered (the answer would echo it), not remembered (so
+	// junk cannot push real ids out) and never run.
+	if !protocol.ValidCommandID(c.ID) {
+		n.log.Warn("command with a malformed id ignored", "kind", c.Kind, "id_bytes", len(c.ID))
+		return
+	}
 	if c.Operator != nil {
 		n.log.Debug("command", "id", c.ID, "ref", c.Ref, "kind", c.Kind, "robot", c.RobotID, "operator", c.Operator.Subject, "role", c.Operator.Role)
 	}
-	entry, first := n.dedup.Begin(c.ID)
-	if !first {
+	entry, seen := n.dedup.Begin(c.ID)
+	switch seen {
+	case safety.Repeat:
 		go func() {
 			select {
 			case <-entry.Done():
@@ -829,6 +840,24 @@ func (n *Agent) command(c protocol.Command, sentMS int64, seq uint64, received m
 			}
 		}()
 		return
+	case safety.Forgotten:
+		// Handled before, and its answer is no longer kept (its deadline and the cache's time are over): whether it ran
+		// is unknown here, and it is not run again. Decided before any plugin, approval or input guard sees it.
+		n.send(protocol.Nack{ID: c.ID, FaultCode: protocol.FaultExpired,
+			Message: "this command was already handled and its answer is no longer kept: its outcome is unknown, and it is not run again"})
+		return
+	case safety.Full:
+		n.send(protocol.Nack{ID: c.ID, FaultCode: protocol.FaultNotReady,
+			Message: "too many commands are still inside their time limits on this machine: try again with a new id"})
+		return
+	}
+	// Remember the id until its own deadline has passed (and some slack), so no flood of later commands can make a
+	// repeat of it look new while that deadline still lets it run.
+	if c.DeadlineMS > 0 {
+		left, unc, _ := n.timeLeft(c.DeadlineMS, sentMS, received)
+		if left += time.Duration(unc) * time.Millisecond; left > 0 {
+			n.dedup.Hold(entry, time.Now().Add(left-mono.Since(received)+deadlineSlack))
+		}
 	}
 	nack := func(code, msg string) {
 		r := protocol.Nack{ID: c.ID, FaultCode: code, Message: msg}

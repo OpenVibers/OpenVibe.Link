@@ -599,3 +599,87 @@ func TestComputerApprovalNonceSurvivesFloodReplay(t *testing.T) {
 		t.Fatal("old nonce reused")
 	}
 }
+
+// A desktop command runs once. A repeat of its id while its deadline is ahead gets the first answer, even after a
+// flood of later commands has filled the cache. Once its answer is forgotten, a repeat is answered as unknown and
+// never reaches the plugin again. When every remembered command is still inside its deadline, a new one is refused
+// rather than one of them forgotten. A malformed id is neither answered nor run.
+func TestComputerCommandIsNeverRunTwice(t *testing.T) {
+	e, work := startComputer(t, "full")
+	e.node.dedup = safety.NewDedup(2, time.Minute)
+	write := func(id, name string, deadlineMS int) {
+		b, _ := json.Marshal(map[string]any{"op": "write", "path": filepath.Join(work, name), "content_b64": "eA=="})
+		if err := e.conn.Command(protocol.Command{ID: id, Kind: protocol.KindFS, Value: b}, deadlineMS); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reply := func(id string) protocol.Message {
+		r, err := e.conn.Reply(id, 10*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	list := func(id string, deadlineMS int) protocol.Message {
+		b, _ := json.Marshal(map[string]any{"op": "list", "path": work})
+		if err := e.conn.Command(protocol.Command{ID: id, Kind: protocol.KindFS, Value: b}, deadlineMS); err != nil {
+			t.Fatal(err)
+		}
+		return reply(id)
+	}
+	flood := func(prefix string) { // commands without a deadline: nothing holds their answers
+		for _, id := range []string{"a", "b", "c", "d"} {
+			dataOf(t, list(prefix+id, 0))
+		}
+	}
+	gone := func(name string) {
+		if err := os.Remove(filepath.Join(work, name)); err != nil {
+			t.Fatalf("the first %s did not run: %v", name, err)
+		}
+	}
+
+	// Inside its deadline: the first answer again, nothing written a second time.
+	write("held", "held", 20000)
+	first := dataOf(t, reply("held"))
+	gone("held")
+	flood("f1-")
+	write("held", "held", 20000)
+	if again := dataOf(t, reply("held")); fmt.Sprint(again) != fmt.Sprint(first) {
+		t.Fatalf("a repeat got a new answer: %v, first %v", again, first)
+	}
+
+	// No deadline, answer forgotten by the flood: unknown, not run again.
+	write("loose", "loose", 0)
+	dataOf(t, reply("loose"))
+	gone("loose")
+	flood("f2-")
+	write("loose", "loose", 20000)
+	nk := nackOf(t, reply("loose"))
+	if nk.FaultCode != protocol.FaultExpired || !strings.Contains(nk.Message, "outcome is unknown") {
+		t.Fatalf("a forgotten repeat: %+v", nk)
+	}
+
+	// Every remembered command still inside its deadline: a new id is refused, not run, and none is forgotten.
+	dataOf(t, list("live", 20000))
+	write("crowded", "crowded", 20000)
+	if nk := nackOf(t, reply("crowded")); nk.FaultCode != protocol.FaultNotReady {
+		t.Fatalf("a full cache: %+v", nk)
+	}
+	write("held", "held", 20000)
+	if again := dataOf(t, reply("held")); fmt.Sprint(again) != fmt.Sprint(first) {
+		t.Fatalf("a full cache forgot a live command: %v", again)
+	}
+
+	// A malformed id: no answer and nothing written.
+	long := strings.Repeat("x", protocol.MaxCommandID+1)
+	write(long, "bad", 20000)
+	if r, err := e.conn.Reply(long, time.Second); err == nil {
+		t.Fatalf("a malformed id was answered: %+v", r)
+	}
+	time.Sleep(200 * time.Millisecond)
+	for _, name := range []string{"held", "loose", "crowded", "bad"} {
+		if _, err := os.Stat(filepath.Join(work, name)); err == nil {
+			t.Fatalf("%s was written again", name)
+		}
+	}
+}
