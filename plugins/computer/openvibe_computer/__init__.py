@@ -168,6 +168,9 @@ ROUTINE_RESUME = re.compile(r"[A-Za-z0-9_-]{22,64}")
 # look for its expect take a few seconds on an ordinary page, and the core stops waiting at the deadline (it answers
 # plugin_timeout and stops the plugin). A hold answered after that reaches nobody: its receipt and resume token are lost.
 ROUTINE_STEP_S = 5.0
+# And every wait of a routine (the browser's own: a slow page's load, a page script a confirm() dialog blocks) ends this
+# long before the deadline, so its answer, a hold with its receipt and resume token, still reaches the core.
+ROUTINE_ANSWER_S = 1.0
 # An approval from the desktop (the notification's button or the macOS dialog) is not taken while the agent drives the
 # mouse or keyboard, nor this many seconds after: an approved click must not land on another request's Approve button.
 INPUT_GUARD_S = 2.0
@@ -3007,7 +3010,8 @@ class Computer(Plugin):
                     return "expired"   # held while its answer can still reach the core, never after the deadline
                 return None
 
-            out = _routine.replay(plan, v.get("inputs", {}), b.routine_driver(), held["start"] if held else 0,
+            left = None if deadline is None else (lambda: deadline[0] - ROUTINE_ANSWER_S - deadline[1]())
+            out = _routine.replay(plan, v.get("inputs", {}), b.routine_driver(left=left), held["start"] if held else 0,
                                   v.get("confirm") or [], guard=guard, uncertain=bool(held and held["uncertain"]))
             if out["state"] == "held":
                 out["resume"] = self._routine_hold({"revision": revision, "inputs": fingerprint, "start": out["checkpoint"],

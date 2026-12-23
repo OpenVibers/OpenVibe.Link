@@ -354,13 +354,27 @@ ROUTINE_HOLDS = ("not_found", "ambiguous", "disabled", "covered", "outside_origi
 
 
 class RoutineDriver:
-    """routine.replay's hands on one Browser: the page in front only, never a new address."""
+    """routine.replay's hands on one Browser: the page in front only, never a new address.
 
-    def __init__(self, browser, sleep=time.sleep):
-        self.b, self.sleep = browser, sleep
+    left() is how many seconds are left before the routine must answer (the command's deadline less a margin), or None.
+    Every wait here ends by then, the browser's own included: a page that loads slowly after a click, or a page script
+    that blocks (a confirm() dialog), would otherwise keep the answer past the deadline, where the core has stopped
+    waiting and the receipt and its resume token reach nobody. With nothing left it raises expired: before an effect
+    nothing was sent; after one the routine counts the step as uncertain."""
+
+    def __init__(self, browser, sleep=time.sleep, left=None):
+        self.b, self.sleep, self.left = browser, sleep, left
+
+    def _t(self, most):
+        if self.left is None:
+            return most
+        left = self.left()
+        if left <= 0:
+            raise BrowserError("expired", "no time is left before the command's deadline")
+        return min(most, left)
 
     def origin(self):
-        return self.b.active_origin().get("origin")
+        return self.b.active_origin(timeout_s=self._t(self.b.timeout_s)).get("origin")
 
     def context(self):
         """The page in front (its target): a routine acts only on the page it started on, not one that replaced it."""
@@ -368,7 +382,7 @@ class RoutineDriver:
         return self.b.target
 
     def locate(self, match):
-        counts = self.b._eval(ROUTINE_LOCATE_JS % json.dumps(match))
+        counts = self.b._eval(ROUTINE_LOCATE_JS % json.dumps(match), timeout_s=self._t(self.b.timeout_s))
         ok = isinstance(counts, list) and len(counts) == len(match) and all(isinstance(n, int) for n in counts)
         return counts if ok else [-1] * len(match)
 
@@ -376,26 +390,30 @@ class RoutineDriver:
         self.b._mark()
         if pick is not None:
             got = self.b._eval(ROUTINE_ACT_JS % (json.dumps(step["match"][pick]), json.dumps(step["do"]), json.dumps(origin)),
-                               gesture=step["do"] == "click")
+                               gesture=step["do"] == "click", timeout_s=self._t(self.b.timeout_s))
             if got != "ok":
                 return got if got in ROUTINE_HOLDS else "not_found"
         if step["do"] == "fill":
-            self.b.call("Input.insertText", {"text": value})
+            self.b.call("Input.insertText", {"text": value}, timeout_s=self._t(self.b.timeout_s))
         elif step["do"] == "press":
-            self.b._key(step["key"])
-        self.b._settle()
+            self.b._key(step["key"], timeout_s=self._t(self.b.timeout_s))
+        # Browser._settle, with every wait ending in time.
+        if self.b._wait_for(("Page.frameStartedLoading", "Page.frameNavigated"), self._t(2.0)):
+            self.b._wait_for(("Page.loadEventFired",), self._t(self.b.timeout_s))
+        self.sleep(self._t(0.3))
         return "ok"
 
     def seen(self, expect, tries=5):
         for n in range(tries):   # a page may answer a moment after the action: about two seconds at most
-            if self.b._eval(ROUTINE_SEEN_JS % json.dumps(expect)) is True:
+            if self.b._eval(ROUTINE_SEEN_JS % json.dumps(expect), timeout_s=self._t(self.b.timeout_s)) is True:
                 return True
             if n < tries - 1:
-                self.sleep(0.4)
+                self.sleep(self._t(0.4))
         return False
 
-    def pause(self):
-        self.sleep(0.5)
+    def pause(self):   # between looks for an element, before any effect: the guard then says when time is up
+        left = None if self.left is None else self.left()
+        self.sleep(0.5 if left is None else max(0.0, min(0.5, left)))
 
 
 class BrowserError(Exception):
@@ -732,7 +750,7 @@ class Browser:
             time.sleep(0.05)
         return False
 
-    def _eval(self, expression, gesture=False, context_id=None, sanitize_errors=False):
+    def _eval(self, expression, gesture=False, context_id=None, sanitize_errors=False, timeout_s=None):
         # gesture: as a person's click (user activation), so a page may open its sign-in popup from the agent's click.
         params = {"expression": expression, "returnByValue": True, "awaitPromise": True}
         if gesture:
@@ -741,7 +759,7 @@ class Browser:
             params["contextId"] = context_id
         session = self.session
         try:
-            r = self.call("Runtime.evaluate", params)
+            r = self.call("Runtime.evaluate", params, timeout_s=timeout_s)
         except BrowserError as e:
             if sanitize_errors:
                 raise BrowserError("bad_value", "the browser refused the page script")
@@ -749,7 +767,7 @@ class Browser:
             # it to say so (a second at most), then once more on the page in front again.
             if "session" not in e.message.lower() or not self._front_changed(session):
                 raise
-            r = self.call("Runtime.evaluate", params)
+            r = self.call("Runtime.evaluate", params, timeout_s=timeout_s)
         if r.get("exceptionDetails"):
             if sanitize_errors:
                 raise BrowserError("bad_value", "the browser refused the page script")
@@ -907,11 +925,11 @@ class Browser:
         self._need()
         return self.summary()
 
-    def active_origin(self):
+    def active_origin(self, timeout_s=None):
         """Return the active target's top-level frame origin, never child-frame URLs."""
         self._need()
         self._follow()
-        tree = self.call("Page.getFrameTree").get("frameTree", {}).get("frame", {})
+        tree = self.call("Page.getFrameTree", timeout_s=timeout_s).get("frameTree", {}).get("frame", {})
         raw = tree.get("url", "")
         from urllib.parse import urlsplit
         u = urlsplit(raw)
@@ -981,8 +999,8 @@ class Browser:
             return {"outcome": "failed", "reason": result.get("reason", "refused") if isinstance(result, dict) else "refused"}
         return {"outcome": "ok"}
 
-    def routine_driver(self):
-        return RoutineDriver(self)
+    def routine_driver(self, left=None):
+        return RoutineDriver(self, left=left)
 
     def _before(self):
         try:
@@ -1037,11 +1055,11 @@ class Browser:
         self._settle()
         return self._with_receipt(before)
 
-    def _key(self, key):
+    def _key(self, key, timeout_s=None):
         code, text = KEY_CODES[key]
         base = {"key": key, "code": key if key != "Space" else "Space", "windowsVirtualKeyCode": code, "nativeVirtualKeyCode": code}
-        self.call("Input.dispatchKeyEvent", dict(base, type="keyDown", **({"text": text} if text else {})))
-        self.call("Input.dispatchKeyEvent", dict(base, type="keyUp"))
+        self.call("Input.dispatchKeyEvent", dict(base, type="keyDown", **({"text": text} if text else {})), timeout_s=timeout_s)
+        self.call("Input.dispatchKeyEvent", dict(base, type="keyUp"), timeout_s=timeout_s)
 
     def back(self):
         self._need()

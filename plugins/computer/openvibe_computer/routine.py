@@ -139,15 +139,13 @@ def replay(routine, inputs, driver, start=0, confirmed=(), guard=lambda: None, u
         return held(start, guard() or "lost")
 
     def before_effect():
-        """Why the next effect must not be sent, or None: asked right before each one, never only per step."""
-        why = guard()
-        if why:
-            return why
+        """Why the next effect must not be sent, or None: asked right before each one, never only per step. The guard is
+        the last look: a deadline or a stop that lands while the page in front and its origin are looked up still holds."""
         if driver.context() != context:
-            return "context"
+            return guard() or "context"
         if driver.origin() != origin:
-            return "left_origin"
-        return None
+            return guard() or "left_origin"
+        return guard()
 
     def verified(expect):
         return driver.seen(expect) and driver.origin() == origin and driver.context() == context

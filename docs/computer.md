@@ -231,6 +231,8 @@ address: the page must already be on the routine's one exact `https` origin, ins
   the page in front (the same tab) and its origin; the page script checks the origin again as it acts. Any of them
   holds the routine before anything is sent. An effect is not started with less than 5 s left of the deadline: the
   core stops waiting at the deadline, so the hold (`expired`) is answered while its receipt and `resume` still arrive.
+  Every wait of a routine, the browser's own included (a page that loads slowly after a click, a page script a
+  `confirm()` dialog blocks), ends 1 s before the deadline: the step then holds `uncertain` and is answered in time.
 - **Confirmed, sent or uncertain:** `expect` is `{"text": ...}` the page shows or `{"url": ...}` it starts with, on the
   routine's origin; every click and press and the last step need one. A step whose `expect` shows is `verified`; a
   fill with no `expect` is `sent`. A step that acted but whose `expect` did not show, or whose browser failed while it

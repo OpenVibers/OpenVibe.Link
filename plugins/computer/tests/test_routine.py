@@ -8,6 +8,7 @@ import socketserver
 import sys
 import tempfile
 import threading
+import types
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -17,7 +18,8 @@ sys.path.insert(0, HERE)
 
 from openvibe_computer import Computer  # noqa: E402
 from openvibe_computer import routine as R  # noqa: E402
-from openvibe_computer.browser import KEY_CODES, Browser, RoutineDriver, find_binary  # noqa: E402
+from openvibe_computer.browser import (KEY_CODES, ROUTINE_ACT_JS, ROUTINE_LOCATE_JS, Browser, BrowserError,  # noqa: E402
+                                       RoutineDriver, find_binary)
 from openvibe_plugin import Runtime  # noqa: E402
 from test_browser import PUBLIC, FakeBrowser, Handler  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
@@ -167,6 +169,23 @@ class ReplayTest(unittest.TestCase):
         out = R.replay(check(routine()), {"note": SECRET}, page, confirmed=["send"])
         self.assertEqual((out["hold"], out["uncertain"]["id"]), ("uncertain", "send"))
 
+    def test_context_cancel_deadline_the_guard_is_the_last_look_before_the_effect(self):
+        # Finding the page in front and its origin takes time too (a slow browser): the deadline that passes while they
+        # answer still holds the click, which is never started late.
+        page, state, looks = Page(), {"why": None}, []
+        origin = page.origin
+
+        def slow_origin():   # the click's last look at the origin, right before it: the deadline passes meanwhile
+            if page.acts:
+                looks.append(1)
+            if len(looks) == 2:
+                state["why"] = "expired"
+            return origin()
+        page.origin = slow_origin
+        out = R.replay(check(routine()), {"note": SECRET}, page, confirmed=["send"], guard=lambda: state["why"])
+        self.assertEqual((out["hold"], out["at"]), ("expired", "send"))
+        self.assertEqual([a[0] for a in page.acts], ["type"], "nothing is clicked after the deadline passed")
+
     def test_what_it_refuses_before_anything_runs(self):
         bad_steps = [
             [{"id": "a", "do": "click", "match": [["#x"]]}],                                  # no expect
@@ -215,9 +234,50 @@ class RoutineBrowser(FakeBrowser):
         super().__init__(*a)
         self.page = Page()
 
-    def routine_driver(self):
+    def routine_driver(self, **kw):
         self.calls.append(("routine",))
         return self.page
+
+
+LOCATE_HEAD, ACT_HEAD = ROUTINE_LOCATE_JS.split("%s")[0], ROUTINE_ACT_JS.split("%s")[0]
+
+
+class SlowPage(Browser):
+    """A real Browser (its routine driver, page scripts, settle and key events, as they run against Chrome) over a
+    made-up DevTools page on the test's clock. A click there starts a navigation that loads in load_s seconds, or opens a
+    confirm() dialog (dialog) that blocks the page script until the call gives up, as Runtime.evaluate does."""
+
+    def __init__(self, now, load_s=0.0, dialog=False):
+        super().__init__("/usr/bin/chromium", None)
+        self.now, self.load_s, self.dialog = now, load_s, dialog
+        self.proc = types.SimpleNamespace(poll=lambda: None)
+        self.session, self.target, self.loaded_at, self.clicks = "s1", "tab-1", None, 0
+
+    def call(self, method, params=None, session=True, timeout_s=None, **kw):
+        if method == "Page.getFrameTree":
+            return {"frameTree": {"frame": {"url": ORIGIN + "/"}}}
+        if method != "Runtime.evaluate":
+            return {}
+        expr = params["expression"]
+        if expr.startswith(LOCATE_HEAD):
+            return {"result": {"value": [1] * len(json.loads(expr[len(LOCATE_HEAD):-1]))}}
+        if expr.startswith(ACT_HEAD):
+            self.clicks += 1
+            if self.dialog:   # nothing answers until the call's own wait is over
+                self.now[0] += timeout_s or self.timeout_s
+                raise BrowserError("expired", "the browser did not answer Runtime.evaluate in time")
+            with self.mu:
+                self.events.append("Page.frameStartedLoading")
+            self.loaded_at = self.now[0] + self.load_s
+            return {"result": {"value": "ok"}}
+        return {"result": {"value": self.loaded_at is not None and self.now[0] >= self.loaded_at}}   # "Sent" once loaded
+
+    def _wait_for(self, methods, timeout_s):
+        if "Page.loadEventFired" in methods:   # the load, waited for at most timeout_s
+            self.now[0] += max(0.0, min(timeout_s, self.loaded_at - self.now[0]))
+            return self.now[0] >= self.loaded_at
+        with self.mu:
+            return any(m in methods for m in self.events)
 
 
 class PluginTest(unittest.TestCase):
@@ -374,6 +434,25 @@ class PluginTest(unittest.TestCase):
         page.on_act = None
         done = reply(self.out, self.cmd({"action": "routine", "routine": r, "inputs": {"note": SECRET}, "resume": out["data"]["resume"]}))
         self.assertEqual((done["data"]["state"], [a[0] for a in page.acts]), ("done", ["type", "send"]))
+
+    def test_context_cancel_deadline_a_slow_page_never_keeps_the_answer_past_the_deadline(self):
+        # The click starts 6 s before the deadline (more than a step's margin). Its page then loads for 10 s, or a
+        # confirm() dialog blocks the page script: the browser's own waits (15 s) ran past the deadline, the core answered
+        # plugin_timeout and stopped the plugin, and the click's receipt and resume token were lost. The waits after an
+        # effect end before the deadline: the click is held uncertain, answered in time, and never sent again.
+        one = routine(inputs=[], steps=[{"id": "send", "do": "click", "match": [["#send"]], "expect": {"text": "Sent"}}])
+        for page in (lambda: SlowPage(self.now, load_s=10.0), lambda: SlowPage(self.now, dialog=True)):
+            self.boot("full")
+            self.plugin.browser_factory = lambda binary, profile, headless: self.made.append(page()) or self.made[-1]
+            cid = self.cmd({"action": "routine", "routine": one, "inputs": {}})   # its deadline: 1030 on the runtime's clock
+            self.approval(cid)
+            self.now[0] = 1024.0
+            self.plugin.on_approval(cid, True)
+            out = reply(self.out, cid)
+            self.assertLessEqual(self.now[0], 1030 - 1, "the answer leaves before the core stops waiting")
+            self.assertEqual((out["op"], out["data"]["hold"], out["data"]["uncertain"]["id"]), ("ack", "uncertain", "send"))
+            self.assertIn("resume", out["data"])
+            self.assertEqual(self.made[0].clicks, 1)
 
     def test_uncertain_receipt_through_the_plugin(self):
         self.boot("trusted")
