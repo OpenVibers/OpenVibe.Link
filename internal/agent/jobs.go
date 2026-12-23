@@ -47,12 +47,19 @@ func (j *jobs) runtimeClasses() []string {
 // request answers a job frame. A job id already answered gets the same answer again, never a second acceptance;
 // a job whose id is malformed is nacked but not remembered, so junk cannot evict real ids.
 func (j *jobs) request(r protocol.JobRequest) (answer protocol.Message, accepted bool) {
+	answer, accepted, _ = j.decide(r)
+	return answer, accepted
+}
+
+// decide is request, and fresh says the job was answered now rather than repeated from before.
+func (j *jobs) decide(r protocol.JobRequest) (answer protocol.Message, accepted, fresh bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	id := r.Job.ID
 	if a, ok := j.answers[id]; ok {
-		return a, false
+		return a, false, false
 	}
+	fresh = true
 	fault, reason := r.Check(j.classes)
 	if fault == "" && j.admit != nil {
 		fault, reason = j.admit(r.Job, originOf(r))
@@ -63,7 +70,7 @@ func (j *jobs) request(r protocol.JobRequest) (answer protocol.Message, accepted
 		answer, accepted = protocol.Ack{ID: id}, true
 	}
 	if !protocol.ValidJobID(id) {
-		return answer, false
+		return answer, false, fresh
 	}
 	if len(j.order) >= jobSeenMax {
 		delete(j.answers, j.order[0])
@@ -71,7 +78,7 @@ func (j *jobs) request(r protocol.JobRequest) (answer protocol.Message, accepted
 	}
 	j.answers[id] = answer
 	j.order = append(j.order, id)
-	return answer, accepted
+	return answer, accepted, fresh
 }
 
 // ended makes a job's job_exit the answer to a resent job frame for it.
@@ -107,7 +114,10 @@ func (n *Agent) job(r protocol.JobRequest) {
 			return
 		}
 	}
-	answer, accepted := n.jobs.request(r)
+	answer, accepted, fresh := n.jobs.decide(r)
+	if fresh {
+		n.addActivity(assignmentReceipt(r, "", receiptHost(), answer))
+	}
 	if nk, ok := answer.(protocol.Nack); ok {
 		n.log.Info("job refused", "id", r.Job.ID, "class", r.Job.Class, "reason", nk.Message, "err", r.Err)
 	} else if accepted {
@@ -126,8 +136,17 @@ func (n *Agent) job(r protocol.JobRequest) {
 
 // jobRelayed accepts only a fresh worker job. Its owner is recorded before the
 // acknowledgement leaves Link, so status and cancel cannot reach Bot jobs or
-// jobs started by another machine.
-func (n *Agent) jobRelayed(r protocol.JobRequest, source relaySource) error {
+// jobs started by another machine. Every relayed handoff, accepted or refused, writes its receipt.
+func (n *Agent) jobRelayed(r protocol.JobRequest, source relaySource) (err error) {
+	defer func() {
+		handed := r
+		handed.Relayed = true
+		var answer protocol.Message = protocol.Ack{ID: r.Job.ID}
+		if err != nil {
+			answer = protocol.Nack{ID: r.Job.ID, Message: err.Error()}
+		}
+		n.addActivity(assignmentReceipt(handed, source.to, receiptHost(), answer))
+	}()
 	id := r.Job.ID
 	n.mu.Lock()
 	_, claimed := n.remoteJobs[id]

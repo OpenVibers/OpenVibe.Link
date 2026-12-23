@@ -65,6 +65,10 @@ signed `send` grant, and always waits for the person.
 `state` omits what the Link cannot fill truthfully: `devices` (the paired account's machine list is not read here),
 `gpu` (no GPU detection), and `earnings_today`. `activity` is the Link's own record of what it saw (an approval
 waiting or answered, a pause, a share, a capability), newest first, at most 30.
+Each job handed to this machine adds one assignment receipt: who handed it over (you, another person, or your machine
+`lnk_…` through a grant), this machine's name, the agent and model of a Codes task (or the artifact of any other job),
+and accepted or refused with the reason, e.g. `Job handed over by you · to studio · Claude Code, model opus ·
+accepted`. A resent job frame adds none, and the prompt, folder and other arguments are never repeated there.
 
 `codes` is the desktop's Codes module: `agents` are the coding CLIs on this machine, read the way OpenVibe.Codes reads
 them (installed on PATH, signed in by the CLI's own login file, the version the binary reports); `tasks` are the jobs
