@@ -368,7 +368,10 @@ by the resent `job_exit`. The Link resends `job_started` for running jobs and `j
 reconnect, and `job_exit` again on a `job` or `job_cancel` for that id, until `job_exit_ack`. `job_started` goes out
 only once the job's CPU limit is set; a job that fails before (no namespaces, spawn or CPU limit failed) ends
 `failed` without it.
-A Link shutting down sends `job_exit` (`stopped`) also for a job acked but not started yet. `job_exit.reason`:
+A Link shutting down sends `job_exit` (`stopped`) also for a job acked but not started yet. A Link keeps each job's
+record until `job_exit_ack` ([worker.md](worker.md#how-a-job-runs)), so after its own restart it resends the `job_exit`
+of every job that ended, and reports `stopped` (no code, null result, `wall_ms` 0) for every job it still held when it
+died; a resent `job` frame for such an id gets that `job_exit`, never a second run. `job_exit.reason`:
 
 | `reason`    | `code`  | when                                                                                                |
 |-------------|---------|-----------------------------------------------------------------------------------------------------|

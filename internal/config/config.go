@@ -184,6 +184,10 @@ type WorkerConfig struct {
 	// LinkDirs are the Link's own directories (config, credential, state, control socket), which no job may see; the
 	// Link sets them, the config file does not.
 	LinkDirs []string `json:"-"`
+	// JobsDir is where the worker keeps a record of each job from Bot it holds, until Bot acks its job_exit, so a
+	// restart of the Link still reports every job it held (docs/worker.md); "" keeps none. The Link sets it, inside its
+	// state directory, the config file does not.
+	JobsDir string `json:"-"`
 }
 
 // MediaConfig is the OpenVibe.Media objects client the worker fetches inputs and uploads large results with. The

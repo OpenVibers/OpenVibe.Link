@@ -361,6 +361,18 @@ stop latches (`openvibe-link stop`); while the latch is set every job is refused
 them again. A Link shutting down kills its jobs (`stopped`); a job acked but not started yet never starts and gets its
 `job_exit` (`stopped`) all the same.
 
+**Across a restart of the Link.** From its admission until Bot acks its `job_exit`, each job from Bot has a record in
+`<state>/worker-jobs/<job id>.json` (0600; no job can see the state directory): held, or ended with its `job_exit` as
+sent. So a restart, a crash or a kill of the Link never leaves a job "running" at Bot with nothing to end it. The next
+run takes the records up: an ended job's `job_exit` is resent exactly as it was (its exit code and result too); a job
+the Link still held when it died died with it (a job's sandbox is killed with its Link), so it is reported `stopped`,
+with no code and a null result, never as exited or as a result, and its usage adds nothing to the seconds its
+`job_usage` frames already reported. Either way a resent `job` frame for that id gets that `job_exit` and the job never
+runs a second time. The reports go out after the reconnect and on `job_cancel`, until `job_exit_ack` removes the
+record; a record Bot never acks is removed after 7 days. A record that cannot be read still names its job, which is
+reported `stopped`. A relayed job (an access grant) has no record: its answer went to the machine that asked, through a
+session that ends with the Link. Jobs running when a Link older than this one restarts have no record yet.
+
 `openvibe-link status` lists the jobs not ended yet under `jobs` (`--json`: `id`, `function` as `name@version`,
 `state` `admitted`, `running` or `stopping`, and `started_ms` once running); the list is empty when the worker is off.
 
