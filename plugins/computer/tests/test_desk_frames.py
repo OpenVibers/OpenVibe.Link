@@ -81,10 +81,11 @@ class FramesTest(unittest.TestCase):
         self.assertEqual(f.note("desk-a", shot(white))["frame"], {"seq": 1, "changed": True, "blank": True})
         self.assertEqual(f.note("desk-a", shot(white))["frame"], {"seq": 1, "changed": False, "blank": True})
         self.assertEqual(f.note("desk-a", shot(page))["frame"], {"seq": 2, "changed": True, "blank": False})
-        # Each desk counts its own pictures.
-        self.assertEqual(f.note("desk-b", shot(page))["frame"]["seq"], 1)
+        # Each desk keeps its own count; a new one (or a new run) goes on above every number handed out before.
+        self.assertEqual(f.note("desk-b", shot(page))["frame"]["seq"], 3)
+        self.assertEqual(f.note("desk-a", shot(white))["frame"]["seq"], 3)
         f.forget("desk-a")
-        self.assertEqual(f.note("desk-a", shot(page))["frame"], {"seq": 1, "changed": True, "blank": False})
+        self.assertEqual(f.note("desk-a", shot(page))["frame"], {"seq": 4, "changed": True, "blank": False})
 
     def test_it_keeps_the_picture_and_stays_bounded(self):
         f = frames.Frames(max_desks=2)
@@ -157,10 +158,10 @@ class FramesTest(unittest.TestCase):
         late = shot(jpeg("C"))
         self.assertEqual(f.note("d", late, life), late, "a picture of the old run carries no count")
         self.assertNotEqual(f.life("d"), life)
-        self.assertEqual(f.note("d", shot(jpeg("C")), f.life("d"))["frame"], {"seq": 1, "changed": True, "blank": False})
-        f.note("e", shot(jpeg("C")))
+        self.assertEqual(f.note("d", shot(jpeg("C")), f.life("d"))["frame"], {"seq": 3, "changed": True, "blank": False})
+        self.assertEqual(f.note("e", shot(jpeg("C")))["frame"]["seq"], 4)
         f.forget_all()
-        self.assertEqual(f.note("e", shot(jpeg("C")))["frame"]["seq"], 1)
+        self.assertEqual(f.note("e", shot(jpeg("C")))["frame"], {"seq": 5, "changed": True, "blank": False})
 
 
 class DeskScreenFramesTest(unittest.TestCase):
@@ -187,10 +188,10 @@ class DeskScreenFramesTest(unittest.TestCase):
         self.assertEqual(look(), {"seq": 1, "changed": True, "blank": True}, "a size alone is not a picture")
         self.assertEqual(look(), {"seq": 1, "changed": False, "blank": True}, "the same picture again is not fresh")
         self.assertEqual(look(), {"seq": 2, "changed": True, "blank": False})
-        # A stopped desk starts its count again.
+        # A stopped desk starts a new count, above the old numbers: its first picture is new.
         reply(self.out, self.cmd("desk", {"action": "stop", "desk": "desk-a"}))
         reply(self.out, self.cmd("desk", {"action": "start", "desk": "desk-a", "kind": "browser"}))
-        self.assertEqual(look(), {"seq": 1, "changed": True, "blank": False})
+        self.assertEqual(look(), {"seq": 3, "changed": True, "blank": False})
         self.plugin.stop()
 
     def test_a_display_desk_carries_it_and_the_own_screen_does_not(self):
@@ -259,7 +260,7 @@ class DeskScreenFramesTest(unittest.TestCase):
         self.assertEqual(self.look()["seq"], 2)
         self.plugin.stop()
         self.assertEqual(reply(self.out, self.cmd("desk", {"action": "start", "desk": "desk-a", "kind": "browser"}))["op"], "ack")
-        self.assertEqual(self.look(), {"seq": 1, "changed": True, "blank": False})
+        self.assertEqual(self.look(), {"seq": 3, "changed": True, "blank": False})
         self.plugin.stop()
 
     def test_a_desk_that_ended_on_its_own_starts_its_count_again(self):
@@ -272,10 +273,10 @@ class DeskScreenFramesTest(unittest.TestCase):
             self.addCleanup(gone.runtime.cleanup)
         gone.on = False   # it ended without a stop (its browser or the machine let it go)
         self.assertEqual(reply(self.out, self.cmd("desk", {"action": "start", "desk": "desk-a", "kind": "browser"}))["op"], "ack")
-        self.assertEqual(self.look(), {"seq": 1, "changed": True, "blank": False})
+        self.assertEqual(self.look(), {"seq": 3, "changed": True, "blank": False})
         # Starting a desk that already runs is not a new run: its count goes on.
         self.assertEqual(reply(self.out, self.cmd("desk", {"action": "start", "desk": "desk-a", "kind": "browser"}))["op"], "ack")
-        self.assertEqual(self.look(), {"seq": 1, "changed": False, "blank": False})
+        self.assertEqual(self.look(), {"seq": 3, "changed": False, "blank": False})
         self.plugin.stop()
 
 
@@ -296,13 +297,13 @@ class LentDesktopFramesTest(unittest.TestCase):
         d.shot = lambda max_width=0, max_bytes=0: ("png", png("Terminal"))   # the Python helper's PNG, encoded here
         self.assertEqual(self.cmd("screen", {"desk": "desk-a", "max_width": 640})["data"]["frame"],
                          {"seq": 2, "changed": True, "blank": False})
-        # Stopped and lent again, it starts at one.
+        # Stopped and lent again, it starts a new count above the old numbers.
         self.assertEqual(self.cmd("desk", {"action": "stop", "desk": "desk-a"})["op"], "ack")
         self.assertEqual(self.cmd("desk", {"action": "start", "desk": "desk-a", "kind": "desktop"})["op"], "ack")
         [d] = [d for d in self.lent if d.on]
         d.shot = lambda max_width=0, max_bytes=0: ("png", png("Terminal"))
         self.assertEqual(self.cmd("screen", {"desk": "desk-a", "max_width": 640})["data"]["frame"],
-                         {"seq": 1, "changed": True, "blank": False})
+                         {"seq": 3, "changed": True, "blank": False})
         self.plugin.stop()
 
 

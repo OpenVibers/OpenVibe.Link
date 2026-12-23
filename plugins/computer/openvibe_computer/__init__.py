@@ -699,7 +699,7 @@ class Computer(Plugin):
         errors.extend(self._close_desk_browsers())
         self._end_desk_programs()
         self.desks.stop_all()
-        self.desk_frames.forget_all()   # every desk's count starts again with its next run
+        self.desk_frames.forget_all()   # every desk's next run is a new count, above every number handed out
         self._drop_desk_profiles()
         self._kill_exec_descendants()
         self._reap_orphans()
@@ -1458,7 +1458,7 @@ class Computer(Plugin):
                     try:
                         st = self.desks.start(name, width, height, kind)
                         if not active:
-                            # A new run of the desk (also after one that ended on its own): its count starts again.
+                            # A new run of the desk (also after one that ended on its own): a new count, above the old numbers.
                             self.desk_frames.forget(name)
                         with self.mu:
                             if self._generation_changed():

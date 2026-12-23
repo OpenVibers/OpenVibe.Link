@@ -46,6 +46,23 @@ class AimedTest(unittest.TestCase):
         with self.assertRaises(frames.Stale):
             f.aimed("d", 2)
 
+    def test_a_picture_of_an_ended_run_is_never_the_next_runs(self):
+        # Review of d66f897: each run of a desk counted from one again, so a click aimed at picture 1 of a run that had
+        # ended matched picture 1 of the next run (at the same size) and landed on whatever that run showed.
+        f = frames.Frames(max_desks=1)
+        f.note("d", shot(jpeg("A")))
+        self.assertEqual(f.aimed("d", 1), (640, 400))
+        for gone in (lambda: f.forget("d"), f.forget_all, lambda: f.note("other", shot(jpeg("B")))):   # stop, halt, evicted
+            gone()
+            with self.assertRaises(frames.Stale):
+                f.aimed("d", 1)   # the new run has no picture yet
+            seq = f.note("d", shot(jpeg("A")))["frame"]["seq"]   # the same picture as before, at the same size
+            self.assertGreater(seq, 1, "a number of an ended run is not used again")
+            for old in range(1, seq):
+                with self.assertRaises(frames.Stale, msg=old):
+                    f.aimed("d", old)
+            self.assertEqual(f.aimed("d", seq), (640, 400))
+
 
 class DeskInputAimedTest(unittest.TestCase):
     boot = test_desk.DeskPluginTest.boot
@@ -107,6 +124,44 @@ class DeskInputAimedTest(unittest.TestCase):
                                        env={"DISPLAY": ":1"}, desk="desk-a")
         pages[0] = None
         self.assertEqual(self.look(), 2)
+        with self.assertRaises(Fault) as e:
+            run()
+        self.assertEqual(e.exception.code, "expired")
+        self.assertEqual(self.mice(), [])
+        self.plugin.stop()
+
+    def test_a_click_aimed_at_a_stopped_runs_picture_is_refused_on_the_next_run(self):
+        # Review of d66f897: stop the desk, start it again, let the viewer take its first picture: the agent's click
+        # aimed at picture 1 of the old run was accepted and clicked the new run's page.
+        self.boot("trusted", max_desks=1)
+        pages = ["Example Domain"]
+        self.browser_desk(pages)
+        self.assertEqual(self.look(640), 1)
+        self.assertEqual(reply(self.out, self.cmd("desk", {"action": "stop", "desk": "desk-a"}))["op"], "ack")
+        pages[0] = "Another page"
+        self.browser_desk(pages)
+        r = self.click(x=320, y=200, seq=1)
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "expired"), "no picture of this run yet")
+        seq = self.look(640)
+        self.assertNotEqual(seq, 1, "a number of the old run is not used again")
+        r = self.click(x=320, y=200, seq=1)
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "expired"), r)
+        self.assertEqual(self.mice(), [], "nothing moved for the old run's picture")
+        self.assertEqual(self.click(x=320, y=200, seq=seq)["op"], "ack")
+        self.assertEqual(self.mice(), [("mouse", "click", 640, 400)])
+        self.plugin.stop()
+
+    def test_an_input_waiting_while_its_desk_runs_again_is_refused_when_it_runs(self):
+        # The same through a wait (an approval at ask): proposed on one run, run on the next one.
+        self.boot("trusted", max_desks=1)
+        pages = ["Example Domain"]
+        self.browser_desk(pages)
+        self.look()
+        run, _ = self.plugin._input_op("page", {"action": "click", "x": 1, "y": 1, "seq": 1},
+                                       env={"DISPLAY": ":1"}, desk="desk-a")
+        self.plugin.stop()   # the local stop, then the desk is started again and shown
+        self.browser_desk(pages)
+        self.look()
         with self.assertRaises(Fault) as e:
             run()
         self.assertEqual(e.exception.code, "expired")

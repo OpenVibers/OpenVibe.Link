@@ -4,8 +4,10 @@ The live view of a desk is a still asked for about once a second (Run's session 
 with a width and a height is not yet a picture of anything: in the 12-13 checks the view loaded and stayed white. So
 every picture of a desk (a browser desk, a display desk, a lent desktop) says, beside its pixels:
 
-* ``seq``: how many different pictures this run of the desk has shown. It moves only when the picture changes, so a
-  viewer can tell a fresh frame from the same one sent again, and it starts again with each run of the desk.
+* ``seq``: the number of the picture. It moves (by one) only when the picture changes, so a viewer can tell a fresh
+  frame from the same one sent again. A new run of a desk goes on above every number handed out before (by any desk,
+  in this run of the Link), never from one again: a number names one picture, so input aimed at a picture of an
+  ended run can never match a picture of the next one.
 * ``changed``: whether this picture differs from the desk's last one (the first one of a run always has). Its pixels
   are compared, not its bytes: the same picture at another size, in another format or encoded at another JPEG quality
   is the same picture. At the same size and encoding, any other pixel is another picture; across encodings, the two
@@ -86,8 +88,8 @@ def blank(data):
 class _Seen:
     __slots__ = ("life", "seq", "form", "digest", "grid", "flat", "sizes")
 
-    def __init__(self, life):
-        self.life, self.seq, self.form, self.digest, self.grid, self.flat = life, 0, None, None, None, None
+    def __init__(self, life, seq=0):
+        self.life, self.seq, self.form, self.digest, self.grid, self.flat = life, seq, None, None, None, None
         self.sizes = []   # (width, height) the current picture was answered at, oldest first
 
 
@@ -99,11 +101,13 @@ class Frames:
         self.max_desks = max_desks
         self.last = OrderedDict()   # desk -> _Seen
         self.lives = itertools.count(1)
+        self.top = 0                # the highest picture number handed out: a new run goes on above it
 
     def _seen(self, desk):
         seen = self.last.get(desk)
         if seen is None:
-            seen = self.last[desk] = _Seen(next(self.lives))
+            # Above every number handed out before: a number of an ended run is never one of this run's pictures.
+            seen = self.last[desk] = _Seen(next(self.lives), self.top)
             while len(self.last) > self.max_desks:
                 self.last.popitem(last=False)
         return seen
@@ -153,6 +157,7 @@ class Frames:
                 changed = None     # encoded otherwise, and no pixels to compare
             if changed:
                 seen.seq += 1
+                self.top = max(self.top, seen.seq)
                 seen.sizes = []
             seen.form, seen.digest, seen.grid, seen.flat = form, digest, grid, flat
             size = (shot.get("width"), shot.get("height"))
@@ -175,7 +180,8 @@ class Frames:
         size given is not one the picture was answered at, or it was answered at several and none is given."""
         with self.mu:
             seen = self.last.get(desk)
-            current = seen.seq if seen is not None else 0
+            # No picture of this run yet: a run starts above the numbers before it, so none of them is current.
+            current = seen.seq if seen is not None and seen.digest is not None else 0
             sizes = list(seen.sizes) if seen is not None else []
         if current == 0 or seq > current:
             raise Stale("this desk has shown no picture %d: take a picture (screen) and aim at it" % seq)
@@ -190,7 +196,7 @@ class Frames:
         return sizes[0]
 
     def forget(self, desk):
-        """A desk that stops (or starts again) starts its count again; a picture of its old run is not counted."""
+        """A desk that stops (or starts again) starts a new count, above the old one's; a picture of its old run is not counted."""
         with self.mu:
             self.last.pop(desk, None)
 

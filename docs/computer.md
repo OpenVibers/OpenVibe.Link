@@ -340,9 +340,10 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   as before.
 - **What a desk's picture shows** (plan item 170). A picture with a size is not yet a picture of anything: in the
   12-13 checks of Computer's live view, the still loaded and stayed white. So every `screen` of a desk (a browser desk,
-  a whole desk, a desktop lent to other people's agents) also answers `frame`: `seq` (how many different pictures this
-  run of the desk has shown; it moves only when the picture changes, and starts again with each run: a stop, the local
-  stop, or a desk that ended on its own and was started again), `changed` (this picture differs from the desk's last
+  a whole desk, a desktop lent to other people's agents) also answers `frame`: `seq` (the picture's number; it moves
+  by one only when the picture changes. A new run of a desk (after a stop, the local
+  stop, or a desk that ended on its own and was started again) goes on above every number handed out before, so a
+  number names one picture and never comes back), `changed` (this picture differs from the desk's last
   one) and, with Pillow, `blank` (every pixel is the same colour, such as an empty white page; a light grey loading bar
   is not blank). Pixels are compared, not bytes: the same picture at another `max_width`, as PNG or at another JPEG
   quality is not a new one, but a picture that turns blank or stops being blank always is. Without Pillow a picture at another size or format cannot be compared, so `changed` is
