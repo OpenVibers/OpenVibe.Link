@@ -351,6 +351,29 @@ def _holds_plugin_data(folder):
     return any(n == "desks" or n.startswith("browser") for n in names)
 
 
+def node_control_dirs(env):
+    """The Node's own config and state directories, as it passes them to the plugin in its environment, resolved."""
+    dirs = []
+    for key in ("OPENVIBE_LINK_CONFIG", "OPENVIBE_LINK_STATE"):
+        value = env.get(key)
+        if isinstance(value, str) and value.strip():
+            real = os.path.realpath(os.path.expanduser(value.strip()))
+            if real not in dirs:
+                dirs.append(real)
+    return dirs
+
+
+def _in_control_dir(folder, control_dirs):
+    """Whether a folder is one of the Node's control directories or inside one, by the rule _is_control applies: the
+    file API refuses everything there, so a desk's downloads or the profile kept there could not be used."""
+    norm = os.path.normcase(os.path.realpath(folder))
+    for d in control_dirs:
+        control = os.path.normcase(d)
+        if norm == control or norm.startswith(control.rstrip(os.sep) + os.sep):
+            return True
+    return False
+
+
 def node_data_place(platform=None, env=None, home=None):
     """Where the plugin keeps what it keeps (the agent's browser profile, the desks' folders), and whether that is the
     platform's own data folder ("platform") or the one older plugins used everywhere, ~/.local/share/openvibe-link
@@ -358,7 +381,9 @@ def node_data_place(platform=None, env=None, home=None):
     ~/Library/Application Support/openvibe-link on macOS (since computer 0.16.0) and %LOCALAPPDATA%\\openvibe-link on
     Windows (since 0.31). A machine whose old folder holds a profile or desks, while the platform's holds none, keeps
     the old one, so a kept sign-in is not lost; describe says which is in use, so the old path is retired only once no
-    Link reports it."""
+    Link reports it. The platform's folder is never used when it is the Node's own config or state directory (on macOS
+    a Link run in the person's session keeps those in ~/Library/Application Support/openvibe-link too): the file API
+    refuses everything there, so the old folder is kept instead."""
     platform = platform or sys.platform
     env = os.environ if env is None else env
     home = home or os.path.expanduser("~")
@@ -371,7 +396,9 @@ def node_data_place(platform=None, env=None, home=None):
         xdg = env.get("XDG_DATA_HOME") or ""
         base = xdg if os.path.isabs(xdg) else os.path.join(home, ".local", "share")
     new = os.path.normpath(os.path.join(base, "openvibe-link"))
-    if new != old and _holds_plugin_data(old) and not _holds_plugin_data(new):
+    control = node_control_dirs(env)
+    if new != old and not _in_control_dir(old, control) and (
+            _in_control_dir(new, control) or (_holds_plugin_data(old) and not _holds_plugin_data(new))):
         return old, "old"
     return new, "platform"
 
@@ -997,14 +1024,7 @@ class Computer(Plugin):
     # ---- paths -----------------------------------------------------------------------------------------------------
     def _node_control_dirs(self):
         """The Node's own config and state directories, as it passes them to the plugin in its environment."""
-        dirs = []
-        for key in ("OPENVIBE_LINK_CONFIG", "OPENVIBE_LINK_STATE"):
-            value = self.env.get(key)
-            if isinstance(value, str) and value.strip():
-                real = os.path.realpath(os.path.expanduser(value.strip()))
-                if real not in dirs:
-                    dirs.append(real)
-        return dirs
+        return node_control_dirs(self.env)
 
     def _node_control_files(self):
         """The control files inside those directories, for the hard-link aliases a path check cannot see."""

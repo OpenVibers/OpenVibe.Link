@@ -616,6 +616,9 @@ own data folder (computer plugin 0.16.0):
 | Windows | `%LOCALAPPDATA%\openvibe-link` (before Link 0.31: `~/.local/share/openvibe-link`) |
 
 A machine whose old `~/.local/share/openvibe-link` holds a profile or desks, while the new folder holds none, keeps
-the old one, so its sign-ins are not lost. Nothing is moved. `describe` says which is in use as
+the old one, so its sign-ins are not lost. The platform's folder is never used when it is the Link's own config or
+state folder: a Link run in your own session on macOS keeps those in `~/Library/Application Support/openvibe-link`
+too, and the file API refuses everything there (a desk's downloads could not be read), so that Mac keeps the old
+folder. Nothing is moved. `describe` says which is in use as
 `browser.profile_folder`: `platform`, `old` or `configured` (you set `browser_profile`). It names no path. The old
 folder stays supported until no Link in use reports `old`.

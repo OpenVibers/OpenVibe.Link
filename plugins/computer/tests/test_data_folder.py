@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 
 from openvibe_computer import Computer, node_data_place  # noqa: E402
 from openvibe_plugin import Runtime  # noqa: E402
+from test_computer import Out as WaitingOut, reply  # noqa: E402
 
 
 class Out(io.StringIO):
@@ -69,6 +70,22 @@ class DataPlaceTest(unittest.TestCase):
         self.assertEqual(self.place("linux", {"XDG_DATA_HOME": xdg}), (self.old, "old"))
         self.assertEqual(self.place("linux"), (self.old, "platform"), "the default is the same folder: never old")
 
+    def test_never_the_links_own_folder(self):
+        # A Link run in the person's session on macOS keeps its config and state in the same folder (Go's
+        # os.UserConfigDir()/openvibe-link); the file API refuses everything there, so the plugin's data stay out of it.
+        link = {"OPENVIBE_LINK_CONFIG": self.mac, "OPENVIBE_LINK_STATE": self.mac}
+        self.assertEqual(self.place("darwin", link), (self.old, "old"), "a new Mac with a per-user Link")
+        make(self.mac, "browser")
+        self.assertEqual(self.place("darwin", link), (self.old, "old"), "not even when something put a profile there")
+        inside = {"OPENVIBE_LINK_CONFIG": os.path.dirname(self.mac), "OPENVIBE_LINK_STATE": os.path.dirname(self.mac)}
+        self.assertEqual(self.place("darwin", inside), (self.old, "old"), "nor inside one of them")
+        xdg = os.path.join(self.home, "data")
+        state = {"XDG_DATA_HOME": xdg, "OPENVIBE_LINK_STATE": os.path.join(xdg, "openvibe-link")}
+        self.assertEqual(self.place("linux", state), (self.old, "old"), "Linux: XDG_DATA_HOME/openvibe-link as the state")
+        system = {"OPENVIBE_LINK_CONFIG": "/Library/Application Support/OpenVibe Link",
+                  "OPENVIBE_LINK_STATE": "/Library/Application Support/OpenVibe Link"}
+        self.assertEqual(self.place("darwin", system), (self.mac, "platform"), "a system install is elsewhere")
+
     def test_windows_uses_localappdata(self):
         local = os.path.join(self.home, "Local")
         new = os.path.join(local, "openvibe-link")
@@ -116,6 +133,35 @@ class DescribedFolderTest(unittest.TestCase):
         mine = os.path.join(self.home, "mine")
         plugin, folder = self.boot("darwin", browser_profile=mine)
         self.assertEqual((plugin.browser_profile, folder), (mine, "configured"))
+
+    def test_a_desk_download_is_usable_beside_a_per_user_link_on_macos(self):
+        # The Link's per-user folder on macOS is ~/Library/Application Support/openvibe-link: its config, credential
+        # and latch are there. A desk's download at full must land where the file API can read it, as before 0.16.0.
+        link = os.path.join(self.home, "Library", "Application Support", "openvibe-link")
+        make(link, "plugins")
+        for name in ("config.json", "credential.json", "latch.json"):
+            with open(os.path.join(link, name), "w") as f:
+                f.write("{}")
+        plugin = Computer(env={"OPENVIBE_LINK_CONFIG": link, "OPENVIBE_LINK_STATE": link}, platform="darwin",
+                          which=lambda n: "/usr/bin/chromium" if n == "chromium" else None, resolve=lambda h: [])
+        out = WaitingOut()
+        rt = Runtime(plugin, infile=io.StringIO(""), outfile=out)
+        rt.dispatch({"op": "hello", "config": {"level": "full", "roots": [self.home]}})
+        downloads = plugin._desk_downloads("desk-work")
+        self.assertIsNotNone(downloads, "the desk's downloads folder is inside the roots, so downloads are allowed")
+        os.makedirs(downloads, exist_ok=True)   # desks.dir makes it (0700)
+        report = os.path.join(downloads, "report.txt")
+        with open(report, "w") as f:
+            f.write("downloaded")
+        rt.dispatch({"op": "command", "id": "c1", "kind": "fs", "value": {"op": "read", "path": report},
+                     "deadline_ms": 30000})
+        r = reply(out, "c1")
+        self.assertEqual((r["op"], r.get("fault_code")), ("ack", None), "the agent can use what its desk downloaded")
+        self.assertFalse(os.path.commonpath([plugin.browser_profile, link]) == link, "the profile is not in the Link's folder")
+        rt.dispatch({"op": "command", "id": "c2", "kind": "fs", "value": {"op": "read", "path": os.path.join(link, "credential.json")},
+                     "deadline_ms": 30000})
+        self.assertEqual(reply(out, "c2")["fault_code"], "not_allowed", "the Link's own files stay refused")
+        self.assertEqual(out.msgs()[0]["capabilities"]["browser"]["profile_folder"], "old")
 
 
 if __name__ == "__main__":
