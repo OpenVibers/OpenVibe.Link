@@ -19,7 +19,8 @@ sys.path.insert(0, HERE)
 
 from openvibe_computer import Computer  # noqa: E402
 from openvibe_computer.browser import Browser, BrowserError, find_binary  # noqa: E402
-from openvibe_computer.guide import COLOURS, EDGE, STYLE, GuideError, clean_expect, clean_why, contrast, verdict  # noqa: E402
+from openvibe_computer.guide import (COLOURS, EDGE, STYLE, GuideError, clean_expect, clean_why, contrast,  # noqa: E402
+                                     holds_sign_in, verdict)
 from openvibe_plugin import Runtime  # noqa: E402
 from test_browser import PUBLIC, FakeBrowser  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
@@ -170,10 +171,63 @@ class StaleAnswerTest(unittest.TestCase):
         self.assertEqual(refused.exception.code, "expired")
         self.assertEqual(b._guide["world"], 7, "the guide shown stays the one known")
 
+    def test_a_tree_the_browser_did_not_give_shows_nothing(self):
+        sent, shows = [], []
+
+        def call(method, params=None, session=True, timeout_s=None, *, target_session=None):
+            sent.append(method)
+            if method == "Runtime.evaluate":
+                shows.append("data-ov-guide" in params["expression"])
+                return {"result": {"objectId": "field"}}
+            if method == "DOM.describeNode":
+                raise BrowserError("bad_value", "DOM.describeNode: Could not find node")
+            if method == "Page.getFrameTree":
+                return {"frameTree": {"frame": {"id": "main"}}}
+            return {"executionContextId": 8}
+        b = Browser.__new__(Browser)
+        b.session, b._need, b.call = "s", lambda: None, call
+        with self.assertRaises(BrowserError):
+            b.guide("#avatar", "Choose your profile photo", SQUARE)
+        self.assertIn("DOM.describeNode", sent)
+        self.assertEqual(shows, [False], "only the lookup ran: an unread tree is not a clean one, so nothing was shown")
+        self.assertIsNone(b._guide)
+
     def test_no_guide_and_no_browser_needed(self):
         b = Browser.__new__(Browser)
         self.assertEqual(b.guide_check()["state"], "gone")
         self.assertEqual(b.guide_end(), {"done": True, "was_shown": False})
+
+
+class SignInTreeTest(unittest.TestCase):
+    """holds_sign_in over the browser's own tree of the named element (DOM.describeNode, pierced)."""
+
+    @staticmethod
+    def el(name, attrs=(), children=(), **more):
+        return dict({"nodeType": 1, "nodeName": name.upper(), "attributes": list(attrs), "children": list(children)}, **more)
+
+    def test_a_sign_in_field_anywhere_under_it_is_found(self):
+        el = self.el
+        password, code = el("input", ["type", "Password"]), el("input", ["autocomplete", "section-a one-time-code"])
+        doc = lambda *kids, url="about:srcdoc": {"nodeType": 9, "nodeName": "#document", "documentURL": url, "children": list(kids)}
+        for tree in (password, el("div", children=[el("p", children=[code])]),
+                     el("login-box", shadowRoots=[{"nodeType": 11, "children": [password]}]),
+                     el("iframe", frameId="f", contentDocument=doc(el("html", children=[el("form", children=[password])])))):
+            self.assertEqual(holds_sign_in(tree), "sign-in field", tree)
+
+    def test_a_frame_it_cannot_look_into_is_not_a_clean_one(self):
+        el = self.el
+        self.assertEqual(holds_sign_in(el("iframe", ["src", "https://other.example/login"], frameId="f")), "other-site frame")
+        self.assertEqual(holds_sign_in(el("div", children=[el("object", frameId="f")])), "other-site frame")
+        blank = {"nodeType": 9, "documentURL": "about:blank", "children": []}
+        self.assertEqual(holds_sign_in(el("iframe", ["src", "/login", "loading", "lazy"], frameId="f", contentDocument=blank)),
+                         "other-site frame", "a frame still on its first blank page may load a sign-in next")
+        self.assertEqual(holds_sign_in(el("iframe", frameId="f", contentDocument=blank)), "", "an empty frame of the page's own")
+
+    def test_ordinary_fields_are_clean(self):
+        el = self.el
+        tree = el("form", children=[el("input", ["type", "file"]), el("input", ["autocomplete", "username"]),
+                                    el("input", ["type", "text"], shadowRoots=[{"nodeType": 11, "children": [el("div")]}])])
+        self.assertEqual(holds_sign_in(tree), "")
 
 
 class GuidingBrowser(FakeBrowser):
@@ -281,6 +335,15 @@ PAGES = {
                      b"<p><input id=yes type=radio name=r> Yes</p><p><input id=save type=submit value=Save></p>"
                      b"<form id=login><label id=pwl for=pw>Password</label><input id=pw type=password>"
                      b"<p id=otpbox><input id=otp autocomplete=one-time-code></p><input id=user></form>"),
+    # Sign-ins the page's own scripts cannot see into: a shadow root (open and closed) and frames (the page's own, a data:
+    # one, and a sandboxed one, which runs apart like another site's and cannot be looked into; and a box around that).
+    "/hosts": HEAD + (b"<title>Hosts</title><sign-in id=open></sign-in><sign-in id=closed></sign-in><plain-box id=plain></plain-box>"
+                      b"<iframe id=own srcdoc=\"<form><input type=password></form>\"></iframe>"
+                      b"<iframe id=data src='data:text/html,<input type=password>'></iframe>"
+                      b"<div id=around><iframe id=apart sandbox srcdoc='<p>Sign in'></iframe></div><p><input id=name></p>"
+                      b"<script>for (const [id, mode] of [['open', 'open'], ['closed', 'closed']])"
+                      b" document.getElementById(id).attachShadow({ mode }).innerHTML = '<input autocomplete=current-password>';"
+                      b"document.getElementById('plain').attachShadow({ mode: 'closed' }).innerHTML = '<input id=inner>';</script>"),
 }
 LONG = ("Write two lines about what you build and for whom, so the people who find your profile know at once "
         "whether to follow you.")
@@ -563,6 +626,44 @@ class RealGuideTest(unittest.TestCase):
             self.assertEqual(refused.exception.code, "not_allowed", selector)
             self.assertEqual(self.overlays(), 0, selector)
         self.assertEqual(b.guide("#user", "Your name")["state"], "waiting", "the form's other fields are still guided")
+
+    def test_a_sign_in_the_page_hides_in_a_shadow_root_or_a_frame_is_refused(self):
+        b = self.open("/hosts")
+        b.guide("#name", "Your name")
+        for selector in ("#open", "#closed", "#own", "#data", "#apart", "#around"):
+            with self.assertRaises(BrowserError, msg=selector) as refused:
+                b.guide(selector, "Type your password here")
+            self.assertEqual(refused.exception.code, "not_allowed", selector)
+            self.assertEqual(self.overlays(), 1, selector)
+            self.assertEqual(self.world("g.field.id"), "name", "the guide shown stays as it was: %s" % selector)
+        self.assertEqual(b.guide("#plain", "Fill this in")["state"], "waiting", "a shadow root without a sign-in is guided")
+
+    def test_a_guide_the_page_held_past_the_wait_is_never_drawn(self):
+        b = self.open("/hosts")
+        b.guide("#name", "Your name")
+        # The page's own script holds it longer than the browser waits: the new guide is answered busy ...
+        b._eval("setTimeout(() => { const t = Date.now(); while (Date.now() - t < 2500) {} }, 0)")
+        saved, b.timeout_s = b.timeout_s, 1.0
+        try:
+            with self.assertRaises(BrowserError) as busy:
+                b.guide("#plain", "Fill this in")
+        finally:
+            b.timeout_s = saved
+        self.assertEqual(busy.exception.code, "expired")
+        # ... and once the page is free again (everything sent to it has run by then), it was not drawn after all.
+        self.assertEqual(b._eval("1"), 1)
+        self.assertEqual(self.overlays(), 1)
+        self.assertEqual(self.world("[g.field.id, g.words.textContent]"), ["name", "Your name"])
+        # The same when only the show itself runs too late: it draws nothing.
+        b.guide_show_share = -1
+        try:
+            with self.assertRaises(BrowserError) as late:
+                b.guide("#plain", "Fill this in")
+        finally:
+            del b.guide_show_share
+        self.assertEqual(late.exception.code, "expired")
+        self.assertEqual(self.world("[g.field.id, g.words.textContent]"), ["name", "Your name"])
+        self.assertEqual(b.guide_check()["state"], "waiting")
 
     def test_the_words_stay_on_screen_and_readable_at_phone_and_desktop_width(self):
         for width in (390, 1280):

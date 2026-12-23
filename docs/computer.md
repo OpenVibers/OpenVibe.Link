@@ -334,7 +334,11 @@ text and keys are passed to the tool as arguments, never through a shell, and `k
     name, the file's contents or a typed value. It runs in its own isolated world, so the page's scripts can neither
     read the agent's words nor change what the check reports.
   - **What it refuses.** Password and one-time-code fields, also named by their label or by what holds them (their
-    form): sign-ins are handed over whole, not guided. A box to tick is `ready` only once it is ticked.
+    form, a shadow root, closed ones too, or a frame: read from the browser's own tree, which the page cannot hide from),
+    and anything holding a frame from another site, which cannot be looked into: sign-ins are handed over whole, not
+    guided. A box to tick is `ready` only once it is ticked.
+  - **A busy page.** A `guide` the page holds past the wait is answered `expired` ("guide again") and is never drawn
+    later: the guide shown before stays as it was.
   - **Levels.** Guiding draws but does not act on the site, so it runs at every level without an approval. The core
     still refuses it while the stop is latched.
 - **Receipts.** `click`, `press` and `back` answer with a `receipt` of what they changed: `url_changed`, the first lines

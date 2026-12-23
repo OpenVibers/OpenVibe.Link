@@ -28,7 +28,8 @@ import time
 
 from openvibe_computer.fence import cap_text, fence as fence_text, parse_fenced
 from openvibe_computer.guide import (CHECKING as GUIDE_CHECKING, DECODE_S as GUIDE_DECODE_S, GUIDE_CHECK_JS, GUIDE_END_JS,
-                                    GUIDE_SAY_JS, GUIDE_SHOW_JS, STYLE as GUIDE_STYLE, verdict as guide_verdict)
+                                    GUIDE_FIND_JS, GUIDE_SAY_JS, GUIDE_SHOW_JS, STYLE as GUIDE_STYLE, holds_sign_in,
+                                    verdict as guide_verdict)
 from openvibe_computer.origins import origin_of, split_origin
 from openvibe_computer.watching import page as _watching_page
 
@@ -967,10 +968,13 @@ class Browser:
     # ---- a person's takeover, guided to one field (plan item 24, guide.py) ------------------------------------------
     GUIDE_REFUSALS = {
         "sign-in field": ("not_allowed", "a sign-in or code field is not guided here: hand the whole sign-in to the person"),
+        "other-site frame": ("not_allowed", "that holds a frame from another site, which cannot be checked for a sign-in "
+                                            "field: guide the one field itself"),
         "hidden field": ("bad_value", "the person cannot see that field (hidden, see-through or off the page): guide the one they use"),
         "covered field": ("bad_value", "something on the page covers that field: have it closed first"),
     }
     guide_decode_s = GUIDE_DECODE_S
+    guide_show_share = 0.8   # a show still runs only within this share of the wait, so it is answered before the wait ends
     _guide = None   # {session, world, expect} of the one guide shown, or None
     GUIDE_BUSY = object()   # the page did not answer in time: it is busy, not gone
 
@@ -995,6 +999,35 @@ class Browser:
             raise BrowserError("bad_value", "the browser refused the page script")
         return {"session": self.session, "world": world["executionContextId"]}
 
+    def _guide_sign_in(self, selector, where):
+        """holds_sign_in for the one element the selector names, read from the browser's own tree (closed shadow roots and
+        frames included); "" when it names none or more (the show says why), None when the page or world is gone,
+        GUIDE_BUSY when the page did not answer in time."""
+        try:
+            r = self.call("Runtime.evaluate", {"expression": GUIDE_FIND_JS % json.dumps(selector), "contextId": where["world"],
+                                               "objectGroup": "openvibe-guide"}, target_session=where["session"])
+            if r.get("exceptionDetails"):
+                return None
+            handle = r.get("result", {}).get("objectId")
+            if not handle:
+                return ""
+            node = self.call("DOM.describeNode", {"objectId": handle, "depth": -1, "pierce": True},
+                             target_session=where["session"]).get("node")
+            self.call("Runtime.releaseObjectGroup", {"objectGroup": "openvibe-guide"}, target_session=where["session"])
+        except BrowserError as e:
+            return self.GUIDE_BUSY if e.code == "expired" else None
+        return holds_sign_in(node) if isinstance(node, dict) else "sign-in field"   # an unread tree is not a clean one
+
+    def _guide_show(self, selector, why, where):
+        """Check the named element for a sign-in anywhere under it, then show the guide in where's world; the page's
+        reason, "" when shown, None when the page or world is gone, GUIDE_BUSY when the page did not answer in time."""
+        held = self._guide_sign_in(selector, where)
+        if held is None or held is self.GUIDE_BUSY or held:
+            return held
+        deadline = int((time.time() + self.timeout_s * self.guide_show_share) * 1000)
+        shown = self._guide_eval(GUIDE_SHOW_JS % (json.dumps(selector), json.dumps(why), json.dumps(GUIDE_STYLE), deadline), where)
+        return self.GUIDE_BUSY if shown == "late" else shown
+
     def _guide_drop(self, g):
         """Take a guide's outline away (if its page is still there) and forget it."""
         if self._guide is g:
@@ -1006,14 +1039,13 @@ class Browser:
         an earlier guide as it was."""
         self._need()
         old = self._guide
-        show = GUIDE_SHOW_JS % (json.dumps(selector), json.dumps(why), json.dumps(GUIDE_STYLE))
         here = reason = None
         if old is not None and old["session"] == self.session:
             here = old   # the same page: the new guide replaces the old one in its world, once it is accepted
-            reason = self._guide_eval(show, here)
+            reason = self._guide_show(selector, why, here)
         if reason is None:   # no guide on this page yet, or its world went with a navigation
             here = self._guide_world()
-            reason = self._guide_eval(show, here)
+            reason = self._guide_show(selector, why, here)
             if reason is None:
                 raise BrowserError("bad_value", "the browser refused the page script")
         if reason is self.GUIDE_BUSY:

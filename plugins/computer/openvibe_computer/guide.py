@@ -27,7 +27,9 @@ An answer is only shown for the file it was read from: a check that a newer chec
 
 ``guide_end`` takes the outline away. The check reads facts, never content: whether a file is there, whether it is an
 image and its pixel size; never its name, its bytes or a typed value. Password and one-time-code fields are refused,
-also by their label or by what holds them: sign-ins and challenges are not guided here.
+also by their label or by what holds them, in a shadow root (closed ones too) or a frame included; so is anything that
+holds a frame from another site, which cannot be looked into: sign-ins and challenges are not guided here. A guide the
+page held past the wait is answered busy and never drawn later.
 """
 
 import re
@@ -98,6 +100,38 @@ def _shape(aspect):
     if w == h:
         return "square (%d:%d)" % (w, h)
     return "%d:%d, %s" % (w, h, "wide" if w > h else "tall")
+
+
+_SIGN_IN_AUTOCOMPLETE = re.compile(r"current-password|new-password|one-time-code")
+FRAMES = frozenset({"IFRAME", "FRAME", "FENCEDFRAME"})
+
+
+def holds_sign_in(node):
+    """What the named element holds, from its DevTools tree (DOM.describeNode, depth -1, pierce): "sign-in field" when it
+    or anything under it is a password or one-time-code field, in a shadow root (closed ones too) or a frame included;
+    "other-site frame" when it holds a frame this browser cannot look into (it may hold one); else "". The page's own
+    scripts see neither a closed shadow root nor another site's frame, so this is read from the browser's tree."""
+    stack = [node] if isinstance(node, dict) else []
+    while stack:
+        n = stack.pop()
+        if not isinstance(n, dict):
+            continue
+        if n.get("nodeType") == 1:
+            attrs = n.get("attributes") or []
+            pairs = {str(k).lower(): str(v).lower() for k, v in zip(attrs[0::2], attrs[1::2])}
+            if pairs.get("type") == "password" or _SIGN_IN_AUTOCOMPLETE.search(pairs.get("autocomplete", "")):
+                return "sign-in field"
+            if str(n.get("nodeName", "")).upper() in FRAMES or n.get("frameId"):
+                inner = n.get("contentDocument")
+                src = pairs.get("src", "").strip()
+                if not isinstance(inner, dict) or (src and src != "about:blank"
+                                                   and inner.get("documentURL", "about:blank") in ("", "about:blank")):
+                    return "other-site frame"   # another site's, or one still on its first blank page: not known yet
+        for key in ("children", "shadowRoots"):
+            stack.extend(n.get(key) or [])
+        if isinstance(n.get("contentDocument"), dict):
+            stack.append(n["contentDocument"])
+    return ""
 
 
 def fits_aspect(width, height, aspect):
@@ -175,7 +209,9 @@ STYLE = (
 # see, outline the place the person uses and keep it in place. Only once the new field is accepted does it replace an
 # earlier guide (a refused one leaves the earlier guide as it was). The baseline of the page's file fields (the very
 # files they hold) lets a check say a file went into, or replaced one in, the wrong slot. Answers a reason or "".
-GUIDE_SHOW_JS = r"""((selector, why, style) => {
+GUIDE_SHOW_JS = r"""((selector, why, style, deadline) => {
+  // Run only while the one who asked still waits: a show the page held past it was answered "busy", so it draws nothing.
+  if (Date.now() > deadline) return 'late';
   const doc = document, html = doc.documentElement;
   const view = () => ({ w: html.clientWidth || innerWidth, h: html.clientHeight || innerHeight });
   const shown = (el) => {
@@ -322,7 +358,11 @@ GUIDE_SHOW_JS = r"""((selector, why, style) => {
   window.__ovGuide = g;
   place();
   return '';
-})(%s, %s, %s)"""
+})(%s, %s, %s, %d)"""
+
+# The one element a selector names, as a handle for its DevTools tree (holds_sign_in); null when it names none or more.
+GUIDE_FIND_JS = r"""(() => { let all; try { all = document.querySelectorAll(%s); } catch (e) { return null; }
+  return all.length === 1 ? all[0] : null; })()"""
 
 GUIDE_CHECK_JS = r"""(() => { const g = window.__ovGuide; return g ? g.check(%d) : { found: false }; })()"""
 
