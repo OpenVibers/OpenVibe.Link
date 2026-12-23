@@ -284,7 +284,8 @@ What the Link does with a command, in order:
    remembered, never run. A repeated `id` is answered with the first result and never executed again. The cache keeps
    an id across reconnects for 10 minutes, and always until 10 s after its own `deadline_ms`, so a flood of later
    commands cannot push out one whose deadline still lets it run. It keeps at most 4096 answers; when every one of them
-   is still running or inside its deadline, a new `id` gets `nack not_ready` instead of one being forgotten. A repeat
+   is still running or inside its deadline, a new `id` gets `nack not_ready` instead of one being forgotten (a `halt`
+   still runs and is acked: it is only not remembered). A repeat
    of an `id` whose answer was already forgotten (the last 16384 are listed) gets `nack expired` saying its outcome is
    unknown, and it is not run again.
 2. Unknown kind → `nack unsupported`.

@@ -15,6 +15,7 @@ import (
 	"github.com/OpenVibers/OpenVibe.Link/internal/localctl"
 	"github.com/OpenVibers/OpenVibe.Link/internal/plugins"
 	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
+	"github.com/OpenVibers/OpenVibe.Link/internal/safety"
 )
 
 // These tests drive the Agent with the frames OpenVibe.Bot sends, recorded from its docs/protocol.md into
@@ -377,6 +378,37 @@ func TestStaleTurnNeverReachesPlugin(t *testing.T) {
 	}
 	if len(e.commandRecords("stale")) != 0 || len(e.commandRecords("current")) != 1 {
 		t.Fatalf("records: %+v", e.records())
+	}
+}
+
+// A halt is never refused for bookkeeping: when every remembered command is still inside its deadline, a new command
+// id gets not_ready, but a halt with a new id still stops every plugin and is acked (it is not remembered: running a
+// stop again is harmless).
+func TestHaltRunsWhenTheCommandCacheIsFull(t *testing.T) {
+	e := start(t)
+	e.node.dedup = safety.NewDedup(2, time.Minute)
+	drive := `{"throttle":0.3}`
+	for _, id := range []string{"held-1", "held-2"} {
+		if r := e.cmdID(id, protocol.KindDrive, drive, 300); !isAck(r) {
+			t.Fatalf("%s: %+v", id, r)
+		}
+	}
+	if c := nackCode(e.cmdID("crowded", protocol.KindDrive, drive, 300)); c != protocol.FaultNotReady {
+		t.Fatalf("a new drive with the cache full: %q", c)
+	}
+	halt := protocol.Command{ID: "halt-full", Kind: protocol.KindHalt, TurnEpoch: 300, Operator: &protocol.Operator{Role: "system"}}
+	if err := e.conn.Command(halt, 0); err != nil {
+		t.Fatal(err)
+	}
+	r, err := e.conn.Reply(halt.ID, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !isAck(r) {
+		t.Fatalf("a halt with the cache full was refused: %+v", r)
+	}
+	if got := e.node.haltEpoch(e.conn.RobotID); got != 300 {
+		t.Fatalf("the halt did not run: newest halt epoch %d", got)
 	}
 }
 

@@ -847,6 +847,12 @@ func (n *Agent) command(c protocol.Command, sentMS int64, seq uint64, received m
 			Message: "this command was already handled and its answer is no longer kept: its outcome is unknown, and it is not run again"})
 		return
 	case safety.Full:
+		if c.Kind == protocol.KindHalt {
+			// A stop is never refused for bookkeeping: it runs and is acked, just not remembered (stopping twice is
+			// harmless).
+			n.send(n.halt(c, received))
+			return
+		}
 		n.send(protocol.Nack{ID: c.ID, FaultCode: protocol.FaultNotReady,
 			Message: "too many commands are still inside their time limits on this machine: try again with a new id"})
 		return
@@ -876,9 +882,7 @@ func (n *Agent) command(c protocol.Command, sentMS int64, seq uint64, received m
 	limits, allowed, configured, session := n.limits, n.allowed, n.configured, n.session
 	n.mu.Unlock()
 	if c.Kind == protocol.KindHalt {
-		n.noteHaltEpoch(c.RobotID, c.TurnEpoch)
-		n.mgr.HaltAll(c.TurnEpoch)
-		r := protocol.Ack{ID: c.ID, LatencyMS: mono.Since(received).Milliseconds()}
+		r := n.halt(c, received)
 		n.dedup.Complete(entry, r)
 		n.send(r)
 		return
@@ -1203,6 +1207,13 @@ func skippedStep(data json.RawMessage) bool {
 		Skipped bool  `json:"skipped"`
 	}
 	return json.Unmarshal(data, &d) == nil && d.Skipped && d.Done != nil && !*d.Done
+}
+
+// halt stops every plugin, notes the halt's turn epoch and returns its ack.
+func (n *Agent) halt(c protocol.Command, received mono.Instant) protocol.Ack {
+	n.noteHaltEpoch(c.RobotID, c.TurnEpoch)
+	n.mgr.HaltAll(c.TurnEpoch)
+	return protocol.Ack{ID: c.ID, LatencyMS: mono.Since(received).Milliseconds()}
 }
 
 // noteHaltEpoch records a halt's turn_epoch for its robot (the newest wins); haltEpoch reads it (0: none seen).
