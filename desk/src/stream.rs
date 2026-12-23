@@ -10,7 +10,13 @@
 //!   ov-desk stream [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500] [-seconds 0]
 //!
 //! It ends when stdout closes (the core stopped reading), on SIGTERM, or after -seconds.
-use crate::display::Display;
+//!
+//! On Windows (plan 306) the screen comes from DXGI Desktop Duplication (dxgi.rs), which reads only the rows Windows
+//! says changed, into this same loop. There is no SIGUSR1 there: keyframes come every 2 seconds.
+#[cfg(unix)]
+use crate::display::Display as Screen;
+#[cfg(windows)]
+use crate::dxgi::Dxgi as Screen;
 use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, RateControlMode, UsageType};
 use openh264::formats::YUVSlices;
 use openh264::{OpenH264API, Timestamp};
@@ -20,6 +26,7 @@ use std::time::{Duration, Instant};
 
 /// Set by SIGUSR1: the Link's core asks for a keyframe (a PLI, a new viewer) and the next frame is an IDR.
 static KEYFRAME: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
 extern "C" fn on_keyframe_signal(_: libc::c_int) { KEYFRAME.store(true, Ordering::SeqCst); }
 
 pub struct Options { pub display: String, pub fps: u32, pub max_width: usize, pub kbps: u32, pub seconds: f64 }
@@ -43,6 +50,7 @@ impl Options {
 fn even(v: usize) -> usize { v & !1 }
 
 pub fn run(o: &Options) -> Result<(), String> {
+    #[cfg(unix)]
     unsafe { libc::signal(libc::SIGUSR1, on_keyframe_signal as *const () as libc::sighandler_t) };
     let mut out = std::io::stdout().lock();
     // One whole access unit, written whole (the crate's own write takes a short write as an error). The core closing its
@@ -51,13 +59,15 @@ pub fn run(o: &Options) -> Result<(), String> {
 }
 
 /// Asks the next frame to be an IDR (a PLI, a new viewer): `ov-desk publish` sets it from the viewer's RTCP.
+#[cfg(unix)]
 pub fn request_keyframe() { KEYFRAME.store(true, Ordering::SeqCst); }
+#[cfg(unix)]
 pub fn keyframe_flag() -> &'static AtomicBool { &KEYFRAME }
 
 /// The screen, captured and encoded at the paced rate: each access unit goes to `sink` with its time since the start;
 /// the loop ends when `sink` says false, after -seconds, or on a capture or encoder error. `stream` and `publish` share it.
 pub fn produce(o: &Options, keyframe: &AtomicBool, what: &str, mut sink: impl FnMut(&[u8], Duration) -> bool) -> Result<(), String> {
-    let mut d = Display::open(&o.display)?;
+    let mut d = Screen::open(&o.display)?;
     let (capture, _) = d.paths();
     let config = EncoderConfig::new()
         .usage_type(UsageType::ScreenContentRealTime)

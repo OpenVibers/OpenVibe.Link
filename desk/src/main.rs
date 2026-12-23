@@ -8,24 +8,42 @@
 //! Why Rust (2026-11-17, the owner: "use rust … for the most ultimate maximized optimized efficient agent workers"): on
 //! the same loop and the same libjpeg-turbo it measured less CPU a frame and less memory than the Go helper (the race
 //! in docs/computer.md), and its platform bindings are the way to native capture on Windows and macOS.
+//!
+//! On Windows only `stream` is built so far (plan 306): the screen through DXGI Desktop Duplication.
+#[cfg(unix)]
 mod display;
+#[cfg(unix)]
 mod annexb;
+#[cfg(unix)]
 mod browser;
+#[cfg(windows)]
+mod dxgi;
+#[cfg(unix)]
 mod keys;
+mod pixels;
+#[cfg(unix)]
 mod publish;
+#[cfg(unix)]
 mod serve;
 mod stream;
 mod yuv;
 
+#[cfg(unix)]
 use std::os::fd::FromRawFd;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+const USAGE: &str = "usage: ov-desk stream [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500] [-seconds 0]\n";
+#[cfg(unix)]
 const USAGE: &str = "usage: ov-desk desk-display WIDTH HEIGHT APPS_JSON\n       ov-desk stream [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500] [-seconds 0]\n       ov-desk bench [-display :0] [-seconds 10] [-fps 30] [-width 0] [-moves 2000]\n";
 
+#[cfg(unix)]
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|x| x == name).and_then(|i| args.get(i + 1)).cloned()
 }
 
+#[cfg(unix)]
 fn pct(v: &[f64], p: f64) -> f64 {
     if v.is_empty() { return 0.0; }
     let mut s = v.to_vec();
@@ -33,6 +51,7 @@ fn pct(v: &[f64], p: f64) -> f64 {
     s[(p * (s.len() - 1) as f64) as usize]
 }
 
+#[cfg(unix)]
 fn rusage() -> (f64, i64) {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
@@ -43,6 +62,7 @@ fn rusage() -> (f64, i64) {
 /// max_bytes long (quality, then width, step down as the plugin's own encoder does), as one JSON line on stdout:
 /// {"format":"jpeg","width":W,"height":H,"content_b64":"…"}. It replaces a forked screenshot tool writing a PNG that the
 /// plugin opened, shrank and encoded again with Pillow.
+#[cfg(unix)]
 fn shot(args: &[String]) -> i32 {
     let disp = arg(args, "-display").or_else(|| std::env::var("DISPLAY").ok().filter(|d| !d.is_empty())).unwrap_or_else(|| ":0".into());
     let num = |n: &str, d: f64| arg(args, n).and_then(|v| v.parse::<f64>().ok()).unwrap_or(d);
@@ -60,6 +80,7 @@ fn shot(args: &[String]) -> i32 {
 }
 
 /// The desk loop timed: shots at a pace (or flat out), then pointer moves; one JSON line.
+#[cfg(unix)]
 fn bench(args: &[String]) -> i32 {
     let disp = arg(args, "-display").unwrap_or_else(|| ":0".into());
     let num = |n: &str, d: f64| arg(args, n).and_then(|v| v.parse::<f64>().ok()).unwrap_or(d);
@@ -104,6 +125,7 @@ fn bench(args: &[String]) -> i32 {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let code = match args.get(1).map(String::as_str) {
+        #[cfg(unix)]
         Some("desk-display") => {
             if args.len() != 5 { eprint!("{USAGE}"); std::process::exit(2); }
             let (w, h) = (args[2].parse::<usize>().unwrap_or(0), args[3].parse::<usize>().unwrap_or(0));
@@ -115,10 +137,14 @@ fn main() {
             let (input, output) = unsafe { (std::fs::File::from_raw_fd(3), std::fs::File::from_raw_fd(4)) };
             match serve::serve(w, h, apps, input, output) { Ok(()) => 0, Err(e) => { eprintln!("desk-display: {e}"); 1 } }
         }
+        #[cfg(unix)]
         Some("bench") => bench(&args[2..]),
+        #[cfg(unix)]
         Some("shot") => shot(&args[2..]),
         Some("stream") => match stream::run(&stream::Options::parse(&args[2..])) { Ok(()) => 0, Err(e) => { eprintln!("ov-desk stream: {e}"); 1 } },
+        #[cfg(unix)]
         Some("browser") => browser::run(&args[2..]),
+        #[cfg(unix)]
         Some("publish") => match publish::Options::parse(&args[2..]).and_then(publish::run) { Ok(c) => c, Err(e) => { eprintln!("ov-desk publish: {e}"); 1 } },
         Some("--version") | Some("version") => { println!("ov-desk {}", env!("CARGO_PKG_VERSION")); 0 }
         _ => { eprint!("{USAGE}"); 2 }
