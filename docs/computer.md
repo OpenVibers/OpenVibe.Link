@@ -345,8 +345,10 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   stop, or a desk that ended on its own and was started again), `changed` (this picture differs from the desk's last
   one) and, with Pillow, `blank` (every pixel is the same colour, such as an empty white page; a light grey loading bar
   is not blank). Pixels are compared, not bytes: the same picture at another `max_width`, as PNG or at another JPEG
-  quality is not a new one. A picture that turns blank or stops being blank is a new one, unless the blank one is
-  smaller and what the other shows (a faint line, a dot) is lost when shrunk and encoded as it was: then two viewers at
+  quality is not a new one, and a small change (one character typed) still is, also when two viewers at two widths ask
+  in turn: the last picture at each width is compared exactly. A picture that turns blank or stops being blank is a new
+  one, unless the blank one is smaller and what the other shows (a faint line, a dot) is lost when shrunk and encoded
+  as it was: then two viewers at
   two widths do not see a fresh picture at every look; when that cannot be told, `changed` is left out and `seq` stays.
   Without Pillow a picture at another size or format cannot be compared, so `changed` is left out and `seq` stays. A
   picture taken as its desk stopped, or one that comes back after a picture asked for later was counted (two looks at

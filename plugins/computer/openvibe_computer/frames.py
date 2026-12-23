@@ -9,8 +9,9 @@ every picture of a desk (a browser desk, a display desk, a lent desktop) says, b
 * ``changed``: whether this picture differs from the desk's last one (the first one of a run always has). Its pixels
   are compared, not its bytes: the same picture at another size, in another format or encoded at another JPEG quality
   is the same picture. At the same size and encoding, any other pixel is another picture; across encodings, the two
-  are compared on a small grid of averages, past the encoding's noise. A picture that turns blank or stops being blank
-  (a white page that shows a thin loading bar) is another picture unless the blank one is smaller and what the other
+  are compared on a small grid of averages, past the encoding's noise, unless the last picture at this encoding is
+  still the desk's current one (two viewers at two widths asking in turn): then that one is compared exactly. A picture
+  that turns blank or stops being blank (a white page that shows a thin loading bar) is another picture unless the blank one is smaller and what the other
   shows is lost when shrunk and encoded as it was (a faint line or a dot): then it is the same picture, so the same page
   asked at two widths is not fresh at every look; when that cannot be told, ``changed`` is left out and ``seq`` stays.
   Without Pillow a picture at another size or in another format cannot be compared either.
@@ -49,6 +50,11 @@ CHANGE_TOLERANCE = 24
 # with only a thin line or dot encodes far smaller); a larger one is not kept, and then it cannot tell either.
 VISIBLE_SPREAD = 10
 KEEP_BYTES = 64 * 1024
+# Two viewers at two widths ask in turn, so the desk's last picture is often at the other encoding, and the grid misses a
+# small change there (a character typed in a terminal). So the last picture at each of the latest FORMS encodings is
+# remembered (its digest and the count it was seen at): one at this encoding seen since the count last moved is the
+# same picture exactly when its pixels are the same.
+FORMS = 4
 _SAMPLING = {(1, 1, 1, 1, 1, 1): 0, (2, 1, 1, 1, 1, 1): 1, (2, 2, 1, 1, 1, 1): 2}   # JPEG chroma layout -> Pillow's
 
 
@@ -109,12 +115,13 @@ def blank(data):
 
 
 class _Seen:
-    __slots__ = ("life", "seq", "form", "digest", "grid", "flat", "data", "asked", "noted")
+    __slots__ = ("life", "seq", "form", "digest", "grid", "flat", "data", "asked", "noted", "forms")
 
     def __init__(self, life):
         self.life, self.seq, self.form, self.digest, self.grid, self.flat = life, 0, None, None, None, None
         self.data = None              # the last picture's bytes, when it shows something and is small (see KEEP_BYTES)
         self.asked = self.noted = 0   # the pictures asked for in this run, and the latest one counted
+        self.forms = OrderedDict()    # encoding -> (digest, seq) of the last picture at it (at most FORMS)
 
 
 class Frames:
@@ -177,6 +184,10 @@ class Frames:
                 changed = False
             elif form == seen.form:
                 changed = True     # encoded alike: other pixels are another picture
+            elif seen.forms.get(form, (None, None))[1] == seen.seq:
+                # The last picture at this encoding is the desk's current one (the count has not moved since): compare
+                # it exactly, not on the grid, which misses a small change.
+                changed = seen.forms[form][0] != digest
             elif grid is not None and seen.grid is not None:
                 changed = max(abs(a - b) for a, b in zip(grid, seen.grid)) > CHANGE_TOLERANCE
                 if not changed and flat != seen.flat:
@@ -188,6 +199,10 @@ class Frames:
                 seen.seq += 1
             seen.form, seen.digest, seen.grid, seen.flat = form, digest, grid, flat
             seen.data = data if flat is False and len(data) <= KEEP_BYTES else None
+            seen.forms.pop(form, None)
+            seen.forms[form] = (digest, seen.seq)
+            while len(seen.forms) > FORMS:
+                seen.forms.popitem(last=False)
             seq = seen.seq
         frame = {"seq": seq}
         if changed is not None:

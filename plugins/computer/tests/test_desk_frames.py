@@ -70,6 +70,24 @@ def faint(kind, width):
     return shot(buf.getvalue(), size=size)
 
 
+def terminal(typed, width):
+    """A terminal with a prompt where ``typed`` has been typed, drawn at 1280 x 800 and sent as the plugin sends it at a
+    max_width: a PNG at 1280, else shrunk and a JPEG at quality 75. One more character moves the 64 x 40 grid by less
+    than its tolerance."""
+    im = Image.new("RGB", (1280, 800), "white")
+    draw = ImageDraw.Draw(im)
+    for i in range(10):
+        draw.text((40, 40 + 30 * i), "$ ls -la /home/user/project%d" % i, fill="black", font_size=16)
+    draw.text((40, 340), "$ " + typed, fill="black", font_size=16)
+    buf = io.BytesIO()
+    if width == 1280:
+        im.save(buf, "PNG")
+        return shot(buf.getvalue(), "png", im.size)
+    size = (width, width * 5 // 8)
+    im.resize(size, Image.BICUBIC).save(buf, "JPEG", quality=75, optimize=True)
+    return shot(buf.getvalue(), size=size)
+
+
 class BlankTest(unittest.TestCase):
     def test_one_colour_is_blank_and_a_word_is_not(self):
         self.assertTrue(frames.blank(jpeg()))
@@ -174,6 +192,28 @@ class FramesTest(unittest.TestCase):
                     self.assertNotEqual(frame.get("changed"), True, (kind, first["width"], frame))
                 # A real change still counts.
                 self.assertEqual(f.note("d", shot(jpeg("Example Domain")))["frame"]["seq"], 2, kind)
+
+    def test_a_character_typed_between_two_viewers_at_two_widths_is_a_new_picture(self):
+        # Review of 1255515: two viewers at two widths ask in turn, so every picture was compared with the other width's
+        # on the grid, which one typed character does not move: "git status" typed at a prompt left seq at 2 with
+        # changed False at every look, and a viewer that skips a seq it has kept the old picture.
+        f = frames.Frames()
+        typed, seqs = "", []
+        self.assertEqual(f.note("d", terminal("", 1280), f.life("d"))["frame"]["seq"], 1)
+        self.assertEqual(f.note("d", terminal("", 640), f.life("d"))["frame"], {"seq": 1, "changed": False, "blank": False})
+        for ch in "status":
+            typed += ch
+            seqs.append(f.note("d", terminal(typed, 640), f.life("d"))["frame"]["seq"])
+            again = f.note("d", terminal(typed, 1280), f.life("d"))["frame"]
+            self.assertEqual(again["seq"], seqs[-1], (typed, again))
+            self.assertIs(again["changed"], False, typed)
+        self.assertEqual(seqs[-1], 1 + len("status"), seqs)
+        self.assertEqual(seqs, sorted(set(seqs)), "each character is one new picture")
+        # The same terminal at each width again is not fresh.
+        for width in (640, 1280, 320, 640, 1280):
+            frame = f.note("d", terminal(typed, width), f.life("d"))["frame"]
+            self.assertEqual(frame["seq"], seqs[-1], (width, frame))
+            self.assertNotEqual(frame.get("changed"), True, (width, frame))
 
     def test_an_older_picture_that_comes_back_later_is_not_counted_as_newer(self):
         # Review of a081f90: two looks at once, the first one slower: its older picture came back last and was counted
@@ -314,6 +354,25 @@ class DeskScreenFramesTest(unittest.TestCase):
             frame = self.look(width)
             self.assertEqual(frame["seq"], 1, (width, frame))
             self.assertNotEqual(frame.get("changed"), True, (width, frame))
+        self.plugin.stop()
+
+    def test_typing_seen_by_two_viewers_at_two_widths_moves_the_count(self):
+        # Review of 1255515, through a browser desk's screen: Run at 1280 and Computer at 640 looking in turn while a
+        # word is typed; seq stayed the same at every look.
+        self.boot("trusted", max_desks=1)
+        typed = [""]
+
+        class Page(test_desk.FakePageBrowser):
+            def screenshot(self, max_width):
+                return terminal(typed[0], max_width)
+        self.plugin.browser_factory = lambda binary, profile, headless, env=None: Page(binary, profile, headless, env)
+        self.assertEqual(reply(self.out, self.cmd("desk", {"action": "start", "desk": "desk-a", "kind": "browser"}))["op"], "ack")
+        self.assertEqual(self.look(1280)["seq"], 1)
+        self.assertEqual(self.look(640), {"seq": 1, "changed": False, "blank": False})
+        for n, ch in enumerate("ls", start=2):
+            typed[0] += ch
+            self.assertEqual(self.look(640), {"seq": n, "changed": True, "blank": False}, typed[0])
+            self.assertEqual(self.look(1280), {"seq": n, "changed": False, "blank": False}, typed[0])
         self.plugin.stop()
 
     def test_two_looks_at_once_the_slower_older_one_is_not_newer(self):
