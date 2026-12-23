@@ -560,18 +560,27 @@ class SignInGuardTest(unittest.TestCase):
     """Plan 315: the agent never types into a sign-in field. A check that fails or answers oddly refuses."""
 
     def browser(self, answers):
+        # answers: what the check's script says ('ok', 'signin', ..., or an error), then fill's focus (True).
         b = Browser.__new__(Browser)
         b._need = b.start = b._follow = b._mark = lambda: None
         b.used_at = 0
+        b.session = "page"
         self.sent, self.evals = [], []
-        b.call = lambda method, params=None, **kw: self.sent.append(method) or {"frameTree": {"frame": {"id": "top"}}, "executionContextId": 5}
 
-        def _eval(script, **kw):
+        def call(method, params=None, **kw):
+            self.sent.append(method)
+            if method == "Runtime.evaluate":
+                self.evals.append((params["expression"][:40], {"context_id": params.get("contextId"), "by_value": params.get("returnByValue")}))
+                answer = answers.pop(0)
+                if isinstance(answer, Exception):
+                    raise answer
+                return {"result": {"type": "string", "value": answer} if isinstance(answer, str) else {"type": "object", "value": answer}}
+            return {"frameTree": {"frame": {"id": "top"}}, "executionContextId": 5}
+        b.call = call
+
+        def _eval(script, **kw):   # fill's focus, in the page's own world
             self.evals.append((script[:40], kw))
-            answer = answers.pop(0)
-            if isinstance(answer, Exception):
-                raise answer
-            return answer
+            return answers.pop(0)
         b._eval = _eval
         return b
 
@@ -594,7 +603,7 @@ class SignInGuardTest(unittest.TestCase):
         b = self.browser(["signin"])
         self.assertIn("sign-in field", self.refused(lambda: b.fill("#pw", "words")))
         self.assertEqual(len(self.evals), 1, "the field is never focused or cleared")
-        self.assertEqual(self.evals[0][1], {"context_id": 5, "sanitize_errors": True}, "asked in an isolated world")
+        self.assertEqual(self.evals[0][1], {"context_id": 5, "by_value": False}, "asked in an isolated world")
         # The field passes, then the focus moves to a password field: refused right before the words go.
         b = self.browser(["ok", True, "signin"])
         self.refused(lambda: b.fill("#name", "words"))
@@ -611,11 +620,81 @@ class SignInGuardTest(unittest.TestCase):
         self.assertNotIn("Input.dispatchKeyEvent", self.sent, "no key went down, not even a modifier")
         self.refused(lambda: self.browser(["signin"]).keys("shift+a"))
         self.assertNotIn("Input.dispatchKeyEvent", self.sent)
-        for chord in ("Return", "Tab", "BackSpace", "ctrl+a"):
+        for chord in ("ctrl+v", "cmd+v", "ctrl+shift+v", "shift+Insert"):   # pasting what the agent cut elsewhere
+            self.sent.clear()
+            self.refused(lambda: self.browser(["signin"]).keys(chord))
+            self.assertNotIn("Input.dispatchKeyEvent", self.sent, chord)
+        for chord in ("Return", "Tab", "BackSpace", "ctrl+a", "ctrl+c", "ctrl+Insert"):
             b = self.browser([])
             b._before, b._settle, b._receipt_only = (lambda: {}), (lambda *a: None), (lambda before: {"done": True})
             b.keys(chord)
             self.assertEqual(self.evals, [], chord + " types no words")
+
+    def test_a_closed_shadow_root_in_a_div_or_the_body_refuses(self):
+        # The focus is on a div (or the body): a closed shadow root in it, which no script can see, takes the words
+        # (a password field in it). The browser is asked; a plain div or body (Space scrolls the page) still types.
+        for roots, typed in (([{"shadowRootType": "closed"}], False), ([{"shadowRootType": "open"}], False),
+                             ([], True), ([{"shadowRootType": "user-agent"}], True), (None, True)):
+            b = self.browser([])
+            described = []
+
+            def call(method, params=None, _roots=roots, **kw):
+                self.sent.append(method)
+                if method == "Runtime.evaluate":
+                    return {"result": {"type": "object", "subtype": "node", "objectId": "div-1"}}
+                if method == "DOM.describeNode":
+                    described.append(params)
+                    return {"node": {"localName": "div"} if _roots is None else {"localName": "div", "shadowRoots": _roots}}
+                return {"frameTree": {"frame": {"id": "top"}}, "executionContextId": 5}
+            b.call = call
+            if typed:
+                self.assertEqual(b.insert("words"), {"done": True}, roots)
+                self.assertIn("Input.insertText", self.sent)
+            else:
+                self.assertIn("cannot check", self.refused(lambda: b.insert("words")), roots)
+            self.assertEqual(described, [{"objectId": "div-1", "depth": 0, "pierce": True}])
+        b = self.browser([])
+        b.call = lambda method, params=None, **kw: self.sent.append(method) or (
+            {"result": {"type": "object", "subtype": "node", "objectId": "div-1"}} if method == "Runtime.evaluate" else
+            (_ for _ in ()).throw(BrowserError("bad_value", "DOM.describeNode: refused")) if method == "DOM.describeNode" else
+            {"frameTree": {"frame": {"id": "top"}}, "executionContextId": 5})
+        self.assertIn("cannot check", self.refused(lambda: b.insert("words")), "a failed describe is no 'ok'")
+
+    def test_the_words_go_to_the_page_that_was_checked(self):
+        # A look at a browser desk (a frame, a screenshot) runs beside its type and follows a popup that just opened
+        # (a sign-in window, focus in its password field): the page in front changes between the check and the typing.
+        # The words and keys go to the page that was checked, never unchecked to the popup. Through the real call().
+        for act in (lambda b: b.insert("words"), lambda b: b.keys("a"), lambda b: b.press("Space"),
+                    lambda b: b.fill("#name", "words")):
+            b = Browser("chromium", "/nonexistent", timeout_s=5)
+            b.session, b.start, b._follow = "S-page", (lambda: None), (lambda: None)
+            b.proc = mock.Mock(poll=mock.Mock(return_value=None))
+            b._before, b._settle = (lambda: {}), (lambda *a: None)
+            b._receipt_only = b._with_receipt = lambda before: {"done": True}
+            sent = []
+
+            class Pipe:
+                def write(self, raw):
+                    msg = json.loads(raw.rstrip(b"\0"))
+                    sent.append((msg["method"], msg.get("sessionId")))
+                    result = {"frameTree": {"frame": {"id": "top"}}, "executionContextId": 5}
+                    if msg["method"] == "Runtime.evaluate":
+                        expression = msg["params"]["expression"]
+                        result = {"result": {"type": "boolean", "value": True} if "focus()" in expression else {"type": "string", "value": "ok"}}
+                        if "activeElement" in expression and "(null)" in expression:
+                            b.session = "S-popup"   # what a concurrent _follow does when the popup comes to the front
+                    with b.mu:
+                        slot = b.waiting[msg["id"]]
+                    slot[1] = {"id": msg["id"], "result": result}
+                    slot[0].set()
+
+                def flush(self):
+                    pass
+            b.out = Pipe()
+            act(b)
+            typed = [sid for method, sid in sent if method in ("Input.insertText", "Input.dispatchKeyEvent")]
+            self.assertTrue(typed)
+            self.assertEqual(set(typed), {"S-page"}, sent)
 
 
 class DownloadPolicyTest(unittest.TestCase):
@@ -663,7 +742,7 @@ class PageKeysTest(unittest.TestCase):
         b.start = lambda: None
         b._eval = lambda expression: {"url": "https://a/", "text": ""}
         b._settle = lambda *a: None
-        b._signin_guard = lambda selector=None: None   # its own tests: SignInGuardTest
+        b._signin_guard = lambda selector=None, session=None: None   # its own tests: SignInGuardTest
         return b
 
     def pressed(self):
@@ -755,11 +834,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # lies about input types (the check runs in an isolated world).
         "/signin": b"<!doctype html><title>Sign in</title><input id=user name=user><input id=pw type=password value=kept>"
                    b"<input id=shown autocomplete=current-password><input id=otp autocomplete=one-time-code>"
-                   b"<input id=thief onfocus=\"document.getElementById('pw').focus()\"><div id=host></div><my-field id=closed></my-field>"
+                   b"<input id=thief onfocus=\"document.getElementById('pw').focus()\"><div id=host></div><my-field id=closed></my-field><div id=dhost></div>"
                    b"<iframe id=same src=/pwframe></iframe><iframe id=other></iframe><script>"
                    b"document.getElementById('host').attachShadow({mode: 'open'}).innerHTML = '<input id=inner type=password>';"
                    b"customElements.define('my-field', class extends HTMLElement { constructor() { super();"
                    b" this.attachShadow({mode: 'closed', delegatesFocus: true}).innerHTML = '<input>'; } });"
+                   b"const dr = document.getElementById('dhost').attachShadow({mode: 'closed', delegatesFocus: true});"
+                   b"dr.innerHTML = '<input id=dpw type=password>'; dr.getElementById('dpw').oninput = (e) => { window.got = e.target.value; };"
                    b"document.getElementById('other').src = 'http://localhost:' + location.port + '/two';"
                    b"Object.defineProperty(HTMLInputElement.prototype, 'type', {get() { return 'text'; }});</script>",
         "/pwframe": b"<!doctype html><title>Frame</title><input id=p type=password>",
@@ -879,19 +960,33 @@ class RealBrowserTest(unittest.TestCase):
             self.assertIn(words, caught.exception.message)
         for selector in ("#pw", "#shown", "#otp", "#thief"):
             refused(lambda: b.fill(selector, "typed"), "sign-in field")
+        refused(lambda: b.fill("#dhost", "typed"), "cannot check")   # a div whose closed shadow root holds a password
+        b._eval("document.getElementById('user').focus()")
+        b.insert("cut")
+        b.keys("ctrl+a")
+        b.keys("ctrl+x")   # words the agent typed and cut elsewhere are not pasted into a password field either
+        b._eval("document.getElementById('pw').focus()")
+        refused(lambda: b.keys("ctrl+v"), "sign-in field")
+        refused(lambda: b.keys("shift+Insert"), "sign-in field")
         values = "[...document.querySelectorAll('input')].map(e => e.value).join('|')"
         self.assertEqual(b._eval(values), "|kept|||", "nothing typed, the password the person typed is kept")
         self.assertTrue(b.fill("#user", "me")["done"])
         for focus, words in (("document.getElementById('host').shadowRoot.getElementById('inner')", "sign-in field"),
                              ("document.getElementById('same').contentDocument.getElementById('p')", "sign-in field"),
                              ("document.getElementById('closed')", "cannot check"),
+                             ("document.getElementById('dhost')", "cannot check"),
                              ("document.getElementById('other')", "cannot check")):
             b._eval(focus + ".focus()")
             refused(lambda: b.insert("typed"), words)
             refused(lambda: b.keys("a"), words)
             refused(lambda: b.press("Space"), words)
+            refused(lambda: b.keys("ctrl+v"), words)
+            refused(lambda: b.keys("shift+Insert"), words)
         self.assertEqual(b._eval("document.getElementById('host').shadowRoot.getElementById('inner').value + "
                                  "document.getElementById('same').contentDocument.getElementById('p').value"), "")
+        self.assertIsNone(b._eval("window.got"), "nothing reached the password in the div's closed shadow root")
+        b._eval("document.activeElement.blur()")
+        self.assertIsInstance(b.press("Space"), dict, "Space on the page (no field, no shadow root) still scrolls")
         b._eval("document.getElementById('user').focus()")
         b.insert("!")
         b.keys("a")

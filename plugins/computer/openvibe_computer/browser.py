@@ -274,8 +274,11 @@ FOCUS_JS = """((selector) => {
 # Sign-ins are the person's or the Companion's (blind_fill), never the agent's typing (plan 315). With a selector: is
 # that field a sign-in field ('signin', 'ok' or 'none'), asked before it is focused or cleared. With null: where typed
 # words would go now, followed into open shadow roots and same-origin frames; a frame from another site or a closed
-# component cannot be read, so it is 'unknown'. Run in an isolated world, so the page's own script cannot answer.
+# component cannot be read, so it is 'unknown'. A built-in element that can hold a shadow root (a div, a span, the
+# body...) may hold a closed one that script cannot see: that element itself is the answer, and the browser is asked
+# whether it holds one (DOM.describeNode). Run in an isolated world, so the page's own script cannot answer.
 SIGNIN_JS = """((selector) => {
+  const hosts = /^(article|aside|blockquote|body|div|footer|h[1-6]|header|main|nav|p|section|span)$/;
   const words = /passw(or)?d|passcode|one.?time.?(code|password)|\\botp\\b|verification.?code/i;
   const signin = (e) => e.localName === 'input' && (e.type === 'password'
     || /(^|\\s)(current-password|new-password|one-time-code)(\\s|$)/i.test(e.getAttribute('autocomplete') || '')
@@ -292,7 +295,7 @@ SIGNIN_JS = """((selector) => {
       el = doc.activeElement; continue;
     }
     if (el.localName.includes('-') && !el.isContentEditable) return 'unknown';
-    return 'ok';
+    return hosts.test(el.localName) ? el : 'ok';
   }
   return 'unknown';
 })(%s)"""
@@ -960,15 +963,38 @@ class Browser:
         self._settle()
         return self._with_receipt(before)
 
-    def _signin_guard(self, selector=None):
+    def _signin_guard(self, selector=None, session=None):
         """Refuse (not_allowed) typing into a sign-in field, or where the check cannot see. A failed check, a missing
-        world or an odd answer refuses too: never read as 'not a sign-in'."""
+        world or an odd answer refuses too: never read as 'not a sign-in'. session: the page the words then go to; every
+        question goes to that page, so a page that comes to the front meanwhile (a look at a desk follows a popup while
+        this runs) is never the one asked instead."""
+        sid = session or self.session
         try:
-            frame_id = self.call("Page.getFrameTree").get("frameTree", {}).get("frame", {}).get("id")
-            world = self.call("Page.createIsolatedWorld", {"frameId": frame_id, "grantUniveralAccess": False}) if frame_id else {}
-            answer = self._eval(SIGNIN_JS % json.dumps(selector), context_id=world["executionContextId"], sanitize_errors=True)
+            frame_id = self.call("Page.getFrameTree", target_session=sid).get("frameTree", {}).get("frame", {}).get("id")
+            world = self.call("Page.createIsolatedWorld", {"frameId": frame_id, "grantUniveralAccess": False},
+                              target_session=sid) if frame_id else {}
+            r = self.call("Runtime.evaluate", {"expression": SIGNIN_JS % json.dumps(selector), "returnByValue": False,
+                                               "contextId": world["executionContextId"], "objectGroup": "ov-signin"},
+                          target_session=sid)
+            result = r.get("result") or {}
+            if r.get("exceptionDetails"):
+                answer = None
+            elif result.get("type") == "string":
+                answer = result.get("value")
+            elif result.get("subtype") == "node" and result.get("objectId"):
+                # A div, a span or the body has the focus: a closed shadow root in it is where the words would go.
+                node = self.call("DOM.describeNode", {"objectId": result["objectId"], "depth": 0, "pierce": True},
+                                 target_session=sid)["node"]
+                kinds = [root.get("shadowRootType") for root in node.get("shadowRoots") or []]
+                answer = "unknown" if any(kind != "user-agent" for kind in kinds) else "ok"
+            else:
+                answer = None
         except (BrowserError, KeyError, AttributeError, TypeError):
             answer = None
+        try:
+            self.call("Runtime.releaseObjectGroup", {"objectGroup": "ov-signin"}, target_session=sid)
+        except BrowserError:
+            pass
         if answer in ("ok", "none"):
             return
         if answer == "signin":
@@ -978,9 +1004,11 @@ class Browser:
                            "(a frame from another site, or a closed part of the page)")
 
     def _type(self, text):
-        """Type text where the focus is, after the sign-in check (the twin of fill's: right before the words go)."""
-        self._signin_guard()
-        self.call("Input.insertText", {"text": text})
+        """Type text where the focus is, after the sign-in check (the twin of fill's: right before the words go), on the
+        page that was checked."""
+        sid = self.session
+        self._signin_guard(session=sid)
+        self.call("Input.insertText", {"text": text}, target_session=sid)
 
     def fill(self, selector, text):
         self._need()
@@ -995,13 +1023,14 @@ class Browser:
     def press(self, key):
         self._need()
         code, text = KEY_CODES[key]
+        sid = self.session   # the keys go to the page that was checked
         if text and text.isprintable():
-            self._signin_guard()   # Space types words; Enter and Tab move or send
+            self._signin_guard(session=sid)   # Space types words; Enter and Tab move or send
         before = self._before()
         self._mark()
         base = {"key": key, "code": key if key != "Space" else "Space", "windowsVirtualKeyCode": code, "nativeVirtualKeyCode": code}
-        self.call("Input.dispatchKeyEvent", dict(base, type="keyDown", **({"text": text} if text else {})))
-        self.call("Input.dispatchKeyEvent", dict(base, type="keyUp"))
+        self.call("Input.dispatchKeyEvent", dict(base, type="keyDown", **({"text": text} if text else {})), target_session=sid)
+        self.call("Input.dispatchKeyEvent", dict(base, type="keyUp"), target_session=sid)
         self._settle()
         return self._with_receipt(before)
 
@@ -1130,14 +1159,19 @@ class Browser:
         if key is None:
             raise BrowserError("unsupported", "the key %s is not supported on a browser desk" % parts[-1])
         self.page()
-        if key[3] and key[3].isprintable() and not bits & 7:
-            self._signin_guard()   # a key that types words, checked before any key goes down
+        sid = self.session   # the keys go to the page that was checked
+        name = parts[-1].lower()
+        pastes = (name == "v" and bits & 6) or (name == "insert" and bits & 8)   # ctrl/cmd+v, shift+Insert
+        if (key[3] and key[3].isprintable() and not bits & 7) or pastes:
+            # A key that types words, or a paste (words the agent typed and cut elsewhere), checked before any key goes down
+            self._signin_guard(session=sid)
         before = self._before()
         self._mark()
         held = 0
         for bit, (k, code, vk) in mods:
             held |= bit
-            self.call("Input.dispatchKeyEvent", {"type": "rawKeyDown", "key": k, "code": code, "windowsVirtualKeyCode": vk, "modifiers": held})
+            self.call("Input.dispatchKeyEvent", {"type": "rawKeyDown", "key": k, "code": code, "windowsVirtualKeyCode": vk, "modifiers": held},
+                      target_session=sid)
         k, code, vk, text = key
         typed = text if text and not bits & 7 else ""   # with ctrl, alt or meta held a key types nothing
         down = {"type": "keyDown" if typed else "rawKeyDown", "key": k, "code": code, "windowsVirtualKeyCode": vk, "modifiers": bits}
@@ -1146,11 +1180,13 @@ class Browser:
         command = mac_edit_command(bits, parts[-1], getattr(self, "platform", None))
         if command:
             down["commands"] = [command]
-        self.call("Input.dispatchKeyEvent", down)
-        self.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": k, "code": code, "windowsVirtualKeyCode": vk, "modifiers": bits})
+        self.call("Input.dispatchKeyEvent", down, target_session=sid)
+        self.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": k, "code": code, "windowsVirtualKeyCode": vk, "modifiers": bits},
+                  target_session=sid)
         for bit, (mk, mcode, mvk) in reversed(mods):
             held &= ~bit
-            self.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": mk, "code": mcode, "windowsVirtualKeyCode": mvk, "modifiers": held})
+            self.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": mk, "code": mcode, "windowsVirtualKeyCode": mvk, "modifiers": held},
+                      target_session=sid)
         self._settle(1.0)
         return self._receipt_only(before)
 
