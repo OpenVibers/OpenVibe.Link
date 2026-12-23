@@ -103,3 +103,30 @@ func TestPeersKeepsCurrentGrantsWithAMachineNotListed(t *testing.T) {
 		t.Fatalf("the machine not listed: %+v", pi)
 	}
 }
+
+// A grant only connects two machines through the scopes it carries, and the grant verifier refuses a token with no
+// scope or with one it does not know. Such a grant, or one with no id (nothing can fetch its token), connects nothing:
+// it is never shown as a current grant, and never adds a machine Network did not list.
+func TestPeersLeavesOutGrantsTheVerifierWouldRefuse(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	d := Directory{
+		Self:     "lnk_self0001",
+		Machines: []Machine{{ID: "lnk_nas00001", Name: "NAS", Online: true}},
+		Grants: []Grant{
+			{ID: "grt_none", From: "lnk_self0001", To: "lnk_nas00001", Scopes: []string{}},
+			{ID: "grt_nil", From: "lnk_nas00001", To: "lnk_self0001"},
+			{ID: "grt_admin", From: "lnk_nas00001", To: "lnk_self0001", Scopes: []string{"admin"}},
+			{ID: "grt_mixed", From: "lnk_self0001", To: "lnk_nas00001", Scopes: []string{"screen", "admin"}},
+			{ID: "", From: "lnk_self0001", To: "lnk_nas00001", Scopes: []string{"send"}},
+			{ID: "grt_pi_admin", From: "lnk_pi000001", To: "lnk_self0001", Scopes: []string{"root"}},
+			{ID: "grt_ok", From: "lnk_nas00001", To: "lnk_self0001", Scopes: []string{"agent", "send"}},
+		},
+	}
+	peers := Peers(d, "home.ada.net", "dell-laptop.home.ada.net", now)
+	if len(peers) != 1 {
+		t.Fatalf("a grant the verifier would refuse added a machine: %+v", peers)
+	}
+	if g := peers[0].Grants; len(g) != 1 || g[0].ID != "grt_ok" || len(g[0].Scopes) != 2 {
+		t.Fatalf("want only grt_ok, got %+v", g)
+	}
+}

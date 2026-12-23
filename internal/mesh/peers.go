@@ -3,6 +3,8 @@ package mesh
 import (
 	"sort"
 	"time"
+
+	"github.com/OpenVibers/OpenVibe.Link/internal/access"
 )
 
 // Directory is what Network says about the owner's machines, as the running Link passes it to a preview: this
@@ -69,6 +71,21 @@ func (g Grant) Current(now time.Time) bool {
 	return err == nil && at.After(now)
 }
 
+// Usable says whether the grant names at least one scope and only scopes this Link knows, and has an id: the grant
+// verifier refuses a token with an unknown scope or none, and a grant without an id has no token to fetch. A grant
+// that is not usable connects nothing, so a preview never shows it.
+func (g Grant) Usable() bool {
+	if g.ID == "" || len(g.Scopes) == 0 {
+		return false
+	}
+	for _, s := range g.Scopes {
+		if !access.ValidScope(s) {
+			return false
+		}
+	}
+	return true
+}
+
 // Peers lists the owner's other machines under domain (already checked by Domain) with the current grants between
 // each and this machine (host is this machine's proposed name, for clashes). A current grant with a machine Network did
 // not list is never dropped: that machine is added, marked NotListed, since the grant still connects it. Without Self
@@ -93,7 +110,7 @@ func Peers(d Directory, domain, host string, now time.Time) []Peer {
 		peers = append(peers, p)
 	}
 	for _, g := range d.Grants {
-		if d.Self == "" || !g.Current(now) {
+		if d.Self == "" || !g.Current(now) || !g.Usable() {
 			continue
 		}
 		dir, other := "", ""

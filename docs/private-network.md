@@ -31,8 +31,8 @@ It prints the name this machine would have (`nas.home.your-name.net`), the addre
 record name that would show the domain is yours (`_openvibe.home.your-name.net`). When OpenVibe Link is running and
 paired through Network, it also lists your other paired machines, each with the name it would get, and says which of
 today's access grants would connect it to this machine and in which direction ("this machine may: send it files",
-"NAS may: watch its screen"), or that none would. Revoked and expired grants, and grants between two other machines,
-are left out; a name two machines would share is flagged. Network lists only machines with a Link Send key, so a
+"NAS may: watch its screen"), or that none would. Revoked and expired grants, grants with no scope or one Link does not
+know (the grant verifier refuses those), and grants between two other machines are left out; a name two machines would share is flagged. Network lists only machines with a Link Send key, so a
 current grant with a machine it left out (or another person's) is shown under that machine's id rather than dropped,
 and an answer from Network without the lists is reported as missing, never as "none". It reads the hostname and the machine's own network addresses,
 and asks the running Link (over its local socket) for the list, which the Link reads from Network: id, name and online
