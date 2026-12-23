@@ -362,11 +362,13 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
 - **Needs** Linux with `Xvfb` (Debian/Ubuntu: `apt install xvfb`), `xdotool` for input and ImageMagick `import` or `scrot`
   for screenshots. Not offered elsewhere; `allow_desk: false` turns it off.
 - **Before setup** (`openvibe-link desk check [--json]`), the Link says which routes this Linux computer can offer. It
-  is read-only: it looks at the session's variables and for programs on PATH, and starts, installs and writes nothing.
+  is read-only: it looks at the session's variables and for programs on PATH (the PATH in the plugin's own `env`
+  entries when it has one, since that is where the plugin looks), and starts, installs and writes nothing.
   - **The routes.** It names the desktop and its compositor (Cinnamon's Muffin, GNOME's Mutter, KDE's KWin, sway…)
     and lists three routes, each `ready`, `needs setup`, `unsupported`, `unknown` or `off`. The state is what an agent
     gets now: the computer's prerequisites (`machine`) and the Link's own config (`policy`) together, and each route
-    also shows both apart. No computer plugin (or a disabled one, or a config the plugin refuses) offers nothing, so
+    also shows both apart. No computer plugin (or a disabled one, or a config the plugin refuses at setup: any field, such
+    as a `copilot` that is not true or false or a `browser_egress` it does not know) offers nothing, so
     every route is `off` while the computer's own readiness still shows. At level `observe` (the plugin's default) or
     with a stop latched the screen is `watch only` and the private desk is off (starting one acts); `allow_input: false`
     makes both `watch only`:

@@ -184,3 +184,109 @@ func TestDeskCheckReadsThePolicyAndTheStop(t *testing.T) {
 		t.Errorf("a latched stop: private = %+v", p)
 	}
 }
+
+// A computer plugin that refuses its config at setup offers nothing at all (the SDK sends no capabilities), whatever
+// field it refuses: each config the plugin's own _configure refuses leaves every route off, and the ones it accepts
+// (falsy values read as the default, numbers clamped, an absolute headless shell) do not.
+func TestDeskCheckAConfigThePluginRefusesOffersNothing(t *testing.T) {
+	fakeCinnamon(t, "Xvfb", "openbox", "import", "xdotool")
+	refused := []string{
+		`{"level": "ask", "copilot": "yes"}`,
+		`{"level": "ask", "roots": "~"}`,
+		`{"level": "ask", "roots": [" "]}`,
+		`{"level": "ask", "timeout_s": "30"}`,
+		`{"level": "ask", "max_desks": true}`,
+		`{"level": "ask", "desk_pids": [512]}`,
+		`{"level": "ask", "browser_egress": "direct"}`,
+		`{"level": "ask", "desk_egress": "open"}`,
+		`{"level": "ask", "browser_headless_shell": "chromium"}`,
+		`{"level": "ask", "browser_headless_shell": " auto"}`,
+		`{"level": "ask", "browser_headless_shell": null}`,
+		`{"level": "ask", "desk_stream_detectors": ["face"]}`,
+		`{"level": "ask", "desk_stream_allow_sites": "x"}`,
+		`{"level": "ask", "desk_stream_allow_sites": [""]}`,
+		`{"level": "ask", "desk_shared_kinds": []}`,
+		`{"level": "ask", "desk_shared_kinds": ["robot"]}`,
+		`{"level": "ask", "desk_dir": 5}`,
+		`{"level": "ask", "browser_profile": ["a"]}`,
+		`{"level": "ask", "desk_isolation": "sandbox"}`,
+		`{"level": "trusted", "desk_isolation": "sandbox", "copilot": true}`,
+	}
+	for _, c := range refused {
+		home := t.TempDir()
+		body := `{"plugins": [{"name": "computer", "config": ` + c + `}]}`
+		if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		r := deskJSON(t, "desk", "check", "--json", "--home", home)
+		p, s := deskRoute(t, r, "private"), deskRoute(t, r, "screen")
+		if r.First != "" || p.State != deskready.Off || s.State != deskready.Off || !strings.Contains(s.Policy, "refuses its config") {
+			t.Errorf("%s: first %q, private %+v, screen %+v", c, r.First, p, s)
+		}
+	}
+	accepted := map[string]string{ // config -> the first route
+		`{"level": []}`: "screen", // falsy: observe, watch only
+		`{"level": {}}`: "screen",
+		`{"level": "ask", "timeout_s": 9999, "max_desks": 2.5}`:                                   "private",
+		`{"level": "ask", "browser_headless_shell": false, "desk_egress": false}`:                 "private",
+		`{"level": "ask", "browser_headless_shell": "/opt/shell", "desk_dir": "", "roots": null}`: "private",
+		`{"level": "ask", "desk_stream_allow_sites": null, "desk_stream_detectors": null}`:        "private",
+		`{"level": "ask", "desk_shared_kinds": null, "copilot": null, "browser_profile": 0}`:      "private",
+	}
+	for c, first := range accepted {
+		home := t.TempDir()
+		body := `{"plugins": [{"name": "computer", "config": ` + c + `}]}`
+		if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if r := deskJSON(t, "desk", "check", "--json", "--home", home); r.First != first {
+			t.Errorf("%s: first %q, want %q: %+v", c, r.First, first, r.Routes)
+		}
+	}
+}
+
+// The plugin looks for its programs on the PATH it runs with, and a PATH in its env entries replaces the Link's: the
+// check looks there too, so tools only on the plugin's PATH count, and tools only on the Link's do not.
+func TestDeskCheckLooksOnThePluginsPath(t *testing.T) {
+	bin := t.TempDir()
+	for _, n := range []string{"Xvfb", "openbox", "import", "xdotool"} {
+		if err := os.WriteFile(filepath.Join(bin, n), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(bin, "scrot"), []byte("not a program"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(bin, "grim"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(env string) string {
+		t.Helper()
+		home := t.TempDir()
+		body := `{"plugins": [{"name": "computer", "env": ` + env + `, "config": {"level": "ask"}}]}`
+		if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return home
+	}
+	pathEnv, _ := json.Marshal(map[string]string{"PATH": bin})
+
+	fakeCinnamon(t) // nothing on the Link's own PATH
+	r := deskJSON(t, "desk", "check", "--json", "--home", write(string(pathEnv)))
+	if p := deskRoute(t, r, "private"); p.Machine != deskready.Ready || p.State != deskready.Ready || p.Capture != "import" {
+		t.Errorf("tools on the plugin's PATH: private = %+v", p)
+	}
+
+	fakeCinnamon(t, "Xvfb", "openbox", "import", "xdotool", "scrot", "grim") // everything on the Link's PATH
+	empty, _ := json.Marshal(map[string]string{"PATH": t.TempDir()})
+	r = deskJSON(t, "desk", "check", "--json", "--home", write(string(empty)))
+	if p := deskRoute(t, r, "private"); p.Machine != deskready.NeedsSetup || len(p.Install) != 4 {
+		t.Errorf("an empty plugin PATH: private = %+v", p)
+	}
+	only := map[string]string{"PATH": bin, "WAYLAND_DISPLAY": "wayland-1", "XDG_SESSION_TYPE": "wayland", "SWAYSOCK": "/run/sway"}
+	sway, _ := json.Marshal(only)
+	r = deskJSON(t, "desk", "check", "--json", "--home", write(string(sway)))
+	if s := deskRoute(t, r, "screen"); s.Capture != "" || !slices.Contains(s.Install, "grim") {
+		t.Errorf("a folder named grim is not a program: screen = %+v", s)
+	}
+}

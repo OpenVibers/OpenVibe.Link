@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -67,6 +68,9 @@ func cmdDesk(args []string, stdout, stderr io.Writer) int {
 			return base(k)
 		}
 	}
+	if path, ok := pluginEnv["PATH"]; ok { // and it finds its programs on that PATH, not the Link's
+		e.LookPath = func(n string) bool { return onPath(n, path) }
+	}
 	// A latched stop (or a corrupt latch file, which counts as latched) holds the computer plugin at observe. Opening
 	// the latch only reads it.
 	if l, _ := safety.OpenLatch(paths.LatchFile()); l != nil {
@@ -85,8 +89,9 @@ func cmdDesk(args []string, stdout, stderr io.Writer) int {
 }
 
 // computerPolicy reads the computer plugin's entry the way the plugin reads its own config (plugins/computer
-// _configure): level defaults to observe, allow_desk and allow_input are on unless they are false, and a level or a
-// desk_isolation it would refuse leaves it offering nothing. It also returns the plugin's own env entries.
+// _configure): level defaults to observe, allow_desk and allow_input are on unless they are false, and a config it
+// would refuse at setup (any field computerConfigProblem names) leaves it offering nothing. It also returns the
+// plugin's own env entries.
 func computerPolicy(cfg *config.Config) (deskready.Policy, map[string]string) {
 	p := deskready.Policy{Plugin: deskready.PluginMissing}
 	for _, pc := range cfg.Plugins {
@@ -100,42 +105,186 @@ func computerPolicy(cfg *config.Config) (deskready.Policy, map[string]string) {
 		p = deskready.Policy{Plugin: deskready.PluginOn, AllowDesk: pc.Config["allow_desk"] != false,
 			AllowInput: pc.Config["allow_input"] != false}
 		level, ok := pluginWord(pc.Config["level"], "observe")
-		switch {
-		case !ok || !slices.Contains([]string{"observe", "ask", "trusted", "full"}, level):
+		if !ok || !slices.Contains([]string{"observe", "ask", "trusted", "full"}, level) {
 			p.Plugin, p.Problem = deskready.PluginInvalid, "level is one of observe, ask, trusted, full"
-		default:
-			p.Level = level
+			return p, pc.Env
 		}
-		switch iso, ok := pluginWord(pc.Config["desk_isolation"], "none"); {
-		case p.Plugin == deskready.PluginInvalid:
-		case !ok || iso != "none" && iso != "sandbox":
-			p.Plugin, p.Problem = deskready.PluginInvalid, "desk_isolation is none or sandbox"
-		case iso == "sandbox":
-			p.Shared = true
+		p.Level = level
+		if problem := computerConfigProblem(pc.Config, level); problem != "" {
+			p.Plugin, p.Problem = deskready.PluginInvalid, problem
+			return p, pc.Env
 		}
+		iso, _ := pluginWord(pc.Config["desk_isolation"], "none")
+		p.Shared = iso == "sandbox"
 		return p, pc.Env
 	}
 	return p, nil
 }
 
-// pluginWord is str(config.get(key) or fallback).strip().lower() for a string value: an unset, null or empty value
-// is the fallback (so are false and 0, which Python reads as empty); ok is false for any other value, which the plugin
-// refuses.
-func pluginWord(v any, fallback string) (string, bool) {
+// computerConfigProblem is the first field the computer plugin's _configure refuses (with its own words), or "".
+// The plugin's SDK then sends no capabilities and its setup fails: it offers nothing at all, whatever the machine has.
+// level is the plugin's level, already checked.
+func computerConfigProblem(c map[string]any, level string) string {
+	number := func(names ...string) string { // _int: unset or null is the default; a number (never a bool) is clamped
+		for _, n := range names {
+			switch c[n].(type) {
+			case nil, float64:
+			default:
+				return n + " must be a number"
+			}
+		}
+		return ""
+	}
+	folder := func(name string) bool { // os.path.expanduser(config.get(name) or default): a string when it is set
+		_, isString := c[name].(string)
+		return isString || pyFalsy(c[name])
+	}
+	word := func(name, fallback string, allowed ...string) bool {
+		w, ok := pluginWord(c[name], fallback)
+		return ok && slices.Contains(allowed, w)
+	}
+	if roots, set := c["roots"]; set && roots != nil {
+		list, ok := roots.([]any)
+		if !ok {
+			return "roots is a list of folders"
+		}
+		for _, r := range list {
+			if s, ok := r.(string); !ok || strings.TrimSpace(s) == "" {
+				return "roots is a list of folders"
+			}
+		}
+	}
+	if bad := number("timeout_s", "max_output_bytes", "max_read_bytes", "approval_timeout_s"); bad != "" {
+		return bad
+	}
+	if v := c["desk_stream_allow_sites"]; !pyFalsy(v) {
+		list, ok := v.([]any)
+		if !ok || len(list) > 50 {
+			return "desk_stream_allow_sites is a list of up to 50 URLs"
+		}
+		for _, u := range list {
+			if s, ok := u.(string); !ok || s == "" {
+				return "desk_stream_allow_sites is a list of up to 50 URLs"
+			}
+		}
+	}
+	if v := c["desk_stream_detectors"]; v != nil {
+		known := []string{"password_field", "secret_file", "env_print", "manual", "site"}
+		list, ok := v.([]any)
+		for _, d := range list {
+			if s, isString := d.(string); !isString || !slices.Contains(known, s) {
+				ok = false
+			}
+		}
+		if !ok {
+			return "desk_stream_detectors is a list of " + strings.Join(known, ", ")
+		}
+	}
+	if bad := number("max_desks", "desk_idle_s", "person_quiet_ms", "person_wait_s"); bad != "" {
+		return bad
+	}
+	copilot, isBool := c["copilot"].(bool)
+	if c["copilot"] != nil && !isBool {
+		return "copilot is true or false"
+	}
+	if bad := number("desk_profile_max_mb"); bad != "" {
+		return bad
+	}
+	for _, n := range []string{"desk_dir", "browser_profile"} {
+		if !folder(n) {
+			return n + " is a folder"
+		}
+	}
+	shell, set := c["browser_headless_shell"]
+	if !set {
+		shell = "auto"
+	} else if shell == false {
+		shell = "off"
+	}
+	if s, ok := shell.(string); !ok || strings.TrimSpace(s) == "" || s != "auto" && s != "off" && !strings.HasPrefix(s, "/") {
+		return "browser_headless_shell is auto, off or an absolute path"
+	}
+	if bad := number("browser_idle_s"); bad != "" {
+		return bad
+	}
+	if !word("browser_egress", "public", "public", "open") {
+		return "browser_egress is public or open"
+	}
+	if !word("desk_isolation", "none", "none", "sandbox") {
+		return "desk_isolation is none or sandbox"
+	}
+	if iso, _ := pluginWord(c["desk_isolation"], "none"); iso == "sandbox" {
+		if level != "observe" && level != "trusted" {
+			return "a desk host for other people runs at level trusted (or observe): nobody is at the machine to approve"
+		}
+		if copilot {
+			return "copilot needs a person at the machine to accept each step: a desk host for other people has none"
+		}
+	}
+	if bad := number("desk_memory_mb", "desk_cpu_millis", "desk_disk_mb", "desk_pids"); bad != "" {
+		return bad
+	}
+	if !word("desk_egress", "public", "public", "none") {
+		return "desk_egress is public or none"
+	}
+	if v := c["desk_shared_kinds"]; v != nil {
+		list, ok := v.([]any)
+		ok = ok && len(list) > 0
+		for _, k := range list {
+			if s, isString := k.(string); !isString || s != "browser" && s != "desktop" {
+				ok = false
+			}
+		}
+		if !ok {
+			return "desk_shared_kinds is a list of browser and desktop"
+		}
+	}
+	return number("desk_desktop_memory_mb", "desk_desktop_cpu_millis", "desk_desktop_disk_mb", "desk_desktop_pids")
+}
+
+// pyFalsy is Python's "not value" for a value decoded from JSON.
+func pyFalsy(v any) bool {
 	switch w := v.(type) {
 	case nil:
-		return fallback, true
-	case string:
-		if w == "" {
-			return fallback, true
-		}
-		return strings.ToLower(strings.TrimSpace(w)), true
+		return true
 	case bool:
-		return fallback, !w
+		return !w
 	case float64:
-		return fallback, w == 0
+		return w == 0
+	case string:
+		return w == ""
+	case []any:
+		return len(w) == 0
+	case map[string]any:
+		return len(w) == 0
+	}
+	return false
+}
+
+// pluginWord is str(config.get(key) or fallback).strip().lower(): a falsy value (unset, null, "", false, 0, [] or {})
+// is the fallback; ok is false for any other value that is not a string, which no allowed word ever equals.
+func pluginWord(v any, fallback string) (string, bool) {
+	if pyFalsy(v) {
+		return fallback, true
+	}
+	if w, ok := v.(string); ok {
+		return strings.ToLower(strings.TrimSpace(w)), true
 	}
 	return "", false
+}
+
+// onPath is shutil.which(name) != None on a PATH of the plugin's own (its env entries replace the Link's PATH): an
+// executable file, not a folder, in one of its folders.
+func onPath(name, path string) bool {
+	for _, dir := range filepath.SplitList(path) {
+		if dir == "" {
+			continue
+		}
+		if fi, err := os.Stat(filepath.Join(dir, name)); err == nil && fi.Mode().IsRegular() && fi.Mode()&0o111 != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // leadingGlobals is the index of the first argument after the global flags (--home DIR, --log-level LVL, or their
