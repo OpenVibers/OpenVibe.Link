@@ -69,7 +69,9 @@ Each job handed to this machine adds one assignment receipt: who handed it over 
 `lnk_…` through a grant, which may be another person's), this machine's name, the agent and model of a Codes task (or the artifact of any other job),
 and accepted or refused with the reason, e.g. `Job handed over by you · to studio · Claude Code, model opus ·
 accepted`. A resent job frame, or a relayed job sent again with the same id by the machine that sent it, adds none;
-another machine sending an id already in use gets a refused receipt of its own. The prompt, folder and other
+another machine sending an id already in use gets a refused receipt of its own. A job refused because the worker
+was not ready or shutting down is not remembered, so its next frame is decided again and writes its own receipt. The
+prompt, folder and other
 arguments are never repeated there.
 
 `codes` is the desktop's Codes module: `agents` are the coding CLIs on this machine, read the way OpenVibe.Codes reads

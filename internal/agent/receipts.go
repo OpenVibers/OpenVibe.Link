@@ -3,8 +3,9 @@ package agent
 // Assignment receipts: one line in the window's "What happened here" for each job handed to this machine, written
 // when the job frame is answered. It names who handed the job over, the machine it was handed to, the agent and model
 // (a Codes task) or the artifact (any other job), and whether it was accepted or refused, with the refusal's reason.
-// The time is the line's own. A resent job frame gets the answer it got before and no second receipt. The prompt,
-// the folder and any other argument stay in the job.
+// The time is the line's own. A resent job frame gets the answer it got before and no second receipt, unless its
+// refusal (not ready, shutting down) was not remembered and it is decided again. The prompt, the folder and any other
+// argument stay in the job.
 
 import (
 	"encoding/json"

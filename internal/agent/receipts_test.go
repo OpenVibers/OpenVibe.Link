@@ -135,6 +135,45 @@ func TestRelayedResendWritesNoSecondReceipt(t *testing.T) {
 	}
 }
 
+// TestTransientRefusalRetryWritesItsReceipt: a worker that is not ready or shutting down refuses a job without
+// remembering it (main's rule), so the resent frame is a new decision and the window shows it: the refusal, then the
+// acceptance, for a job from Bot and for one relayed through a grant.
+func TestTransientRefusalRetryWritesItsReceipt(t *testing.T) {
+	for _, fault := range []string{protocol.FaultNotReady, protocol.FaultShuttingDown} {
+		n := receiptAgent()
+		attempts := 0
+		n.jobs.admit = func(protocol.Job, worker.Origin) (string, string) {
+			attempts++
+			if attempts%2 == 1 {
+				return fault, "try again"
+			}
+			return "", ""
+		}
+		bot := receiptCodesJob("job_01JAB2C3D4E5F6G7H8J9K00721", `{"agent":"codex"}`)
+		n.job(protocol.JobRequest{Job: bot})
+		n.job(protocol.JobRequest{Job: bot})
+		if len(n.activity) != 2 || !strings.HasSuffix(n.activity[0].Text, "· accepted") ||
+			!strings.HasSuffix(n.activity[1].Text, "· refused: try again") {
+			t.Fatalf("%s: Bot retry wrote %+v, want refused then accepted", fault, n.activity)
+		}
+
+		fn := receiptCodesJob("job_01JAB2C3D4E5F6G7H8J9K00722", `{}`)
+		fn.Class, fn.Artifact = protocol.ClassFunction, &protocol.Artifact{Name: "thumbnail", Version: "1.2.0"}
+		src := relaySource{to: "lnk_sender", scope: "worker", relay: "rly_one", bodyID: "mrl_one"}
+		if err := n.jobRelayed(protocol.JobRequest{Job: fn, Relayed: true}, src); err == nil || err.Error() != "try again" {
+			t.Fatalf("%s: first relay err %v, want the worker's refusal", fault, err)
+		}
+		src.bodyID = "mrl_two"
+		if err := n.jobRelayed(protocol.JobRequest{Job: fn, Relayed: true}, src); err != nil {
+			t.Fatalf("%s: relayed retry once the worker is ready: %v", fault, err)
+		}
+		if len(n.activity) != 4 || !strings.HasSuffix(n.activity[0].Text, "· accepted") ||
+			!strings.HasSuffix(n.activity[1].Text, "· refused: try again") {
+			t.Fatalf("%s: relayed retry wrote %+v, want refused then accepted", fault, n.activity)
+		}
+	}
+}
+
 func TestReceiptNameKeepsOneShortLine(t *testing.T) {
 	if got := receiptName("  gpt\n5\x00 " + strings.Repeat("x", 80)); strings.ContainsAny(got, "\n\x00") ||
 		!strings.HasPrefix(got, "gpt 5 ") || len([]rune(got)) != receiptFieldMax+1 {

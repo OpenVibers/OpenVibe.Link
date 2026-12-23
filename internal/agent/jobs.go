@@ -46,14 +46,16 @@ func (j *jobs) runtimeClasses() []string {
 }
 
 // request answers a job frame. A job id already answered gets the same answer again, never a second acceptance;
-// a job whose id is malformed is nacked but not remembered, so junk cannot evict real ids.
+// a job whose id is malformed is nacked but not remembered, so junk cannot evict real ids, and a not_ready or
+// shutting_down refusal is not remembered, so the same job is decided again once the worker is ready.
 func (j *jobs) request(r protocol.JobRequest) (answer protocol.Message, accepted bool) {
 	answer, accepted, _ = j.decide(r, "")
 	return answer, accepted
 }
 
 // decide is request for a job handed over by from (the relaying machine, "" for Bot), and fresh says the job was
-// answered now rather than repeated from before.
+// answered now rather than repeated from before. A frame after a refusal that was not remembered is decided again,
+// so it is fresh too.
 func (j *jobs) decide(r protocol.JobRequest, from string) (answer protocol.Message, accepted, fresh bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -71,7 +73,7 @@ func (j *jobs) decide(r protocol.JobRequest, from string) (answer protocol.Messa
 	} else {
 		answer, accepted = protocol.Ack{ID: id}, true
 	}
-	if !protocol.ValidJobID(id) {
+	if !protocol.ValidJobID(id) || (fault == protocol.FaultNotReady || fault == protocol.FaultShuttingDown) {
 		return answer, false, fresh
 	}
 	if len(j.order) >= jobSeenMax {
