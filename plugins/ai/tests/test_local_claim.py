@@ -186,6 +186,28 @@ class LocalClaimTest(unittest.TestCase):
         os.environ["no_proxy"] = "127.0.0.1,localhost"
         self.assertTrue(self.local(self.serve_cfg)["confirmed"])
 
+    def test_the_default_transport_ignores_a_proxy_so_the_claim_follows_it(self):
+        # The plugin's own inference transport uses no proxy, so http_proxy neither carries the prompt nor blocks the
+        # claim. The "proxy" here is a loopback recorder: whatever happens, nothing leaves this machine.
+        proxy, proxy_url, proxy_seen = fixture(["tiny"], "proxied")
+        self.addCleanup(proxy.server_close)
+        self.addCleanup(proxy.shutdown)
+        os.environ["http_proxy"] = proxy_url
+        out = Out()
+        p = Ai()
+        p.log = lambda *a: None
+        self.addCleanup(p.close)
+        Runtime(p, infile=io.StringIO(""), outfile=out)
+        p.served["tiny"] = FakeServed(self.spec, self.url)
+        p.review = current_review()
+        local = p.describe(self.serve_cfg)["ai"]["local"]
+        self.assertEqual((local["confirmed"], local["models"], local["not_confirmed"]), (True, ["tiny"], {}), local)
+        p.active += 1
+        p._reply("direct", {"model": "tiny", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 5, "stream": False})
+        r = out.wait_for("direct")
+        self.assertEqual(r["data"]["message"]["content"], self.word, "the answer came straight from the local server")
+        self.assertEqual(proxy_seen, [], "the proxy saw nothing")
+
     def test_a_server_the_person_runs_is_never_confirmed(self):
         # Even on loopback: Ollama may send a cloud model's prompt to ollama.com, and a gateway to a hosted API.
         cfg = {"endpoint": self.url}
@@ -212,8 +234,13 @@ class LocalClaimTest(unittest.TestCase):
             says = says.lower()
             return [w for w in ("answer on this machine", "answers on this machine", "answered here", "answer here") if w in says]
 
-        for endpoint, models in (("https://api.example.com/openai", ["gpt-x"]), ("http://192.0.2.10:11434", ["llama3"]),
-                                 ("http://127.0.0.1:11434", ["gpt-oss:120b-cloud"])):
+        # A hosted API is refused before contact (main's local-only endpoints), so it describes nothing and claims nothing.
+        hosted = Listed(["gpt-x"])
+        p = Ai(opener=hosted)
+        p.log = lambda *a: None
+        self.assertEqual(p.describe({"endpoint": "https://api.example.com/openai"}), {})
+        self.assertEqual(hosted.asked, [])
+        for endpoint, models in (("http://192.168.1.10:11434", ["llama3"]), ("http://127.0.0.1:11434", ["gpt-oss:120b-cloud"])):
             p = Ai(opener=Listed(models))
             p.log = lambda *a: None
             local = p.describe({"endpoint": endpoint})["ai"]["local"]

@@ -12,8 +12,9 @@ paths are never confirmed:
 * A model server the person runs (Ollama, LM Studio, a gateway), even on loopback. It may pass a prompt on (Ollama's
   cloud models, a gateway to a hosted API), and the plugin cannot see past it.
 * A pool. Its prompt goes to the pool's head, and the work is shared with other machines.
-* Any path while a proxy set for the plugin's process would carry the request (urllib uses ``http_proxy`` even for
-  127.0.0.1 unless ``no_proxy`` names it).
+* Any path while a proxy would carry the request. The plugin's own inference transport ignores every proxy, so this
+  can only happen with another transport (urllib's default uses ``http_proxy`` even for 127.0.0.1 unless ``no_proxy``
+  names it).
 
 Anything that cannot be read counts as not confirmed.
 """
@@ -65,12 +66,20 @@ def _proxied(url):
         return True   # unknown counts as proxied
 
 
-def local_view(models, route, review, version, llama_build):
+def _safe(proxied, url):
+    try:
+        return bool(proxied(url))
+    except Exception:
+        return True   # unknown counts as proxied
+
+
+def local_view(models, route, review, version, llama_build, proxied=_proxied):
     """What describe says about whether prompts stay on this machine (status.capabilities.ai.ai.local).
 
     route(model) is where a prompt for that model goes now: ("served", url), ("server", url), ("pool", url) or
-    ("none", None). → {confirmed, models, not_confirmed: {model: why}, review, says}. confirmed is true only when
-    every model offered now is confirmed."""
+    ("none", None). proxied(url) is whether the transport that sends the prompt would pass it through a proxy: by
+    default urllib's own rule; the plugin's proxy-free inference transport says never. → {confirmed, models,
+    not_confirmed: {model: why}, review, says}. confirmed is true only when every model offered now is confirmed."""
     state = review_state(review, version, llama_build)
     confirmed, why = [], {}
     for model in models:
@@ -86,7 +95,7 @@ def local_view(models, route, review, version, llama_build):
             why[model] = "not_ready"
         elif not _loopback(url):
             why[model] = "not_loopback"
-        elif _proxied(url):
+        elif _safe(proxied, url):
             why[model] = "proxy"
         elif state != "current":
             why[model] = "no_review" if state == "none" else "review_not_current"
