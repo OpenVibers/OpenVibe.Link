@@ -77,6 +77,14 @@ to the shared node and to people's own machines). Name them in the plugin's `ser
   connection, as before.
 - **Health:** the plugin waits for `/health`, restarts a server that exits (with a backoff), and stops them all when it
   stops. Its status says what each model is doing: fetching, starting, ready, or why not.
+- **Fit (plan 243):** the plugin measures before it does anything heavy. A download that would leave less than 512 MB
+  free on the disk is not started (the size is the catalog's, or the server's Content-Length; a download that grows
+  past it is stopped), and a model whose file is larger than the memory free now (`MemAvailable`) is not started:
+  its weights would be read from the disk over and over. Either is a `problem` in words, and nothing is left behind.
+  Each entry of `ai.serving` in `describe` carries `fit`: `file_mb`, `memory_free_mb` and `disk_free_mb` measured when
+  it started (or when it was refused), `rss_mb` (the memory its `llama-server` holds now) while it runs, and `fits`.
+  Only numbers measured on this machine are sent; one it cannot read (memory on a system without `/proc`) is left out.
+  Bot passes them on to OpenVibe.AI with the rest of the machine's status.
 - **Routing:** the `ai` command routes by model alias to that model's server; `models` narrows which of the ready ones
   are offered.
 
