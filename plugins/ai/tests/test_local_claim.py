@@ -194,6 +194,34 @@ class LocalClaimTest(unittest.TestCase):
         local = self.local(cfg)
         self.assertEqual((local["confirmed"], local["not_confirmed"], local["says"]), (False, {"tiny": "own_server"}, privacy.SAYS_NOT_CONFIRMED))
 
+    def test_an_unconfirmed_sentence_never_places_the_answer_on_this_machine(self):
+        # A hosted API, another machine on the LAN and an Ollama cloud model on loopback are all "a server the person
+        # runs": the page shows says, so it must not tell them the model answers on this machine.
+        class Listed:
+            def __init__(self, models):
+                self.asked, self.models = [], models
+
+            def __call__(self, req, timeout=None):
+                url = req.full_url if isinstance(req, urllib.request.Request) else req
+                self.asked.append(url)
+                if not url.endswith("/v1/models"):
+                    raise urllib.error.URLError("stub: only the list answers")
+                return io.BytesIO(json.dumps({"data": [{"id": m} for m in self.models]}).encode())
+
+        def placed(says):
+            says = says.lower()
+            return [w for w in ("answer on this machine", "answers on this machine", "answered here", "answer here") if w in says]
+
+        for endpoint, models in (("https://api.example.com/openai", ["gpt-x"]), ("http://192.0.2.10:11434", ["llama3"]),
+                                 ("http://127.0.0.1:11434", ["gpt-oss:120b-cloud"])):
+            p = Ai(opener=Listed(models))
+            p.log = lambda *a: None
+            local = p.describe({"endpoint": endpoint})["ai"]["local"]
+            self.assertEqual((local["confirmed"], local["not_confirmed"]), (False, {models[0]: "own_server"}), endpoint)
+            self.assertEqual(placed(local["says"]), [], (endpoint, local["says"]))
+        pool = privacy.local_view(["big"], lambda m: ("pool", "http://localhost"), current_review(), VERSION, serve.LLAMA_BUILD)
+        self.assertEqual(placed(pool["says"]), [], pool["says"])
+
     def test_a_pool_is_never_confirmed(self):
         local = privacy.local_view(["big"], lambda m: ("pool", "http://localhost"), current_review(), VERSION, serve.LLAMA_BUILD)
         self.assertEqual((local["confirmed"], local["not_confirmed"]), (False, {"big": "pool"}))

@@ -28,7 +28,9 @@ import urllib.request
 REVIEW = None
 
 SAYS_CONFIRMED = "A privacy review confirmed it: once a prompt for %s reaches this machine, it is answered here and sent nowhere else."
-SAYS_NOT_CONFIRMED = "Your models answer on this machine. It is not confirmed that a prompt stays here, so OpenVibe does not say it does."
+# Said of every path a review has not confirmed, so it names no place: a server the person runs may be a hosted API, another
+# machine or an Ollama cloud model, and a pool shares the work with other machines.
+SAYS_NOT_CONFIRMED = "It is not confirmed where a prompt for your models is answered or that it stays on this machine, so OpenVibe does not say it does."
 SAYS_NONE = "No model answers on this machine now."
 
 
