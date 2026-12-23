@@ -1,6 +1,7 @@
 package network.openvibe.link.ui
 
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -47,15 +48,15 @@ object ActionsRepo {
     val approvals: List<ActionItem>
         get() = doc?.buckets?.values?.flatten()?.filter { it.isApproval && it.isPending }?.sortedByDescending { it.createdAt }.orEmpty()
 
-    /** Whether each answered photo or location is still shared, and the take-back on its way for each. */
-    val shares = TakeBackLedger(mutableStateMapOf())
+    /** Whether each answered photo or location is still shared, the ones this phone answered, and each take-back. */
+    val shares = TakeBackLedger(mutableStateMapOf(), mutableStateListOf())
 
-    /** Answered photo and location requests, newest first: what Approvals may offer to take back. */
+    /**
+     * Answered photo and location requests, newest first: what Approvals may offer to take back. The Dock lists only
+     * what still waits, so these are mostly the ones this phone answered in this session (TakeBack.sharedFrom).
+     */
     val shared: List<ActionItem>
-        get() = doc?.buckets?.values?.flatten()?.filter { TakeBack.offered(it) }
-            ?.sortedByDescending { it.updatedAt ?: it.createdAt }?.take(SHARED_MAX).orEmpty()
-
-    private const val SHARED_MAX = 10
+        get() = TakeBack.sharedFrom(doc?.buckets?.values?.flatten().orEmpty(), shares.answered())
 
     val activity: List<ActionItem>
         get() = doc?.buckets?.values?.flatten()?.sortedByDescending { it.updatedAt ?: it.createdAt }.orEmpty()
@@ -105,6 +106,12 @@ object ActionsRepo {
         }
         return outcome
     }
+
+    /**
+     * Right before a photo or location answer is sent: keep it to offer "Take it back", for the account that was
+     * signed in when the answer began ([at] is [TakeBackLedger.epoch] then; after a sign-out it is dropped).
+     */
+    fun answering(item: ActionItem, at: Int) = shares.remember(item, at, java.time.Instant.now().toString())
 
     fun clear() {
         shares.clear()

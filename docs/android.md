@@ -35,10 +35,13 @@ a key the Android Keystore holds, and nothing on the phone is backed up.
 - **Approvals**: Actor's pending approvals for you. Approve or decline. **Money, passwords, deletions and a send to a
   new recipient ask for a fingerprint, a face or the device credential first** (BIOMETRIC_STRONG, with the device
   credential behind it on Android 11+), and the answer is only sent after it succeeds. Under **What you shared**, a
-  photo or location you shared once has **Take it back** (`POST /api/v1/me/approvals/:id/revoke` on Actor, the same
-  action as its approvals page): Actor deletes the photo or erases the location and tells the agent. A card shows
-  only after Actor says where it stands, so an Actor without taking back shows no button; a failed or lost answer
-  never says "taken back", and a second tap while one is on its way sends nothing.
+  photo or location you shared once from this phone has **Take it back** (`POST /api/v1/me/approvals/:id/revoke` on
+  Actor, the same action as its approvals page): Actor deletes the photo or erases the location and tells the agent.
+  Actor's Action Center lists a request only while it waits, so the phone keeps the last 10 it answered for as long
+  as the app runs and the same account is signed in; one shared in a browser, or before the app restarted, is taken
+  back on its page at openvibe.actor. A card shows only after Actor says where it stands, so an Actor without taking
+  back shows no button; a failed or lost answer never says "taken back", and a second tap while one is on its way
+  sends nothing.
 - **Activity**: the Dock's timeline, read-only.
 - **This phone**: what the phone is paired as, **Stay connected** (a foreground service with a notification you can
   always see and stop), sign-in, and **Unpair**.

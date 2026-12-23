@@ -44,6 +44,16 @@ object TakeBack {
         item.service == "actor" && item.isApproval && item.deviceKind != null && item.state == "approved" &&
             APPROVAL_ID.matches(item.id)
 
+    /**
+     * What Approvals may offer to take back, newest first, at most [max]. Actor's Action Center (the Dock's answer)
+     * lists only the requests that still wait, so an answered photo or location is gone from it the moment it is
+     * answered: the ones this phone answered ([TakeBackLedger.answered]) are what is left to offer. An answered one the
+     * Dock does list (a later Actor) counts once. Each is still shown only after Actor says where it stands ([check]).
+     */
+    fun sharedFrom(dock: List<ActionItem>, answered: List<ActionItem>, max: Int = 10): List<ActionItem> =
+        (dock.filter { offered(it) } + answered.filter { offered(it) })
+            .sortedByDescending { it.updatedAt ?: it.createdAt }.distinctBy { it.id }.take(max)
+
     /** `GET /api/v1/me/approvals/:id`. An Actor without `revoked_at` in its answer cannot take things back yet. */
     fun check(client: OkHttpClient, actor: String, token: String, item: ActionItem): Status {
         if (!offered(item)) return Status.NotOffered
@@ -116,11 +126,31 @@ object TakeBack {
 /**
  * What the phone knows per request, and the one take-back on its way for each. A second tap while one is on its way
  * sends nothing; a check that started before a take-back never shows it as shared again; after sign-out ([clear]) a
- * late answer for the old account is dropped. `statuses` is a Compose state map in the app and a plain map in tests.
+ * late answer for the old account is dropped. `statuses` and `answers` are Compose state in the app and plain
+ * collections in tests.
  */
-class TakeBackLedger(private val statuses: MutableMap<String, TakeBack.Status> = HashMap()) {
+class TakeBackLedger(
+    private val statuses: MutableMap<String, TakeBack.Status> = HashMap(),
+    private val answers: MutableList<ActionItem> = ArrayList(),
+) {
     private val sending = HashSet<String>()
     private var epoch = 0
+
+    /**
+     * A photo or location this phone is about to answer, kept for this session because the Dock stops listing it once
+     * it is answered. Kept before the answer is sent, so an answer whose reply was lost can still be taken back;
+     * Actor's check shows nothing for one it never recorded (still pending there). Dropped after sign-out ([clear]).
+     */
+    @Synchronized fun remember(item: ActionItem, at: Int, now: String) {
+        if (at != epoch) return
+        val answered = item.copy(bucket = "done", state = "approved", updatedAt = now, actions = listOf("open"))
+        if (!TakeBack.offered(answered)) return
+        answers.removeAll { it.id == item.id }
+        answers.add(0, answered)
+        while (answers.size > ANSWERS_MAX) answers.removeAt(answers.size - 1)
+    }
+
+    @Synchronized fun answered(): List<ActionItem> = answers.toList()
 
     @Synchronized fun status(id: String): TakeBack.Status? = statuses[id]
 
@@ -150,5 +180,10 @@ class TakeBackLedger(private val statuses: MutableMap<String, TakeBack.Status> =
         epoch++
         sending.clear()
         statuses.clear()
+        answers.clear()
+    }
+
+    private companion object {
+        const val ANSWERS_MAX = 10
     }
 }

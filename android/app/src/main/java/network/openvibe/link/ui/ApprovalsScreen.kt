@@ -95,10 +95,12 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
             val (item, file) = pending
             if (saved) {
                 working = item.id
+                val at = ActionsRepo.shares.epoch()
                 scope.launch {
                     try {
                         val uri = FileProvider.getUriForFile(context, "${context.packageName}.devicephotos", file)
                         val mediaId = Api.uploadPhoto(item, context, uri)
+                        ActionsRepo.answering(item, at)
                         Api.answerDevice(item, Api.photoAnswer(mediaId))
                         ActionsRepo.refresh()
                         Messages.show("Your photo was shared once.")
@@ -125,9 +127,11 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
                 Messages.show(if (precise) "Precise location was not allowed. You can choose approximate sharing." else "Location was not allowed.")
             } else {
                 working = item.id
+                val at = ActionsRepo.shares.epoch()
                 scope.launch {
                     try {
                         val point = DeviceLocation.once(context, precise)
+                        ActionsRepo.answering(item, at)
                         Api.answerDevice(item, Api.locationAnswer(point, precise))
                         ActionsRepo.refresh()
                         Messages.show("Your location was shared once.")

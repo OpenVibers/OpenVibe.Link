@@ -132,6 +132,47 @@ class TakeBackTest {
         assertEquals(0, actor.requestCount)
     }
 
+    /**
+     * Actor's Action Center (GET /api/v1/actions, what the Dock's answer is made of) lists an approval only while it
+     * waits: once the photo or location is answered it is gone from the Dock. What this phone answered is still offered.
+     */
+    @Test fun aPhotoOrLocationAnsweredHereIsOfferedThoughTheDockNoLongerListsIt() {
+        val ledger = TakeBackLedger()
+        val asked = photo.copy(bucket = "waiting", state = "pending", actions = listOf("open", "decline"))
+        assertTrue("still waiting: nothing to take back", TakeBack.sharedFrom(listOf(asked), ledger.answered()).isEmpty())
+
+        ledger.remember(asked, ledger.epoch(), "2026-12-23T10:00:00Z")
+        val shared = TakeBack.sharedFrom(emptyList(), ledger.answered())
+        assertEquals(listOf(id), shared.map { it.id })
+        reply(200, """{"id":"$id","kind":"device.camera","state":"approved","summary":"Take one photo for your agent","why":"Read the label","precise":false,"agent":"Scout","revoked_at":null}""")
+        assertEquals(TakeBack.Status.Shared, TakeBack.check(client, base, "tok", shared.single()))
+        // The answer never reached Actor (its reply was lost before it was recorded): still pending there, no card.
+        reply(200, """{"id":"$id","kind":"device.camera","state":"pending","revoked_at":null}""")
+        assertEquals(TakeBack.Status.NotOffered, TakeBack.check(client, base, "tok", shared.single()))
+
+        ledger.remember(asked, ledger.epoch(), "2026-12-23T10:05:00Z")
+        ledger.remember(photo.copy(id = "apr_1/../../tasks", state = "pending"), ledger.epoch(), "2026-12-23T10:06:00Z")
+        ledger.remember(photo.copy(summary = "Pay 12 EUR", state = "pending", id = "apr_01J9Z8K4Q7X2M5N8P3R6T0VW3C"), ledger.epoch(), "2026-12-23T10:06:00Z")
+        assertEquals("answered twice, a bad id, not a photo or location: one card", listOf(id), ledger.answered().map { it.id })
+        val fromDock = photo.copy(updatedAt = "2026-12-23T09:00:00Z")
+        assertEquals("one the Dock lists too counts once", 1, TakeBack.sharedFrom(listOf(fromDock), ledger.answered()).size)
+
+        repeat(12) { n -> ledger.remember(asked.copy(id = "apr_01J9Z8K4Q7X2M5N8P3R6T0%04d".format(n)), ledger.epoch(), "2026-12-23T11:%02d:00Z".format(n)) }
+        assertEquals(10, ledger.answered().size)
+        assertEquals("apr_01J9Z8K4Q7X2M5N8P3R6T00011", TakeBack.sharedFrom(emptyList(), ledger.answered()).first().id)
+    }
+
+    @Test fun anAnswerBegunBeforeSignOutIsNotKeptForTheNextAccount() {
+        val ledger = TakeBackLedger()
+        val asked = photo.copy(bucket = "waiting", state = "pending")
+        val at = ledger.epoch()
+        ledger.remember(asked, at, "2026-12-23T10:00:00Z")
+        ledger.clear()
+        assertTrue(ledger.answered().isEmpty())
+        ledger.remember(asked, at, "2026-12-23T10:01:00Z")
+        assertTrue("its answer arrived after sign-out", ledger.answered().isEmpty())
+    }
+
     @Test fun aLateCheckOrAnAnswerAfterSignOutChangesNothing() {
         val ledger = TakeBackLedger()
         val checkAt = ledger.epoch()
