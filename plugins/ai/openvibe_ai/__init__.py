@@ -602,7 +602,11 @@ class Ai(Plugin):
                 state = self.serve_state.get(s["alias"]) or {"state": "waiting"}
             measured, fits = self.serve_fit.get(s["alias"], (None, False))
             fit = served_models.fit_view(measured, fits, running, rss=self.resident)
-            out.append({"model": s["alias"], "embedding": s["embedding"], **state, **({"fit": fit} if fit else {})})
+            # How far below the person's programs its server runs, read from the system while it runs (AW-03).
+            proc = getattr(running, "proc", None)
+            nice = served_models.priority(proc.pid) if running is not None and running.ready and proc is not None and proc.poll() is None else None
+            out.append({"model": s["alias"], "embedding": s["embedding"], **state, **({"fit": fit} if fit else {}),
+                        **({"nice": nice} if nice is not None else {})})
         return out
 
     def _endpoint_for(self, model):

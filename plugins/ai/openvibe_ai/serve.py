@@ -7,7 +7,8 @@ catalog below, or a URL with its sha256), and for each one the plugin
 
 * downloads the GGUF into its state folder, checked against its sha256 (written whole, then moved into place), and
   llama.cpp's pinned CPU build for this machine, checked the same way;
-* runs ``llama-server`` on 127.0.0.1 at a free port (``--embedding`` for an embedding model), held to its threads;
+* runs ``llama-server`` on 127.0.0.1 at a free port (``--embedding`` for an embedding model), held to its threads and
+  below the person's own programs (nice 10, its session group too), so someone at the machine keeps working;
 * waits for /health, restarts it with backoff when it exits, and stops it with the plugin;
 * measures whether it fits before anything heavy happens (plan 243): a download that would not fit on the disk is not
   started, and a model whose file is larger than the memory free now is not started; once it runs, its resident memory
@@ -58,6 +59,9 @@ LLAMA = {
                 "9099b2dd5fbd8391b4e189d78c117d263e4afe23717af92f8349fc1b67e4d40d"),
 }
 LLAMA_BUILD = "b11222"
+# A served model runs below the person's own programs (AW-03): someone at the machine keeps working while it answers,
+# and the model just answers more slowly. 10 is nice(1)'s own default.
+YIELD_NICE = 10
 ALIAS_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789.-_")
 
 
@@ -139,6 +143,32 @@ def resident(pid, proc="/proc"):
     except (OSError, ValueError, IndexError):
         pass
     return None
+
+
+def yielding(argv, which=shutil.which):
+    """argv started under nice(1) at YIELD_NICE, so the server and every thread it makes run below the person's programs.
+    Without nice it starts as it is."""
+    nice = which("nice")
+    return [nice, "-n", str(YIELD_NICE)] + list(argv) if nice else list(argv)
+
+
+def yield_group(pid, proc="/proc"):
+    """Lowers the server's session group too. With Linux's autogroup on, a nice value counts only inside its own group,
+    and the server runs in a session of its own (start_new_session). True when it was set; no autogroup is no change."""
+    try:
+        with open(os.path.join(proc, str(pid), "autogroup"), "w") as f:
+            f.write(str(YIELD_NICE))
+        return True
+    except OSError:
+        return False
+
+
+def priority(pid):
+    """The nice value a running process has now, read from the system (never the one asked for), or None."""
+    try:
+        return os.getpriority(os.PRIO_PROCESS, pid)
+    except (OSError, AttributeError):
+        return None
 
 
 def check_memory(alias, model_path, free=memory_free):
@@ -280,8 +310,9 @@ class Served:
             self.port = free_port()
             started = time.monotonic()
             try:
-                self.proc = self.popen(self.argv(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                       start_new_session=True)
+                self.proc = self.popen(yielding(self.argv()), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, start_new_session=True)
+                yield_group(self.proc.pid)
             except OSError as e:
                 self.problem = "llama-server did not start: %s" % e
                 self.stopping.wait(backoff)

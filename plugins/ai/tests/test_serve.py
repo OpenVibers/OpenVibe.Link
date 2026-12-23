@@ -183,6 +183,17 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(view["fit"], {"file_mb": 0, "memory_free_mb": 0, "fits": False})
         self.assertEqual(p.served, {}, "no server was started")
 
+    def test_a_served_model_starts_below_the_person(self):
+        argv = ["/x/llama-server", "--port", "1"]
+        self.assertEqual(serve.yielding(argv, which=lambda name: "/usr/bin/" + name), ["/usr/bin/nice", "-n", "10"] + argv)
+        self.assertEqual(serve.yielding(argv, which=lambda name: None), argv, "without nice it starts as it is")
+        os.makedirs(os.path.join(self.root, "proc", "42"))
+        self.assertTrue(serve.yield_group(42, proc=os.path.join(self.root, "proc")))
+        with open(os.path.join(self.root, "proc", "42", "autogroup")) as f:
+            self.assertEqual(f.read(), "10")
+        self.assertFalse(serve.yield_group(43, proc=os.path.join(self.root, "proc")), "no autogroup is no change")
+        self.assertEqual(serve.priority(os.getpid()), os.getpriority(os.PRIO_PROCESS, os.getpid()) if hasattr(os, "getpriority") else None)
+
     def test_an_archive_with_a_path_outside_itself_is_refused(self):
         evil = tarball([("../evil", b"x", 0o644)])
         serve.LLAMA["x86_64"] = serve.LLAMA["aarch64"] = ("https://test.invalid/evil.tgz", SHA(evil))

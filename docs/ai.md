@@ -87,6 +87,25 @@ to the shared node and to people's own machines). Name them in the plugin's `ser
   Bot passes them on to OpenVibe.AI with the rest of the machine's status.
 - **Routing:** the `ai` command routes by model alias to that model's server; `models` narrows which of the ready ones
   are offered.
+- **You keep working (AW-03):** each `llama-server` starts under `nice -n 10`, so it and every thread it makes run
+  below your own programs, and its session group is lowered too (Linux's autogroup, where it is on). A model that
+  answers while you work answers more slowly; your programs get the CPU first. Each running entry of `ai.serving`
+  carries `nice`, the value read from the system while it runs (never the one asked for). This is the priority only:
+  a model's memory and disk use are what **Fit** measures.
+
+  Measured by `plugins/ai/tests/test_attended.py`: a throwaway local model server (127.0.0.1 only) keeps 4 busy
+  workers while it answers your own request, and your own CPU work shares one core with them. Someone at the keyboard
+  pauses community requests, never your own; the answer carries a word only that run's local server knows; nothing
+  beyond loopback is asked.
+
+  | Platform | Where | You got, beside one model worker | Without this change |
+  |---|---|---|---|
+  | Linux x86_64 (Intel i7-10750H, 12 threads, kernel 7.0), 2026-12-22 | a test run already at nice 15 beside other work (the model held at 19) | 37% of the shared core vs 16% (2.4×) | 20% vs 20% (1.0×) |
+
+  Only the platform above was measured. At nice 0 against 10 the scheduler's weights give about 9×; that is
+  arithmetic, not a measurement. `serve` runs llama.cpp's Linux builds only, so macOS and Windows have no served
+  model to measure; Linux arm64 was not measured. A model server you start yourself (`endpoint`) runs at the priority
+  you give it.
 
 ## Offer to the network
 
