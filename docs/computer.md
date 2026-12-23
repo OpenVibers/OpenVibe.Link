@@ -115,6 +115,11 @@ A program runs in its own process group with the Link account's rights, at most 
 from `screencapture` (macOS), `grim` (Wayland) or `import`, `scrot` or `gnome-screenshot` (X11), so the Link must run in
 your graphical session for `screen`; without one the plugin simply does not offer it.
 
+`screen_stream`, `desk` and `desk.stream` reach the plugin with only the fields it reads: `action`, `seconds`, `fps`
+and `desk` (`screen_stream`); `action`, `desk`, `kind`, `width`, `height` and `profile` (`desk`); `action`, `desk`,
+`allow_sites`, `up`, `reason` and what the core adds, `sid`, `visibility` and `title` (`desk.stream`). Any other
+field, a misspelled one too, is refused with `bad_value` naming it, before the owner is asked or anything starts.
+
 ### The person always wins (Link automations step 2)
 
 Input on the person's own screen (not a desk) waits until their keyboard and mouse have been still for

@@ -200,6 +200,16 @@ BROWSER_ACTS = frozenset({"open", "page_check", "click", "fill", "press", "back"
 COPILOT_BROWSER = frozenset({"open", "page_check", "click", "fill", "press", "back"})
 MAX_URL = 2048
 MAX_DESK_PROGRAMS = 16
+# The fields screen_stream, desk and desk.stream read (plan item 13). Any other field is refused with bad_value before
+# the command is checked further, asked about or run, never ignored: a "secconds" would stream for the default ten
+# minutes and a "widht" start a 1280 px desk. desk is OpenVibe.Bot's bot.command@1 list; screen_stream and desk.stream
+# come from the core, which adds the sid of the stream it registered to every desk.stream start, stop and curtain, and
+# the visibility and title it created on Live to a start (the plugin does not use those two).
+STREAM_DESK_FIELDS = {
+    "screen_stream": frozenset({"action", "seconds", "fps", "desk"}),
+    "desk": frozenset({"action", "desk", "kind", "width", "height", "profile"}),
+    "desk.stream": frozenset({"action", "desk", "allow_sites", "visibility", "title", "sid", "up", "reason"}),
+}
 PROFILE_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,23}$")
 SESSION_COOKIES = "ov-session-cookies.json"   # in a kept profile: the cookies that end with the browser
 # What a kept profile leaves out: caches, crash reports, locks and the last session's tabs (a desk opens on a blank page).
@@ -1081,6 +1091,7 @@ class Computer(Plugin):
         if not isinstance(v, dict):
             raise Fault("bad_value", "value must be an object")
         level = self.effective_level()
+        self._stream_desk_fields(cmd.kind, v)   # before the desk is looked up, the owner is asked or anything runs
         if self._shared():
             self._shared_check(cmd.kind, v)
             if v.get("copilot") is True:
@@ -1165,6 +1176,18 @@ class Computer(Plugin):
             run, summary = self._exec_op(cmd, v, level)
             return self._act(cmd, level, run, summary, threaded=True)
         raise Fault("unsupported", "kind %s not supported" % cmd.kind)
+
+    @staticmethod
+    def _stream_desk_fields(kind, v):
+        """Refuse a screen_stream, desk or desk.stream command that carries a field its kind does not read, naming the
+        field (escaped, at most three). Only names are checked, never values, so nothing a caller sent is repeated."""
+        known = STREAM_DESK_FIELDS.get(kind)
+        if known is None:
+            return
+        unknown = sorted(str(k) for k in v if k not in known)
+        if unknown:
+            named = ", ".join(_plain(k)[:40] for k in unknown[:3]) + (" …" if len(unknown) > 3 else "")
+            raise Fault("bad_value", "%s does not take %s: it takes %s" % (kind, named, ", ".join(sorted(known))))
 
     def _shared_check(self, kind, v):
         """On a desk host for other people: browser desks (started without a kept profile) and the commands that act on
