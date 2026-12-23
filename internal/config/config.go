@@ -126,6 +126,9 @@ type Config struct {
 	// AgentsTalk lets this machine register its local CLIs and receive agent tasks.
 	// The owner must turn it on explicitly; the default is false.
 	AgentsTalk bool `json:"agents_talk,omitempty"`
+	// FileSend lets an agent send one file from this computer to another of the owner's own machines (fs send,
+	// through Link Send). Off unless the owner sets it here.
+	FileSend bool `json:"file_send,omitempty"`
 }
 
 // PartyPoolConfig is this machine's part in OpenVibe's own computer pool: the Link asks Chat, as this machine, what
