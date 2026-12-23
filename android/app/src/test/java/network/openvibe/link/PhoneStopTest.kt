@@ -76,6 +76,36 @@ class PhoneStopTest {
         assertFalse(PhoneStop.sendsPresence(false, ""))
     }
 
+    @Test fun aStopTurnedOnWhileTheTokenWaitsSendsNothing() {
+        var stopped = false
+        var sent = false
+        // The token refresh is slow, and the person turns the stop on before it returns.
+        val out = PhoneStop.whileAllowed({ !stopped }, { stopped = true; "token" }) { sent = true; "sent" }
+        assertNull(out)
+        assertFalse("nothing leaves the phone once the stop is on", sent)
+    }
+
+    @Test fun aStopAlreadyOnDoesNotReadTheToken() {
+        var read = false
+        assertNull(PhoneStop.whileAllowed({ false }, { read = true; "token" }) { "sent" })
+        assertFalse(read)
+    }
+
+    @Test fun withTheStopOffTheAnswerGoesWithTheToken() {
+        assertEquals("sent with token", PhoneStop.whileAllowed({ true }, { "token" }) { "sent with $it" })
+    }
+
+    @Test fun everySendAsksTheStopAfterTheToken() {
+        val api = File("src/main/java/network/openvibe/link/data/Api.kt").readText()
+        for (name in listOf("devicePresence", "answerDevice", "uploadPhoto")) {
+            val body = api.substringAfter("suspend fun $name(").substringBefore("\n    fun ").substringBefore("\n    suspend fun ")
+            val guard = body.indexOf("PhoneStop.whileAllowed(")
+            assertTrue("$name sends through PhoneStop.whileAllowed", guard >= 0)
+            assertTrue("$name reads the token inside the guard", body.indexOf("Session.token()") > guard)
+            assertTrue("$name sends inside the guard", body.indexOf("client.newCall(") > guard)
+        }
+    }
+
     @Test fun theAppUsesTheseRules() {
         val data = File("src/main/java/network/openvibe/link/data")
         val presence = File(data, "Api.kt").readText().substringAfter("suspend fun devicePresence(").substringBefore("Session.token()")

@@ -40,8 +40,9 @@ a key the Android Keystore holds, and nothing on the phone is backed up.
   always see and stop), **Stop agents on this phone**, sign-in, and **Unpair**.
 
 **Stop agents on this phone** is off until you turn it on. While it is on, the app sends no photo and no location to
-any agent: the buttons are greyed out, and the app refuses the answer itself before anything is sent. **Decline**
-still works. The switch is saved as soon as you flip it, so closing the app, a crash or a reboot leaves it on until
+any agent: the buttons are greyed out, and the app refuses the answer itself before anything is sent. It asks
+the switch again right before each send, so a stop turned on while an answer waits for the sign-in to refresh still
+holds. **Decline** still works. The switch is saved as soon as you flip it, so closing the app, a crash or a reboot leaves it on until
 you turn it off; if the phone cannot save it, the switch stays as it was and says so. While it is on, the phone stops
 telling Actor it is online, so within a minute Actor refuses a camera or location request aimed at this phone instead
 of making the agent wait for it. The Stay connected notification says "Agents stopped" meanwhile. While it is on (or

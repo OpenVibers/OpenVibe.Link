@@ -15,6 +15,18 @@ object PhoneStop {
     fun refusal(stopped: Boolean, item: ActionItem, decision: String?): String? =
         if (stopped && item.deviceKind != null && decision != "decline") REFUSED else null
 
+    /**
+     * Runs [send] with the token only if [allowed] still holds once the token is in hand; null when it does not. Reading
+     * the token can wait many seconds on a refresh, and the person may turn the stop on meanwhile, so [allowed] is asked
+     * before the token and again right before [send]: nothing leaves the phone once the stop is on.
+     */
+    inline fun <T> whileAllowed(allowed: () -> Boolean, token: () -> String, send: (String) -> T): T? {
+        if (!allowed()) return null
+        val held = token()
+        if (!allowed()) return null
+        return send(held)
+    }
+
     /** Actor's approval page for one camera or location request, built from the app's own constant, never an href. */
     fun browserPage(item: ActionItem): String? {
         if (item.service != "actor" || item.deviceKind == null || !ID.matches(item.id)) return null

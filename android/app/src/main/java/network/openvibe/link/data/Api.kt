@@ -110,13 +110,14 @@ object Api {
      * treats the phone as offline after 60 seconds without one.
      */
     suspend fun devicePresence(deviceId: String) = withContext(Dispatchers.IO) {
-        if (!PhoneStop.sendsPresence(Store.agentsStopped, deviceId)) return@withContext
-        val token = Session.token() ?: return@withContext
         val body = JSONObject().put("device_id", deviceId).toString()
-        val request = Request.Builder().url("$ACTOR/api/v1/me/devices/presence")
-            .header("Authorization", "Bearer $token")
-            .post(body.toRequestBody(JSON_TYPE)).build()
-        client.newCall(request).execute().use { /* a missed heartbeat makes the phone offline after a minute */ }
+        PhoneStop.whileAllowed({ PhoneStop.sendsPresence(Store.agentsStopped, deviceId) },
+            { Session.token() ?: return@withContext }) { token ->
+            val request = Request.Builder().url("$ACTOR/api/v1/me/devices/presence")
+                .header("Authorization", "Bearer $token")
+                .post(body.toRequestBody(JSON_TYPE)).build()
+            client.newCall(request).execute().use { /* a missed heartbeat makes the phone offline after a minute */ }
+        }
     }
 
     /** Answer one Actor approval as the person themself (the same decision /me/approvals makes). */
@@ -155,22 +156,23 @@ object Api {
     /** Device answers bypass Network's approve/decline shortcut: Actor checks the one photo or location itself. */
     suspend fun answerDevice(item: ActionItem, answer: JSONObject) = withContext(Dispatchers.IO) {
         if (item.service != "actor" || item.deviceKind == null) throw ApiException("This is not a device request.")
-        PhoneStop.refusal(Store.agentsStopped, item, answer.optString("decision"))?.let { throw ApiException(it) }
-        val token = Session.token() ?: throw ApiException("Sign in to answer your agent.")
-        val request = Request.Builder().url("$ACTOR/api/v1/me/approvals/${item.id}/answer")
-            .header("Authorization", "Bearer $token").header("Accept", "application/json")
-            .post(answer.toString().toRequestBody(JSON_TYPE)).build()
-        client.newCall(request).execute().use { response ->
-            val text = response.body?.string().orEmpty()
-            if (!response.isSuccessful) throw ApiException(problem(text) ?: "Actor answered ${response.code}.")
-        }
+        val decision = answer.optString("decision")
+        PhoneStop.whileAllowed({ PhoneStop.refusal(Store.agentsStopped, item, decision) == null },
+            { Session.token() ?: throw ApiException("Sign in to answer your agent.") }) { token ->
+            val request = Request.Builder().url("$ACTOR/api/v1/me/approvals/${item.id}/answer")
+                .header("Authorization", "Bearer $token").header("Accept", "application/json")
+                .post(answer.toString().toRequestBody(JSON_TYPE)).build()
+            client.newCall(request).execute().use { response ->
+                val text = response.body?.string().orEmpty()
+                if (!response.isSuccessful) throw ApiException(problem(text) ?: "Actor answered ${response.code}.")
+            }
+        } ?: throw ApiException(PhoneStop.REFUSED)
     }
 
     /** The system camera's one output; Actor validates, strips metadata and binds it to this approval. */
     suspend fun uploadPhoto(item: ActionItem, context: Context, uri: Uri): String = withContext(Dispatchers.IO) {
         if (item.deviceKind != "camera") throw ApiException("This is not a photo request.")
         PhoneStop.refusal(Store.agentsStopped, item, "answer")?.let { throw ApiException(it) }
-        val token = Session.token() ?: throw ApiException("Sign in to send your photo.")
         val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
             val output = ByteArrayOutputStream()
             val chunk = ByteArray(64 * 1024)
@@ -183,15 +185,18 @@ object Api {
             output.toByteArray()
         } ?: throw ApiException("The camera did not return a photo.")
         if (bytes.isEmpty()) throw ApiException("The camera did not return a photo.")
-        val request = Request.Builder().url("$ACTOR/api/v1/me/approvals/${item.id}/photo")
-            .header("Authorization", "Bearer $token").header("Accept", "application/json")
-            .post(bytes.toRequestBody("image/jpeg".toMediaType())).build()
-        client.newCall(request).execute().use { response ->
-            val text = response.body?.string().orEmpty()
-            if (!response.isSuccessful) throw ApiException(problem(text) ?: "Actor answered ${response.code}.")
-            JSONObject(text).optString("media_id").takeIf { it.startsWith("med_") }
-                ?: throw ApiException("Actor did not return a photo id.")
-        }
+        PhoneStop.whileAllowed({ PhoneStop.refusal(Store.agentsStopped, item, "answer") == null },
+            { Session.token() ?: throw ApiException("Sign in to send your photo.") }) { token ->
+            val request = Request.Builder().url("$ACTOR/api/v1/me/approvals/${item.id}/photo")
+                .header("Authorization", "Bearer $token").header("Accept", "application/json")
+                .post(bytes.toRequestBody("image/jpeg".toMediaType())).build()
+            client.newCall(request).execute().use { response ->
+                val text = response.body?.string().orEmpty()
+                if (!response.isSuccessful) throw ApiException(problem(text) ?: "Actor answered ${response.code}.")
+                JSONObject(text).optString("media_id").takeIf { it.startsWith("med_") }
+                    ?: throw ApiException("Actor did not return a photo id.")
+            }
+        } ?: throw ApiException(PhoneStop.REFUSED)
     }
 
     fun photoAnswer(mediaId: String): JSONObject = JSONObject().put("decision", "answer")
