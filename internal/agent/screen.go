@@ -78,7 +78,15 @@ type screenValue struct {
 	PublishKey string `json:"publish_key"`
 	Seconds    *int   `json:"seconds"`
 	FPS        *int   `json:"fps"`
+	// Desk is the desk the live screen shows (private or desk-<name>; main or empty: the person's own screen).
+	Desk string `json:"desk"`
 }
+
+// screenDesk is a desk name as the plugin and Bot spell it.
+var screenDesk = regexp.MustCompile(`^(main|private|desk-[a-z0-9][a-z0-9-]{0,23})$`)
+
+// screenFields are the fields screen_stream reads; any other is refused before anything starts (plan item 13).
+var screenFields = []string{"action", "whip_url", "publish_key", "seconds", "fps", "desk"}
 
 // screenNative is the plugin's answer when ov-desk can show the screen itself: the program, the X display and its
 // authority file. The core runs it (`ov-desk stream`) instead of encoding the plugin's JPEG frames.
@@ -134,6 +142,14 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 		nack(protocol.FaultBadValue, "value must be {action, …}")
 		return
 	}
+	if msg := unknownFields(protocol.KindScreenStream, c.Value, screenFields...); msg != "" {
+		nack(protocol.FaultBadValue, msg)
+		return
+	}
+	if v.Desk != "" && !screenDesk.MatchString(v.Desk) {
+		nack(protocol.FaultBadValue, "desk is main, private or desk-<name>")
+		return
+	}
 	p := n.mgr.Route(protocol.KindScreenStream, c.Target, "")
 	switch v.Action {
 	case "stop":
@@ -181,8 +197,13 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 		nack(protocol.FaultUnsupported, "no driver on this device captures the screen (the computer plugin is off)")
 		return
 	}
-	// The plugin never sees the URL or the key.
-	toPlugin, _ := json.Marshal(map[string]any{"action": "start", "seconds": seconds, "fps": fps})
+	// The plugin never sees the URL or the key. It does see the desk: a desk's live screen is that desk's, never the
+	// person's own screen.
+	start := map[string]any{"action": "start", "seconds": seconds, "fps": fps}
+	if v.Desk != "" && v.Desk != "main" {
+		start["desk"] = v.Desk
+	}
+	toPlugin, _ := json.Marshal(start)
 	wait := p.Begin(n.ctx, c.ID, protocol.KindScreenStream, toPlugin, 15000)
 	key := credentials.NewSecret(v.PublishKey)
 	go func() {

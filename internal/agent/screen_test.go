@@ -3,6 +3,7 @@
 package agent
 
 import (
+	"encoding/json"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -138,6 +140,65 @@ func TestScreenStreamRefusesBadTargets(t *testing.T) {
 	if st := e.node.Status().Screen.State; st != video.StateOff {
 		t.Fatalf("%q", st)
 	}
+}
+
+// Plan item 13: the core rebuilds screen_stream and desk.stream before the plugin sees them, so it refuses a field
+// those kinds do not read, naming it, before anything streams or Live is asked: a "secconds" streamed for the default
+// ten minutes and an "allow_site" streamed with the machine's own allow list. A desk's live screen is that desk's: the
+// desk reaches the plugin (a desk that does not run is refused), never the person's own screen instead.
+func TestScreenAndDeskStreamRefuseUnknownFieldsAndShowTheDeskTheyName(t *testing.T) {
+	e := startScreenNode(t, "trusted")
+	whip, url := screenWHIP(t)
+	start := func(extra map[string]any) map[string]any {
+		v := map[string]any{"action": "start", "whip_url": url, "publish_key": "ork_screen_test_key"}
+		for k, x := range extra {
+			v[k] = x
+		}
+		return v
+	}
+	for i, c := range []struct {
+		kind  string
+		value map[string]any
+		want  string
+	}{
+		{protocol.KindScreenStream, start(map[string]any{"secconds": 60}), "screen_stream does not take secconds: it takes action, desk, fps, publish_key, seconds, whip_url"},
+		{protocol.KindScreenStream, start(map[string]any{"Seconds": 60}), "screen_stream does not take Seconds:"},
+		{protocol.KindScreenStream, start(map[string]any{"a": 1, "b": 2, "c": 3, "\x1b[2Jd\u202e": 4}), "screen_stream does not take \\x1b[2Jd\\u202e, a, b …:"},
+		{protocol.KindScreenStream, map[string]any{"action": "stop", "sid": "s1"}, "screen_stream does not take sid:"},
+		{protocol.KindDeskStream, map[string]any{"action": "start", "desk": "desk-a", "allow_site": []string{"https://a.example"}}, "desk.stream does not take allow_site: it takes action, allow_sites, desk, reason, task, title, up, visibility"},
+		{protocol.KindDeskStream, map[string]any{"action": "stop", "force": true}, "desk.stream does not take force:"},
+		{protocol.KindDeskStream, map[string]any{"action": "curtain", "up": true, "password": "s3cret"}, "desk.stream does not take password:"},
+	} {
+		r := e.computerCmd("u"+string(rune('0'+i)), c.kind, c.value, 10*time.Second)
+		n, ok := r.(protocol.Nack)
+		if !ok || n.FaultCode != protocol.FaultBadValue || !strings.Contains(n.Message, c.want) {
+			t.Fatalf("%s %v: %#v, want bad_value %q", c.kind, c.value, r, c.want)
+		}
+		if strings.Contains(n.Message, "s3cret") || strings.Contains(n.Message, "a.example") || strings.Contains(n.Message, "\x1b") {
+			t.Fatalf("a value or a raw control character was repeated: %q", n.Message)
+		}
+	}
+	if st := e.node.Status().Screen.State; st != video.StateOff || whip.Packets.Load() != 0 {
+		t.Fatalf("a refused command streamed: %q, %d packets", st, whip.Packets.Load())
+	}
+
+	r := e.computerCmd("d1", protocol.KindScreenStream, start(map[string]any{"desk": "desk-gone"}), 20*time.Second)
+	if c := nackCode(r); c != protocol.FaultNotReady {
+		b, _ := json.Marshal(r)
+		t.Fatalf("a desk that does not run, want the plugin's not_ready: %s", b)
+	}
+	if st := e.node.Status().Screen.State; st != video.StateOff {
+		t.Fatalf("the person's own screen went live instead of the desk: %q", st)
+	}
+	if c := nackCode(e.computerCmd("d2", protocol.KindScreenStream, start(map[string]any{"desk": "Desk A"}), 10*time.Second)); c != protocol.FaultBadValue {
+		t.Fatalf("a desk name that is none: %q", c)
+	}
+	// Every field Bot sends still gets through: desk main is the person's own screen.
+	d := dataOf(t, e.computerCmd("ok", protocol.KindScreenStream, start(map[string]any{"seconds": 60, "fps": 2, "desk": "main"}), 20*time.Second))
+	if d["streaming"] != true {
+		t.Fatalf("%+v", d)
+	}
+	dataOf(t, e.computerCmd("ok-stop", protocol.KindScreenStream, map[string]any{"action": "stop"}, 10*time.Second))
 }
 
 // The live screen through ov-desk (Link v0.75): on an X11 session with ov-desk the plugin answers native and the core

@@ -115,10 +115,13 @@ A program runs in its own process group with the Link account's rights, at most 
 from `screencapture` (macOS), `grim` (Wayland) or `import`, `scrot` or `gnome-screenshot` (X11), so the Link must run in
 your graphical session for `screen`; without one the plugin simply does not offer it.
 
-`screen_stream`, `desk` and `desk.stream` reach the plugin with only the fields it reads: `action`, `seconds`, `fps`
-and `desk` (`screen_stream`); `action`, `desk`, `kind`, `width`, `height` and `profile` (`desk`); `action`, `desk`,
-`allow_sites`, `up`, `reason` and what the core adds, `sid`, `visibility` and `title` (`desk.stream`). Any other
-field, a misspelled one too, is refused with `bad_value` naming it, before the owner is asked or anything starts.
+`screen_stream`, `desk` and `desk.stream` take only the fields they read. The core checks `screen_stream` (`action`,
+`whip_url`, `publish_key`, `seconds`, `fps`, `desk`) and `desk.stream` (`action`, `title`, `task`, `visibility`,
+`allow_sites`, `desk`, `up`, `reason`) as the caller sent them, before it rebuilds them for the plugin; the plugin
+checks `desk` (`action`, `desk`, `kind`, `width`, `height`, `profile`) and again what the core passes on. Any other
+field, a misspelled one too, is refused with `bad_value` naming it, before Live or the owner is asked or anything
+starts. A `screen_stream` start's `desk` reaches the plugin: a desk's live screen shows that desk (refused while it
+does not run), never the person's own screen.
 
 ### The person always wins (Link automations step 2)
 
