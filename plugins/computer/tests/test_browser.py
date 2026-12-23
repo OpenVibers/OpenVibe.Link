@@ -591,6 +591,17 @@ class ReceiptTest(unittest.TestCase):
         self.assertEqual(len(long["appeared"][0]), 160)
 
 
+class RefusedTest(unittest.TestCase):
+    def test_a_covering_element_is_named_only_when_its_tag_and_role_are_plain(self):
+        from openvibe_computer.browser import refused
+        self.assertIsNone(refused({"state": "done"}, "#a", "clicked"))
+        self.assertEqual(refused(None, "#a", "clicked").message, "nothing on the page matches #a", "an odd answer is no match, never done")
+        self.assertEqual(refused({"state": "covered", "by": {"tag": "my-pop", "role": "dialog"}}, "#a", "clicked").message,
+                         "covered: #a is under another element (my-pop (dialog)): close that first; nothing was clicked")
+        odd = refused({"state": "covered", "by": {"tag": "div onclick=x", "role": "a\nb"}}, "#a", "clicked").message
+        self.assertEqual(odd, "covered: #a is under another element: close that first; nothing was clicked")
+
+
 class PageKeysTest(unittest.TestCase):
     """A browser desk's keys (Desks plan D2): xdotool's names, pressed on the page as the browser's own key events."""
 
@@ -688,6 +699,17 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 b"<input type='email' placeholder='Email'><input type='checkbox' checked><a href='/two'>Second page</a>"
                 b"<button style='display:none'>Hidden</button><div id='rows'></div>"
                 b"<script>document.getElementById('go').onclick = () => { document.getElementById('rows').insertAdjacentHTML('beforeend', '<p>Row added</p>'); document.querySelector('p').remove(); };</script>",
+        # Plan item 23: controls a person could not use. Every click that lands writes its button's id into #log.
+        "/blocked": b"<!doctype html><title>Blocked</title><p id=log></p>"
+                    b"<button id=off disabled>Pay</button><button id=aria aria-disabled=true>Send</button>"
+                    b"<fieldset disabled><input id=inset></fieldset>"
+                    b"<div style='position:relative'><button id=save>Save</button>"
+                    b"<div role=listbox style='position:absolute;inset:-20px;background:#fff'>Suggestion secret-word</div></div>"
+                    b"<a id=far href='https://elsewhere.invalid/' style='display:none'>Next</a><a id=near href='/two'>Next</a>"
+                    b"<input id=ro readonly value=kept><input id=box type=checkbox>"
+                    b"<input id=thief><input id=other><input id=ok>"
+                    b"<script>for (const b of document.querySelectorAll('button')) b.addEventListener('click', () => { log.textContent += b.id + ' '; });"
+                    b"thief.addEventListener('focus', () => other.focus());</script>",
     }
 
     def do_GET(self):
@@ -784,6 +806,45 @@ class RealBrowserTest(unittest.TestCase):
         self.assertTrue(shot["content_b64"])
         b.close()
         self.assertFalse(b.alive())
+
+    def test_a_click_or_fill_on_a_control_a_person_could_not_use_is_refused_by_name(self):
+        # Plan item 23: el.click() on a disabled or covered button and typing into a field that never took the focus
+        # used to answer done. Each is now refused with its state first, and nothing happens on the page.
+        srv = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        base = "http://127.0.0.1:%d" % srv.server_address[1]
+        profile = __import__("tempfile").mkdtemp(prefix="ov-browser-")
+        self.addCleanup(lambda: shutil.rmtree(profile, ignore_errors=True))
+        b = Browser(self.binary(), profile, extra_args=["--no-sandbox"] if os.environ.get("CI") else [])
+        self.addCleanup(b.close)
+        b.open(base + "/blocked")
+
+        def refusal(act):
+            with self.assertRaises(BrowserError) as e:
+                act()
+            self.assertEqual(e.exception.code, "bad_value")
+            return e.exception.message
+
+        self.assertEqual(refusal(lambda: b.click(selector="#off")), "disabled: #off is turned off (disabled) on the page; nothing was clicked")
+        self.assertTrue(refusal(lambda: b.click(text="Send")).startswith("disabled: 'Send' "), "aria-disabled counts")
+        covered = refusal(lambda: b.click(selector="#save"))
+        self.assertEqual(covered, "covered: #save is under another element (div (listbox)): close that first; nothing was clicked")
+        self.assertNotIn("secret-word", covered, "the covering element is named by tag and role, never its words")
+        self.assertEqual(b._eval("log.textContent"), "", "no refused click reached the page")
+        self.assertTrue(refusal(lambda: b.click(selector="#far")).startswith("hidden: #far "))
+        # A hidden twin is passed over for the shown match, and the origins check picks that same link.
+        self.assertEqual(b.click_href(text="Next"), base + "/two")
+        for selector, state in (("#inset", "disabled"), ("#ro", "read_only"), ("#box", "not_text"), ("#thief", "not_focused")):
+            self.assertTrue(refusal(lambda: b.fill(selector, "typed words")).startswith(state + ": " + selector + " "), selector)
+        self.assertEqual(b._eval("[ro.value, other.value, thief.value]"), ["kept", "", ""], "no refused fill typed anywhere")
+        self.assertEqual(b.fill("#ok", "typed words")["receipt"], {"outcome": "input_sent"})
+        self.assertEqual(b._eval("ok.value"), "typed words")
+        self.assertEqual(refusal(lambda: b.click(selector="#none")), "nothing on the page matches #none")
+        b._eval("document.querySelector('[role=listbox]').remove()")
+        b.click(selector="#save")
+        self.assertEqual(b._eval("log.textContent"), "save ", "once uncovered, the same click lands")
+        self.assertEqual(b.click(text="Next")["title"], "Two", "a text click follows the shown link")
 
     def test_a_page_check_draws_the_page_as_a_phone_and_a_desktop(self):
         # Plan §AD.25 (Design's eyes): one page at 390 and 1280 px, dark and light: what sticks out, small targets on a

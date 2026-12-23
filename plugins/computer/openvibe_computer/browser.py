@@ -246,47 +246,107 @@ def receipt(before, after):
     gone = len([l for l in old_set if l not in new_set])
     return {"url_changed": before.get("url") != after.get("url"), "appeared": appeared, "gone": gone}
 
-CLICK_JS = """((selector, text) => {
-  let el = null;
-  if (selector) el = document.querySelector(selector);
+# The element a click acts on (the click and the origins gate below pick it the same way): by selector, or the button
+# or link whose words match. Among several matches the first one shown on the page wins, so a hidden twin (a closed
+# phone menu's copy of a link) is not clicked in its place; when none is shown, the first match is reported hidden.
+PICK_JS = """
+  const shown = (e) => { const r = e.getClientRects(); if (!r.length) return false; const cs = getComputedStyle(e); return cs.visibility !== 'hidden' && cs.display !== 'none'; };
+  let found = [];
+  if (selector) found = [...document.querySelectorAll(selector)];
   else {
     const want = text.trim().toLowerCase();
     const items = [...document.querySelectorAll('a, button, [role=button], input[type=submit], input[type=button], summary, label')];
-    el = items.find((e) => (e.innerText || e.value || e.getAttribute('aria-label') || '').trim().toLowerCase() === want)
-      || items.find((e) => (e.innerText || e.value || e.getAttribute('aria-label') || '').trim().toLowerCase().includes(want));
+    const words = (e) => (e.innerText || e.value || e.getAttribute('aria-label') || '').trim().toLowerCase();
+    found = items.filter((e) => words(e) === want);
+    if (!found.length) found = items.filter((e) => words(e).includes(want));
   }
-  if (!el) return false;
+  const el = found.find(shown) || found[0] || null;
+"""
+
+# The checks before an action touches an element (plan item 23: act on the intended control or say why not). A person
+# cannot press a disabled control, one that is not shown, or one under something else (an open autocomplete list or a
+# dialog over the Save button); el.click() and a focused field would still report done. Each answer names the state.
+STATE_JS = """
+  const blocked = (e) => (e.matches(':disabled') || e.closest('[inert]') || e.closest('[aria-disabled="true"]')) ? 'disabled'
+    : (shown(e) ? '' : 'hidden');
+  const onTop = (e) => {
+    const r = e.getBoundingClientRect();
+    const x = (Math.max(0, r.left) + Math.min(innerWidth, r.right)) / 2, y = (Math.max(0, r.top) + Math.min(innerHeight, r.bottom)) / 2;
+    const top = document.elementFromPoint(x, y);
+    const label = top && top.closest ? top.closest('label') : null;
+    if (top === e || (top && e.contains(top)) || (label && label.control === e)) return null;
+    return top ? { tag: top.tagName.toLowerCase(), role: top.getAttribute('role') || '' } : { tag: '', role: '' };   // nothing there: off the page
+  };
+"""
+
+CLICK_JS = """((selector, text) => {""" + PICK_JS + STATE_JS + """
+  if (!el) return { state: 'not_found' };
+  const no = blocked(el);
+  if (no) return { state: no };
   el.scrollIntoView({ block: 'center' });
+  const over = onTop(el);
+  if (over) return over.tag ? { state: 'covered', by: over } : { state: 'hidden' };
   el.click();
-  return true;
+  return { state: 'done' };
 })(%s, %s)"""
 
+# A field takes typed words only when it is shown, enabled, editable, and holds the keyboard focus once focused: typed
+# words go wherever the focus is, so a field that did not take it would send them to another field.
 FOCUS_JS = """((selector) => {
   const el = document.querySelector(selector);
-  if (!el) return false;
+  const shown = (e) => { const r = e.getClientRects(); if (!r.length) return false; const cs = getComputedStyle(e); return cs.visibility !== 'hidden' && cs.display !== 'none'; };""" + STATE_JS + """
+  if (!el) return { state: 'not_found' };
+  const no = blocked(el);
+  if (no) return { state: no };
+  const typed = el.isContentEditable || el.tagName === 'TEXTAREA'
+    || (el.tagName === 'INPUT' && !['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'image', 'range', 'color', 'hidden'].includes(el.type));
+  if (!typed) return { state: 'not_text' };
+  if (el.readOnly) return { state: 'read_only' };
   el.scrollIntoView({ block: 'center' });
   el.focus();
+  if (!(document.activeElement === el || el.contains(document.activeElement))) return { state: 'not_focused' };
   if ('value' in el) { el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); }
-  else if (el.isContentEditable) el.textContent = '';
-  return true;
+  else el.textContent = '';
+  return { state: 'done' };
 })(%s)"""
 
-# What a click would follow, read before it is clicked (the origins gate): the same match as CLICK_JS,
-# then the nearest link's address, or null when the target is no link. Read-only: nothing is clicked.
-TARGET_JS = """((selector, text) => {
-  let el = null;
-  if (selector) el = document.querySelector(selector);
-  else {
-    const want = text.trim().toLowerCase();
-    const items = [...document.querySelectorAll('a, button, [role=button], input[type=submit], input[type=button], summary, label')];
-    el = items.find((e) => (e.innerText || e.value || e.getAttribute('aria-label') || '').trim().toLowerCase() === want)
-      || items.find((e) => (e.innerText || e.value || e.getAttribute('aria-label') || '').trim().toLowerCase().includes(want));
-  }
+# What a click would follow, read before it is clicked (the origins gate): the same pick as CLICK_JS, then the nearest
+# link's address, or null when the target is no link. Read-only: nothing is clicked.
+TARGET_JS = """((selector, text) => {""" + PICK_JS + """
   if (!el) return null;
   const link = el.closest ? el.closest('a[href]') : null;
   const href = (link && link.href) || null;
   return href && /^https?:/.test(href) ? href : null;
 })(%s, %s)"""
+
+# Each refusal in the person's words; the state leads the message so a caller can tell them apart.
+REFUSED = {
+    "disabled": "is turned off (disabled) on the page",
+    "hidden": "is not shown on the page",
+    "covered": "is under another element%s: close that first",
+    "not_text": "is not a field that takes typed words",
+    "read_only": "is read-only",
+    "not_focused": "did not take the keyboard focus",
+}
+
+
+def refused(answer, target, done_word):
+    """The BrowserError for a click or fill the page refused, or None when it was done. A covering element is named by
+    its tag and role only (page words never go in the message)."""
+    state = answer.get("state") if isinstance(answer, dict) else None
+    if state == "done":
+        return None
+    if state not in REFUSED:
+        return BrowserError("bad_value", "nothing on the page matches %s" % target)
+    words = REFUSED[state]
+    if state == "covered":
+        by = answer.get("by") if isinstance(answer.get("by"), dict) else {}
+        tag, role = str(by.get("tag") or ""), str(by.get("role") or "")
+        name = tag if re.fullmatch(r"[a-z][a-z0-9-]{0,31}", tag) else ""
+        if name and re.fullmatch(r"[a-z]{1,20}", role):
+            name += " (%s)" % role
+        words = words % (" (%s)" % name if name else "")
+    return BrowserError("bad_value", "%s: %s %s; nothing was %s" % (state, target, words, done_word))
 
 
 # The page check's measure (plan §AD.25, Design's eyes; the owner, 11-17: "analyze interfaces and designs and improve and
@@ -929,15 +989,18 @@ class Browser:
         self._need()
         before = self._before()
         self._mark()
-        if not self._eval(CLICK_JS % (json.dumps(selector), json.dumps(text or "")), gesture=True):
-            raise BrowserError("bad_value", "nothing on the page matches %s" % (selector or repr(text)))
+        no = refused(self._eval(CLICK_JS % (json.dumps(selector), json.dumps(text or "")), gesture=True),
+                     selector or repr(text), "clicked")
+        if no:
+            raise no
         self._settle()
         return self._with_receipt(before)
 
     def fill(self, selector, text):
         self._need()
-        if not self._eval(FOCUS_JS % json.dumps(selector)):
-            raise BrowserError("bad_value", "nothing on the page matches %s" % selector)
+        no = refused(self._eval(FOCUS_JS % json.dumps(selector)), selector, "typed")
+        if no:
+            raise no
         self.call("Input.insertText", {"text": text})
         # Report dispatch, not whether the page accepted or saved the value. Do not read back even visible content:
         # script on the page may echo the filled value or update the active field with private information.
