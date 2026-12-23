@@ -41,6 +41,7 @@ import (
 	"github.com/OpenVibers/OpenVibe.Link/internal/config"
 	"github.com/OpenVibers/OpenVibe.Link/internal/connect"
 	"github.com/OpenVibers/OpenVibe.Link/internal/credentials"
+	"github.com/OpenVibers/OpenVibe.Link/internal/egress"
 	"github.com/OpenVibers/OpenVibe.Link/internal/firstrun"
 	"github.com/OpenVibers/OpenVibe.Link/internal/link"
 	"github.com/OpenVibers/OpenVibe.Link/internal/localctl"
@@ -955,6 +956,43 @@ func sharesText(shares []connect.Status) string {
 	return b.String()
 }
 
+// browsingText is what this computer's browsing exit did for its owner's cloud desks since Link started (plan 386):
+// an online machine is not proof, a carried connection is. It names no session or site.
+func browsingText(b *egress.ActivityStatus, loc *time.Location) string {
+	if b == nil {
+		return ""
+	}
+	at := func(s string) string {
+		t, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			return "?"
+		}
+		return t.In(loc).Format("15:04")
+	}
+	var w strings.Builder
+	w.WriteString("Browsing: ")
+	switch {
+	case b.State == "ready":
+		w.WriteString("ready for your cloud desks")
+	case b.Problem != "":
+		w.WriteString(b.State + " (" + b.Problem + ")")
+	default:
+		w.WriteString(b.State)
+	}
+	if b.State != "off" {
+		if b.Carried == 0 {
+			w.WriteString(", nothing carried yet")
+		} else {
+			fmt.Fprintf(&w, ", %d carried, last at %s", b.Carried, at(b.LastCarriedAt))
+		}
+		if b.Refused > 0 {
+			fmt.Fprintf(&w, ", %d refused, last at %s: %s", b.Refused, at(b.LastRefusedAt), b.LastRefused)
+		}
+	}
+	w.WriteByte('\n')
+	return w.String()
+}
+
 func cmdStatus(g *globals, asJSON bool, stdout io.Writer) error {
 	resp, err := localctl.Call(g.paths.SocketPath(), localctl.Request{Cmd: localctl.CmdStatus}, 2*time.Second)
 	if err != nil {
@@ -982,6 +1020,7 @@ func cmdStatus(g *globals, asJSON bool, stdout io.Writer) error {
 	}
 	fmt.Fprintf(stdout, "Link:     %s, %d reconnects\n", link, s.Link.Reconnects)
 	fmt.Fprint(stdout, sharesText(s.Shares))
+	fmt.Fprint(stdout, browsingText(s.Browsing, time.Local))
 	fmt.Fprintf(stdout, "Stop:     %s\n", latchText(s.Latch))
 	fmt.Fprintf(stdout, "Limits:   speed %.2f, turn %.2f, command deadline ≤ %d ms\n", s.Limits.MaxSpeed, s.Limits.MaxTurn, s.Limits.MaxCommandMS)
 	fmt.Fprintf(stdout, "Video:    %s", s.Video.State)

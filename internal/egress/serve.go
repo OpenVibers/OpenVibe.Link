@@ -19,7 +19,8 @@ import (
 )
 
 // Serve exposes no public listening port. Connect owns the authenticated incoming byte pipe.
-func Serve(ctx context.Context, creds *credentials.Credentials, stateDir string) error {
+// act (may be nil) records whether the relay reaches this computer and what it carried.
+func Serve(ctx context.Context, creds *credentials.Credentials, stateDir string, act *Activity) error {
 	if creds == nil || !creds.NetworkPaired() {
 		return nil
 	}
@@ -33,7 +34,7 @@ func Serve(ctx context.Context, creds *credentials.Credentials, stateDir string)
 	}
 	defer listener.Close()
 	client := NewClient(creds)
-	server := &http.Server{Handler: &Endpoint{Client: client, Link: creds.Principal, Budget: budget, Pause: Paused}, ReadHeaderTimeout: 10 * time.Second, MaxHeaderBytes: 8 << 10}
+	server := &http.Server{Handler: &Endpoint{Client: client, Link: creds.Principal, Budget: budget, Pause: Paused, Activity: act}, ReadHeaderTimeout: 10 * time.Second, MaxHeaderBytes: 8 << 10}
 	go server.Serve(listener)
 	defer server.Close()
 	networkToken, err := client.Tokens.Token(ctx)
@@ -85,17 +86,21 @@ func Serve(ctx context.Context, creds *credentials.Credentials, stateDir string)
 	}()
 	return connect.Run(ctx, connect.Share{ID: result.Share.ID, Port: listener.Addr().(*net.TCPAddr).Port}, connect.Options{
 		LocalHost: "127.0.0.1", LinkToken: func(ctx context.Context) (string, error) { t, e := connectTokens.Token(ctx); return t.Reveal(), e },
-		OnReady: func(connect.Ready) { online.Store(true); go heartbeat() }, OnDisconnect: func() { online.Store(false) },
+		OnReady:      func(connect.Ready) { online.Store(true); act.setReady(true, ""); go heartbeat() },
+		OnDisconnect: func() { online.Store(false); act.setReady(false, "") },
 	})
 }
 
 // A transient service failure retries without taking down the person's Link. Errors contain no response bodies.
+// `openvibe-link status` shows its Activity (LiveStatus) once this machine offers its connection.
 func Run(ctx context.Context, creds *credentials.Credentials, stateDir string) {
+	if creds == nil || !creds.NetworkPaired() {
+		return
+	}
+	act := &Activity{}
+	live.Store(act)
 	for {
-		_ = Serve(ctx, creds, stateDir)
-		if creds == nil || !creds.NetworkPaired() {
-			return
-		}
+		act.setReady(false, plainProblem(Serve(ctx, creds, stateDir, act)))
 		select {
 		case <-ctx.Done():
 			return
