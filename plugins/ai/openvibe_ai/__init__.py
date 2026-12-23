@@ -410,8 +410,12 @@ class Ai(Plugin):
         # running, and what each one is doing while it is fetched and started (for describe).
         self.served = {}
         self.serve_state = {}
+        # What was measured of each model's fit (plan 243): alias → (the numbers, whether it fits), for describe.
+        self.serve_fit = {}
         self.serve_specs = ()
         self.serve_lock = threading.Lock()
+        # How room is measured (the disk, the memory free now, a server's resident memory); tests set their own.
+        self.disk_free, self.memory_free, self.resident = served_models.disk_free, served_models.memory_free, served_models.resident
 
     # ---- the model server -----------------------------------------------------------------------------------------
     def _get(self, url, timeout):
@@ -559,6 +563,7 @@ class Ai(Plugin):
             if alias not in keep or self.served[alias].spec != keep[alias]:
                 self.served.pop(alias).stop()
                 self.serve_state.pop(alias, None)
+                self.serve_fit.pop(alias, None)
         for s in specs:
             if s["alias"] in self.served or self.serve_state.get(s["alias"], {}).get("state") in ("fetching", "starting"):
                 continue
@@ -571,13 +576,19 @@ class Ai(Plugin):
             root = self._serve_root()
             binary = served_models.llama_server(root, opener=self.default_opener, log=self.log)
             model = served_models.fetch_checked(spec["url"], spec["sha256"], os.path.join(root, "models", spec["sha256"] + ".gguf"),
-                                                opener=self.default_opener, log=self.log)
+                                                opener=self.default_opener, log=self.log, size=spec.get("size"),
+                                                free=self.disk_free)
+            measured = served_models.check_memory(alias, model, free=self.memory_free)
+            measured["disk_free_mb"] = round(self.disk_free(model) / served_models.MB)
             with self.serve_lock:
                 if spec not in self.serve_specs:
                     return
                 self.serve_state[alias] = {"state": "starting"}
+                self.serve_fit[alias] = (measured, True)
                 self.served[alias] = served_models.Served(spec, binary, model, log=self.log).start()
         except (served_models.ServeError, OSError, ValueError) as e:
+            if getattr(e, "fit", None):
+                self.serve_fit[alias] = (e.fit, False)
             self.serve_state[alias] = {"state": "problem", "problem": str(e)[:200]}
             self.log("could not serve %s: %s" % (alias, e))
 
@@ -589,7 +600,9 @@ class Ai(Plugin):
                 state = {"state": "ready" if running.ready else "starting", **({"problem": running.problem} if running.problem else {})}
             else:
                 state = self.serve_state.get(s["alias"]) or {"state": "waiting"}
-            out.append({"model": s["alias"], "embedding": s["embedding"], **state})
+            measured, fits = self.serve_fit.get(s["alias"], (None, False))
+            fit = served_models.fit_view(measured, fits, running, rss=self.resident)
+            out.append({"model": s["alias"], "embedding": s["embedding"], **state, **({"fit": fit} if fit else {})})
         return out
 
     def _endpoint_for(self, model):
