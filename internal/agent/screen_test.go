@@ -3,6 +3,7 @@
 package agent
 
 import (
+	"encoding/json"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -137,6 +139,40 @@ func TestScreenStreamRefusesBadTargets(t *testing.T) {
 	}
 	if st := e.node.Status().Screen.State; st != video.StateOff {
 		t.Fatalf("%q", st)
+	}
+}
+
+// A desk's live screen is that desk's: the core passes the desk to the plugin (a desk that does not run is refused,
+// never shown as the person's own screen). take and give (plan item 22) reach the plugin with the desk they name, and
+// never from another machine's grant.
+func TestScreenStreamShowsTheDeskItNamesAndTakesItOver(t *testing.T) {
+	e := startScreenNode(t, "trusted")
+	_, url := screenWHIP(t)
+	r := e.computerCmd("d1", protocol.KindScreenStream, map[string]any{"action": "start", "whip_url": url, "publish_key": "ork_screen_test_key", "desk": "desk-gone"}, 20*time.Second)
+	if c := nackCode(r); c != protocol.FaultNotReady {
+		t.Fatalf("a desk that does not run: %#v", r)
+	}
+	if st := e.node.Status().Screen.State; st != video.StateOff {
+		t.Fatalf("the person's own screen went live instead: %q", st)
+	}
+	r = e.computerCmd("d2", protocol.KindScreenStream, map[string]any{"action": "take", "desk": "desk-a"}, 10*time.Second)
+	if n, ok := r.(protocol.Nack); !ok || n.FaultCode != protocol.FaultNotReady || !strings.Contains(n.Message, "live screen") {
+		t.Fatalf("take with no live screen of that desk: %#v", r)
+	}
+	if d := dataOf(t, e.computerCmd("d3", protocol.KindScreenStream, map[string]any{"action": "give", "desk": "desk-a"}, 10*time.Second)); d["held"] != false || d["given"] != false {
+		t.Fatalf("give: %+v", d)
+	}
+	for i, v := range []map[string]any{{"action": "take"}, {"action": "take", "desk": "main"}, {"action": "give", "desk": "../desk"}} {
+		if c := nackCode(e.computerCmd("d"+string(rune('4'+i)), protocol.KindScreenStream, v, 10*time.Second)); c != protocol.FaultBadValue {
+			t.Fatalf("%v: %q", v, c)
+		}
+	}
+	b, _ := json.Marshal(map[string]any{"action": "give", "desk": "desk-a"})
+	if err := e.conn.Command(protocol.Command{ID: "d9", Kind: protocol.KindScreenStream, Value: b, Operator: &protocol.Operator{Subject: "lnk_peer", Role: "machine"}}, 20000); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := e.conn.Reply("d9", 10*time.Second); err != nil || nackCode(r) != protocol.FaultNotAllowed {
+		t.Fatalf("another machine gave a desk back: %#v %v", r, err)
 	}
 }
 

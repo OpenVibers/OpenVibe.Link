@@ -35,6 +35,9 @@ Command kinds and their answers (the ack's ``data``):
   it to the owner's private stream; the core alone holds the WHIP URL and key. It runs at every level, like a
   screenshot, says so on the desktop when it starts (config ``notify``), and ends when its time is up (30 s to 30 min),
   on stop, and at once on the local kill switch or an stop. Config ``allow_screen_stream: false`` turns it off.
+  ``{"action": "take"|"give", "desk"}``: the person takes over the desk their live screen shows, or gives it back. While
+  they have it, the agent's ``browser`` steps and ``desk stop`` on that desk are refused (``not_ready``), and a step sent
+  before the takeover never acts, even after the hand back. It lasts until they give it back or that live screen ends.
 * ``input`` ``{"action", "x"?, "y"?, "width"?, "height"?, "dy"?, "text"?, "keys"?}`` → ``{done, action, x?, y?}``: move,
   click, double_click or right_click at a point, scroll by ``dy`` clicks, type ``text`` into whatever has focus, or press
   one key or chord (``keys``, for example ``ctrl+s``). ``x``/``y`` are in the space of a screen picture ``width`` ×
@@ -455,6 +458,10 @@ class Computer(Plugin):
         self.desk_profile_max_mb = 256
         self.desk_programs = {}    # desk name -> programs started there with detach, ended with the desk
         self.desk_idle_s = 900
+        # A desk the person took over from its live screen (screen_stream take): desk name -> the sid of that live
+        # screen, kept only while it runs. Each takeover raises the desk's epoch, so a step sent before it never acts.
+        self.desks_held = {}
+        self.desk_epochs = {}
         self.person_quiet_ms = 1500   # input on the person's own screen waits for this much stillness (0: off)
         self.person_wait_s = 8        # and gives up after this long
         self.browser_locks = {}    # "main" or a desk name -> one action at a time in that browser
@@ -924,7 +931,9 @@ class Computer(Plugin):
         # A desk no command used for desk_idle_s is stopped: an agent that crashed or restarted mid-task never ran its
         # own stop, and a desk left running would hold its share of the machine and its browser's sessions.
         for name in self.desks.running_names():
-            if now - self.desk_used.get(name, now) > self.desk_idle_s:
+            if self._desk_held(name):   # the person has it: it is never idle-stopped under them
+                self.desk_used[name] = now
+            elif now - self.desk_used.get(name, now) > self.desk_idle_s:
                 with self._desk_lifecycle_lock(name):
                     if now - self.desk_used.get(name, now) <= self.desk_idle_s:
                         continue
@@ -1090,6 +1099,8 @@ class Computer(Plugin):
         lent = self._lent_desktop(v) if cmd.kind in ("screen", "input", "browser") else None
         if lent is not None:
             return self._lent_desktop_cmd(cmd, v, level, lent)
+        if cmd.kind == "screen_stream" and v.get("action") in ("take", "give"):
+            return self._desk_takeover(v)
         desk_env = self._desk_env(v) if cmd.kind in ("screen", "screen_stream", "input", "browser") else None
         desk_name = v.get("desk") if desk_env else None
         if desk_name:
@@ -1396,7 +1407,8 @@ class Computer(Plugin):
             return self.desks.list()
         Desks.check(name)
         if action == "status":
-            return self.desks.status(name)
+            st = self.desks.status(name)
+            return dict(st, held=True) if self._desk_held(name) else st
         if action not in ("start", "stop"):
             raise Fault("bad_value", "action is start, stop, status or list")
         self.desk_used[name] = self.clock()
@@ -1462,11 +1474,61 @@ class Computer(Plugin):
                              % (what, width, height, ", in your kept browser profile %s" % profile if profile else ""),
                              threaded=True)
 
+        self._desk_fence(name, None)   # never close a desk the person is using; the kill switch still does
+
         def stop():
             self._check_identity()
+            self._desk_fence(name, None)
             with self._desk_lifecycle_lock(name):
                 return self._stop_named_desk(name)
         return self._act(cmd, level, stop, "stop %s (and close what runs on it)" % what, threaded=False)
+
+    def _desk_takeover(self, v):
+        """screen_stream take/give: the person takes over the desk their live screen shows now, or gives it back. Only
+        the owner's live screen sends screen_stream (Bot: not a command kind an operator, agent or service may send)."""
+        action, name = v.get("action"), v.get("desk", "main")
+        if name == "main":
+            raise Fault("bad_value", "take and give name the desk the live screen shows (private or desk-<name>)")
+        Desks.check(name)
+        if action == "give":
+            with self.mu:
+                was = self.desks_held.pop(name, None) is not None
+            if was:
+                self.log("the person gave desk %s back", name)
+            return {"held": False, "desk": name, "given": was}
+        stream = self.stream
+        if stream is None or stream.get("desk") != name or stream["stop"].is_set():
+            raise Fault("not_ready", "show this desk's live screen first: a desk is taken over from its live screen")
+        with self.mu:
+            if self.desks_held.get(name) != stream["sid"]:
+                self.desk_epochs[name] = self.desk_epochs.get(name, 0) + 1
+            self.desks_held[name] = stream["sid"]
+        self.desk_used[name] = self.clock()
+        self.log("the person took over desk %s from its live screen", name)
+        return {"held": True, "desk": name}
+
+    def _desk_held(self, name):
+        """True while the person has this desk: they took it over and that live screen still runs."""
+        with self.mu:
+            sid = self.desks_held.get(name)
+            if sid is None:
+                return False
+            stream = self.stream
+            if stream is not None and stream.get("sid") == sid and not stream["stop"].is_set():
+                return True
+            self.desks_held.pop(name, None)   # its live screen ended: the desk is the agent's again
+            return False
+
+    def _desk_epoch(self, name):
+        with self.mu:
+            return self.desk_epochs.get(name, 0)
+
+    def _desk_fence(self, name, epoch):
+        """Refuse an agent's step on a desk the person has, or one sent (epoch) before they took it over."""
+        if self._desk_held(name):
+            raise Fault("not_ready", "the person took over this desk from its live screen: wait until they give it back")
+        if epoch is not None and epoch != self._desk_epoch(name):
+            raise Fault("not_ready", "the person took over this desk after this step was sent: send it again")
 
     def _desk_lifecycle_lock(self, desk):
         with self.mu:
@@ -2804,6 +2866,14 @@ class Computer(Plugin):
         width = _int(v.get("max_width"), "max_width", 320, 2560, 1280)
 
         lock_key = desk if env else "main"
+        epoch = None
+        if env:   # a desk the person took over from its live screen takes no agent step
+            epoch = self._desk_epoch(desk)
+            self._desk_fence(desk, epoch)
+
+        def fence():
+            if env:   # it may have waited for approval or the browser while the person took the desk over
+                self._desk_fence(desk, epoch)
 
         def browser():
             if env:   # on a desk: its own browser (shown on a whole desk, headless on a browser desk)
@@ -2831,6 +2901,7 @@ class Computer(Plugin):
 
         def run():
             self._check_identity()
+            fence()
             if action == "close":
                 if env:
                     with self._desk_lifecycle_lock(desk):
@@ -2842,6 +2913,7 @@ class Computer(Plugin):
             b = browser()
             try:
                 with lock():   # one action at a time in each browser; two desks' browsers act in parallel
+                    fence()
                     if origins is not None and action == "click":
                         href = b.click_href(selector=selector, text=None if selector else text)
                         if href and not origins_allow(href, origins):

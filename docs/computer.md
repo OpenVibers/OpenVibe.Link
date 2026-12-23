@@ -410,6 +410,21 @@ window manager.
   changed (a receipt, as in the browser kind). `screen_stream` sends frames of the page, so you can watch a browser desk
   live and take it over like any desk. All of it goes through the browser's pipe: no display, no capture tool, no
   Pillow.
+- **Taking one over** (plan item 22). From a desk's live screen, the person can take that desk over:
+  `screen_stream` `{"action": "take", "desk": "desk-<name>"}` (or `private`), and `{"action": "give", ...}` to hand it
+  back. Only the person's own live screen sends these: Bot sends `screen_stream` only for the owner's live screen, and
+  the Link refuses them from another machine's grant. While the person has the desk:
+  - the agent's `browser` steps on it are refused with `not_ready`, including `close`, so its browser is never closed
+    under them, and so is `desk stop`; the desk is not stopped for being idle either;
+  - a step sent before the takeover, still waiting for an approval or for the browser, is refused too, even after
+    the hand back: the page may have changed under it;
+  - the person's own mouse and keyboard on the live screen still reach the page (Bot holds the agent's input off a
+    screen a person is using);
+  - other desks and the agent's work there go on as before; `desk status` says `"held": true`.
+
+  The hold ends when the person gives the desk back, or when that live screen ends (stopped, time up, replaced, or the
+  desk stopped by the kill switch). A take is refused unless the live screen shows that very desk now. The core also
+  passes a start's `desk` to the plugin, so a desk's live screen shows that desk and never the person's own screen.
 - **Like any desk.** It has its own profile (`browser_profile` + `-<name>`), downloads (at level `full`) and temp folder, and nothing of
   your session (no `DISPLAY`, session bus or X cookie). `browser` drives its page, and its page is exactly the desk's
   size (1280×800 by default).

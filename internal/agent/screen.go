@@ -78,7 +78,13 @@ type screenValue struct {
 	PublishKey string `json:"publish_key"`
 	Seconds    *int   `json:"seconds"`
 	FPS        *int   `json:"fps"`
+	// Desk is the desk the live screen shows (private or desk-<name>; main or empty: the person's own screen). On take
+	// and give it names the desk the person takes over from that live screen, or gives back.
+	Desk string `json:"desk"`
 }
+
+// screenDesk is a desk name as the plugin and Bot spell it.
+var screenDesk = regexp.MustCompile(`^(main|private|desk-[a-z0-9][a-z0-9-]{0,23})$`)
 
 // screenNative is the plugin's answer when ov-desk can show the screen itself: the program, the X display and its
 // authority file. The core runs it (`ov-desk stream`) instead of encoding the plugin's JPEG frames.
@@ -134,8 +140,40 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 		nack(protocol.FaultBadValue, "value must be {action, …}")
 		return
 	}
+	if v.Desk != "" && !screenDesk.MatchString(v.Desk) {
+		nack(protocol.FaultBadValue, "desk is main, private or desk-<name>")
+		return
+	}
 	p := n.mgr.Route(protocol.KindScreenStream, c.Target, "")
 	switch v.Action {
+	case "take", "give":
+		// The person takes over the desk their live screen shows, or gives it back. Only the owner's live screen sends
+		// screen_stream through Bot, so no agent can give itself a desk back; another machine's grant (relayed, role
+		// machine) never can either. Taking over only takes from the agent, so a latched stop does not refuse it.
+		if c.Operator != nil && c.Operator.Role == "machine" {
+			nack(protocol.FaultNotAllowed, "only the person's own live screen takes over a desk or gives it back")
+			return
+		}
+		if v.Desk == "" || v.Desk == "main" {
+			nack(protocol.FaultBadValue, "take and give name the desk the live screen shows (private or desk-<name>)")
+			return
+		}
+		if p == nil {
+			nack(protocol.FaultUnsupported, "no driver on this device has desks (the computer plugin is off)")
+			return
+		}
+		body, _ := json.Marshal(map[string]string{"action": v.Action, "desk": v.Desk})
+		wait := p.Begin(n.ctx, c.ID, protocol.KindScreenStream, body, 5000)
+		go func() {
+			r := wait()
+			var msg protocol.Message = protocol.Nack{ID: c.ID, FaultCode: r.FaultCode, Message: r.Message}
+			if r.OK {
+				msg = protocol.AckData{ID: c.ID, LatencyMS: mono.Since(received).Milliseconds(), Data: r.Data}
+			}
+			n.dedup.Complete(entry, msg)
+			n.send(msg)
+		}()
+		return
 	case "stop":
 		stopped := n.stopScreen("stopped")
 		if p != nil {
@@ -150,7 +188,7 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 		return
 	case "start":
 	default:
-		nack(protocol.FaultBadValue, "action is start or stop")
+		nack(protocol.FaultBadValue, "action is start, stop, take or give")
 		return
 	}
 	st := n.latch.State()
@@ -181,8 +219,13 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 		nack(protocol.FaultUnsupported, "no driver on this device captures the screen (the computer plugin is off)")
 		return
 	}
-	// The plugin never sees the URL or the key.
-	toPlugin, _ := json.Marshal(map[string]any{"action": "start", "seconds": seconds, "fps": fps})
+	// The plugin never sees the URL or the key. It does see the desk: a desk's live screen is that desk's, never the
+	// person's own screen.
+	start := map[string]any{"action": "start", "seconds": seconds, "fps": fps}
+	if v.Desk != "" && v.Desk != "main" {
+		start["desk"] = v.Desk
+	}
+	toPlugin, _ := json.Marshal(start)
 	wait := p.Begin(n.ctx, c.ID, protocol.KindScreenStream, toPlugin, 15000)
 	key := credentials.NewSecret(v.PublishKey)
 	go func() {
