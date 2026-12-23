@@ -8,7 +8,10 @@ catalog below, or a URL with its sha256), and for each one the plugin
 * downloads the GGUF into its state folder, checked against its sha256 (written whole, then moved into place), and
   llama.cpp's pinned CPU build for this machine, checked the same way;
 * runs ``llama-server`` on 127.0.0.1 at a free port (``--embedding`` for an embedding model), held to its threads;
-* waits for /health, restarts it with backoff when it exits, and stops it with the plugin.
+* waits for /health, restarts it with backoff when it exits, and stops it with the plugin;
+* measures whether it fits before anything heavy happens (plan 243): a download that would not fit on the disk is not
+  started, and a model whose file is larger than the memory free now is not started; once it runs, its resident memory
+  is measured. ``fit_view`` is what describe reports to Bot and OpenVibe.AI, measured on this machine, never guessed.
 
 The ai command then routes by model alias to that model's server. Nothing listens beyond loopback: OpenVibe reaches the
 models through the Link's own connection (AI → Bot → this plugin), as before.
@@ -59,7 +62,11 @@ ALIAS_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789.-_")
 
 
 class ServeError(Exception):
-    pass
+    """A model that cannot be served, in words; fit is what was measured when that is why."""
+
+    def __init__(self, message, fit=None):
+        super().__init__(message)
+        self.fit = fit
 
 
 def spec_of(entry):
@@ -84,7 +91,7 @@ def spec_of(entry):
         if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
             raise ServeError("%s: %s is %d to %d" % (alias, k, lo, hi))
         return v
-    return {"alias": alias, "url": url, "sha256": sha, "embedding": bool((known or {}).get("embedding") or entry.get("embedding")),
+    return {"alias": alias, "url": url, "sha256": sha, "size": (known or {}).get("size"), "embedding": bool((known or {}).get("embedding") or entry.get("embedding")),
             "threads": num("threads", 1, 64, max(1, min(4, (os.cpu_count() or 2) // 2))), "ctx": num("ctx", 512, 131072, 8192),
             "parallel": num("parallel", 1, 8, 2)}
 
@@ -97,19 +104,87 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def fetch_checked(url, sha, dest, opener=urllib.request.urlopen, log=lambda m: None):
-    """dest, downloaded from url when it is not there already, checked against sha (written whole, then moved)."""
+MB = 1 << 20
+# Room kept free on the disk after a download, so a model never fills the disk the Link and the system write to.
+DISK_RESERVE = 512 * MB
+
+
+def disk_free(path):
+    """Bytes free on the disk that holds path (its nearest folder that exists)."""
+    path = os.path.abspath(path)
+    while not os.path.exists(path) and os.path.dirname(path) != path:
+        path = os.path.dirname(path)
+    return shutil.disk_usage(path).free
+
+
+def memory_free(meminfo="/proc/meminfo"):
+    """Bytes of memory the kernel says are available now (MemAvailable), or None where it is not known."""
+    try:
+        with open(meminfo) as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def resident(pid, proc="/proc"):
+    """Bytes a running process holds in memory (VmRSS), or None."""
+    try:
+        with open(os.path.join(proc, str(pid), "status")) as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def check_memory(alias, model_path, free=memory_free):
+    """Refuses a model whose file is larger than the memory free now: its weights would be read from the disk over and
+    over, slower than no answer. Returns what was measured, for fit_view."""
+    size = os.path.getsize(model_path)
+    avail = free()
+    fit = {"file_mb": round(size / MB), "memory_free_mb": None if avail is None else round(avail / MB)}
+    if avail is not None and size > avail:
+        raise ServeError("%s needs %d MB of memory for its weights and %d MB are free: not started"
+                         % (alias, fit["file_mb"], fit["memory_free_mb"]), fit)
+    return fit
+
+
+def fetch_checked(url, sha, dest, opener=urllib.request.urlopen, log=lambda m: None, size=None, free=disk_free):
+    """dest, downloaded from url when it is not there already, checked against sha (written whole, then moved). A file
+    whose size (given, or the server's Content-Length) would leave less than DISK_RESERVE free is not downloaded, and a
+    download that grows past that size is stopped."""
     if os.path.exists(dest) and sha256_file(dest) == sha:
         return dest
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     part = dest + ".part"
-    log("downloading %s" % url.rsplit("/", 1)[-1])
     h = hashlib.sha256()
     req = urllib.request.Request(url, headers={"User-Agent": "openvibe-link"})
-    with opener(req, timeout=60) as r, open(part, "wb") as out:
-        for block in iter(lambda: r.read(1 << 20), b""):
-            h.update(block)
-            out.write(block)
+    name = url.rsplit("/", 1)[-1]
+    with opener(req, timeout=60) as r:
+        if not size:
+            try:
+                size = int((getattr(r, "headers", None) or {}).get("Content-Length") or 0) or None
+            except (TypeError, ValueError):
+                size = None
+        room = free(dest) - DISK_RESERVE
+        if size and size > room:
+            raise ServeError("%s needs %d MB of disk and %d MB are free: not downloaded" % (name, round(size / MB), max(0, round(room / MB))),
+                             {"file_mb": round(size / MB), "disk_free_mb": max(0, round(room / MB))})
+        log("downloading %s" % name)
+        written = 0
+        with open(part, "wb") as out:
+            for block in iter(lambda: r.read(1 << 20), b""):
+                written += len(block)
+                if written > (size or room):
+                    out.close()
+                    os.unlink(part)
+                    raise ServeError("%s is larger than its size or the disk's room: not downloaded" % name)
+                h.update(block)
+                out.write(block)
     if h.hexdigest() != sha:
         os.unlink(part)
         raise ServeError("%s does not match its sha256: refused" % url.rsplit("/", 1)[-1])
@@ -240,3 +315,17 @@ class Served:
     def stop(self):
         self.stopping.set()
         self._kill()
+
+
+def fit_view(measured, fits, running=None, rss=resident):
+    """What describe reports of one model's fit: whether it fits, the file and the room measured before it started, and
+    once it runs, the memory its server holds now. Only numbers measured on this machine; a value not known is left out."""
+    out = {k: v for k, v in (measured or {}).items() if v is not None}
+    p = getattr(running, "proc", None)
+    if running is not None and running.ready and p is not None and p.poll() is None:
+        held = rss(p.pid)
+        if held is not None:
+            out["rss_mb"] = round(held / MB)
+    if out:
+        out["fits"] = bool(fits)
+    return out
