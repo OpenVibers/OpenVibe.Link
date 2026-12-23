@@ -452,10 +452,14 @@ func (n *Agent) panelRoles(st Status) []panel.Role {
 	n.mu.Lock()
 	roles := append([]string(nil), n.roles...)
 	current, working := n.configured, n.worker != nil
+	off := make(map[string]bool, len(n.panelOff))
+	for id := range n.panelOff {
+		off[id] = true
+	}
 	n.mu.Unlock()
 	out := []panel.Role{}
 	for _, id := range roles {
-		r := n.panelRole(id, st, working)
+		r := n.panelRole(id, st, working, off)
 		switch {
 		case r.State == panel.RoleUnknown:
 		case !current:
@@ -473,7 +477,9 @@ func (n *Agent) panelRoles(st Status) []panel.Role {
 }
 
 // panelRole is one role's state from this machine's own facts alone (the hub link and the pause are panelRoles').
-func (n *Agent) panelRole(id string, st Status, working bool) panel.Role {
+// off are the window's switches turned off here: a switch that refuses every command of a role keeps it off, and so
+// does level observe for desks (starting a desk acts, and observe refuses it), whatever the plugin offers.
+func (n *Agent) panelRole(id string, st Status, working bool, off map[string]bool) panel.Role {
 	ready := func(match func(PluginStatus) bool) (configured, on bool, why string) {
 		for _, p := range st.Plugins {
 			if !match(p) {
@@ -512,6 +518,11 @@ func (n *Agent) panelRole(id string, st Status, working bool) panel.Role {
 			return isPlugin(p.Name, "computer") && (desk || p.State != plugins.StateReady)
 		})
 		r.State, r.Note = panelRoleReady(on, why, "the desk host is not ready")
+		if level, _ := st.Telemetry.Sensors["computer_level"].(string); off["desk"] {
+			r.State, r.Note = panel.RoleOff, "Off in this computer's settings: the desk switch is off here"
+		} else if level == "observe" {
+			r.State, r.Note = panel.RoleOff, "Off here: this computer is at level observe, so no desk can start"
+		}
 	case RoleAIHost:
 		r.Name = "Serves your own AI models"
 		if !n.hasAIHost() {
@@ -524,6 +535,9 @@ func (n *Agent) panelRole(id string, st Status, working bool) panel.Role {
 			return isPlugin(p.Name, "ai") && (up || p.State != plugins.StateReady)
 		})
 		r.State, r.Note = panelRoleReady(on, why, "the model server has no model ready")
+		if off["ai"] {
+			r.State, r.Note = panel.RoleOff, "Off in this computer's settings: the AI models switch is off here"
+		}
 	case RoleBotRobot:
 		r.Name = "Drives its robot"
 		configured, on, why := ready(func(p PluginStatus) bool {

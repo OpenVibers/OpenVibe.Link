@@ -313,6 +313,110 @@ func TestPanelStateShowsTheRolesAndWhetherTheyAreOnHere(t *testing.T) {
 	}
 }
 
+// A switch turned off in the window refuses every command of the role it serves, and level observe refuses starting a
+// desk: the role says off, never "On here", while the plugin itself is ready and offers it.
+func TestPanelRolesFollowTheWindowsSwitchesAndTheLevel(t *testing.T) {
+	dir, err := os.MkdirTemp("", "ovp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	n := panelTestNode(t, config.HomePaths(dir))
+	n.opt.Config.Plugins = []config.PluginConfig{{Name: "computer", Config: map[string]any{"allow_desk": true}}, {Name: "ai"}}
+	n.mu.Lock()
+	n.roles, n.configured = []string{RoleDesksHost, RoleAIHost}, true
+	n.mu.Unlock()
+	roles := func(level string) map[string]panel.Role {
+		st := n.Status()
+		st.Plugins = []PluginStatus{
+			{Name: "computer", State: plugins.StateReady, Capabilities: map[string]any{"desk": map[string]any{}}},
+			{Name: "ai", State: plugins.StateReady, Capabilities: map[string]any{"ai": map[string]any{"ready": true}}},
+		}
+		st.Telemetry.Sensors = map[string]any{"computer_level": level}
+		out := map[string]panel.Role{}
+		for _, r := range n.panelRoles(st) {
+			out[r.ID] = r
+		}
+		return out
+	}
+	if got := roles("trusted"); got[RoleDesksHost].State != panel.RoleOn || got[RoleAIHost].State != panel.RoleOn {
+		t.Fatalf("ready plugins, switches on: %+v", got)
+	}
+	for _, id := range []string{"desk", "ai"} {
+		if err := n.setCapability(id, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !n.capabilityOff(protocol.KindDesk) || !n.capabilityOff(protocol.KindAI) {
+		t.Fatal("the switches did not refuse their commands")
+	}
+	got := roles("trusted")
+	for id, note := range map[string]string{
+		RoleDesksHost: "Off in this computer's settings: the desk switch is off here",
+		RoleAIHost:    "Off in this computer's settings: the AI models switch is off here",
+	} {
+		if r := got[id]; r.State != panel.RoleOff || r.On || r.Note != note {
+			t.Errorf("%s with its switch off: %+v, want off %q", id, r, note)
+		}
+	}
+	if err := n.setCapability("desk", true); err != nil {
+		t.Fatal(err)
+	}
+	if r := roles("observe")[RoleDesksHost]; r.State != panel.RoleOff || r.On ||
+		r.Note != "Off here: this computer is at level observe, so no desk can start" {
+		t.Errorf("desks at level observe: %+v", r)
+	}
+	if r := roles("ask")[RoleDesksHost]; r.State != panel.RoleOn {
+		t.Fatalf("desks at level ask with the switch back on: %+v", r)
+	}
+}
+
+// configHook is a log handler that runs a function when the Agent logs the config it applied: a point inside
+// applyConfig, after the first status and the stop state went out.
+type configHook struct{ at func() }
+
+func (h configHook) Enabled(context.Context, slog.Level) bool { return true }
+func (h configHook) Handle(_ context.Context, r slog.Record) error {
+	if r.Message == "config" && h.at != nil {
+		h.at()
+	}
+	return nil
+}
+func (h configHook) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h configHook) WithGroup(string) slog.Handler      { return h }
+
+// After a reconnect, the window never shows the last connection's roles as this one's: once the hub's config says
+// the link is current, the roles are the ones that config carries (a role removed on the hub while the link was down
+// is not shown "On here" while the first status goes out).
+func TestPanelRolesAreNeverTheLastConnectionsOnceConfigured(t *testing.T) {
+	dir, err := os.MkdirTemp("", "ovp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	var seen []panel.Role
+	hook := &configHook{}
+	n, err := New(Options{Config: &config.Config{}, Paths: config.HomePaths(dir), Log: slog.New(hook),
+		CodesAgents: func() []panel.CodesAgent { return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.Connected()
+	n.applyConfig(protocol.Config{Roles: []string{RoleAIHost}})
+	n.Disconnected(errors.New("gone"))
+	n.Connected()
+	hook.at = func() { seen = n.panelRoles(n.Status()) }
+	n.applyConfig(protocol.Config{Roles: []string{RoleCodesWorker}})
+	if seen == nil {
+		t.Fatal("the config was not logged")
+	}
+	for _, r := range seen {
+		if !r.LastKnown && r.ID != RoleCodesWorker {
+			t.Fatalf("during the new connection's config the window showed the last one's role as current: %+v", seen)
+		}
+	}
+}
+
 func TestFirstRunIsShownThenCleared(t *testing.T) {
 	dir, err := os.MkdirTemp("", "ovp")
 	if err != nil {

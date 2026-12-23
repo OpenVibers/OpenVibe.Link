@@ -600,7 +600,10 @@ func (n *Agent) applyConfig(c protocol.Config) {
 		}
 	}
 	first := !n.configured
+	// The roles change with the flag that says they are this connection's: the window never shows the last
+	// connection's roles as current while the first status and the stop state go out.
 	n.configured = true
+	n.roles = append([]string(nil), c.Roles...)
 	n.mu.Unlock()
 	if first {
 		n.sendStatus()
@@ -620,7 +623,6 @@ func (n *Agent) applyConfig(c protocol.Config) {
 		"allowed", c.AllowedCommands, "estop_latched", c.EstopLatched)
 	n.mu.Lock()
 	n.voiceOn, n.callWord = c.Voice, c.CallWord
-	n.roles = append([]string(nil), c.Roles...)
 	n.mu.Unlock()
 	n.tellVoice(nil)
 	n.applyRoles(c.Roles)
