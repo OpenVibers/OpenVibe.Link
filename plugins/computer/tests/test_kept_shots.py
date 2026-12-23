@@ -4,6 +4,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -49,9 +50,12 @@ for line in sys.stdin:
         "bool-width": dict(good, width=True),
         "two-lines": good,
     }
-    print(json.dumps(bad.get(mode, good)), flush=True)
+    # Two answers to one request leave in one write: the plugin reads them together, never one now and one later.
+    out = json.dumps(bad.get(mode, good)) + "\\n"
     if mode == "two-lines":
-        print(json.dumps(good), flush=True)
+        out += json.dumps(good) + "\\n"
+    sys.stdout.write(out)
+    sys.stdout.flush()
 """
 
 
@@ -221,6 +225,36 @@ class KeptShots(unittest.TestCase):
         self.assertEqual(self.starts(), ["shots"], "no second helper and no `shot` past the deadline")
         self.assertIsNone(c._shots)
         self.assertEqual(c.captures, set())
+
+    def test_a_second_picture_waits_for_the_helper_only_until_its_own_deadline(self):
+        # Two screen commands at once while the helper hangs on the first: the second waits for the kept helper only
+        # within its own deadline, not for as long as the first one holds it.
+        self.fake()
+        self.mode("hang")
+        c = self.computer(keep=True)
+        asked = threading.Event()
+        real = Computer._kept_line
+
+        def flag(srv, end):
+            if srv["id"] >= 1:
+                asked.set()   # the first picture holds the helper and waits for its answer
+            return real(srv, end)
+        first = []
+        with mock.patch.object(openvibe_computer, "SHOT_DEADLINE_S", 4.0), \
+                mock.patch.object(Computer, "_kept_line", staticmethod(flag)):
+            t = threading.Thread(target=lambda: first.append(c._native_shot(c._screen_tool(), 640)))
+            t.start()
+            self.assertTrue(asked.wait(5.0))
+            t0 = time.monotonic()
+            second = c._authorized(lambda: c._native_shot(c._screen_tool(), 320), expires=time.monotonic() + 0.5,
+                                   clock=time.monotonic)
+            with self.assertRaises(Fault) as caught:
+                second()
+            waited = time.monotonic() - t0
+            t.join(10.0)
+        self.assertEqual(caught.exception.code, "expired")
+        self.assertLess(waited, 2.0, "the second command's own deadline (0.5 s) bounds its wait, not the first's 4 s")
+        self.assertEqual(first, [None])
 
     def test_an_idle_helper_is_retired_by_the_plugin(self):
         self.fake()

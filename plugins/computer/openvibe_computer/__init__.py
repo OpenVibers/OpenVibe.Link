@@ -3363,15 +3363,20 @@ class Computer(Plugin):
         if getattr(self, "_shots_unsupported", False) or not hasattr(os, "read"):
             return None
         key = (exe, env.get("DISPLAY", ":0"), env.get("XAUTHORITY", ""))
-        with self._shots_mu:
-            try:
-                return self._kept_shot_locked(exe, env, key, max_width, life)
-            except Fault:
-                with self.mu:
-                    stopped = self._shots is not None and self._shots["gen"] != self.generation
-                if stopped:   # the stop could not tidy up while this picture held the lock: it is done here
-                    self._end_kept_shots_locked()
-                raise
+        # Another picture may hold the helper (and wait for it up to its own deadline): this one waits only within its own.
+        if not self._shots_mu.acquire(timeout=max(0.0, life["end"] - time.monotonic())):
+            self._shot_current(life)
+            return None
+        try:
+            return self._kept_shot_locked(exe, env, key, max_width, life)
+        except Fault:
+            with self.mu:
+                stopped = self._shots is not None and self._shots["gen"] != self.generation
+            if stopped:   # the stop could not tidy up while this picture held the lock: it is done here
+                self._end_kept_shots_locked()
+            raise
+        finally:
+            self._shots_mu.release()
 
     def _kept_shot_locked(self, exe, env, key, max_width, life):
         for _ in range(2):   # a helper that ended while idle is started once more
