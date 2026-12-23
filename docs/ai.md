@@ -1,9 +1,10 @@
 # Your own models for your OpenVibe work
 
 If you already run a model at home (Ollama, LM Studio or llama.cpp's server on a gaming PC or a spare box with a GPU),
-OpenVibe can use it for your own work: Vibe's answers, an agent's thinking, a summary. It costs nothing, and the prompt
-never leaves your network. The machine opens no port: its OpenVibe Link already connects out to OpenVibe.Bot, and the
-request comes back over that connection.
+OpenVibe can use it for your own work: Vibe's answers, an agent's thinking, a summary. It costs nothing. The machine
+opens no port: its OpenVibe Link already connects out to OpenVibe.Bot, and the request comes back over that connection.
+The prompt reaches your machine through OpenVibe.AI and OpenVibe.Bot. Whether it then stays on the machine is said only
+after a privacy review has confirmed it ([below](#does-the-prompt-stay-here)).
 
 ## How it works
 
@@ -163,6 +164,32 @@ Once "Let my AI use this computer's models" is on for the machine, on openvibe.l
   models as you (SDK 0.67.0).
 
 When the machine is off or its model server is down, the request fails and says so. Nothing else answers in its place.
+
+## Does the prompt stay here?
+
+No page may claim that your machine keeps a prompt to itself until a privacy review has confirmed it (plan card 15
+AW-03). The plugin reports what is confirmed in `describe` as `ai.local`, and a page shows its `says` sentence,
+nothing stronger:
+
+| key | meaning |
+|---|---|
+| `confirmed` | `true` only when every model offered now is confirmed |
+| `models` | the confirmed models |
+| `not_confirmed` | `{model: why}`: `no_review`, `review_not_current`, `own_server`, `pool`, `proxy`, `not_loopback`, `not_ready` |
+| `review` | `none`, `current` or `not_current` |
+| `says` | the sentence to show |
+
+A review can cover only a model the plugin runs itself (`serve`): the pinned llama.cpp build on 127.0.0.1 and a model
+file checked against its sha256. It is recorded in `plugins/ai/openvibe_ai/privacy.py` (`REVIEW`) with the plugin version
+and llama.cpp build it reviewed; another version or build is `not_current`. These are never confirmed:
+
+- **A model server you run** (Ollama, LM Studio, a gateway), even on 127.0.0.1. It may pass a prompt on: Ollama's cloud
+  models answer on ollama.com, and a gateway forwards to a hosted API. The plugin cannot see past it.
+- **A pool.** The head answers, and the work is shared with the other machines.
+- **A proxy** set for the Link's process (`http_proxy` without `no_proxy=127.0.0.1`) would carry the request.
+
+No review is recorded yet, so today `ai.local.confirmed` is `false` on every machine. A Link from before this (no
+`ai.local`) confirms nothing either. While a served model restarts, its requests fail; they never go to another server.
 
 ## The command
 

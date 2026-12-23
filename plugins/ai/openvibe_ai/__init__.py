@@ -1,9 +1,10 @@
 """OpenVibe Link ai plugin: the person's own models for their own OpenVibe work (contracts 0.219.0, kind ``ai``).
 
 Many people already run models at home (Ollama, llama.cpp's server, LM Studio). This plugin lets OpenVibe use them for
-their owner, for Vibe's answers or an agent's thinking, without the prompt leaving the machine's network and with no
-open port: OpenVibe.AI asks OpenVibe.Bot, Bot sends the Link one ``ai`` command over the connection the Link already
-keeps, and this plugin relays it to the local model server and answers with the reply.
+their owner, for Vibe's answers or an agent's thinking, with no open port: OpenVibe.AI asks OpenVibe.Bot, Bot sends
+the Link one ``ai`` command over the connection the Link already keeps, and this plugin relays it to the local model
+server and answers with the reply. Whether a prompt then stays on this machine is said only once a privacy review has
+confirmed it (privacy.py, ``describe``'s ``ai.local``).
 
 It reaches one place only, the server in its config, and it reads and changes nothing else on the machine. A request
 runs at once up to the owner's ``offer.concurrency`` (1 by default: a model is heavy); another is refused as busy,
@@ -68,6 +69,7 @@ import urllib.request
 
 from openvibe_plugin import Deferred, Fault, Plugin
 
+from openvibe_ai import privacy
 from openvibe_ai import serve as served_models
 
 VERSION = "0.6.0"
@@ -416,6 +418,8 @@ class Ai(Plugin):
         self.serve_lock = threading.Lock()
         # How room is measured (the disk, the memory free now, a server's resident memory); tests set their own.
         self.disk_free, self.memory_free, self.resident = served_models.disk_free, served_models.memory_free, served_models.resident
+        # The privacy review that lets describe say a prompt stays on this machine (privacy.REVIEW: none yet).
+        self.review = privacy.REVIEW
 
     # ---- the model server -----------------------------------------------------------------------------------------
     def _get(self, url, timeout):
@@ -549,6 +553,7 @@ class Ai(Plugin):
         self.models = [a for a in ready if not wanted or a in wanted]
         self.reachable = bool(ready)
         self.endpoint = None
+        self.extra = {}
         before = self.offer.get("idle_only")
         self.offer = _offer_config(cfg, self.models)
         if before is None or before != self.offer["idle_only"]:
@@ -605,12 +610,22 @@ class Ai(Plugin):
             out.append({"model": s["alias"], "embedding": s["embedding"], **state, **({"fit": fit} if fit else {})})
         return out
 
-    def _endpoint_for(self, model):
+    def _route(self, model):
+        """Where a prompt for this model goes now: ("served", url) its own llama-server, ("pool", url) the pool's head,
+        ("server", url) a server the person runs, or ("none", None). A served model that is not ready goes nowhere, never
+        to another server; the reply paths and describe's ``ai.local`` both read this."""
+        if self.cfg.get("pool_directory"):
+            return "pool", self.endpoint
         running = self.served.get(model)
         if running is not None and running.ready:
-            return running.endpoint
-        extra = getattr(self, "extra", {}).get(model)
-        return extra or self.endpoint
+            return "served", running.endpoint
+        if self.cfg.get("serve") is not None:
+            return "none", None
+        url = getattr(self, "extra", {}).get(model) or self.endpoint
+        return ("server", url) if url else ("none", None)
+
+    def _endpoint_for(self, model):
+        return self._route(model)[1]
 
     def _raw_busy(self):
         """(busy, reason) from the injected probe or the machine's own signals, cached for five seconds."""
@@ -845,7 +860,8 @@ class Ai(Plugin):
         out = {"ai": {"models": self.models, "ready": self.reachable and bool(self.models),
                       "max_tokens": self.max_tokens, "tools": True, "embed": True,
                       "speed": {m: round(r, 1) for m, r in self._speed_view().items()},
-                      "offer": self._offer_view()}}
+                      "offer": self._offer_view(),
+                      "local": privacy.local_view(self.models, self._route, self.review, VERSION, served_models.LLAMA_BUILD)}}
         if self.serve_specs:
             out["ai"]["serving"] = self._serve_view()
         if self.cfg.get("pool_directory"):
