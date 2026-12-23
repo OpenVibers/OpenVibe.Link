@@ -31,7 +31,7 @@ import uuid
 
 from openvibe_plugin import Fault, Plugin
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 SAMPLE_RATE = 16000
 # Speech-to-text writes a spoken greeting several ways (as Live's stream call word, server/ai/vibe-voice.js).
 GREETINGS = {"hey", "hi", "hay", "heyy", "ok", "okay", "yo"}
@@ -118,9 +118,20 @@ class Voice(Plugin):
             self._start_listening()
             self.log("voice on: listening for %r", self.call_word)
         elif not on and self.on:
-            self.on = False
-            self._stop_listening()
-            self.log("voice off")
+            self._off("voice off")
+
+    def _off(self, why):
+        # A follow-up window opened before this must not outlive it: after the next on, the call word is needed again.
+        self.on = False
+        self.armed_until = 0.0
+        self._stop_listening()
+        self.log(why)
+
+    def on_stop(self, info):
+        """The platform's stop (`openvibe-link stop`, the owner's stop) closes the microphone at once, before the core's
+        voice op says so; only the core reopens it, after a resume and while the owner's switch is still on."""
+        if (info.emergency or info.latched) and self.on:
+            self._off("voice off: stopped (%s)" % info.cause)
 
     # ---- hearing ----
     def heard(self, phrase, now=None):
@@ -150,19 +161,22 @@ class Voice(Plugin):
         return text
 
     def _start_listening(self):
-        self.stopping.clear()
+        # Each listener gets its own stop flag: off then on again at once must not wake the old one too (it would hear,
+        # and ask, everything twice).
+        self.stopping.set()
+        self.stopping = threading.Event()
         target = self._listen_file if self.engine == "file" else self._listen_vosk
-        self.listener = threading.Thread(target=target, name="voice-listen", daemon=True)
+        self.listener = threading.Thread(target=target, args=(self.stopping,), name="voice-listen", daemon=True)
         self.listener.start()
 
     def _stop_listening(self):
         self.stopping.set()
         self.listener = None
 
-    def _listen_file(self):
+    def _listen_file(self, stopping):
         path = str(self.cfg.get("heard_file"))
         pos = os.path.getsize(path) if os.path.exists(path) else 0
-        while not self.stopping.is_set():
+        while not stopping.is_set():
             try:
                 size = os.path.getsize(path) if os.path.exists(path) else 0
                 if size < pos:
@@ -173,13 +187,13 @@ class Voice(Plugin):
                         data = f.read()
                         pos = f.tell()
                     for line in data.splitlines():
-                        if line.strip():
+                        if line.strip() and not stopping.is_set():
                             self.heard(line)
             except OSError as e:
                 self.log("heard_file: %s", e)
-            self.stopping.wait(0.1)
+            stopping.wait(0.1)
 
-    def _listen_vosk(self):
+    def _listen_vosk(self, stopping):
         import vosk
         vosk.SetLogLevel(-1)
         model = vosk.Model(str(self.cfg.get("model")))
@@ -188,13 +202,13 @@ class Voice(Plugin):
                 else ["parec", "--format=s16le", "--rate=%d" % SAMPLE_RATE, "--channels=1"])
         proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         try:
-            while not self.stopping.is_set():
+            while not stopping.is_set():
                 chunk = proc.stdout.read(4000)
                 if not chunk:
                     break
                 if rec.AcceptWaveform(chunk):
                     text = json.loads(rec.Result()).get("text", "")
-                    if text:
+                    if text and not stopping.is_set():
                         self.heard(text)
         finally:
             proc.terminate()
