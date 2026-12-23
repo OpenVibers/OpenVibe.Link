@@ -10,7 +10,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/connect"
@@ -26,7 +26,8 @@ func Serve(ctx context.Context, creds *credentials.Credentials, stateDir string,
 	}
 	budget, err := NewBudget(filepath.Join(stateDir, "link-egress-usage.json"))
 	if err != nil {
-		return err
+		// a damaged file and one that cannot be read at all (its raw error names the path) say the same plain words
+		return errors.New("browsing usage could not be read")
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -64,14 +65,9 @@ func Serve(ctx context.Context, creds *credentials.Credentials, stateDir string,
 	if err = json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&result); err != nil {
 		return errors.New("invalid Link connection")
 	}
-	var online atomic.Bool
-	heartbeat := func() {
-		if !online.Load() {
-			return
-		}
-		relay := "wss://" + result.Share.Host + "/__ov_egress"
-		_ = client.Call(ctx, "PUT", "/api/v1/link/self/egress/heartbeat", map[string]string{"relay_url": relay}, nil, true)
-	}
+	relayURL := "wss://" + result.Share.Host + "/__ov_egress"
+	relay := &relayState{act: act}
+	heartbeat := func() { relay.heartbeat(ctx, client, relayURL) }
 	go func() {
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
@@ -86,9 +82,57 @@ func Serve(ctx context.Context, creds *credentials.Credentials, stateDir string,
 	}()
 	return connect.Run(ctx, connect.Share{ID: result.Share.ID, Port: listener.Addr().(*net.TCPAddr).Port}, connect.Options{
 		LocalHost: "127.0.0.1", LinkToken: func(ctx context.Context) (string, error) { t, e := connectTokens.Token(ctx); return t.Reveal(), e },
-		OnReady:      func(connect.Ready) { online.Store(true); act.setReady(true, ""); go heartbeat() },
-		OnDisconnect: func() { online.Store(false); act.setReady(false, "") },
+		OnReady:      func(connect.Ready) { relay.connected(); go heartbeat() },
+		OnDisconnect: relay.disconnected,
 	})
+}
+
+// NotAccepted is the status while the relay reaches this computer but Network has not taken its address.
+const NotAccepted = "OpenVibe's network did not accept this computer's connection"
+
+// relayState is whether cloud desks can be sent here: the relay reaches this computer and Network took its address
+// (the heartbeat). Network routes a desk here only after a heartbeat it accepted, so a hello from the relay alone is
+// not ready, a refused or failed heartbeat is not ready, and an answer that comes back after the relay dropped (or
+// reconnected) changes nothing.
+type relayState struct {
+	mu  sync.Mutex
+	act *Activity
+	up  bool
+	gen uint64
+}
+
+func (r *relayState) connected() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.up, r.gen = true, r.gen+1
+	r.act.setReady(false, "waiting for OpenVibe's network to take this computer's connection")
+}
+
+func (r *relayState) disconnected() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.up, r.gen = false, r.gen+1
+	r.act.setReady(false, "")
+}
+
+func (r *relayState) heartbeat(ctx context.Context, client *Client, relayURL string) {
+	r.mu.Lock()
+	up, gen := r.up, r.gen
+	r.mu.Unlock()
+	if !up {
+		return
+	}
+	err := client.Call(ctx, "PUT", "/api/v1/link/self/egress/heartbeat", map[string]string{"relay_url": relayURL}, nil, true)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.up || r.gen != gen {
+		return
+	}
+	if err != nil {
+		r.act.setReady(false, NotAccepted)
+		return
+	}
+	r.act.setReady(true, "")
 }
 
 // A transient service failure retries without taking down the person's Link. Errors contain no response bodies.

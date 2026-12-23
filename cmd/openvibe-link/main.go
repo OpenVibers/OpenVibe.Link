@@ -957,8 +957,10 @@ func sharesText(shares []connect.Status) string {
 }
 
 // browsingText is what this computer's browsing exit did for its owner's cloud desks since Link started (plan 386):
-// an online machine is not proof, a carried connection is. It names no session or site.
-func browsingText(b *egress.ActivityStatus, loc *time.Location) string {
+// an online machine is not proof, a carried connection is. It names no session or site. Times are in the computer's
+// own zone (now's), with the date when it was not today: Link runs for weeks, and a bare "14:02" from days ago reads
+// as this afternoon.
+func browsingText(b *egress.ActivityStatus, now time.Time) string {
 	if b == nil {
 		return ""
 	}
@@ -967,7 +969,13 @@ func browsingText(b *egress.ActivityStatus, loc *time.Location) string {
 		if err != nil {
 			return "?"
 		}
-		return t.In(loc).Format("15:04")
+		t = t.In(now.Location())
+		if y, m, d := t.Date(); y == now.Year() && m == now.Month() && d == now.Day() {
+			return t.Format("15:04")
+		} else if y == now.Year() {
+			return t.Format("Jan 2 15:04")
+		}
+		return t.Format("Jan 2 2006 15:04")
 	}
 	var w strings.Builder
 	w.WriteString("Browsing: ")
@@ -1020,7 +1028,7 @@ func cmdStatus(g *globals, asJSON bool, stdout io.Writer) error {
 	}
 	fmt.Fprintf(stdout, "Link:     %s, %d reconnects\n", link, s.Link.Reconnects)
 	fmt.Fprint(stdout, sharesText(s.Shares))
-	fmt.Fprint(stdout, browsingText(s.Browsing, time.Local))
+	fmt.Fprint(stdout, browsingText(s.Browsing, time.Now()))
 	fmt.Fprintf(stdout, "Stop:     %s\n", latchText(s.Latch))
 	fmt.Fprintf(stdout, "Limits:   speed %.2f, turn %.2f, command deadline ≤ %d ms\n", s.Limits.MaxSpeed, s.Limits.MaxTurn, s.Limits.MaxCommandMS)
 	fmt.Fprintf(stdout, "Video:    %s", s.Video.State)

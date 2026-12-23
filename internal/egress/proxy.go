@@ -163,12 +163,14 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if e.Budget.Reserve(int64(n), currentCap.Load()) != nil {
 					return
 				}
+				if answered != nil {
+					// The site answered through this computer: count it before its bytes go back, so the desk can
+					// never have the page while `status` does not count it yet.
+					answered()
+					answered = nil
+				}
 				if _, werr := dst.Write(buf[:n]); werr != nil {
 					return
-				}
-				if answered != nil {
-					answered() // the site's first bytes reached the desk: this connection was carried
-					answered = nil
 				}
 			}
 			if err != nil {

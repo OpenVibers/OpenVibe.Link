@@ -23,15 +23,15 @@ The allowance is per Link device. A damaged usage file refuses service until rep
 
 ## Did a page really come through this computer?
 
-An online machine, a checked switch and the installed release do not prove it. `openvibe-link status` on the
-owner's computer has a `Browsing:` line (and `browsing` in `status --json`) with what its exit did since Link
-started: `ready` when OpenVibe's relay reaches it (or `not ready` and why), how many connections a site answered
-through it and when the last one was, and how many were refused, with the last reason (OpenVibe did not confirm
-the session; paused on battery or a metered connection; the month's limit is used; the site is not allowed or
-did not answer). A connection counts as carried only once the site's first bytes have gone back to the desk.
-If a cloud desk loads a page while the count stays the same, the page came another way: OpenVibe's address
-(the offline choice) or a site exception. The line names no session, credential or site, and the counts start
-again when Link restarts. A shared desk host says `off`.
+An online machine, a checked switch and the installed release do not prove it. `openvibe-link status` on the owner's
+computer has a `Browsing:` line (and `browsing` in `status --json`) with what its exit did since Link started:
+`ready` when OpenVibe's relay reaches it and OpenVibe's network took its address (or `not ready` and why), how many
+connections a site answered through it and when the last one was, and how many were refused, with the last reason
+(OpenVibe did not confirm the session; paused on battery or a metered connection; the month's limit is used; the
+site is not allowed or did not answer). A connection counts as carried once the site's first bytes come back through
+it, before they reach the desk. If a cloud desk loads a page while the count stays the same, the page came another
+way: OpenVibe's address (the offline choice) or a site exception. The line names no session, credential or site, and
+the counts start again when Link restarts. A shared desk host says `off`.
 
 Run must renew authorization within two minutes and revoke it when ending the desk. A missing or unavailable
 Network never means direct fallback. The saved offline choice applies when the Link connection cannot be made:

@@ -9,12 +9,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/OpenVibers/OpenVibe.Link/internal/credentials"
 )
 
 const activitySession, activityCredential = "sess_do_not_show_7f3a", "cccccccccccccccccccccccccccccccccccccccccc1"
@@ -28,7 +31,7 @@ type activityChain struct {
 	fallback *atomic.Int64
 }
 
-func newActivityChain(t *testing.T, confirm bool, siteDial DialFunc, relayDown bool) activityChain {
+func newActivityChain(t *testing.T, confirm bool, siteDial DialFunc, relayDown bool, wrapExit ...func(net.Listener) net.Listener) activityChain {
 	t.Helper()
 	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "<title>Example Domain</title>")
@@ -59,7 +62,11 @@ func newActivityChain(t *testing.T, confirm bool, siteDial DialFunc, relayDown b
 	if relayDown {
 		relay = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) })
 	}
-	exit := httptest.NewServer(relay)
+	exit := httptest.NewUnstartedServer(relay)
+	for _, w := range wrapExit {
+		exit.Listener = w(exit.Listener)
+	}
+	exit.Start()
 	t.Cleanup(exit.Close)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -176,4 +183,147 @@ func TestActivityReadiness(t *testing.T) {
 	none.Carried()
 	none.Refused(RefusedPaused)
 	none.setReady(true, "")
+}
+
+// A page the desk has is already counted: the count is taken before the site's bytes go back to the desk, so
+// `status` read right after a page loaded never says fewer (it used to come after the write, and 12 pages at once
+// could show as 11). The exit's side of the relay is watched: when the count is taken, no page byte has left yet.
+func TestActivityCountedBeforeTheDeskHasThePage(t *testing.T) {
+	sent := &sentToDesk{}
+	c := newActivityChain(t, true, nil, false, func(l net.Listener) net.Listener { return &watchedListener{Listener: l, sent: sent} })
+	counted := 0
+	c.act.Now = func() time.Time {
+		counted++
+		if sent.has("Example Domain") {
+			t.Error("the page went back to the desk before it was counted as carried")
+		}
+		return time.Now()
+	}
+	if code, body := c.load(t); code != 200 || !strings.Contains(body, "Example Domain") {
+		t.Fatalf("page: %d %q", code, body)
+	}
+	if s := c.act.Status(); s.Carried != 1 || counted != 1 || !sent.has("Example Domain") {
+		t.Fatalf("%+v, counted %d", s, counted)
+	}
+}
+
+// sentToDesk is every byte the exit wrote towards the relay (the desk's side).
+type sentToDesk struct {
+	mu  sync.Mutex
+	buf []byte
+}
+
+func (s *sentToDesk) has(text string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return strings.Contains(string(s.buf), text)
+}
+
+type watchedListener struct {
+	net.Listener
+	sent *sentToDesk
+}
+
+func (l *watchedListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &watchedConn{Conn: c, sent: l.sent}, nil
+}
+
+type watchedConn struct {
+	net.Conn
+	sent *sentToDesk
+}
+
+func (c *watchedConn) Write(b []byte) (int, error) {
+	c.sent.mu.Lock()
+	c.sent.buf = append(c.sent.buf, b...)
+	c.sent.mu.Unlock()
+	return c.Conn.Write(b)
+}
+
+type activityTokens struct{}
+
+func (activityTokens) Token(context.Context) (credentials.Secret, error) {
+	return credentials.NewSecret("node-token"), nil
+}
+
+// "ready for your cloud desks" only once Network took this computer's relay address: desks are routed here only after
+// a heartbeat it accepted (selectRoute: checked within 45 s). A refused, failed or late heartbeat is not ready.
+func TestRelayReadyOnlyOnceNetworkTookTheAddress(t *testing.T) {
+	answer := make(chan int, 1)
+	reached := make(chan struct{}, 1)
+	network := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "PUT" || r.URL.Path != "/api/v1/link/self/egress/heartbeat" || r.Header.Get("Authorization") != "Bearer node-token" {
+			w.WriteHeader(400)
+			return
+		}
+		reached <- struct{}{}
+		w.WriteHeader(<-answer)
+		_, _ = io.WriteString(w, "{}")
+	}))
+	t.Cleanup(network.Close)
+	client := &Client{Base: network.URL, Tokens: activityTokens{}}
+	act := &Activity{}
+	r := &relayState{act: act}
+	beat := func(code int) {
+		answer <- code
+		r.heartbeat(context.Background(), client, "wss://x.openvibe.link/__ov_egress")
+		<-reached
+	}
+
+	r.connected()
+	if s := act.Status(); s.State != "not ready" || s.Problem != "waiting for OpenVibe's network to take this computer's connection" {
+		t.Fatalf("ready before Network took the address: %+v", s)
+	}
+	for _, code := range []int{403, 503} {
+		beat(code)
+		if s := act.Status(); s.State != "not ready" || s.Problem != NotAccepted {
+			t.Fatalf("heartbeat answered %d: %+v", code, s)
+		}
+	}
+	beat(200)
+	if s := act.Status(); s.State != "ready" {
+		t.Fatalf("Network took the address: %+v", s)
+	}
+	// A heartbeat that fails later takes ready back.
+	beat(500)
+	if s := act.Status(); s.State != "not ready" {
+		t.Fatalf("a failed heartbeat left it ready: %+v", s)
+	}
+
+	// The relay drops while a heartbeat is on its way; its late 200 does not make the status ready again.
+	beat(200)
+	done := make(chan struct{})
+	go func() { r.heartbeat(context.Background(), client, "wss://x.openvibe.link/__ov_egress"); close(done) }()
+	<-reached
+	r.disconnected()
+	answer <- 200
+	<-done
+	if s := act.Status(); s.State != "not ready" {
+		t.Fatalf("a late heartbeat answer revived a dropped relay: %+v", s)
+	}
+	// Not connected: no heartbeat is sent at all.
+	r.heartbeat(context.Background(), client, "wss://x.openvibe.link/__ov_egress")
+	select {
+	case <-reached:
+		t.Fatal("a heartbeat went out while the relay was down")
+	default:
+	}
+}
+
+// A usage file that cannot be read at all (here a folder where the file should be) says so, like a damaged one, not
+// "reconnecting to OpenVibe's relay": the exit refuses service until the owner repairs it, and nothing is reconnecting.
+func TestActivityUnreadableUsageSaysSo(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "link-egress-usage.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	act := &Activity{}
+	act.setReady(false, plainProblem(Serve(context.Background(), &credentials.Credentials{Principal: "lnk_me"}, dir, act)))
+	if s := act.Status(); s.State != "not ready" || s.Problem != "browsing usage could not be read" {
+		t.Fatalf("%+v", s)
+	}
 }
