@@ -70,31 +70,38 @@ func printMeshMachines(stdout io.Writer, p mesh.Preview) {
 		return
 	}
 	if len(p.Machines) == 0 {
-		fmt.Fprintln(stdout, "Your other machines: none paired besides this one.")
+		fmt.Fprintln(stdout, "Your other machines: none listed besides this one, and no current grant connects this machine to another.")
 		return
 	}
 	fmt.Fprintln(stdout, "Your other machines (unverified: nothing was tried; a grant is what would connect them):")
 	for _, m := range p.Machines {
-		host := m.Host
-		if host == "" {
-			host = "(no name with letters or digits)"
+		peer := m.Name
+		if m.NotListed {
+			// A current grant names it, but Network did not list it among your machines: only its id is known.
+			peer = "that machine"
+			fmt.Fprintln(stdout, "  "+m.ID+"  not on Network's list of your machines (no Link Send key, or another person's), but a current grant connects it")
+		} else {
+			host := m.Host
+			if host == "" {
+				host = "(no name with letters or digits)"
+			}
+			state := "offline"
+			if m.Online {
+				state = "online"
+			}
+			line := "  " + host + "  " + m.Name + ", " + state + " when Network last saw it"
+			if m.NameClash {
+				line += "; another machine would get the same name"
+			}
+			fmt.Fprintln(stdout, line)
 		}
-		state := "offline"
-		if m.Online {
-			state = "online"
-		}
-		line := "  " + host + "  " + m.Name + ", " + state + " when Network last saw it"
-		if m.NameClash {
-			line += "; another machine would get the same name"
-		}
-		fmt.Fprintln(stdout, line)
 		if len(m.Grants) == 0 {
 			fmt.Fprintln(stdout, "    no current grant: it would not connect to this machine")
 		}
 		for _, g := range m.Grants {
 			who := "this machine may: "
 			if g.Direction == "in" {
-				who = m.Name + " may: "
+				who = peer + " may: "
 			}
 			until := "until you take it back"
 			if g.ExpiresAt != nil {

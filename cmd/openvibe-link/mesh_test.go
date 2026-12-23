@@ -160,3 +160,39 @@ func TestMeshPreviewListsMachinesAndGrants(t *testing.T) {
 		t.Fatalf("refusal: %v\n%s", err, out.String())
 	}
 }
+
+// Network lists only the machines with a Link Send key. A current grant with a machine it left out still connects that
+// machine to this one, so the preview shows it by id (and never says nothing else is there); a revoked one stays out.
+func TestMeshPreviewShowsAGrantWithAMachineNotListed(t *testing.T) {
+	g := reviewSocket(t, func(localctl.Request) localctl.Response {
+		return localctl.Response{OK: true, Data: json.RawMessage(`{"self":"lnk_self0001","machines":[],"grants":[
+			{"id":"grt_pi","from_principal":"lnk_pi000001","to_principal":"lnk_self0001","scopes":["computer"],"expires_at":null},
+			{"id":"grt_gone","from_principal":"lnk_self0001","to_principal":"lnk_old00001","scopes":["send"],"expires_at":null,"revoked_at":"2026-12-01T00:00:00Z"}]}`)}
+	})
+	var out bytes.Buffer
+	if err := cmdMeshPreview("home.ada.net", "Dell Laptop", nil, meshLister(g), false, &out); err != nil {
+		t.Fatal(err)
+	}
+	text := out.String()
+	for _, want := range []string{
+		"  lnk_pi000001  not on Network's list of your machines (no Link Send key, or another person's), but a current grant connects it\n",
+		"    that machine may: control it · until you take it back · grt_pi\n",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("the preview does not say %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "none listed") || strings.Contains(text, "none paired") || strings.Contains(text, "lnk_old00001") {
+		t.Fatalf("a grant that connects this machine hidden, or a revoked one shown:\n%s", text)
+	}
+
+	// With no machine and no current grant it says just that.
+	g = reviewSocket(t, func(localctl.Request) localctl.Response {
+		return localctl.Response{OK: true, Data: json.RawMessage(`{"self":"lnk_self0001","machines":[],"grants":[]}`)}
+	})
+	out.Reset()
+	if err := cmdMeshPreview("home.ada.net", "Dell Laptop", nil, meshLister(g), false, &out); err != nil ||
+		!strings.Contains(out.String(), "Your other machines: none listed besides this one, and no current grant connects this machine to another.") {
+		t.Fatalf("none: %v\n%s", err, out.String())
+	}
+}

@@ -57,3 +57,33 @@ func TestAccessMachinesForMeshPreview(t *testing.T) {
 		t.Fatalf("the preview's read wrote to Network %d times", writes)
 	}
 }
+
+// A 2xx answer without the list (an empty body, `{}`, `null`, a list under another key) is not "no machines" or "no
+// grants": the preview would then say that nothing connects this machine when Network simply did not say. It is refused.
+func TestAccessMachinesRefusesAnAnswerWithoutTheList(t *testing.T) {
+	good := map[string]string{
+		"/api/v1/link/self/send/targets":  `{"machines":[{"id":"lnk_nas00001","name":"NAS","online":true}]}`,
+		"/api/v1/link/self/access-grants": `{"grants":[{"id":"grt_1","from_principal":"lnk_nas00001","to_principal":"lnk_self0001","scopes":["computer"],"expires_at":null}]}`,
+	}
+	for _, path := range []string{"/api/v1/link/self/send/targets", "/api/v1/link/self/access-grants"} {
+		for _, body := range []string{"", "{}", "null", `{"items":[]}`, `{"machines":null,"grants":null}`} {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				answer, ok := good[r.URL.Path]
+				if !ok {
+					http.NotFound(w, r)
+					return
+				}
+				if r.URL.Path == path {
+					answer = body
+				}
+				_, _ = w.Write([]byte(answer))
+			}))
+			n := &Agent{accessClient: &access.Client{Origin: server.URL, Tokens: meshTokens{}}, opt: Options{Creds: &credentials.Credentials{Principal: "lnk_self0001"}}}
+			resp := n.accessControl("machines", nil)
+			server.Close()
+			if resp.OK || !strings.Contains(resp.Error, "invalid machine list") {
+				t.Fatalf("%s answered %q: %+v %s", path, body, resp, resp.Data)
+			}
+		}
+	}
+}

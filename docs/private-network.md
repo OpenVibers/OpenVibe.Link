@@ -32,7 +32,9 @@ record name that would show the domain is yours (`_openvibe.home.your-name.net`)
 paired through Network, it also lists your other paired machines, each with the name it would get, and says which of
 today's access grants would connect it to this machine and in which direction ("this machine may: send it files",
 "NAS may: watch its screen"), or that none would. Revoked and expired grants, and grants between two other machines,
-are left out; a name two machines would share is flagged. It reads the hostname and the machine's own network addresses,
+are left out; a name two machines would share is flagged. Network lists only machines with a Link Send key, so a
+current grant with a machine it left out (or another person's) is shown under that machine's id rather than dropped,
+and an answer from Network without the lists is reported as missing, never as "none". It reads the hostname and the machine's own network addresses,
 and asks the running Link (over its local socket) for the list, which the Link reads from Network: id, name and online
 for each machine and the grants without their tokens. It writes nothing, here or on Network. Without a running, paired
 Link the rest still prints and the list says why it is missing.

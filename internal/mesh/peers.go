@@ -34,12 +34,15 @@ type Grant struct {
 // Peer is another of the owner's machines as a private network would show it: its proposed name on the domain and
 // the current grants between it and this machine. Direction "out" means this machine may use the peer, "in" the
 // reverse. A peer with no grant would not be connected. NameClash marks a proposed name another machine would also get.
+// NotListed marks a machine Network did not list among the owner's (it has no Link Send key, or it is another person's)
+// that a current grant still connects to this one: it has only its id, no name, host or online state.
 // Reachability is always unverified: nothing is tried.
 type Peer struct {
 	ID           string      `json:"id"`
 	Name         string      `json:"name"`
 	Host         string      `json:"host"`
 	NameClash    bool        `json:"name_clash,omitempty"`
+	NotListed    bool        `json:"not_listed,omitempty"`
 	Online       bool        `json:"online"`
 	Grants       []PeerGrant `json:"grants"`
 	Reachability string      `json:"reachability"`
@@ -67,13 +70,18 @@ func (g Grant) Current(now time.Time) bool {
 }
 
 // Peers lists the owner's other machines under domain (already checked by Domain) with the current grants between
-// each and this machine (host is this machine's proposed name, for clashes). Without Self no grant can be placed, so
-// none is shown. Machines come sorted by name.
+// each and this machine (host is this machine's proposed name, for clashes). A current grant with a machine Network did
+// not list is never dropped: that machine is added, marked NotListed, since the grant still connects it. Without Self
+// no grant can be placed, so none is shown. Machines come sorted by name.
 func Peers(d Directory, domain, host string, now time.Time) []Peer {
 	peers := []Peer{}
 	seen := map[string]int{host: 1}
+	index := map[string]int{}
 	for _, m := range d.Machines {
 		if m.ID == "" || m.ID == d.Self {
+			continue
+		}
+		if _, dup := index[m.ID]; dup {
 			continue
 		}
 		p := Peer{ID: m.ID, Name: m.Name, Online: m.Online, Grants: []PeerGrant{}, Reachability: Unverified}
@@ -81,22 +89,32 @@ func Peers(d Directory, domain, host string, now time.Time) []Peer {
 			p.Host = l + "." + domain
 			seen[p.Host]++
 		}
-		for _, g := range d.Grants {
-			if d.Self == "" || !g.Current(now) {
-				continue
-			}
-			dir := ""
-			switch {
-			case g.From == d.Self && g.To == m.ID:
-				dir = "out"
-			case g.From == m.ID && g.To == d.Self:
-				dir = "in"
-			default:
-				continue
-			}
-			p.Grants = append(p.Grants, PeerGrant{ID: g.ID, Direction: dir, Scopes: append([]string{}, g.Scopes...), ExpiresAt: g.ExpiresAt})
-		}
+		index[m.ID] = len(peers)
 		peers = append(peers, p)
+	}
+	for _, g := range d.Grants {
+		if d.Self == "" || !g.Current(now) {
+			continue
+		}
+		dir, other := "", ""
+		switch {
+		case g.From == d.Self && g.To != d.Self:
+			dir, other = "out", g.To
+		case g.To == d.Self && g.From != d.Self:
+			dir, other = "in", g.From
+		default:
+			continue
+		}
+		if other == "" {
+			continue
+		}
+		i, ok := index[other]
+		if !ok {
+			i = len(peers)
+			index[other] = i
+			peers = append(peers, Peer{ID: other, NotListed: true, Grants: []PeerGrant{}, Reachability: Unverified})
+		}
+		peers[i].Grants = append(peers[i].Grants, PeerGrant{ID: g.ID, Direction: dir, Scopes: append([]string{}, g.Scopes...), ExpiresAt: g.ExpiresAt})
 	}
 	for i := range peers {
 		peers[i].NameClash = peers[i].Host != "" && seen[peers[i].Host] > 1

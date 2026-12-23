@@ -70,3 +70,36 @@ func TestPeersShowsCurrentGrantsBetweenThisMachineAndEachOther(t *testing.T) {
 		}
 	}
 }
+
+// Network lists only the machines that have a Link Send key (an older release, a robot or a failed key registration
+// leaves one out), and a grant can name another person's machine. A current grant between this machine and one that is
+// not on the list still connects them: it is shown under that machine's id, marked as not listed, never dropped. A
+// revoked or expired one, or one between two other machines, still is.
+func TestPeersKeepsCurrentGrantsWithAMachineNotListed(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	d := Directory{
+		Self:     "lnk_self0001",
+		Machines: []Machine{{ID: "lnk_nas00001", Name: "NAS", Online: true}},
+		Grants: []Grant{
+			{ID: "grt_pi_in", From: "lnk_pi000001", To: "lnk_self0001", Scopes: []string{"computer"}},
+			{ID: "grt_pi_out", From: "lnk_self0001", To: "lnk_pi000001", Scopes: []string{"send"}, ExpiresAt: at("2026-12-22T13:00:00Z")},
+			{ID: "grt_old_gone", From: "lnk_old00001", To: "lnk_self0001", Scopes: []string{"screen"}, RevokedAt: at("2026-12-21T00:00:00Z")},
+			{ID: "grt_old_over", From: "lnk_self0001", To: "lnk_old00001", Scopes: []string{"screen"}, ExpiresAt: at("2026-12-22T11:00:00Z")},
+			{ID: "grt_others", From: "lnk_pi000001", To: "lnk_nas00001", Scopes: []string{"send"}},
+			{ID: "grt_self", From: "lnk_self0001", To: "lnk_self0001", Scopes: []string{"send"}},
+		},
+	}
+	peers := Peers(d, "home.ada.net", "dell-laptop.home.ada.net", now)
+	if len(peers) != 2 {
+		t.Fatalf("want NAS and the machine not listed, got %+v", peers)
+	}
+	pi, nas := peers[0], peers[1]
+	if nas.ID != "lnk_nas00001" || nas.NotListed || len(nas.Grants) != 0 {
+		t.Fatalf("nas: %+v", nas)
+	}
+	if pi.ID != "lnk_pi000001" || !pi.NotListed || pi.Name != "" || pi.Host != "" || pi.Online || pi.NameClash || pi.Reachability != Unverified ||
+		len(pi.Grants) != 2 || pi.Grants[0].ID != "grt_pi_in" || pi.Grants[0].Direction != "in" || pi.Grants[0].Scopes[0] != "computer" ||
+		pi.Grants[1].ID != "grt_pi_out" || pi.Grants[1].Direction != "out" {
+		t.Fatalf("the machine not listed: %+v", pi)
+	}
+}

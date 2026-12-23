@@ -1277,10 +1277,18 @@ func (n *Agent) accessControl(action string, raw json.RawMessage) localctl.Respo
 			grants, err = n.accessClient.Grants(ctx)
 		}
 		if err == nil {
-			var dir mesh.Directory
-			if json.Unmarshal(machines, &dir) != nil || json.Unmarshal(grants, &dir) != nil {
+			// Both lists must be there: an answer without one (an empty body, `{}`, `null`) is not "none", and a
+			// preview built on it would say that nothing connects this machine when Network did not say.
+			var listed struct {
+				Machines *[]mesh.Machine `json:"machines"`
+			}
+			var held struct {
+				Grants *[]mesh.Grant `json:"grants"`
+			}
+			if json.Unmarshal(machines, &listed) != nil || json.Unmarshal(grants, &held) != nil || listed.Machines == nil || held.Grants == nil {
 				return localctl.Response{Error: "Network returned an invalid machine list"}
 			}
+			dir := mesh.Directory{Machines: *listed.Machines, Grants: *held.Grants}
 			if n.opt.Creds != nil {
 				dir.Self = n.opt.Creds.Principal
 			}
