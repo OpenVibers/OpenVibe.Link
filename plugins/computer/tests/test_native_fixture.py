@@ -295,7 +295,7 @@ class FakeLentDesk:
         for f in sorted(os.listdir(self.home)):
             with open(os.path.join(self.home, f)) as fh:
                 tails[f[:-4]] = fh.read()[-2048:]
-        return {"logs": tails, "running": {}}
+        return {"logs": tails, "running": {"display": True, "wm": True, "terminal": True}}   # as every helper names them
 
     def xdotool(self, argv):
         answer = self.inner.command("exec", {"argv": argv})
@@ -351,6 +351,20 @@ class LentDesktopRecordTest(unittest.TestCase):
         record, _ = self.run_state("foreground", gone_after=("screen", None))
         self.assertEqual((record["surface"], record["status"]), ("lent_desktop", "unknown"), record)
         self.assertIn("RuntimeError", record["why"])
+
+    def test_a_logs_answer_that_is_an_error_is_no_empty_log(self):
+        # The desktop's helper answers its logs with an error (the Python helper when a file there cannot be read):
+        # the plugin's SandboxDesktop.logs() hands that on as no logs at all, which is not "the fixture never drew".
+        from openvibe_computer.sandbox_desk import SandboxDesktop
+
+        def failing(fake):
+            helper = SandboxDesktop(lambda: [], lambda w, h: [], lambda name: None)
+            helper.call = lambda op, timeout_s, **args: {"id": 1, "ok": False, "err": "[Errno 21] Is a directory"}
+            return helper.logs()
+        with mock.patch.object(FakeLentDesk, "logs", failing):
+            record, _ = self.run_state("foreground")
+        self.assertEqual((record["surface"], record["status"]), ("lent_desktop", "unknown"), record)
+        self.assertIn("logs", record["why"])
 
     def test_a_window_on_the_terminal_keeps_the_typing_from_it(self):
         # The fixture drawn where the terminal is: the click meant for the terminal reaches the window, so the typed

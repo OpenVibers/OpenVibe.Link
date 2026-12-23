@@ -128,7 +128,12 @@ class LentDesktop:
         lent = self.lookup(self.desk)
         if lent is None:   # a desktop that is gone is no empty log: the state is not measured
             raise RuntimeError("the lent desktop %s is gone" % self.desk)
-        text = lent.logs()["logs"].get(os.path.basename(path)[:-4]) or ""
+        answer = lent.logs()
+        # Every helper (Python, Go, Rust) names its display among what runs. SandboxDesktop.logs() hands on an error
+        # answer (or none of the right shape) as no logs at all: that is no empty log either.
+        if "display" not in answer["running"]:
+            raise RuntimeError("the lent desktop %s did not answer with its logs" % self.desk)
+        text = answer["logs"].get(os.path.basename(path)[:-4]) or ""
         found = [_record(line) for line in text.splitlines(True) if line.endswith("\n")]
         return [e for e in found if e is not None]
 

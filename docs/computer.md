@@ -467,7 +467,8 @@ A pass on one surface says nothing about the other. An agent on a lent desktop h
 window as that agent would: a click on the desktop's terminal, then the command typed there. The window must be
 installed where the sandbox can see it (`/usr/local/lib/openvibe-desk-fixture/`). The harness reads the window's log
 through the desktop's helper and checks that stopping the desk ended the whole sandbox. A desktop that is gone in the
-middle of a state makes that record `unknown`; it is never read as an empty log. A window over the terminal keeps the
+middle of a state, or whose helper answers its logs with an error, makes that record `unknown`; neither is ever
+read as an empty log. A window over the terminal keeps the
 typing from reaching it, so that state is `unsupported`, not a pass. CI's root step runs it
 (`RealLentNativeFixtureTest`, which needs root, a delegated cgroup and the Node).
 
