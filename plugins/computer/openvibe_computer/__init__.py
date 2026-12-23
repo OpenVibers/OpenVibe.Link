@@ -859,17 +859,20 @@ class Computer(Plugin):
         rt = getattr(self, "runtime", None)
         return getattr(rt, "clock", None) or self.clock
 
-    def _authorized(self, run, expires=None, generation=None, clock=None):
+    def _authorized(self, run, expires=None, generation=None, clock=None, deadline=None):
         """Wrap work that was authorized now or by an approval: at the moment it starts it checks, under the lock that
         a stop takes to raise the generation, that no stop happened and its deadline has not passed. The deadline is
         read on the clock it was counted on (clock): a command's deadline on the runtime's, an approval's on the
-        plugin's own."""
+        plugin's own. deadline: the command's own deadline (on the runtime's clock) when expires is an approval's,
+        which only says by when the work may start; a picture taken inside waits until the command's deadline."""
         gen = self.generation if generation is None else generation
         now = clock or self.clock
+        # What a picture taken inside may still wait for: its command's deadline, never an approval's window.
+        until, until_clock = (expires, now) if deadline is None else (deadline, self._deadline_clock())
 
         def go():
             self._gate.generation = gen
-            self._gate.expires, self._gate.clock = expires, now   # what a picture taken inside may still wait for
+            self._gate.expires, self._gate.clock = until, until_clock
             try:
                 with self.mu:
                     if gen != self.generation:
@@ -1805,7 +1808,7 @@ class Computer(Plugin):
                     raise Fault("not_ready", "an approval with id %s already waits on the machine" % _plain(cmd.id))
                 if len(set(self.pending) | set(self.proposals)) >= MAX_WAITING:
                     raise Fault("not_ready", "%d requests already wait for approval on the machine" % MAX_WAITING)
-                self.pending[cmd.id] = ((run, threaded), expires, summary)
+                self.pending[cmd.id] = ((run, threaded, cmd.deadline), expires, summary)
             self.emit_event("approval", id=cmd.id, kind=cmd.kind, summary=summary,
                             expires_s=max(1, min(self.approval_timeout_s, int(round(expires - self.clock())))))
             self._notify(cmd.id, summary)
@@ -2032,11 +2035,11 @@ class Computer(Plugin):
             if len(set(self.pending) | set(self.proposals)) >= MAX_WAITING:
                 raise Fault("not_ready", "%d requests already wait for approval on the machine" % MAX_WAITING)
             self.proposals[cmd.id] = prop
-        threading.Thread(target=self._prepare_proposal, args=(cmd.id, cmd.kind, prop, prepare, expires, generation),
+        threading.Thread(target=self._prepare_proposal, args=(cmd.id, cmd.kind, prop, prepare, expires, generation, cmd.deadline),
                          name="computer-propose-%s" % cmd.id, daemon=True).start()
         raise Deferred()
 
-    def _prepare_proposal(self, cid, kind, prop, prepare, expires, generation):
+    def _prepare_proposal(self, cid, kind, prop, prepare, expires, generation, deadline=None):
         self._gate.generation = generation   # a stop meanwhile stops anything the preparing would start
         try:
             plan = prepare()
@@ -2060,7 +2063,7 @@ class Computer(Plugin):
             if ours:
                 prop.plan = plan
                 prop.set_outline(outline, note)
-                self.pending[cid] = ((plan.run, True), expires, say)
+                self.pending[cid] = ((plan.run, True, deadline), expires, say)
         if not ours:   # stopped while it was prepared: the stop answered it
             if outline is not None:
                 outline.remove()
@@ -2175,7 +2178,7 @@ class Computer(Plugin):
         """Accept (the step as proposed, its normal answer), Skip (not an error: the agent may go on) or Edit (the
         person's text instead, its answer marked edited). The outline goes before anything runs."""
         prop.take_down()
-        _, expires, say = item
+        (_, _, deadline), expires, say = item
         edited = text is not None
         note = prop.note
 
@@ -2220,7 +2223,7 @@ class Computer(Plugin):
             return noted(out)
         self.log("%s %s: %s", "edited and accepted" if edited else "accepted", cid, say)
         try:
-            self._thread(cid, self._authorized(step, expires, generation))
+            self._thread(cid, self._authorized(step, expires, generation, deadline=deadline))
         except Fault as f:
             self.fail(cid, f.code, f.message)
 
@@ -2262,7 +2265,7 @@ class Computer(Plugin):
             self._answer_proposal(cid, item, prop, generation, approved)
             return
         (work, expires, summary) = item
-        run, threaded = work
+        run, threaded, deadline = work
         self.emit_event("approval_done", id=cid, approved=bool(approved))
         if not approved:
             self.log("denied %s: %s", cid, summary)
@@ -2288,7 +2291,7 @@ class Computer(Plugin):
             self.fail(cid, "not_ready", "the agent is driving the mouse or keyboard right now")
             return
         self.log("approved %s: %s", cid, summary)
-        gated = self._authorized(run, expires, generation)
+        gated = self._authorized(run, expires, generation, deadline=deadline)
         if threaded:
             try:
                 self._thread(cid, gated)

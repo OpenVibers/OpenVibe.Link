@@ -212,6 +212,44 @@ class KeptShots(unittest.TestCase):
         self.assertIsNone(c._shots)
         self.assertEqual(c.captures, set())
 
+    def test_an_approval_window_does_not_end_the_pictures_of_the_step_it_approved(self):
+        # At ask a step must be approved within approval_timeout_s (10 s here); its command has 600 s. A step approved
+        # in time whose run (its find, its receipts) goes past those 10 s still gets its pictures: only its command's
+        # own deadline ends them. Both ways a step waits: an approval and a copilot proposal.
+        from openvibe_plugin import Command, Deferred
+        from openvibe_computer import copilot
+        self.fake()
+        for path in ("approval", "proposal"):
+            for late, want in ((2, "ok"), (700, "expired")):
+                with self.subTest(path=path, run_takes=late):
+                    c = self.computer(keep=True)
+                    c.level, c.approval_timeout_s = "ask", 10
+                    t = [1000.0]
+                    c.clock = lambda: t[0]   # the runtime's clock too: there is no runtime here
+                    answers, answered = [], threading.Event()
+                    c.complete = lambda cid, data=None: (answers.append(("ok", data)), answered.set())
+                    c.fail = lambda cid, code, message="": (answers.append((code, message)), answered.set())
+
+                    def run():
+                        t[0] += late   # the step's input and settle: past the approval window
+                        return c._native_shot(c._screen_tool(), 640)
+                    cmd = Command("s-%s-%d" % (path, late), "input", {}, 600000, t[0])
+                    with self.assertRaises(Deferred):
+                        if path == "approval":
+                            c._act(cmd, "ask", run, "a step", False)
+                        else:
+                            c._propose(cmd, "ask", lambda: copilot.Plan(run, "a step"))
+                    for _ in range(500):
+                        if cmd.id in c.pending:
+                            break
+                        time.sleep(0.01)
+                    t[0] += 9   # approved within its 10 s
+                    c.on_approval(cmd.id, True)
+                    self.assertTrue(answered.wait(10.0))
+                    self.assertEqual(answers[0][0], want, answers)
+                    if want == "ok":
+                        self.assertEqual(answers[0][1]["width"], 640)
+
     def test_one_deadline_for_the_whole_picture(self):
         # Without a command deadline the picture still has one bound for everything (helper, restart and fallback);
         # a hung helper uses it up and is retired, and the screen tool takes over as when `shot` fails.
