@@ -7,7 +7,7 @@
 //! conversion, OpenH264, and WebRTC by str0m (sans-IO: one thread and one UDP socket, no async runtime). A viewer's PLI
 //! or FIR makes the next frame an IDR directly, with no signal in between.
 //!
-//!   ov-desk publish -whip <url> [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500] [-audio] [-seconds 0]
+//!   ov-desk publish -whip <url> [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500] [-audio] [-seconds 0] [-encoder vaapi]
 //!   ov-desk publish -whip <url> [-audio] -- rpicam-vid -t 0 --codec h264 --inline -o -      (a camera, v0.78)
 //!
 //! With a command after `--`, the frames are that program's H.264 (Annex B on its stdout: a robot's camera), split into
@@ -127,7 +127,7 @@ pub fn run(o: Options) -> Result<i32, String> {
         let ctl = ctl.clone();
         std::thread::spawn(move || camera(argv, &ctl, tx))
     } else {
-        let so = StreamOptions { display: o.stream.display.clone(), fps: o.stream.fps, max_width: o.stream.max_width, kbps: o.stream.kbps, seconds: o.stream.seconds };
+        let so = o.stream.clone();
         let ctl = ctl.clone();
         std::thread::spawn(move || {
             let flag = stream::keyframe_flag();
