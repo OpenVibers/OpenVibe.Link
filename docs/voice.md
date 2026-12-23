@@ -28,10 +28,11 @@ daily Vibe allowance like any other.
 ## Stopping it
 
 `openvibe-link stop` on the machine (or the owner's stop) closes the microphone at once: nothing is heard or sent, and
-an answer that arrives afterwards is not spoken (it is still in your chat). `openvibe-link resume` opens it again only
-while **Let Vibe answer my voice here** is still on. Turning voice off ends a waiting "call word alone" too: after it is
-on again, the call word is needed again. The Link checks the switch and the stop again right before each question
-leaves, so a question heard just before you turned it off or stopped never goes.
+an answer that arrives afterwards is not spoken (it is still in your chat), not even after a resume or after voice is
+turned on again. `openvibe-link resume` opens it again only while **Let Vibe answer my voice here** is still on. Turning
+voice off ends a waiting "call word alone" too: after it is on again, the call word is needed again. The Link checks the
+switch and the stop again right before each question leaves, so a question heard just before you turned it off or
+stopped never goes.
 
 ## Plugin settings
 

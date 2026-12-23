@@ -150,6 +150,78 @@ func TestVoiceStopAndSwitchAreTruthful(t *testing.T) {
 	noAsk("switched off: a question on its way")
 }
 
+// TestVoiceAnswerFromBeforeAStopOrTheSwitchIsNeverSpoken: a question asked before `openvibe-link stop`, or before the
+// owner turned voice off, is over for this machine. Its answer arriving after the resume, or after the switch is on
+// again, stays in the person's chat and is not spoken; a question asked afterwards is.
+func TestVoiceAnswerFromBeforeAStopOrTheSwitchIsNeverSpoken(t *testing.T) {
+	e, _, said := startVoice(t)
+	on := e.srv.Config
+	on.Voice, on.CallWord = true, "hey desk"
+	off := on
+	off.Voice = false
+	setVoice := func(c protocol.Config) {
+		t.Helper()
+		if err := e.conn.Send(c); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for e.node.voiceAllowed() != c.Voice {
+			if time.Now().After(deadline) {
+				t.Fatalf("the switch (%v) never reached the core", c.Voice)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	ask := func(id string) {
+		t.Helper()
+		e.node.voiceAsk("voice", map[string]any{"id": id, "text": "a question " + id})
+		if _, err := e.conn.Expect(protocol.TypeVoiceAsk, 5*time.Second, func(m protocol.Message) bool {
+			return m.(protocol.VoiceAsk).ID == id
+		}); err != nil {
+			t.Fatalf("%s did not leave: %v", id, err)
+		}
+	}
+	answer := func(id, text string) {
+		t.Helper()
+		if err := e.conn.Send(protocol.VoiceAnswer{ID: id, State: "answered", Text: text}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setVoice(on)
+
+	// Asked, then stopped and resumed before the answer came.
+	ask("va-before-stop")
+	e.ctl("stop")
+	e.expectEstopState(true, true)
+	e.ctl("resume")
+	e.expectEstopState(false, false)
+	answer("va-before-stop", "Asked before the stop. ")
+
+	// Asked, then the owner turned voice off and on again before the answer came.
+	ask("va-before-off")
+	setVoice(off)
+	setVoice(on)
+	answer("va-before-off", "Asked before the switch. ")
+
+	// A question asked now is answered aloud; the answers above, sent before it, would have been spoken first.
+	ask("va-now")
+	answer("va-now", "Asked now.")
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		b, _ := os.ReadFile(said)
+		if strings.Contains(string(b), "Asked now.") {
+			if string(b) != "Asked now." {
+				t.Fatalf("spoken %q: an answer to a question from before the stop or the switch", b)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("spoken %q", b)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 func mustJSON(v any) []byte {
 	b, _ := json.Marshal(v)
 	return b

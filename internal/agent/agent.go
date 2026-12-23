@@ -766,6 +766,11 @@ func (n *Agent) tellVoice(only *plugins.Plugin) {
 	on := n.voiceAllowed()
 	n.mu.Lock()
 	word := n.callWord
+	if !on {
+		// The questions still waiting were asked before the stop or the switch: their answers stay in the person's chat
+		// and are never spoken here, not even after a resume or the switch turned on again.
+		n.voiceAskedBy = nil
+	}
 	n.mu.Unlock()
 	for _, p := range n.mgr.Plugins() {
 		if (only == nil || p == only) && p.HasCapability("voice") {
@@ -786,11 +791,13 @@ func (n *Agent) voiceAsk(pluginName string, data map[string]any) {
 		n.log.Warn("voice_ask from a plugin without id or text, or too long: dropped", "plugin", pluginName)
 		return
 	}
-	if !n.voiceAllowed() {
+	// Decided and remembered under one lock, so a stop or a switch turned off at the same moment forgets it (tellVoice).
+	n.mu.Lock()
+	if !n.voiceOn || n.latch.State().Stopped() {
+		n.mu.Unlock()
 		n.log.Info("voice question dropped: voice is off or the machine is stopped", "plugin", pluginName, "id", id)
 		return
 	}
-	n.mu.Lock()
 	if n.voiceAskedBy == nil {
 		n.voiceAskedBy = map[string]string{}
 	}

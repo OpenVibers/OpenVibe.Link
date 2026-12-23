@@ -102,6 +102,19 @@ class VoicePluginTest(unittest.TestCase):
         self.send({"op": "voice", "on": True, "call_word": "hey vibe"})
         self.assertEqual(self.p.heard("hey vibe what time is it"), "what time is it", "the core's voice op does")
 
+    def test_a_voice_op_while_stopped_does_not_open_the_microphone(self):
+        # The core's voice op can cross the stop on the pipe, and a core older than this plugin sends the owner's switch
+        # with every config, stopped or not: neither may open the microphone before the resume.
+        self.send({"op": "voice", "on": True, "call_word": "hey vibe"})
+        self.send({"op": "estop", "cause": "local", "reason": "openvibe-link stop"})
+        self.send({"op": "voice", "on": True, "call_word": "hey vibe"})
+        self.assertIsNone(self.p.listener, "stopped: no listener")
+        self.assertIsNone(self.p.heard("hey vibe what time is it"), "stopped: nothing goes")
+        self.assertEqual(self.events("voice_ask"), [])
+        self.send({"op": "resume", "cause": "cleared"})
+        self.send({"op": "voice", "on": True, "call_word": "hey vibe"})
+        self.assertEqual(self.p.heard("hey vibe what time is it"), "what time is it", "after the resume the core reopens it")
+
     def test_off_ends_a_waiting_call_word(self):
         self.send({"op": "voice", "on": True, "call_word": "hey vibe"})
         t = time.monotonic()

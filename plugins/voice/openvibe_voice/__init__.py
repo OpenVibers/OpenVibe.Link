@@ -113,6 +113,11 @@ class Voice(Plugin):
     # ---- the owner's setting ----
     def on_voice(self, on, call_word):
         self.call_word = norm(call_word) or "hey vibe"
+        if on and not self.on and self._stopped():
+            # A voice op that crossed the stop (or a core that does not know the stop closes voice) does not reopen the
+            # microphone: only the resume does, and the core says voice again after it.
+            self.log("voice stays off: the machine is stopped")
+            return
         if on and not self.on:
             self.on = True
             self._start_listening()
@@ -126,6 +131,9 @@ class Voice(Plugin):
         self.armed_until = 0.0
         self._stop_listening()
         self.log(why)
+
+    def _stopped(self):
+        return self.runtime is not None and self.runtime.estopped
 
     def on_stop(self, info):
         """The platform's stop (`openvibe-link stop`, the owner's stop) closes the microphone at once, before the core's
