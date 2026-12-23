@@ -8,12 +8,14 @@
 //! frame in flight (async_depth 1). A keyframe request starts ffmpeg again, so its next frame is an IDR.
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_DEVICE: &str = "/dev/dri/renderD128";
-/// How long the first picture may take (ffmpeg starting, the driver opening) before VA-API counts as unavailable.
+/// How long a frame may wait for its picture (ffmpeg starting, the driver opening, the GPU busy) before VA-API counts
+/// as unavailable: the first frame of a start, and every frame after.
 const FIRST_WITHIN: Duration = Duration::from_secs(5);
 
 pub fn ffmpeg_args(device: &str, w: usize, h: usize, fps: u32, kbps: u32) -> Vec<String> {
@@ -40,43 +42,89 @@ pub struct Vaapi {
     /// When each frame still in ffmpeg was captured: its access unit's latency is measured from there.
     pending: VecDeque<Instant>,
     first: bool,
+    /// Since when a picture is owed (a frame went in and nothing came out since): FIRST_WITHIN after it, VA-API has
+    /// stalled (a GPU hang, ffmpeg no longer reading) and gives way to OpenH264, as if ffmpeg had ended.
+    owed_since: Instant,
+    /// FIRST_WITHIN; shorter in tests.
+    stall: Duration,
 }
 
 impl Vaapi {
     pub fn start(device: &str, w: usize, h: usize, fps: u32, kbps: u32) -> Result<Vaapi, String> {
         if !std::path::Path::new(device).exists() { return Err(format!("no {device}")); }
-        let mut child = Command::new("ffmpeg")
-            .args(ffmpeg_args(device, w, h, fps, kbps))
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(ffmpeg_args(device, w, h, fps, kbps));
+        Vaapi::spawn(cmd, w, h)
+    }
+
+    fn spawn(mut cmd: Command, w: usize, h: usize) -> Result<Vaapi, String> {
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .map_err(|e| format!("ffmpeg: {e}"))?;
         let stdin = child.stdin.take();
+        // Writes that cannot block: an ffmpeg that stops reading must not hold the capture loop (write_within).
+        if let Some(s) = &stdin {
+            let fd = s.as_raw_fd();
+            unsafe { libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK) };
+        }
         let out = child.stdout.take().ok_or("ffmpeg: no stdout")?;
         let (tx, rx) = channel();
         std::thread::spawn(move || { let _ = read_flv(out, |au, _| tx.send(au).is_ok()); });
-        Ok(Vaapi { child, stdin, rx, size: (w, h), nv12: Vec::new(), pending: VecDeque::new(), first: true })
+        Ok(Vaapi { child, stdin, rx, size: (w, h), nv12: Vec::new(), pending: VecDeque::new(), first: true, owed_since: Instant::now(), stall: FIRST_WITHIN })
     }
 
-    /// One I420 frame in; the access units that came out within `wait`, each with its frame's capture time.
+    /// One I420 frame in; the access units that came out within `wait`, each with its frame's capture time. An error
+    /// when ffmpeg ended or stalled: no picture within FIRST_WITHIN of one being owed, the first or any later.
     pub fn encode(&mut self, y: &[u8], u: &[u8], v: &[u8], captured: Instant, wait: Duration) -> Result<Vec<(Vec<u8>, Instant)>, String> {
         self.nv12.clear();
         self.nv12.extend_from_slice(y);
         for (a, b) in u.iter().zip(v) { self.nv12.push(*a); self.nv12.push(*b); }
+        if self.pending.is_empty() { self.owed_since = Instant::now(); }
+        let deadline = self.owed_since + self.stall;
+        let stalled = format!("no picture in {:?}", self.stall);
         let stdin = self.stdin.as_mut().ok_or("ffmpeg ended")?;
-        stdin.write_all(&self.nv12).map_err(|_| "ffmpeg ended".to_string())?;
+        match write_within(stdin, &self.nv12, deadline) {
+            Ok(true) => {}
+            Ok(false) => return Err(stalled),
+            Err(()) => return Err("ffmpeg ended".into()),
+        }
         self.pending.push_back(captured);
         let mut got = Vec::new();
         let first = std::mem::replace(&mut self.first, false);
-        match self.rx.recv_timeout(if first { FIRST_WITHIN } else { wait }) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match self.rx.recv_timeout(if first { left } else { wait.min(left) }) {
             Ok(au) => got.push(au),
-            Err(RecvTimeoutError::Timeout) if first => return Err(format!("no picture in {} s", FIRST_WITHIN.as_secs())),
+            Err(RecvTimeoutError::Timeout) if first || Instant::now() >= deadline => return Err(stalled),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Err("ffmpeg ended".into()),
         }
         while let Ok(au) = self.rx.try_recv() { got.push(au); }
+        if !got.is_empty() { self.owed_since = Instant::now(); }
         Ok(got.into_iter().map(|au| (au, self.pending.pop_front().unwrap_or(captured))).collect())
     }
+}
+
+/// All of `buf` into ffmpeg's (non-blocking) stdin by `deadline`: Ok(false) when it took too little in time, Err when
+/// it is gone.
+fn write_within(w: &mut ChildStdin, mut buf: &[u8], deadline: Instant) -> Result<bool, ()> {
+    while !buf.is_empty() {
+        match w.write(buf) {
+            Ok(0) => return Err(()),
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() { return Ok(false); }
+                let mut p = libc::pollfd { fd: w.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+                let ms = left.as_micros().div_ceil(1000).min(i32::MAX as u128) as libc::c_int;
+                unsafe { libc::poll(&mut p, 1, ms) };
+            }
+            Err(_) => return Err(()),
+        }
+    }
+    Ok(true)
 }
 
 impl Drop for Vaapi {
@@ -194,6 +242,67 @@ mod tests {
         for want in ["-vaapi_device /dev/dri/renderD128", "-s 1600x900", "-c:v h264_vaapi", "-profile:v constrained_baseline", "-bf 0", "-g 30", "-b:v 2500k", "-f flv pipe:1"] {
             assert!(a.contains(want), "{want} in {a}");
         }
+    }
+
+    /// A stand-in for ffmpeg: it says the FLV header, the avcC and one keyframe at once, then does `then`.
+    fn stub(then: &str, w: usize, h: usize, stall: Duration) -> Vaapi {
+        let mut flv = b"FLV\x01\x01\x00\x00\x00\x09".to_vec();
+        flv.extend(tag(9, &[0x17, 0, 0, 0, 0, 1, 0x42, 0, 0x1f, 0xff, 0xe1, 0, 3, 0x67, 0x42, 0x1f, 1, 0, 2, 0x68, 0xce]));
+        flv.extend(tag(9, &[0x17, 1, 0, 0, 0, 0, 0, 0, 3, 0x65, 0x88, 0x84]));
+        let octal: String = flv.iter().map(|b| format!("\\{b:03o}")).collect();
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(format!("printf '{octal}'; {then}"));
+        let mut v = Vaapi::spawn(cmd, w, h).expect("sh runs");
+        v.stall = stall;
+        v
+    }
+
+    fn frame(w: usize, h: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) { (vec![16; w * h], vec![128; w * h / 4], vec![128; w * h / 4]) }
+
+    #[test]
+    fn an_encoder_that_goes_quiet_counts_as_unavailable() {
+        // It keeps reading frames but no picture comes out after the first (a GPU hang): VA-API must give up, so that
+        // OpenH264 takes over, instead of the stream freezing for as long as ffmpeg lives.
+        let stall = Duration::from_millis(300);
+        let mut v = stub("exec cat 3>&1 >/dev/null", 64, 64, stall);
+        let (y, u, p) = frame(64, 64);
+        assert_eq!(v.encode(&y, &u, &p, Instant::now(), Duration::from_millis(20)).unwrap().len(), 1);
+        let quiet = Instant::now();
+        let err = loop {
+            match v.encode(&y, &u, &p, Instant::now(), Duration::from_millis(20)) {
+                Ok(units) => assert!(units.is_empty()),
+                Err(e) => break e,
+            }
+            assert!(quiet.elapsed() < Duration::from_secs(3), "still waiting on a silent encoder after 3 s");
+        };
+        assert!(quiet.elapsed() >= stall - Duration::from_millis(30), "gave up after {:?}, before {stall:?}", quiet.elapsed());
+        assert!(err.contains("no picture"), "{err}");
+    }
+
+    #[test]
+    fn an_encoder_that_takes_no_frames_counts_as_unavailable() {
+        // It stops reading its input: a frame larger than the pipe must not block the capture loop for ever.
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let mut v = stub("exec sleep 30", 640, 480, Duration::from_millis(300));
+            let (y, u, p) = frame(640, 480);
+            let _ = tx.send(v.encode(&y, &u, &p, Instant::now(), Duration::from_millis(66)).map(|units| units.len()));
+        });
+        let r = rx.recv_timeout(Duration::from_secs(5)).expect("encode() still blocked on ffmpeg's stdin after 5 s");
+        assert!(r.is_err(), "{r:?}");
+    }
+
+    #[test]
+    fn an_encoder_that_keeps_up_is_never_given_up() {
+        // One picture for each 64×64 NV12 frame read (6144 bytes): thirty frames, thirty access units, no error.
+        let one = tag(9, &[0x27, 1, 0, 0, 0, 0, 0, 0, 2, 0x41, 0x9a]);
+        let octal: String = one.iter().map(|b| format!("\\{b:03o}")).collect();
+        let mut v = stub(&format!("while dd bs=6144 count=1 iflag=fullblock of=/dev/null 2>/dev/null; do printf '{octal}'; done"), 64, 64, Duration::from_millis(300));
+        let (y, u, p) = frame(64, 64);
+        let mut units = 0;
+        for _ in 0..30 { units += v.encode(&y, &u, &p, Instant::now(), Duration::from_millis(20)).expect("a working encoder").len(); }
+        // The first answer was said before any frame was read, so at most one is still on its way.
+        assert!(units >= 29, "{units} access units for 30 frames");
     }
 
     #[test]

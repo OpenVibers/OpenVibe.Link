@@ -41,7 +41,8 @@ ov-desk bench-h264 -display :99 -encoder vaapi    # the live screen's encoder ti
   per tag, so no frame waits for the next one's start code.
 - The stream is the same as OpenH264's: Constrained Baseline, no B frames, a keyframe every 2 seconds. A keyframe
   request starts ffmpeg again, so the next frame is an IDR with its SPS and PPS.
-- **Fallback:** with no device, no ffmpeg, no picture within 5 seconds, or ffmpeg ending, it says
+- **Fallback:** with no device, no ffmpeg, no picture within 5 seconds (at the start or later: a GPU hang, an ffmpeg
+  that stops reading), or ffmpeg ending, it says
   `VA-API unavailable (…), OpenH264 instead` and OpenH264 carries on from that frame with a keyframe.
 
 `ov-desk bench-h264` prints `bench`'s keys for the live screen. A frame's time runs from its capture to its encoded
