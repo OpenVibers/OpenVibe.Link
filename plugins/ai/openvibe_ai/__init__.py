@@ -78,6 +78,7 @@ from openvibe_plugin import Deferred, Fault, Plugin
 from openvibe_ai import serve as served_models
 
 VERSION = "0.6.0"
+_LOCAL_NETWORKS = tuple(ipaddress.ip_network(n) for n in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10"))
 DEFAULT_ENDPOINTS = ("http://127.0.0.1:11434", "http://127.0.0.1:1234", "http://127.0.0.1:8080")
 # A private or link-local address: a model server on the owner's own network, not this machine and not elsewhere.
 _OWN_NETWORKS = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10"))
@@ -209,21 +210,73 @@ def _where(url):
     return "elsewhere"
 
 
-def _path_where(url):
-    """Where a request to a model server's base really goes, and whether a proxy carries it: the farthest of the server
-    and the proxy urllib sends it through (the environment's or the system's proxy settings, which the plugin inherits
-    from the Link; a proxy applies to a loopback server too unless no_proxy names it). An unreadable proxy setting
-    counts as elsewhere."""
-    where = _where(url)
+def _local_base(value, name):
+    """A model-server base URL on this machine's own network (loopback, private or link-local).
+
+    Own local inference is local-only: a public endpoint is refused before any connection, so a prompt
+    is never sent to a remote substitute. Hostnames other than localhost are refused here rather than
+    resolved (a DNS lookup could itself reach out); IP literals are checked directly.
+    """
+    if not isinstance(value, str) or len(value) > 2048 or not value.startswith(("http://", "https://")):
+        raise Fault("bad_value", "%s is the model server's http(s) base, for example http://127.0.0.1:11434" % name)
     try:
-        req = urllib.request.Request(url)
-        proxy = urllib.request.getproxies().get(req.type)
-        if not proxy or urllib.request.proxy_bypass(req.host):
-            return where, False
-    except Exception:
-        return "elsewhere", True
-    via = _where(proxy if "://" in proxy else "http://" + proxy)
-    return max(where, via, key=_WHERE_ORDER.index), True
+        host = urllib.parse.urlsplit(value).hostname
+    except ValueError:
+        host = None
+    if not host:
+        raise Fault("bad_value", "%s is the model server's http(s) base, for example http://127.0.0.1:11434" % name)
+    local = host.lower() == "localhost"
+    if not local:
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            ip = None
+        if ip is not None:
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+                ip = ip.ipv4_mapped
+            local = any(ip.version == net.version and ip in net for net in _LOCAL_NETWORKS)
+    if not local:
+        raise Fault("not_allowed", "%s must be on this machine's own network (loopback, private or link-local addresses); %s is never contacted" % (name, host))
+    return value.rstrip("/")
+
+
+def _local_request_url(req):
+    """The request URL must stay on an approved local address at the point of contact too."""
+    url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+    try:
+        _local_base(url, "model server request")
+    except Fault as e:
+        raise OSError(e.message)
+
+
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """A local model server answers its own request; a redirect is never followed to another (or remote) host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code,
+                                     "the model server answered a redirect; local transport refuses redirects", headers, fp)
+
+
+class _DefaultLocalOpener:
+    """The default model-server transport: no proxy environment, no redirects, a checked local URL on every call."""
+
+    def __init__(self):
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _RefuseRedirects())
+
+    def __call__(self, req, timeout=None):
+        _local_request_url(req)
+        return self._opener.open(req, timeout=timeout)
+
+
+class _LocalOnlyOpener:
+    """Wrap an injected opener for inference, still refusing any request that leaves the local network."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def __call__(self, req, timeout=None):
+        _local_request_url(req)
+        return self._inner(req, timeout=timeout)
 
 
 def _amount(v, name):
@@ -410,8 +463,11 @@ class Ai(Plugin):
     motion_kinds = frozenset()   # it moves nothing
 
     def __init__(self, opener=None, clock=time.monotonic, now=None, busy_probe=None):
-        self.opener = opener or urllib.request.urlopen
-        self.default_opener = self.opener
+        # Provisioning downloads use the raw opener (a model or llama.cpp build can be fetched from its public URL);
+        # inference never uses it: model-server discovery, chat and embeddings go through local-only transport.
+        self.default_opener = opener or urllib.request.urlopen
+        self.local_opener = _DefaultLocalOpener() if opener is None or opener is urllib.request.urlopen else _LocalOnlyOpener(opener)
+        self.opener = self.local_opener
         self.clock = clock
         self.now = now or (lambda: datetime.datetime.now(datetime.timezone.utc))
         # Injected in tests: returns (busy, reason). In production this reads GPU use, heavy processes and input idle.
@@ -467,9 +523,13 @@ class Ai(Plugin):
         self.disk_free, self.memory_free, self.resident = served_models.disk_free, served_models.memory_free, served_models.resident
 
     # ---- the model server -----------------------------------------------------------------------------------------
+    def _open(self, req, timeout):
+        _local_request_url(req)
+        return self.opener(req, timeout=timeout)
+
     def _get(self, url, timeout):
         req = urllib.request.Request(url, headers={"Accept": "application/json"})
-        with self.opener(req, timeout=timeout) as r:
+        with self._open(req, timeout=timeout) as r:
             return json.loads(r.read(1024 * 1024).decode("utf-8"))
 
     def _list_models(self, endpoint, timeout=3.0):
@@ -483,8 +543,8 @@ class Ai(Plugin):
             return None
         return [str(m.get("id")) for m in data if isinstance(m, dict) and m.get("id")][:100]
 
-    def _configure(self, config):
-        self._configure_mode(config)
+    def _configure(self, config, start=None, force_serve=False):
+        self._configure_mode(config, start=start, force_serve=force_serve)
         self._settle_speed()
 
     def _settle_speed(self):
@@ -530,55 +590,104 @@ class Ai(Plugin):
         now = self.clock()
         return {m: v[0] for m, v in self.speed.items() if 0 <= now - v[1] <= SPEED_FRESH_S}
 
-    def _configure_mode(self, config):
-        cfg = config or {}
-        self.cfg = cfg
-        self.max_tokens = _int(cfg.get("max_tokens"), "max_tokens", 1, 32768, 2048)
-        self.timeout_s = _int(cfg.get("timeout_s"), "timeout_s", 5, 900, 180)
-        if cfg.get("pool_directory"):
-            self._configure_pool(cfg)
-            return
-        if cfg.get("serve") is not None:
-            self._configure_serve(cfg)
-            return
-        endpoint = cfg.get("endpoint")
-        if endpoint is not None and (not isinstance(endpoint, str) or not endpoint.startswith(("http://", "https://"))):
-            raise Fault("bad_value", "endpoint is the model server's http(s) base, for example http://127.0.0.1:11434")
-        listed = None
-        self.reachable = False
-        for candidate in ([endpoint] if endpoint else DEFAULT_ENDPOINTS):
-            listed = self._list_models(candidate)
-            if listed is not None:
-                self.endpoint = candidate.rstrip("/")
-                self.reachable = True
-                break
+    def _configure_mode(self, config, start=None, force_serve=False):
+        if config is None:
+            cfg = {}
+        elif isinstance(config, dict):
+            cfg = config
         else:
-            self.endpoint = endpoint.rstrip("/") if endpoint else None
+            raise Fault("bad_value", "config is an object")
+        if start is None:
+            start = bool(self.pool_allow_start)
+        max_tokens = _int(cfg.get("max_tokens"), "max_tokens", 1, 32768, 2048)
+        timeout_s = _int(cfg.get("timeout_s"), "timeout_s", 5, 900, 180)
         wanted = cfg.get("models")
         if wanted is not None and (not isinstance(wanted, list) or not all(isinstance(m, str) and m for m in wanted)):
             raise Fault("bad_value", "models is a list of model names")
-        self.models = [m for m in (listed or []) if wanted is None or m in wanted] if listed is not None else list(wanted or [])
-        # More servers on this machine, each answering what it lists (plan 3.3b: CLIP beside Ollama).
+        # Validate the offer's complete shape before contacting a model server or touching provisioning.
+        _offer_config(cfg, [])
+        before = self.offer.get("idle_only")
+        if cfg.get("pool_directory"):
+            cand = self._pool_candidate(cfg)
+            self.cfg = cfg
+            self.max_tokens = max_tokens
+            self.timeout_s = timeout_s
+            self.models = cand["models"]
+            self.offer = cand["offer"]
+            self.endpoint = cand["endpoint"]
+            self.reachable = cand["reachable"]
+            self.extra = {}
+            self.serve_specs = ()
+            self.pool_cfg = cand["pool_cfg"]
+            if before is None or before != self.offer["idle_only"]:
+                self.quiet_since = None
+                self._busy_cache = (0.0, False, None)
+            if start and not self.pool_thread and not self.pool_stopped.is_set():
+                self.pool_thread = threading.Thread(target=self._pool_loop, name="ai-pool", daemon=True)
+                self.pool_thread.start()
+            return
+        if cfg.get("serve") is not None:
+            cand = self._serve_candidate(cfg, wanted)
+            changed = cand["specs"] != self.serve_specs
+            self.cfg = cfg
+            self.max_tokens = max_tokens
+            self.timeout_s = timeout_s
+            self.serve_specs = cand["specs"]
+            self.models = cand["models"]
+            self.reachable = cand["reachable"]
+            self.endpoint = None
+            self.extra = {}
+            self.offer = cand["offer"]
+            if before is None or before != self.offer["idle_only"]:
+                self.quiet_since = None
+                self._busy_cache = (0.0, False, None)
+            if start and (changed or force_serve):
+                self._apply_serve(cand["specs"])
+            return
+        endpoint = cfg.get("endpoint")
+        if endpoint is not None:
+            endpoint = _local_base(endpoint, "endpoint")
         extra = cfg.get("extra_endpoints")
-        if extra is not None and (not isinstance(extra, list) or len(extra) > 4 or not all(isinstance(e, str) and e.startswith(("http://", "https://")) for e in extra)):
+        if extra is not None and (not isinstance(extra, list) or len(extra) > 4):
             raise Fault("bad_value", "extra_endpoints is a list of at most 4 http(s) bases, for example http://127.0.0.1:7997")
-        self.extra = {}
+        if extra is not None:
+            extra = [_local_base(e, "extra_endpoints") for e in extra]
+        listed = None
+        chosen = None
+        reachable = False
+        for candidate in ([endpoint] if endpoint else DEFAULT_ENDPOINTS):
+            listed = self._list_models(candidate)
+            if listed is not None:
+                chosen = candidate.rstrip("/")
+                reachable = True
+                break
+        if not reachable:
+            chosen = endpoint.rstrip("/") if endpoint else None
+        models = [m for m in (listed or []) if wanted is None or m in wanted] if listed is not None else list(wanted or [])
+        extra_map = {}
         for e in extra or []:
             for m in self._list_models(e) or []:
-                if (wanted is None or m in wanted) and m not in self.models and m not in self.extra:
-                    self.extra[m] = e.rstrip("/")
-        self.models = self.models + list(self.extra)
-        before = self.offer.get("idle_only")
-        self.offer = _offer_config(cfg, self.models)
+                if (wanted is None or m in wanted) and m not in models and m not in extra_map:
+                    extra_map[m] = e.rstrip("/")
+        models = models + list(extra_map)
+        offer = _offer_config(cfg, models)
+        self.cfg = cfg
+        self.max_tokens = max_tokens
+        self.timeout_s = timeout_s
+        self.endpoint = chosen
+        self.reachable = reachable
+        self.models = models
+        self.extra = extra_map
+        self.serve_specs = ()
+        self.offer = offer
         if before is None or before != self.offer["idle_only"]:
             self.quiet_since = None
             self._busy_cache = (0.0, False, None)
 
-    # ---- models this machine runs itself (plugin 0.5.0) -------------------------------------------------------------
     def _serve_root(self):
         return self.cfg.get("models_dir") or os.path.join(os.environ.get("OPENVIBE_LINK_STATE") or os.path.expanduser("~/.local/state/openvibe-link"), "ai-models")
 
-    def _configure_serve(self, cfg):
+    def _serve_candidate(self, cfg, wanted):
         raw = cfg.get("serve")
         if not isinstance(raw, list) or len(raw) > 8:
             raise Fault("bad_value", "serve is a list of up to 8 models: {model} from the catalog, or {alias, url, sha256}")
@@ -588,21 +697,9 @@ class Ai(Plugin):
             raise Fault("bad_value", str(e))
         if len({s["alias"] for s in specs}) != len(specs):
             raise Fault("bad_value", "two served models share an alias")
-        with self.serve_lock:
-            changed = specs != self.serve_specs
-            self.serve_specs = specs
-        if changed and self.pool_allow_start:
-            self._apply_serve(specs)
         ready = [a for a, s in self.served.items() if s.ready]
-        wanted = cfg.get("models")
-        self.models = [a for a in ready if not wanted or a in wanted]
-        self.reachable = bool(ready)
-        self.endpoint = None
-        before = self.offer.get("idle_only")
-        self.offer = _offer_config(cfg, self.models)
-        if before is None or before != self.offer["idle_only"]:
-            self.quiet_since = None
-            self._busy_cache = (0.0, False, None)
+        models = [a for a in ready if not wanted or a in wanted]
+        return {"specs": specs, "models": models, "reachable": bool(ready), "offer": _offer_config(cfg, models)}
 
     def _apply_serve(self, specs):
         """Stops the models no longer listed and fetches and starts the new ones, each on a thread of its own (a model
@@ -750,19 +847,20 @@ class Ai(Plugin):
         return view
 
     def _own_where(self):
-        """Where the owner's own prompts go, from every server configured to answer them and any proxy on the way: the
-        farthest counts. An extra server counts whether or not it answered when this was read: a request for a model
-        not known yet reads the servers again and goes to the extra one that lists it. Returns (where, whether a proxy
-        carries them)."""
+        """Where the owner's own prompts go, from every server configured to answer them: the farthest counts. An extra
+        server counts whether or not it answered when this was read: a request for a model not known yet reads the
+        servers again and goes to the extra one that lists it. No proxy is on the way: the model-server transport
+        ignores the proxy settings and refuses redirects (_DefaultLocalOpener), and a base off this machine's own
+        network is refused before contact (_local_base), so "elsewhere" is only the fallback for an address it cannot
+        read."""
         if self.cfg.get("pool_directory"):
-            return "your network", False   # the pool's head may be another of the owner's machines on the same network
+            return "your network"   # the pool's head may be another of the owner's machines on the same network
         if self.serve_specs:
             bases = ["http://127.0.0.1"]   # the models this machine runs itself listen on loopback only (serve.py)
         else:
             bases = [self.endpoint] if self.endpoint else list(DEFAULT_ENDPOINTS)
             bases += [e for e in (self.cfg.get("extra_endpoints") or []) if isinstance(e, str)]
-        paths = [_path_where(b) for b in bases]
-        return (max((w for w, _ in paths), key=_WHERE_ORDER.index, default="this machine"), any(p for _, p in paths))
+        return max((_where(b) for b in bases), key=_WHERE_ORDER.index, default="this machine")
 
     def _answering_extra(self):
         """The extra servers' models that are among the models now (a mode without extra servers leaves none)."""
@@ -806,15 +904,10 @@ class Ai(Plugin):
         files or browser (that is the computer plugin's own permission). Only what the configuration fixes is here:
         describe is read once, when the plugin starts, so what each is doing now is in the telemetry (ai_own,
         ai_sharing), and ``states`` holds the words for each of those states."""
-        where, proxied = self._own_where()
-        if proxied:
-            own_says = {"this machine": "Your own requests use the models on this machine, through a proxy on this machine.",
-                        "your network": "Your own requests go through your own network, by a proxy, to the model server.",
-                        }.get(where, "Your own requests pass through a proxy or a model server that is not on this machine or your network.")
-        else:
-            own_says = {"this machine": "Your own requests use the models on this machine.",
-                        "your network": "Your own requests use a model server on your own network.",
-                        }.get(where, "Your own requests go to a model server that is not on this machine or your network.")
+        where = self._own_where()
+        own_says = {"this machine": "Your own requests use the models on this machine.",
+                    "your network": "Your own requests use a model server on your own network.",
+                    }.get(where, "Your own requests go to a model server that is not on this machine or your network.")
         return {
             "own": {"on": True, "where": where, "models": list(self.models), "says": own_says,
                     "states": {"ready": "A model answers your requests here.",
@@ -834,7 +927,7 @@ class Ai(Plugin):
         }
 
     # ---- a machine pool (pool.py, pool_runtime.py, pool_registry.py) ---------------------------------------------
-    def _configure_pool(self, cfg):
+    def _pool_candidate(self, cfg):
         """Pool mode (``pool_directory`` set): this machine serves one model together with the other machines of its
         pool. The model server is the pool's own ``llama-server`` on the head, reached through a private Unix socket;
         the offer's settings apply to the whole pool. Nothing starts before setup, and nothing runs until every machine
@@ -843,22 +936,20 @@ class Ai(Plugin):
         if sys.platform != "linux":
             raise Fault("unsupported", "machine pools run on Linux only: the RPC engine must be isolated in its own network namespace")
         engine = _pool_engine(cfg.get("pool_engine"))
-        directory = Path(cfg["pool_directory"])
+        raw_directory = cfg.get("pool_directory")
+        if not isinstance(raw_directory, str) or not raw_directory:
+            raise Fault("bad_value", "pool_directory is an absolute path on this machine")
+        directory = Path(raw_directory)
         if not directory.is_absolute():
             raise Fault("bad_value", "pool_directory is an absolute path on this machine")
         address = cfg.get("pool_address")
         if address is not None and not isinstance(address, str):
             raise Fault("bad_value", "pool_address is this machine's private address and prefix, such as 192.168.1.2/24")
-        self.pool_cfg = {"directory": directory, "engine": engine, "address": address,
-                         "port": _int(cfg.get("pool_port"), "pool_port", 1024, 65535, 50053)}
-        self.models = [engine["model"]["model"]]
-        self.offer = _offer_config(cfg, self.models)
-        self.endpoint = "http://localhost"   # the head's llama-server, through the pool's private Unix socket
-        self.reachable = self._pool_serving()
-        if not self.pool_allow_start or self.pool_thread or self.pool_stopped.is_set():
-            return
-        self.pool_thread = threading.Thread(target=self._pool_loop, name="ai-pool", daemon=True)
-        self.pool_thread.start()
+        port = _int(cfg.get("pool_port"), "pool_port", 1024, 65535, 50053)
+        models = [engine["model"]["model"]]
+        return {"pool_cfg": {"directory": directory, "engine": engine, "address": address, "port": port},
+                "models": models, "offer": _offer_config(cfg, models),
+                "endpoint": "http://localhost", "reachable": self._pool_serving()}
 
     def _pool_serving(self):
         """This machine is the head of a running, unpaused pool."""
@@ -935,7 +1026,7 @@ class Ai(Plugin):
                     return
                 # The runtime left the pool (its key is deleted): forget it and announce again.
                 self.pool_runtime = None
-                self.opener = self.default_opener
+                self.opener = self.local_opener
                 approval_file.unlink(missing_ok=True)
             except (OSError, KeyError, ValueError, TypeError) as error:
                 self.pool_error = "%s: %s" % (type(error).__name__, str(error)[:200])
@@ -972,7 +1063,7 @@ class Ai(Plugin):
 
     def describe(self, config):
         try:
-            self._configure(config)
+            self._configure(config, start=False)
         except Fault:
             return {}
         offer = self._offer_view()
@@ -992,9 +1083,8 @@ class Ai(Plugin):
         return out
 
     def setup(self, config):
+        self._configure(config, start=True, force_serve=True)
         self.pool_allow_start = True
-        self.serve_specs = ()
-        self._configure(config)
         if self.endpoint is None and not (config or {}).get("serve"):
             self.log("no model server answers yet (Ollama, LM Studio or llama.cpp's server, or the endpoint in config)")
 
@@ -1101,7 +1191,7 @@ class Ai(Plugin):
             req = urllib.request.Request((self._endpoint_for(body.get("model")) or "") + "/v1/embeddings", data=json.dumps(body).encode("utf-8"),
                                          headers={"Content-Type": "application/json", "Accept": "application/json"})
             started = self.clock()
-            with self.opener(req, timeout=self.timeout_s) as r:
+            with self._open(req, timeout=self.timeout_s) as r:
                 doc = json.loads(r.read(16 * 1024 * 1024).decode("utf-8"))
             rows = doc.get("data") if isinstance(doc, dict) else None
             if not isinstance(rows, list) or len(rows) != len(body["input"]):
@@ -1209,7 +1299,7 @@ class Ai(Plugin):
             req = urllib.request.Request((self._endpoint_for(body.get("model")) or "") + "/v1/chat/completions", data=json.dumps(body).encode("utf-8"),
                                          headers={"Content-Type": "application/json", "Accept": "application/json"})
             started = self.clock()
-            with self.opener(req, timeout=self.timeout_s) as r:
+            with self._open(req, timeout=self.timeout_s) as r:
                 doc = json.loads(r.read(4 * 1024 * 1024).decode("utf-8"))
             choice = (doc.get("choices") or [{}])[0] if isinstance(doc, dict) else {}
             msg = choice.get("message") if isinstance(choice, dict) else None

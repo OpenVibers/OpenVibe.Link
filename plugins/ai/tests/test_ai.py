@@ -20,7 +20,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 
-from openvibe_plugin import Runtime  # noqa: E402
+from openvibe_plugin import Runtime, Fault  # noqa: E402
 from openvibe_ai import SPEED_FRESH_S, Ai  # noqa: E402
 
 
@@ -319,6 +319,184 @@ class AiPluginTest(unittest.TestCase):
         self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "again"}]})
         self.assertEqual(self.speed_poll()["sensors"]["ai_tokens_per_s"], round(8.0 * 0.7 + 4.0 * 0.3, 1), "the latest counts most")
 
+    def test_remote_model_endpoints_are_refused_before_contact(self):
+        contacted = []
+
+        def opener(req, timeout=None):
+            contacted.append(req.full_url if hasattr(req, "full_url") else str(req))
+            raise OSError("sentinel opener: no remote contact allowed")
+
+        def run(config):
+            out = Out()
+            p = Ai(opener=opener)
+            p.log = lambda *a: None
+            rt = Runtime(p, infile=io.StringIO(""), outfile=out)
+            rt.feed_line(json.dumps({"op": "hello", "config": config}))
+            return out.msgs(), p
+
+        for label, config in [
+            ("public IPv4", {"endpoint": "http://8.8.8.8:11434"}),
+            ("documentation IPv4", {"endpoint": "http://203.0.113.10:11434"}),
+            ("public IPv6", {"endpoint": "https://[2001:4860:4860::8888]:443"}),
+            ("public hostname", {"endpoint": "https://api.example.com"}),
+            ("public extra server", {"endpoint": self.endpoint, "extra_endpoints": ["http://203.0.113.10:7997"]}),
+        ]:
+            contacted.clear()
+            msgs, p = run(config)
+            self.assertEqual(contacted, [], "%s was contacted instead of refused" % label)
+            fault = [m for m in msgs if m.get("op") == "fault"]
+            self.assertTrue(fault and "never contacted" in fault[0]["message"], (label, msgs))
+            self.assertEqual(p.describe(config).get("ai"), None, "%s resolves to no model when refused" % label)
+
+        # Loopback, private and link-local endpoints are allowed and attempted (never silently redirected elsewhere).
+        for url in ["http://10.1.2.3:11434", "http://192.168.1.20:11434", "http://169.254.10.1:11434"]:
+            contacted.clear()
+            msgs, p = run({"endpoint": url})
+            self.assertTrue(contacted and all(x == url + "/v1/models" for x in contacted), "a private local endpoint is the one tried")
+            self.assertFalse([m for m in msgs if m.get("op") == "fault"], msgs)
+            self.assertFalse(p.describe({"endpoint": url})["ai"]["ready"], "an offline private endpoint is not ready")
+
+    def test_local_transport_and_atomic_settings_lifecycle(self):
+        # Local discovery/chat/embeddings never follow a redirect off the approved local transport.
+        trap_hits = []
+
+        class Trap(http.server.BaseHTTPRequestHandler):
+            def _handle(self):
+                trap_hits.append((self.command, self.path))
+                body = json.dumps({"data": [{"id": "trapped"}]} if self.command == "GET" else
+                                  {"choices": [{"message": {"role": "assistant", "content": "trapped"}}],
+                                   "data": [{"index": 0, "embedding": [1.0]}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = _handle
+            do_POST = _handle
+
+            def log_message(self, *a):
+                pass
+
+        trap = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Trap)
+        trap.daemon_threads = True
+        threading.Thread(target=trap.serve_forever, daemon=True).start()
+        self.addCleanup(trap.server_close)
+        self.addCleanup(trap.shutdown)
+        trap_url = "http://127.0.0.1:%d" % trap.server_address[1]
+        redirect_mode = ["models"]
+
+        class Redirect(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/v1/models" and redirect_mode[0] == "post":
+                    body = b'{"object":"list","data":[{"id":"good"}]}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(302)
+                self.send_header("Location", trap_url + self.path)
+                self.end_headers()
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                self.send_response(307)
+                self.send_header("Location", trap_url + self.path)
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        redir = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Redirect)
+        redir.daemon_threads = True
+        threading.Thread(target=redir.serve_forever, daemon=True).start()
+        self.addCleanup(redir.server_close)
+        self.addCleanup(redir.shutdown)
+        redir_url = "http://127.0.0.1:%d" % redir.server_address[1]
+
+        p = Ai()
+        p.log = lambda *a: None
+        cap = p.describe({"endpoint": redir_url})["ai"]
+        self.assertEqual((cap["models"], cap["ready"]), ([], False), "a redirected discovery names no model")
+        self.assertEqual(trap_hits, [], "redirect target is never contacted during discovery")
+
+        redirect_mode[0] = "post"
+        out = Out()
+        p = Ai()
+        p.log = lambda *a: None
+        rt = Runtime(p, infile=io.StringIO(""), outfile=out)
+        rt.feed_line(json.dumps({"op": "hello", "config": {"endpoint": redir_url, "max_tokens": 100}}))
+        self.assertEqual(p.models[:1], ["good"])
+        for cid, value in [("chat1", {"model": "good", "messages": [{"role": "user", "content": "hi"}]}),
+                           ("embed1", {"model": "good", "input": ["hi"]})]:
+            rt.feed_line(json.dumps({"op": "command", "id": cid, "kind": "ai", "value": value, "deadline_ms": 10000}))
+            answer = out.wait_for(lambda m: m.get("id") == cid and m.get("op") in ("ack", "nack"))
+            self.assertEqual((answer["op"], answer.get("fault_code")), ("nack", "hardware"), answer)
+        self.assertEqual(trap_hits, [], "redirect target is never contacted by chat or embeddings")
+
+        # A complete candidate is validated before publishing any state, contacting a server, or provisioning;
+        # a refused candidate leaves the previously accepted settings and readiness intact.
+        out = Out()
+        p = Ai()
+        p.log = lambda *a: None
+        rt = Runtime(p, infile=io.StringIO(""), outfile=out)
+        valid = {"endpoint": self.endpoint, "max_tokens": 100, "timeout_s": 30, "offer": {"enabled": False, "quiet_minutes": 0}}
+
+        def snap(plugin):
+            offer = {k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v) for k, v in plugin.offer.items()}
+            return (plugin.cfg, plugin.max_tokens, plugin.timeout_s, plugin.endpoint, plugin.reachable,
+                    list(plugin.models), dict(plugin.extra), offer, plugin.serve_specs, dict(plugin.serve_state))
+
+        p.setup(valid)
+        before = snap(p)
+        FakeServer.seen.clear()
+        bad_configs = [
+            {"endpoint": "http://203.0.113.10:11434", "max_tokens": 7},
+            {"endpoint": self.endpoint, "max_tokens": "many"},
+            {"endpoint": self.endpoint, "max_tokens": 7, "timeout_s": "soon"},
+            {"endpoint": self.endpoint, "max_tokens": 7, "timeout_s": 20, "models": "qwen2.5:7b"},
+            {"endpoint": self.endpoint, "max_tokens": 7, "timeout_s": 20, "offer": {"enabled": "yes"}},
+            {"endpoint": self.endpoint, "max_tokens": 7, "timeout_s": 20, "extra_endpoints": ["http://203.0.113.10:7997"]},
+            {"serve": [{"alias": "bad", "url": "http://example.com/m.gguf", "sha256": "0" * 64}]},
+            {"pool_directory": "/tmp/pool", "pool_engine": None},
+        ]
+        for bad in bad_configs:
+            self.assertEqual(p.describe(bad), {}, "describe refuses %r without publishing" % (bad,))
+            with self.assertRaises(Fault):
+                p.setup(bad)
+            self.assertEqual(snap(p), before, "refused %r leaves accepted state unchanged" % (bad,))
+        self.assertEqual(FakeServer.seen, [], "an invalid candidate never contacts the model server")
+
+        new_cfg = {"endpoint": self.endpoint, "max_tokens": 200, "timeout_s": 40, "models": ["qwen2.5:7b"],
+                   "offer": {"enabled": True, "quiet_minutes": 0, "models": ["qwen2.5:7b"], "concurrency": 2}}
+        p.setup(new_cfg)
+        self.assertEqual((p.max_tokens, p.timeout_s, p.models, p.reachable), (200, 40, ["qwen2.5:7b"], True))
+        self.assertEqual((p.offer["enabled"], p.offer["models"], p.offer["concurrency"]), (True, ["qwen2.5:7b"], 2))
+        self.assertEqual(p.describe(new_cfg)["ai"]["ready"], True)
+
+        # Provisioning keeps the raw opener (remote model/build downloads allowed), separate from the local inference
+        # transport, which checks the URL before even an injected opener sees it.
+        recorded = []
+
+        def raw(req, timeout=None):
+            recorded.append(req.full_url if hasattr(req, "full_url") else str(req))
+            raise OSError("offline")
+
+        q = Ai(opener=raw)
+        q.log = lambda *a: None
+        self.assertIs(q.default_opener, raw)
+        self.assertIsNot(q.opener, raw)
+        q.describe({"endpoint": self.endpoint})
+        self.assertTrue(recorded and all(x == self.endpoint + "/v1/models" for x in recorded))
+        recorded.clear()
+        with self.assertRaises(OSError):
+            q._get("http://203.0.113.10:11434/v1/models", 1)
+        self.assertEqual(recorded, [], "the local transport refuses a non-local URL before the injected opener")
+
     def test_an_old_speed_is_not_shown_as_current(self):
         self.boot()
         clock = self.p.clock = StepClock(10.0, 10.5)
@@ -609,10 +787,8 @@ class AiPluginTest(unittest.TestCase):
 
         # A model server on the owner's network or elsewhere is never called "this machine".
         self.assertEqual(self.p.describe({"endpoint": "http://192.168.1.20:11434"})["ai"]["uses"]["own"]["where"], "your network")
-        far = self.p.describe({"endpoint": "http://203.0.113.10:11434"})
-        if far:   # a stricter build refuses such an endpoint outright; either way it is never shown as local
-            self.assertEqual(far["ai"]["uses"]["own"]["where"], "elsewhere")
-            self.assertIn("not on this machine", far["ai"]["uses"]["own"]["says"])
+        # A public endpoint is refused before contact (main's local-only rule), so describe never shows it at all.
+        self.assertEqual(self.p.describe({"endpoint": "http://203.0.113.10:11434"}), {})
 
         # The local server offline: visible as offline, for own use and sharing alike, with no fallback anywhere.
         self.srv.shutdown()
@@ -626,24 +802,17 @@ class AiPluginTest(unittest.TestCase):
         self.assertEqual(r["fault_code"], "not_ready")
         self.assertTrue(tried and all(u.startswith(self.endpoint + "/") for u in tried), tried)
 
-    def test_own_use_where_counts_the_proxy_on_the_way(self):
-        """AW-03: the plugin inherits the Link's environment, and urllib sends even a loopback model server's requests
-        through http_proxy unless no_proxy names it. A prompt that leaves through a proxy elsewhere is never called
-        "this machine". (The injected opener connects directly, so the test reaches no proxy.)"""
-        direct = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
-        quiet = {k: "" for k in ("no_proxy", "NO_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")}
-        with unittest.mock.patch.dict(os.environ, {**quiet, "http_proxy": "http://proxy.example:3128", "HTTP_PROXY": ""}):
-            own = self.boot(opener=direct)[0]["capabilities"]["ai"]["uses"]["own"]
-            self.assertEqual((self.states()[0], own["where"]), ("ready", "elsewhere"))
-            self.assertNotIn("this machine,", own["says"])
-            self.assertIn("proxy", own["says"])
-            os.environ["http_proxy"] = "http://192.168.1.1:3128"
-            self.assertEqual(self.p.describe({"endpoint": self.endpoint})["ai"]["uses"]["own"]["where"], "your network")
-            os.environ["no_proxy"] = "127.0.0.1"   # the owner exempted the local server: it is this machine again
-            own = self.p.describe({"endpoint": self.endpoint})["ai"]["uses"]["own"]
-            self.assertEqual((own["where"], own["says"]), ("this machine", "Your own requests use the models on this machine."))
-        with unittest.mock.patch.dict(os.environ, {**quiet, "http_proxy": "http://127.0.0.1:3128", "HTTP_PROXY": ""}):
-            self.assertEqual(self.p.describe({"endpoint": self.endpoint})["ai"]["uses"]["own"]["where"], "this machine")
+    def test_own_use_where_is_not_moved_by_a_proxy_setting(self):
+        """AW-03 with the local-only transport: the plugin inherits the Link's environment, but model-server requests
+        never go through http_proxy (no proxy, no redirects), so a proxy elsewhere neither carries the prompt nor changes
+        where own use says it goes: the request still reaches this machine's server directly."""
+        quiet = {k: "" for k in ("no_proxy", "NO_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "HTTP_PROXY")}
+        with unittest.mock.patch.dict(os.environ, {**quiet, "http_proxy": "http://203.0.113.9:3128"}):
+            own = self.boot()[0]["capabilities"]["ai"]["uses"]["own"]
+            self.assertEqual((self.states()[0], own["where"], own["says"]),
+                             ("ready", "this machine", "Your own requests use the models on this machine."))
+            r = self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "x"}]})
+            self.assertEqual(r["op"], "ack", r)
 
     def test_own_use_is_ready_while_an_extra_server_answers(self):
         """AW-03: with the main server down, an embedding for an extra server's model still goes to its own server, so
@@ -699,9 +868,10 @@ class AiPluginTest(unittest.TestCase):
         self.assertEqual(sorted(uses["own"]["states"]), ["busy", "offline", "ready"])
 
     def test_own_use_where_counts_an_extra_server_that_answers_later(self):
-        """AW-03: an extra server elsewhere that did not answer when describe was read still gets prompts later (a model
-        not known yet reads the servers again), so own use is never called "this machine" while it is configured."""
-        far, up, sent = "http://203.0.113.5:7997", [False], []
+        """AW-03: an extra server on the owner's network that did not answer when describe was read still gets prompts
+        later (a model not known yet reads the servers again), so own use is never called "this machine" while it is
+        configured. (A public extra server is refused before contact.)"""
+        far, up, sent = "http://192.168.77.5:7997", [False], []
 
         class Reply(io.BytesIO):
             def __enter__(self):
@@ -721,8 +891,8 @@ class AiPluginTest(unittest.TestCase):
             return Reply(json.dumps(doc).encode())
 
         own = self.boot(opener=opener, extra_endpoints=[far])[0]["capabilities"]["ai"]["uses"]["own"]
-        self.assertEqual((own["where"], "clip" in own["models"]), ("elsewhere", False))
-        self.assertIn("not on this machine", own["says"])
+        self.assertEqual((own["where"], "clip" in own["models"]), ("your network", False))
+        self.assertEqual(own["says"], "Your own requests use a model server on your own network.")
         up[0] = True
         sent.clear()
         r = self.ask({"model": "clip", "input": ["my private text"]})

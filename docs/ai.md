@@ -48,7 +48,7 @@ computer's models** for the machine on openvibe.link/machines.
 
 | key | default | meaning |
 |---|---|---|
-| `endpoint` | the first that answers above | the model server's OpenAI-compatible base, without `/v1` |
+| `endpoint` | the first that answers above | the model server's OpenAI-compatible base, without `/v1`; loopback, private or link-local only (a public host is refused before any connection) |
 | `models` | everything the server lists | the models you offer (a list) |
 | `max_tokens` | `2048` | the most one reply may be (at most 32768) |
 | `timeout_s` | `180` | how long one reply may take (at most 900) |
@@ -164,10 +164,10 @@ and `ai_sharing`, and `ai.uses.own.states` / `ai.uses.sharing.states` give the s
 
 `own.where` says where your prompts may go, from every model server configured for them (the endpoint and every
 `extra_endpoints` server, answering or not: a request for a model not known yet reads them again and goes to the one that
-lists it; no name lookup) and from the proxy they pass through, if any: the Link's `http_proxy`/`https_proxy` (or the
-system's) carries even a loopback server's requests unless `no_proxy` names it, and the farthest counts. It is `this
-machine` (loopback), `your network` (a private or link-local address) or `elsewhere`; a screen must not say "on this
-machine" unless it says `this machine`. `own.models` are the models known when the plugin started; `sharing.models` are
+lists it; no name lookup), and the farthest counts. It is `this machine` (loopback) or `your network` (a private or
+link-local address, or a machine pool); a screen must not say "on this machine" unless it says `this machine`. No proxy
+is on the way: the model-server transport ignores `http_proxy`/`https_proxy` and refuses redirects, and a public address
+is refused before contact (below), so `elsewhere` is only the fallback for an address it cannot read. `own.models` are the models known when the plugin started; `sharing.models` are
 only the ones offered (empty while sharing is off). Every state comes from what was observed: a server that answered,
 replies running now, the clock and the busy check. Nothing in `ai.uses` is a switch: it changes nothing on the machine.
 
@@ -220,7 +220,12 @@ says `ai.embed: true`. OpenVibe.AI uses it to run embeddings on the shared node 
 `{"image": base64}` (a data URL is fine; at most 2 MB, 8 images per request) for a model that embeds images, such as CLIP.
 `extra_endpoints` (at most 4 bases) names more OpenAI-compatible servers on the machine, each answering the models it
 lists: Vision's CLIP server (`npm run clip-server` in OpenVibe.Vision, `http://127.0.0.1:7997`) beside Ollama gives
-`clip-vit-b-32`, and its requests go to it even while Ollama is down.
+`clip-vit-b-32`, and its requests go to it even while Ollama is down. Both `endpoint` and `extra_endpoints` must be on
+this machine's own network (loopback, private or link-local); a public address is refused before contact, never tried
+as an external fallback. Discovery, chat and embeddings never follow a redirect or proxy off an approved local server
+(a redirect is refused) while model/build downloads keep their separate provisioning transport. The whole config is
+validated before any setting or readiness changes, so a refused config leaves the accepted one in place. Turning on an
+own model never turns on the network offer, and the desktop/browser plugins have separate controls and permissions.
 
 ## Machine pools (Linux)
 
