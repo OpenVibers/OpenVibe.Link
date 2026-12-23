@@ -97,6 +97,9 @@ func printMeshMachines(stdout io.Writer, p mesh.Preview) {
 		}
 		if len(m.Grants) == 0 {
 			fmt.Fprintln(stdout, "    no current grant: it would not connect to this machine")
+			if m.Ask != "" {
+				fmt.Fprintln(stdout, "    to ask its owner for one (printed, not run): "+m.Ask)
+			}
 		}
 		for _, g := range m.Grants {
 			who := "this machine may: "

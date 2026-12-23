@@ -196,3 +196,93 @@ func TestMeshPreviewShowsAGrantWithAMachineNotListed(t *testing.T) {
 		t.Fatalf("none: %v\n%s", err, out.String())
 	}
 }
+
+// For a listed machine with no current grant the preview prints the `access request` command that would ask its owner
+// for one, and never runs it: the only call it makes is the `machines` read. A machine with a grant gets no command, an
+// id a shell would not read as one plain word gets none, and the printed command is one the CLI accepts as written.
+func TestMeshPreviewNamesTheGrantAMachineWithNoneWouldNeed(t *testing.T) {
+	var calls []string
+	g := reviewSocket(t, func(r localctl.Request) localctl.Response {
+		calls = append(calls, r.Cmd+" "+r.ID)
+		return localctl.Response{OK: true, Data: json.RawMessage(`{"self":"lnk_self0001","machines":[
+			{"id":"lnk_nas00001","name":"NAS","online":true},
+			{"id":"lnk_desk0001","name":"Desktop","online":false},
+			{"id":"lnk_pi;rm -rf ~","name":"Pi","online":false}],
+			"grants":[
+			{"id":"grt_out","from_principal":"lnk_self0001","to_principal":"lnk_nas00001","scopes":["send"],"expires_at":null}]}`)}
+	})
+	var out bytes.Buffer
+	if err := cmdMeshPreview("home.ada.net", "Dell Laptop", nil, meshLister(g), false, &out); err != nil {
+		t.Fatal(err)
+	}
+	text := out.String()
+	want := "  desktop.home.ada.net  Desktop, offline when Network last saw it\n" +
+		"    no current grant: it would not connect to this machine\n" +
+		"    to ask its owner for one (printed, not run): openvibe-link access request lnk_desk0001 --scope agent,send --for 1h\n"
+	if !strings.Contains(text, want) {
+		t.Fatalf("the preview does not name the grant Desktop would need:\n%s", text)
+	}
+	if n := strings.Count(text, "access request"); n != 1 {
+		t.Fatalf("want one command (Desktop's), got %d:\n%s", n, text)
+	}
+	if strings.Contains(text, "lnk_pi") || strings.Contains(text, "rm -rf") {
+		t.Fatalf("a command was built from an unsafe id:\n%s", text)
+	}
+	if len(calls) != 1 || calls[0] != "access machines" {
+		t.Fatalf("the preview ran more than the read: %v", calls)
+	}
+
+	out.Reset()
+	if err := cmdMeshPreview("home.ada.net", "Dell Laptop", nil, meshLister(g), true, &out); err != nil {
+		t.Fatal(err)
+	}
+	var p struct {
+		Machines []struct {
+			ID  string `json:"id"`
+			Ask string `json:"ask"`
+		} `json:"machines"`
+	}
+	if json.Unmarshal(out.Bytes(), &p) != nil || len(p.Machines) != 3 {
+		t.Fatalf("json: %s", out.String())
+	}
+	asks := map[string]string{}
+	for _, m := range p.Machines {
+		asks[m.ID] = m.Ask
+	}
+	if asks["lnk_desk0001"] != "openvibe-link access request lnk_desk0001 --scope agent,send --for 1h" || asks["lnk_nas00001"] != "" || asks["lnk_pi;rm -rf ~"] != "" {
+		t.Fatalf("json asks: %v", asks)
+	}
+
+	// The printed command, run as written, asks for exactly that: Desktop, agent and send, one hour.
+	var sent map[string]any
+	ask := reviewSocket(t, func(r localctl.Request) localctl.Response {
+		switch r.ID {
+		case "request":
+			_ = json.Unmarshal(r.Data, &sent)
+			return localctl.Response{OK: true, Data: json.RawMessage(`{"request":{"id":"req_12345678","status":"pending"}}`)}
+		case "list":
+			return localctl.Response{OK: true, Data: json.RawMessage(`{"requests":{"requests":[{"id":"req_12345678","status":"denied"}]},"grants":{"grants":[]}}`)}
+		}
+		return localctl.Response{Error: "unexpected"}
+	})
+	args := strings.Fields(asks["lnk_desk0001"])
+	if args[0] != "openvibe-link" {
+		t.Fatalf("not a Link command: %v", args)
+	}
+	if o, e, code := cli(t, append(args[1:], "--home", filepath.Dir(ask.paths.SocketPath()))...); code != 0 || !strings.Contains(o, "Asked lnk_desk0001 for:") {
+		t.Fatalf("the printed command: code %d\n%s\n%s", code, o, e)
+	}
+	scopes, _ := sent["scopes"].([]any)
+	if sent["machine"] != "lnk_desk0001" || len(scopes) != 2 || scopes[0] != "agent" || scopes[1] != "send" || sent["duration_seconds"] != float64(3600) {
+		t.Fatalf("the printed command asked for %v", sent)
+	}
+
+	// Without this machine's own id no grant can be placed, so "none" is not known: no command is proposed.
+	g = reviewSocket(t, func(localctl.Request) localctl.Response {
+		return localctl.Response{OK: true, Data: json.RawMessage(`{"self":"","machines":[{"id":"lnk_desk0001","name":"Desktop"}],"grants":[]}`)}
+	})
+	out.Reset()
+	if err := cmdMeshPreview("home.ada.net", "Dell Laptop", nil, meshLister(g), false, &out); err != nil || strings.Contains(out.String(), "access request") {
+		t.Fatalf("a command without this machine's id: %v\n%s", err, out.String())
+	}
+}

@@ -39,6 +39,13 @@ and asks the running Link (over its local socket) for the list, which the Link r
 for each machine and the grants without their tokens. It writes nothing, here or on Network. Without a running, paired
 Link the rest still prints and the list says why it is missing.
 
+For a listed machine with no current grant it also prints the command that would ask its owner for one, for example
+`openvibe-link access request lnk_… --scope agent,send --for 1h` (`ask` in `--json`). It prints the command and never
+runs it. It only ever proposes `agent` and `send` (message its agents, send it files) for the default hour, never
+screen, desk, computer or worker; you can change the scopes before you run it. It gives no command when this machine's
+own id is not known (then it cannot tell that there is no grant), or when the machine's id is not one plain word a shell
+reads as it is.
+
 **Everything it prints is unverified**, and it says so on each line (and under `status` in `--json`): the domain's
 ownership (no TXT record is looked up), the names (proposed, not registered or answered anywhere), the addresses (read
 here, never tried from another machine), approval (no machine or agent is approved for the network; an access grant is

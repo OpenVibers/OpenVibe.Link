@@ -1,6 +1,7 @@
 package mesh
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -128,5 +129,53 @@ func TestPeersLeavesOutGrantsTheVerifierWouldRefuse(t *testing.T) {
 	}
 	if g := peers[0].Grants; len(g) != 1 || g[0].ID != "grt_ok" || len(g[0].Scopes) != 2 {
 		t.Fatalf("want only grt_ok, got %+v", g)
+	}
+}
+
+// AskCommand builds the request only from an id a shell reads as one plain word, for agent and send, for an hour.
+func TestAskCommandOnlyFromAPlainID(t *testing.T) {
+	if got := AskCommand("lnk_desk-0001"); got != "openvibe-link access request lnk_desk-0001 --scope agent,send --for 1h" {
+		t.Fatalf("got %q", got)
+	}
+	for _, id := range []string{"", "-x", "--scope", "a b", "a;b", "$(id)", "`id`", "a'b", "a\nb", "lnk_é", "a/b", "a*", strings.Repeat("a", 129)} {
+		if got := AskCommand(id); got != "" {
+			t.Fatalf("AskCommand(%q) = %q", id, got)
+		}
+	}
+	for _, s := range AskScopes {
+		if s != "agent" && s != "send" {
+			t.Fatalf("a preview proposes %q", s)
+		}
+	}
+}
+
+// Only a listed machine with no current grant gets Ask; one with a grant either way, one Network did not list, and any
+// machine when this machine's own id is unknown get none.
+func TestPeersAskOnlyForAListedMachineWithNoGrant(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	d := Directory{
+		Self:     "lnk_self0001",
+		Machines: []Machine{{ID: "lnk_none0001", Name: "Desktop"}, {ID: "lnk_in000001", Name: "NAS"}, {ID: "lnk_gone0001", Name: "Pi"}},
+		Grants: []Grant{
+			{ID: "grt_in", From: "lnk_in000001", To: "lnk_self0001", Scopes: []string{"screen"}},
+			{ID: "grt_gone", From: "lnk_self0001", To: "lnk_gone0001", Scopes: []string{"send"}, RevokedAt: at("2026-12-21T00:00:00Z")},
+			{ID: "grt_unlisted", From: "lnk_self0001", To: "lnk_other001", Scopes: []string{"send"}},
+		},
+	}
+	asks := map[string]string{}
+	for _, p := range Peers(d, "home.ada.net", "dell.home.ada.net", now) {
+		asks[p.ID] = p.Ask
+	}
+	if asks["lnk_none0001"] != AskCommand("lnk_none0001") || asks["lnk_gone0001"] != AskCommand("lnk_gone0001") || asks["lnk_none0001"] == "" {
+		t.Fatalf("a machine with no current grant has no ask: %v", asks)
+	}
+	if asks["lnk_in000001"] != "" || asks["lnk_other001"] != "" {
+		t.Fatalf("a machine with a grant, or one not listed, has an ask: %v", asks)
+	}
+	d.Self = ""
+	for _, p := range Peers(d, "home.ada.net", "dell.home.ada.net", now) {
+		if p.Ask != "" {
+			t.Fatalf("an ask without this machine's id: %+v", p)
+		}
 	}
 }

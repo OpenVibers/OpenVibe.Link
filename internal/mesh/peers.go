@@ -1,7 +1,9 @@
 package mesh
 
 import (
+	"regexp"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/access"
@@ -47,7 +49,27 @@ type Peer struct {
 	NotListed    bool        `json:"not_listed,omitempty"`
 	Online       bool        `json:"online"`
 	Grants       []PeerGrant `json:"grants"`
+	Ask          string      `json:"ask,omitempty"`
 	Reachability string      `json:"reachability"`
+}
+
+// AskScopes are the scopes a preview proposes asking for: message the machine's agents and send it files. They are the
+// two a same-owner grant may hold until revoked, and the least a private network for agents and personal use needs. A
+// preview never proposes screen, desk, computer or worker.
+var AskScopes = []string{"agent", "send"}
+
+// safeID is an id a shell reads as one plain word: it starts with a letter or digit (never "-", so never a flag) and
+// has nothing a shell would expand, split or quote.
+var safeID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+
+// AskCommand is the command that would ask a machine's owner for a grant to it: for AskScopes, for the request's
+// default hour. A preview prints it and never runs it. It is "" for an id a shell would not read as one plain word, so a
+// machine id from Network can never put other text into a command a person pastes.
+func AskCommand(id string) string {
+	if !safeID.MatchString(id) {
+		return ""
+	}
+	return "openvibe-link access request " + id + " --scope " + strings.Join(AskScopes, ",") + " --for 1h"
 }
 
 // PeerGrant is one current grant between this machine and a peer.
@@ -89,7 +111,8 @@ func (g Grant) Usable() bool {
 // Peers lists the owner's other machines under domain (already checked by Domain) with the current grants between
 // each and this machine (host is this machine's proposed name, for clashes). A current grant with a machine Network did
 // not list is never dropped: that machine is added, marked NotListed, since the grant still connects it. Without Self
-// no grant can be placed, so none is shown. Machines come sorted by name.
+// no grant can be placed, so none is shown and no request is proposed. A listed machine with no current grant gets Ask,
+// the request a person could run for one. Machines come sorted by name.
 func Peers(d Directory, domain, host string, now time.Time) []Peer {
 	peers := []Peer{}
 	seen := map[string]int{host: 1}
@@ -135,6 +158,11 @@ func Peers(d Directory, domain, host string, now time.Time) []Peer {
 	}
 	for i := range peers {
 		peers[i].NameClash = peers[i].Host != "" && seen[peers[i].Host] > 1
+		// Only a listed machine with no current grant gets the command. Without Self no grant could be placed, so
+		// "none" is not known and nothing is proposed.
+		if d.Self != "" && !peers[i].NotListed && len(peers[i].Grants) == 0 {
+			peers[i].Ask = AskCommand(peers[i].ID)
+		}
 	}
 	sort.SliceStable(peers, func(i, j int) bool {
 		if peers[i].Name != peers[j].Name {
