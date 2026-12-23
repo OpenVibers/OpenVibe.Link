@@ -43,9 +43,14 @@ object Store {
     var deviceLabel: String by mutableStateOf("")
         private set
 
+    /** "Stop agents on this phone" (PhoneStop): saved at once, so it outlasts a restart until the person resumes. */
+    var agentsStopped: Boolean by mutableStateOf(false)
+        private set
+
     fun init(context: Context) {
         prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         stayConnected = prefs.getBoolean("stay_connected", false)
+        agentsStopped = prefs.getBoolean("agents_stopped", false)
         deviceLabel = prefs.getString("device_label", "").orEmpty()
         paired = read("pairing")
         signedIn = !read("access").isNullOrEmpty()
@@ -89,6 +94,12 @@ object Store {
     fun keepConnected(on: Boolean) {
         stayConnected = on
         prefs.edit().putBoolean("stay_connected", on).apply()
+    }
+
+    /** Written synchronously: a stop must be on disk before the switch says it is on. */
+    fun stopAgents(on: Boolean) {
+        prefs.edit().putBoolean("agents_stopped", on).commit()
+        agentsStopped = on
     }
 
     /** Non-secret Action Center cursor: a local notification is raised at most once per item. */

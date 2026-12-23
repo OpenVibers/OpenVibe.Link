@@ -152,6 +152,7 @@ object Api {
     /** Device answers bypass Network's approve/decline shortcut: Actor checks the one photo or location itself. */
     suspend fun answerDevice(item: ActionItem, answer: JSONObject) = withContext(Dispatchers.IO) {
         if (item.service != "actor" || item.deviceKind == null) throw ApiException("This is not a device request.")
+        PhoneStop.refusal(Store.agentsStopped, item, answer.optString("decision"))?.let { throw ApiException(it) }
         val token = Session.token() ?: throw ApiException("Sign in to answer your agent.")
         val request = Request.Builder().url("$ACTOR/api/v1/me/approvals/${item.id}/answer")
             .header("Authorization", "Bearer $token").header("Accept", "application/json")
@@ -165,6 +166,7 @@ object Api {
     /** The system camera's one output; Actor validates, strips metadata and binds it to this approval. */
     suspend fun uploadPhoto(item: ActionItem, context: Context, uri: Uri): String = withContext(Dispatchers.IO) {
         if (item.deviceKind != "camera") throw ApiException("This is not a photo request.")
+        PhoneStop.refusal(Store.agentsStopped, item, "answer")?.let { throw ApiException(it) }
         val token = Session.token() ?: throw ApiException("Sign in to send your photo.")
         val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
             val output = ByteArrayOutputStream()

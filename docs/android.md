@@ -37,7 +37,14 @@ a key the Android Keystore holds, and nothing on the phone is backed up.
   credential behind it on Android 11+), and the answer is only sent after it succeeds.
 - **Activity**: the Dock's timeline, read-only.
 - **This phone**: what the phone is paired as, **Stay connected** (a foreground service with a notification you can
-  always see and stop), sign-in, and **Unpair**.
+  always see and stop), **Stop agents on this phone**, sign-in, and **Unpair**.
+
+**Stop agents on this phone** is off until you turn it on. While it is on, the app sends no photo and no location to
+any agent: the buttons are greyed out, and the app refuses the answer itself before anything is sent. **Decline**
+still works. The switch is saved as soon as you flip it, so closing the app, a crash or a reboot leaves it on until
+you turn it off; the Stay connected notification says "Agents stopped" meanwhile. While it is on (or while the phone is
+offline), each photo or location request has **Answer in a browser**, which opens the same request on
+`https://openvibe.actor/me/approvals/<id>`. The app builds that address itself and never follows a link from the request.
 
 Approvals and Activity need your OpenVibe account as well as the pairing: tap **Sign in to OpenVibe**. That is a public
 OAuth client (`link`) with PKCE S256 and no secret in the APK. The sign-in returns to
@@ -120,7 +127,8 @@ A second, non-blocking job takes screenshots on an emulator.
 ## Tests
 
 - `android/app/src/test`: the approval categories that need biometrics (`ApprovalRulesTest`), the share-intent
-  parsing (`ShareIntentsTest`), the pairing links and PKCE (`PairLinksTest`).
+  parsing (`ShareIntentsTest`), the pairing links and PKCE (`PairLinksTest`), the phone's Stop and the hand-over to
+  the browser (`PhoneStopTest`).
 - `go test ./mobile`: pairing against a fake Network and Bot.
 - The rest of the Go tests are unchanged.
 

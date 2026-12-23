@@ -107,6 +107,27 @@ fun PhoneScreen(previewInfo: JSONObject? = null, preview: Boolean = false) {
         }
         }
 
+        LinkCard(accent = if (Store.agentsStopped) MaterialTheme.colorScheme.error else null) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(Modifier.weight(1f)) {
+                    Text("Stop agents on this phone", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
+                    Text(
+                        if (Store.agentsStopped) "On. Camera and location requests are refused here until you turn this off, even after a restart."
+                        else "Refuse every camera and location request here until you turn it off again. It stays on after a restart.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = Store.agentsStopped,
+                    onCheckedChange = { on ->
+                        if (!preview) Store.stopAgents(on)
+                        Messages.show(if (on) "Agents are stopped on this phone." else "Agents can ask this phone again.")
+                    },
+                )
+            }
+        }
+
         if (Store.signedIn) {
             Text("Signed in to your OpenVibe account.", style = MaterialTheme.typography.bodyMedium)
             OutlinedButton(

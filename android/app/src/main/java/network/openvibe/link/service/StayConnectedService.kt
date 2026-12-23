@@ -76,7 +76,7 @@ class StayConnectedService : Service() {
                     LinkController.connected -> "Connected as ${Store.deviceLabel.ifBlank { "this phone" }}"
                     LinkController.state == "revoked" -> "This phone was unpaired: pair it again"
                     else -> "Offline. Reconnecting…"
-                }
+                } + if (Store.agentsStopped) " · Agents stopped" else ""
                 val manager = getSystemService(NotificationManager::class.java)
                 manager?.notify(NOTIFICATION_ID, notification(text))
                 if (Store.stayConnected && Store.signedIn && System.currentTimeMillis() - lastPoll >= 20_000 && polling?.isActive != true) {
