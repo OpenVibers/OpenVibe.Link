@@ -271,7 +271,7 @@ text and keys are passed to the tool as arguments, never through a shell, and `k
 `-` and `_`.
 
 **The browser** (`browser`) is a Chromium-family browser (Chromium, Chrome, Edge or Brave) the agent drives:
-- **Its own profile.** It runs in a folder of its own (`browser_profile`, by default `~/.local/share/openvibe-link/browser`; on Windows `%LOCALAPPDATA%\openvibe-link\browser`), so the agent never sees the sessions of your own browser unless you point it at one. Sign it in to a site yourself (`browser_headless: false` shows its window) if you want the agent to work there as you.
+- **Its own profile.** It runs in a folder of its own (`browser_profile`, by default `browser` in the [data folder](#the-data-folder)), so the agent never sees the sessions of your own browser unless you point it at one. Sign it in to a site yourself (`browser_headless: false` shows its window) if you want the agent to work there as you.
 - **No port.** The Link starts it on the first command with `--remote-debugging-pipe`: it speaks the DevTools protocol over two file descriptors, so nothing else on the machine can drive it.
 - **Levels.** `read`, `screenshot` and `close` run at every level. `open`, `click`, `fill`, `press` and `back` are acting commands: refused at `observe`, approved one by one at `ask`. The approval says exactly what would happen: "open https://… in the browser", "type 5 characters into #q in the browser: 'hello'".
 - **Downloads.** Below level `full`, the browser is told to deny every download (a page, a click or a redirect cannot put a file anywhere on the machine). At `full` a desk downloads into its own folder, and only when that folder resolves inside `roots` (it is never used from outside them).
@@ -352,7 +352,7 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   mid-task ends by itself. `max_desks` caps how many run at once (by default one per
   2 GiB of memory, 1 to 8); one more is refused (`not_ready`), never queued. Stopping a desk ends only its processes,
   and the kill switch stops them all. The desks' own folders are under `desk_dir`
-  (`~/.local/share/openvibe-link/desks`).
+  (`desks` in the [data folder](#the-data-folder)).
 - **Levels.** Starting and stopping a desk are acting commands (refused at `observe`, approved one by one at `ask`);
   `status` and `list` run at every level. What runs on the desk keeps its own rules: input and the browser still act.
 - **Watching and taking over.** Start the live screen with `"desk": "private"` (your desktop is not told, since nothing of
@@ -576,7 +576,7 @@ only where both are on.
 | `allow_desk`         | `true`         | `false`: never start a private desk (no `desk` capability) |
 | `max_desks`          | memory / 2 GiB, 1 to 8 | how many whole desks run at once (1 to 10); a browser desk counts as half |
 | `desk_idle_s`        | `900`          | a desk no command used this long is stopped (60 to 86400) |
-| `desk_dir`           | `~/.local/share/openvibe-link/desks` (Windows: `%LOCALAPPDATA%\openvibe-link\desks`) | each desk's own temp and downloads folders |
+| `desk_dir`           | `desks` in the [data folder](#the-data-folder) | each desk's own temp and downloads folders |
 | `desk_profile_max_mb` | `256`         | a kept profile larger than this is not saved (16 to 4096) |
 | `desk_isolation`     | `none`         | `sandbox`: a desk host for other people: browser desks only, each in its own sandbox, nothing of the machine offered (Linux, the Link as root with its worker on) |
 | `desk_memory_mb`     | `1024`         | with `sandbox`: each desk's memory (256 to 16384; swap off) |
@@ -592,7 +592,7 @@ only where both are on.
 | `allow_browser`      | `true`         | `false`: no browser (no `browser` capability) |
 | `allow_screen_stream` | `true`        | `false`: never show the screen live (`screen.stream` is false) |
 | `browser_path`       | found on PATH  | the browser to drive (Chromium, Chrome, Edge or Brave) |
-| `browser_profile`    | `~/.local/share/openvibe-link/browser` (Windows: `%LOCALAPPDATA%\openvibe-link\browser`) | its profile folder: the agent's own, unless you choose another |
+| `browser_profile`    | `browser` in the [data folder](#the-data-folder) | its profile folder: the agent's own, unless you choose another |
 | `browser_egress`     | `public`       | `public`: every agent browser goes through the egress guard (never your own network below level `full`); `open`: no guard |
 | `browser_headless`   | `true`         | `false`: show its window |
 | `browser_headless_shell` | `auto`     | `auto`: chrome-headless-shell for a headless browser where it is installed; `off`; or its path |
@@ -603,3 +603,19 @@ telemetry carries the sensors `computer_level` (observe while a stop is latched)
 `computer_running` and `computer_screen_stream` (`live` or `off`). `screen.stream` says whether the live screen is
 offered.
 Every request is logged by the Link (`journalctl -u openvibe-link`), with what it would do, approved or denied.
+
+### The data folder
+
+The agent's browser profile (with its desk and kept profiles beside it) and the desks' folders live in the platform's
+own data folder (computer plugin 0.16.0):
+
+| OS      | Folder |
+| ------- | ------ |
+| Linux   | `$XDG_DATA_HOME/openvibe-link`, or `~/.local/share/openvibe-link` when it is not set |
+| macOS   | `~/Library/Application Support/openvibe-link` (before 0.16.0: `~/.local/share/openvibe-link`) |
+| Windows | `%LOCALAPPDATA%\openvibe-link` (before Link 0.31: `~/.local/share/openvibe-link`) |
+
+A machine whose old `~/.local/share/openvibe-link` holds a profile or desks, while the new folder holds none, keeps
+the old one, so its sign-ins are not lost. Nothing is moved. `describe` says which is in use as
+`browser.profile_folder`: `platform`, `old` or `configured` (you set `browser_profile`). It names no path. The old
+folder stays supported until no Link in use reports `old`.

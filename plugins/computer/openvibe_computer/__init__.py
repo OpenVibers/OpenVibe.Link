@@ -341,20 +341,43 @@ def _int(v, name, lo, hi, default):
     return int(max(lo, min(hi, v)))
 
 
-def node_data_dir():
-    """Where the plugin keeps what it keeps (the agent's browser profile, the desks' folders). ~/.local/share/openvibe-link
-    on Linux and macOS; on Windows %LOCALAPPDATA%\\openvibe-link, where a Windows program keeps its data (it was the
-    Linux path with mixed separators before 0.31, found by running the tests on Windows). A Windows machine that already
-    has the old folder keeps using it, so a kept sign-in is not lost."""
-    old = os.path.normpath(os.path.expanduser("~/.local/share/openvibe-link"))
-    if os.name != "nt":
-        return old
-    new = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser(os.path.join("~", "AppData", "Local")), "openvibe-link")
-    return old if os.path.isdir(old) and not os.path.isdir(new) else new
+def _holds_plugin_data(folder):
+    """Whether a data folder holds this plugin's own things: the browser profile and its siblings (browser-desk,
+    browser-kept-<name>, …) or the desks' folders. An empty or missing folder holds nothing to keep."""
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return False
+    return any(n == "desks" or n.startswith("browser") for n in names)
+
+
+def node_data_place(platform=None, env=None, home=None):
+    """Where the plugin keeps what it keeps (the agent's browser profile, the desks' folders), and whether that is the
+    platform's own data folder ("platform") or the one older plugins used everywhere, ~/.local/share/openvibe-link
+    ("old"). The platform's: $XDG_DATA_HOME/openvibe-link on Linux (~/.local/share when it is unset or not absolute),
+    ~/Library/Application Support/openvibe-link on macOS (since computer 0.16.0) and %LOCALAPPDATA%\\openvibe-link on
+    Windows (since 0.31). A machine whose old folder holds a profile or desks, while the platform's holds none, keeps
+    the old one, so a kept sign-in is not lost; describe says which is in use, so the old path is retired only once no
+    Link reports it."""
+    platform = platform or sys.platform
+    env = os.environ if env is None else env
+    home = home or os.path.expanduser("~")
+    old = os.path.normpath(os.path.join(home, ".local", "share", "openvibe-link"))
+    if platform == "win32":
+        base = env.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+    elif platform == "darwin":
+        base = os.path.join(home, "Library", "Application Support")
+    else:
+        xdg = env.get("XDG_DATA_HOME") or ""
+        base = xdg if os.path.isabs(xdg) else os.path.join(home, ".local", "share")
+    new = os.path.normpath(os.path.join(base, "openvibe-link"))
+    if new != old and _holds_plugin_data(old) and not _holds_plugin_data(new):
+        return old, "old"
+    return new, "platform"
 
 class Computer(Plugin):
     driver = "computer"
-    version = "0.15.0"
+    version = "0.16.0"
     motion_kinds = frozenset()
     telemetry_interval_s = 2.0
 
@@ -410,6 +433,7 @@ class Computer(Plugin):
         self.allow_browser = True
         self.browser_path = None
         self.browser_profile = None
+        self.data_folder = "platform"   # where browser_profile is: platform, old or configured (node_data_place)
         self.browser_headless = True
         self.headless_shell = "auto"
         self.browser_idle_s = 600
@@ -518,9 +542,12 @@ class Computer(Plugin):
             raise Fault("bad_value", "copilot is true or false")
         self.copilot = copilot is True
         self.desk_profile_max_mb = _int(config.get("desk_profile_max_mb"), "desk_profile_max_mb", 16, 4096, 256)
-        self.desks.base_dir = os.path.normpath(os.path.expanduser(config.get("desk_dir") or os.path.join(node_data_dir(), "desks")))
+        data, self.data_folder = node_data_place(self.platform, self.env)
+        self.desks.base_dir = os.path.normpath(os.path.expanduser(config.get("desk_dir") or os.path.join(data, "desks")))
         self.browser_path = config.get("browser_path") or None
-        self.browser_profile = os.path.normpath(os.path.expanduser(config.get("browser_profile") or os.path.join(node_data_dir(), "browser")))
+        self.browser_profile = os.path.normpath(os.path.expanduser(config.get("browser_profile") or os.path.join(data, "browser")))
+        if config.get("browser_profile"):
+            self.data_folder = "configured"
         self.browser_headless = config.get("browser_headless", True) is not False
         shell = config.get("browser_headless_shell", "auto")
         if shell is False:
@@ -607,7 +634,8 @@ class Computer(Plugin):
         if binary:
             shell = self._headless_binary(binary, True)
             caps["browser"] = {"level": self.level, "browser": os.path.basename(binary), "headless": self.browser_headless,
-                               "egress": self.browser_egress, "headless_shell": shell != binary}
+                               "egress": self.browser_egress, "headless_shell": shell != binary,
+                               "profile_folder": self.data_folder}
         kinds = self._desk_kinds()
         if self.allow_desk_stream and (kinds or tool):
             caps["desk.stream"] = {"capture": capture_kinds(self.platform), "browser": "browser" in kinds,
