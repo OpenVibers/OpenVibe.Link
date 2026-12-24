@@ -14,6 +14,7 @@ import (
 	"mime"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/lockeropen"
@@ -155,6 +156,10 @@ func (n *Agent) fileSend(c protocol.Command, entry *safety.Entry, p *plugins.Plu
 			fail(&fileSendFault{protocol.FaultBadValue, "the file is larger than one read on this computer allows (max_read_bytes); nothing was sent"})
 			return
 		}
+		// A stop latched from here on ends the upload at once (onLatch), so a relay that would finish the item a moment
+		// after the stop never gets the rest. It is watched before the check below, so no stop falls between the two.
+		stop := n.watchFileSend(ctx)
+		defer n.unwatchFileSend(stop)
 		// Everything may have changed while the read waited: a stop, the files switch, the machine taken off the
 		// account or its key replaced. Check again right before sealing and sending.
 		if code, msg := n.actingStopped(); code != "" {
@@ -185,35 +190,16 @@ func (n *Agent) fileSend(c protocol.Command, entry *safety.Entry, p *plugins.Plu
 			fail(&fileSendFault{protocol.FaultBadValue, "the file could not be sealed for " + target.Name + ": " + err.Error()})
 			return
 		}
-		// A stop latched during the upload ends it: the relay keeps unfinished parts only, never an item.
-		sendCtx, stopSend := context.WithCancel(ctx)
-		stopped := make(chan struct{})
-		go func() {
-			t := time.NewTicker(100 * time.Millisecond)
-			defer t.Stop()
-			for {
-				select {
-				case <-sendCtx.Done():
-					return
-				case <-t.C:
-					if code, _ := n.actingStopped(); code != "" {
-						close(stopped)
-						stopSend()
-						return
-					}
-				}
-			}
-		}()
-		item, err := relay.SendItem(sendCtx, target.ID, base64.StdEncoding.EncodeToString(sealed))
-		stopSend()
-		select {
-		case <-stopped:
-			if err != nil {
-				code, msg := n.actingStopped()
-				fail(&fileSendFault{code, msg + "; the file was not sent"})
-				return
-			}
-		default:
+		// A stop latched during the upload ends it: the relay keeps unfinished parts only, never an item. One latched
+		// while the file was sealed ends it before the first part.
+		if f := stop.fault(); f != nil {
+			fail(f)
+			return
+		}
+		item, err := relay.SendItem(stop.ctx, target.ID, base64.StdEncoding.EncodeToString(sealed))
+		if f := stop.fault(); f != nil && err != nil {
+			fail(f)
+			return
 		}
 		if err != nil {
 			fail(&fileSendFault{protocol.FaultNotConnected, "the file was not sent: " + err.Error()})
@@ -232,4 +218,65 @@ func orName(name, id string) string {
 		return id
 	}
 	return name
+}
+
+// fileSendStop is one fs send upload that a latched stop ends at once: onLatch cancels ctx and keeps the stop's fault.
+type fileSendStop struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	mu     sync.Mutex
+	code   string
+	msg    string
+}
+
+// fault is the stop that ended this upload (nil while none has).
+func (s *fileSendStop) fault() *fileSendFault {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.code == "" {
+		return nil
+	}
+	return &fileSendFault{s.code, s.msg + "; the file was not sent"}
+}
+
+func (n *Agent) watchFileSend(ctx context.Context) *fileSendStop {
+	s := &fileSendStop{}
+	s.ctx, s.cancel = context.WithCancel(ctx)
+	n.mu.Lock()
+	if n.fileSendStops == nil {
+		n.fileSendStops = map[*fileSendStop]bool{}
+	}
+	n.fileSendStops[s] = true
+	n.mu.Unlock()
+	return s
+}
+
+func (n *Agent) unwatchFileSend(s *fileSendStop) {
+	n.mu.Lock()
+	delete(n.fileSendStops, s)
+	n.mu.Unlock()
+	s.cancel()
+}
+
+// endFileSends ends every fs send upload in flight when st is a stop that refuses acting (the latch's own callback,
+// before the stop command returns).
+func (n *Agent) endFileSends(st safety.LatchState) {
+	code, msg := actingStopFault(st)
+	if code == "" {
+		return
+	}
+	n.mu.Lock()
+	sends := make([]*fileSendStop, 0, len(n.fileSendStops))
+	for s := range n.fileSendStops {
+		sends = append(sends, s)
+	}
+	n.mu.Unlock()
+	for _, s := range sends {
+		s.mu.Lock()
+		if s.code == "" {
+			s.code, s.msg = code, msg
+		}
+		s.mu.Unlock()
+		s.cancel()
+	}
 }

@@ -165,6 +165,8 @@ type Agent struct {
 	// the mouse or keyboard and for InputGuard after, so an approved click cannot press another request's Approve.
 	inputs     map[string]bool
 	inputEnded time.Time
+	// fileSendStops ends each fs send upload in flight the moment a stop is latched (onLatch), not on a later poll.
+	fileSendStops map[*fileSendStop]bool
 	// headlightAt: the last accepted headlight instants on this machine (at most HeadlightPerSecond), for the shared
 	// 2 requests/second budget. It is one budget for Bot's commands and the owner's local controls.
 	headlightAt []mono.Instant
@@ -1165,7 +1167,11 @@ func (n *Agent) computer(c protocol.Command, entry *safety.Entry, sentMS int64, 
 
 // actingStopped is the fault a computer command that changes the machine gets while a stop is latched ("" when none).
 func (n *Agent) actingStopped() (code, msg string) {
-	st := n.latch.State()
+	return actingStopFault(n.latch.State())
+}
+
+// actingStopFault is actingStopped for one latch state.
+func actingStopFault(st safety.LatchState) (code, msg string) {
 	switch {
 	case st.Local:
 		return protocol.FaultLocalStop, "stopped on the machine with `openvibe-link stop`: observe only"
@@ -1312,6 +1318,7 @@ func (n *Agent) onLatch(st safety.LatchState) {
 		n.stopDeskStream(true) // Revoke before the plugin's ordinary capture-ended event can arrive.
 	}
 	n.applyPluginLatch(st, true)
+	n.endFileSends(st)
 
 	n.sendEstopState()
 	n.sendStatus()

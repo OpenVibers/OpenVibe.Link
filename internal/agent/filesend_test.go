@@ -27,6 +27,9 @@ type stubSendRelay struct {
 	targets func(call int) ([]send.Machine, error)
 	block   bool
 	entered chan struct{}
+	// release, when set, holds an upload until it is closed; the upload then makes its item unless its context has
+	// ended by then (a real relay finishing the item a moment after the stop).
+	release chan struct{}
 	sent    []string // envelopes, one per item made
 	to      []string
 }
@@ -40,9 +43,15 @@ func (s *stubSendRelay) Targets(context.Context) ([]send.Machine, error) {
 
 func (s *stubSendRelay) SendItem(ctx context.Context, target, envelope string) (string, error) {
 	s.mu.Lock()
-	block, entered := s.block, s.entered
+	block, entered, release := s.block, s.entered, s.release
 	s.mu.Unlock()
-	if block {
+	if release != nil {
+		close(entered)
+		<-release
+		if ctx.Err() != nil {
+			return "", errors.New("sending was stopped")
+		}
+	} else if block {
 		close(entered)
 		<-ctx.Done()
 		return "", errors.New("sending was stopped")
@@ -218,5 +227,72 @@ func TestFileSendIsOffByDefault(t *testing.T) {
 	nk := nackOf(t, e.computerCmd("send-off", "fs", map[string]any{"op": "send", "path": filepath.Join(work, "readme.txt"), "to": "lnk_laptop"}, 10*time.Second))
 	if nk.FaultCode != protocol.FaultNotAllowed || relay.calls != 0 || relay.items() != 0 {
 		t.Fatalf("off by default: %#v, %d lists, %d items", nk, relay.calls, relay.items())
+	}
+}
+
+// A stop is latched while the upload is under way and the relay would finish the item a moment later: the stop must
+// end the upload at once, not on a later poll, so no item is made and the answer is the stop.
+func TestFileSendStopEndsTheUploadAtOnce(t *testing.T) {
+	laptopKey, err := send.LoadOrCreate(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	laptop := send.Machine{ID: "lnk_laptop", Name: "Laptop", Online: true, PublicKey: send.Public(laptopKey)}
+	relay := &stubSendRelay{targets: func(int) ([]send.Machine, error) { return []send.Machine{laptop}, nil }}
+	e, work := startComputerWith(t, "trusted", func(_ *config.PluginConfig, opt *Options) {
+		opt.Config.FileSend = true
+		opt.FileSendRelay = relay
+	})
+	notes := filepath.Join(work, "notes.txt")
+	if err := os.WriteFile(notes, []byte("plan for tuesday\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, stop := range []struct {
+		name   string
+		latch  func()
+		code   string
+		resume func()
+	}{
+		{"openvibe-link stop", func() {
+			if r := e.node.control(localctl.Request{Cmd: localctl.CmdStop}); !r.OK {
+				t.Fatal(r)
+			}
+		}, protocol.FaultLocalStop, func() {
+			if r := e.node.control(localctl.Request{Cmd: localctl.CmdResume}); !r.OK {
+				t.Fatal(r)
+			}
+		}},
+		// On a computer the server's stop also latches the computer stop, which only a local resume clears.
+		{"the owner's stop from the server", func() { e.node.remoteEstop("stopped from the phone", "test") },
+			protocol.FaultLocalStop, func() {
+				if r := e.node.control(localctl.Request{Cmd: localctl.CmdResume}); !r.OK {
+					t.Fatal(r)
+				}
+			}},
+	} {
+		t.Run(stop.name, func(t *testing.T) {
+			entered, release := make(chan struct{}), make(chan struct{})
+			relay.set(func(s *stubSendRelay) { s.entered, s.release = entered, release })
+			id := "send-stop-" + stop.name
+			b, _ := json.Marshal(map[string]any{"op": "send", "path": notes, "to": "lnk_laptop"})
+			if err := e.conn.Command(protocol.Command{ID: id, Kind: "fs", Value: b}, 20000); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-entered:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the upload never started")
+			}
+			stop.latch()
+			defer stop.resume()
+			close(release)
+			r, err := e.conn.Reply(id, 10*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if nk := nackOf(t, r); nk.FaultCode != stop.code || relay.items() != 0 {
+				t.Fatalf("a stop during the upload: %#v, %d items", nk, relay.items())
+			}
+		})
 	}
 }
