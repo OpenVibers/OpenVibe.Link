@@ -37,6 +37,7 @@ class PreviewActivity : ComponentActivity() {
                         "notify" -> ActivityScreen(preview = SAMPLE_NOTIFY)
                         "camera" -> ApprovalsScreen(preview = SAMPLE_CAMERA)
                         "location" -> ApprovalsScreen(preview = SAMPLE_LOCATION)
+                        "notifyask" -> ApprovalsScreen(preview = SAMPLE_NOTIFY_REQUEST)
                         "shared" -> ApprovalsScreen(preview = SAMPLE_SHARED)
                         "phone" -> PhoneScreen(previewInfo = SAMPLE_DEVICE, preview = true)
                         "pair" -> PairScreen(initialCode = "ABCD-1234")
@@ -83,6 +84,9 @@ class PreviewActivity : ComponentActivity() {
 
         val SAMPLE_LOCATION = listOf(item("apr_location", "Share your location once with your agent",
             "device.location.precise · Find a nearby open pharmacy.", agent = "Scout"))
+
+        val SAMPLE_NOTIFY_REQUEST = listOf(item("apr_notify", "Tell you when the weekly report is ready",
+            "notifying your phone · Weekly report", agent = "Scout"))
 
         /** Answered once and not taken back: Approvals offers "Take it back" under What you shared. */
         val SAMPLE_SHARED = listOf(

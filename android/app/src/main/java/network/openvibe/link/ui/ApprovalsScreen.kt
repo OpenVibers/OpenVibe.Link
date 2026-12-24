@@ -16,6 +16,8 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.LocationOn
+import androidx.compose.material.icons.outlined.NotificationsActive
+import androidx.compose.material.icons.outlined.NotificationsOff
 import androidx.compose.material.icons.outlined.Payments
 import androidx.compose.material.icons.outlined.PersonAddAlt
 import androidx.compose.material.icons.outlined.PhotoCamera
@@ -41,6 +43,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.launch
@@ -54,8 +57,10 @@ import network.openvibe.link.data.ActionItem
 import network.openvibe.link.data.Api
 import network.openvibe.link.data.DeviceLocation
 import network.openvibe.link.data.LinkController
+import network.openvibe.link.data.NotifyReach
 import network.openvibe.link.data.Store
 import network.openvibe.link.data.TakeBack
+import network.openvibe.link.service.StayConnectedService
 
 /** Each category's tone and icon: money amber, deleting red, passwords violet, a new recipient blue. */
 private fun ApprovalCategory.tone(): Tone = when (this) {
@@ -211,8 +216,10 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
             }
             LinkCard(accent = if (category.needsBiometrics) toneColor(category.tone()) else null) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ToneChip(if (deviceKind == "camera") "Photo request" else if (deviceKind == "location") "Location request" else category.label,
-                        if (deviceKind != null) Tone.Info else category.tone(), category.icon())
+                    ToneChip(if (deviceKind == "camera") "Photo request" else if (deviceKind == "location") "Location request"
+                        else if (item.isNotifyRequest) "Phone notification" else category.label,
+                        if (deviceKind != null || item.isNotifyRequest) Tone.Info else category.tone(),
+                        if (item.isNotifyRequest) Icons.Outlined.NotificationsActive else category.icon())
                     if (category.needsBiometrics) {
                         Icon(Icons.Outlined.Fingerprint, contentDescription = "Asks for your fingerprint or face", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
                     }
@@ -224,6 +231,21 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
                 val who = listOfNotNull(item.agent, item.createdAt?.let { shortTime(it) }).joinToString(" · ")
                 if (who.isNotEmpty()) {
                     Text(who, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (item.isNotifyRequest) {
+                    // Read on every draw: Store.stayConnected is state, so flipping the switch changes the line at once.
+                    // LinkController.state is state too: an unpaired phone's Stay connected loop has stopped polling.
+                    val reach = NotifyReach.reach(Store.stayConnected,
+                        unpaired = preview == null && LinkController.state == "revoked",
+                        androidAllows = preview != null || NotificationManagerCompat.from(context).let {
+                            NotifyReach.androidAllows(it.areNotificationsEnabled(),
+                                it.getNotificationChannel(StayConnectedService.AGENTS_CHANNEL)?.importance)
+                        })
+                    Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(if (reach.reaches) Icons.Outlined.NotificationsActive else Icons.Outlined.NotificationsOff,
+                            contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                        Text(reach.line, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
                 if (deviceKind != null && preview == null && !LinkController.connected) {
                     Text("This phone is offline. Connect it before answering; you can use the approval page in a browser.",
