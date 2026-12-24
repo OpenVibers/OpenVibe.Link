@@ -290,7 +290,8 @@ class ComputerTest(unittest.TestCase):
         self.assertEqual((oc.MAX_ARGS, oc.MAX_ARG_LEN, oc.EXEC_TIMEOUT_MAX, oc.MAX_STDIN),
                          (props["argv"]["maxItems"], props["argv"]["items"]["maxLength"], props["timeout_s"]["maximum"],
                           props["stdin"]["maxLength"]))
-        root = os.path.abspath(os.sep)   # "/" here; what a machine's own rules call absolute
+        root = os.path.abspath(os.sep)   # "/" or "D:\\": what this machine's own rules call absolute
+        longest = 4096 - len(root)        # the contract's maxLength counts the whole folder, its root too
         argv = ["echo", "hi"]
         extra = [   # the contract takes them; no program can (documented)
             {"argv": ["echo", "x\x00"]}, {"argv": ["echo", "\ud800"]}, {"argv": ["\udc80"]},
@@ -303,7 +304,7 @@ class ComputerTest(unittest.TestCase):
             # omission: only argv is required
             {"argv": argv}, {"argv": ["a"]}, {"argv": ["a"] * 64}, {"argv": ["a" * 4096]}, {"argv": ["é" * 4096]},
             {"argv": ["🙂" * 4096]}, {"argv": ["echo", "héllo wörld 🙂 日本"]},
-            {"argv": argv, "cwd": root}, {"argv": argv, "cwd": root + "a" * 4095}, {"argv": argv, "cwd": root + "日本"},
+            {"argv": argv, "cwd": root}, {"argv": argv, "cwd": root + "a" * longest}, {"argv": argv, "cwd": root + "日本"},
             {"argv": argv, "timeout_s": 1}, {"argv": argv, "timeout_s": 600}, {"argv": argv, "timeout_s": 5.0},
             {"argv": argv, "stdin": ""}, {"argv": argv, "stdin": "x" * 65536}, {"argv": argv, "stdin": "é" * 32768},
             {"argv": argv, "stdin": "🙂" * 16384}, {"argv": argv, "desk": "main"}, {"argv": argv, "desk": "private"},
@@ -316,7 +317,7 @@ class ComputerTest(unittest.TestCase):
             {"argv": argv, "timeout": 5}, {"argv": argv, "\ud800": 1}, {"argv": argv, "metadata": {}},
         ]
         for field, values in (
-                ("cwd", (None, "", 5, [root], root + "a" * 4096)),
+                ("cwd", (None, "", 5, [root], root + "a" * (longest + 1))),
                 ("timeout_s", (None, 0, -1, 601, 10 ** 9, 2.5, float("inf"), float("nan"), True, False, "5", [5])),
                 ("stdin", (None, 5, ["x"], "x" * 65537, b"x")),
                 ("desk", (None, "", "Main", "main\n", "private\n", "desk-", "desk-A", "desk-é", "desk-" + "a" * 25, 3)),
@@ -341,6 +342,28 @@ class ComputerTest(unittest.TestCase):
             self.assertTrue(link_accepts(value), ascii(value)[:80])
         for value in extra + refused:
             self.assertFalse(link_accepts(value), ascii(value)[:80])
+
+        # The folder's edges on each platform's rules, whichever machine runs this: a Windows root is three characters
+        # ("D:\\"), so its longest folder has three fewer after it than "/" has. Absolute as written there too.
+        import ntpath
+        import posixpath
+        import types
+        for flavour, roots, relative in ((posixpath, ("/",), ("~", "~/work", "work", "./", "C:\\work")),
+                                         (ntpath, ("D:\\", "C:\\Users\\", "\\\\server\\share\\"),
+                                          ("~", "~\\work", "work", ".\\", "D:work"))):
+            with mock.patch.object(oc, "os", types.SimpleNamespace(path=flavour)):
+                for base in roots:
+                    for value in ({"argv": argv, "cwd": base}, {"argv": argv, "cwd": base + "a" * (4096 - len(base))},
+                                  {"argv": argv, "cwd": base + "日本 🙂"}):
+                        self.assertTrue(self.contract_accepts(value), (flavour.__name__, ascii(value)[:80]))
+                        self.assertTrue(link_accepts(value), (flavour.__name__, ascii(value)[:80]))
+                    value = {"argv": argv, "cwd": base + "a" * (4097 - len(base))}
+                    self.assertFalse(self.contract_accepts(value), (flavour.__name__, ascii(value)[:80]))
+                    self.assertFalse(link_accepts(value), (flavour.__name__, ascii(value)[:80]))
+                for folder in relative:   # the contract takes them; Link does not (documented)
+                    value = {"argv": argv, "cwd": folder}
+                    self.assertTrue(self.contract_accepts(value), (flavour.__name__, folder))
+                    self.assertFalse(link_accepts(value), (flavour.__name__, folder))
 
         # Through the plugin, on each platform it knows: the same answer, bad_value naming the field, before the
         # program is looked up, a folder is opened or the owner is asked; never a hardware fault from an encoder.
