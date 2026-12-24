@@ -62,6 +62,7 @@ switch on any machine pause the whole pool; leaving the pool drops the link and 
 
 import base64
 import datetime
+import http.client
 import ipaddress
 import json
 import os
@@ -1153,10 +1154,15 @@ class Ai(Plugin):
             with self._open_local(req, timeout=speech["timeout_s"]) as r:
                 kind = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
                 audio = r.read(MAX_SPEECH_AUDIO + 1)
+                # What the server said it would send but did not: a connection that closed early reads short, not as
+                # an error, and would otherwise go out as a whole reading.
+                missing = getattr(r, "length", None)
             if kind and kind not in SPEECH_MIMES and kind != "application/octet-stream":
                 return self.fail(cid, "hardware", "the speech server gave no audio (%s)" % kind[:60])
             if not audio:
                 return self.fail(cid, "hardware", "the speech server gave no audio")
+            if len(audio) <= MAX_SPEECH_AUDIO and isinstance(missing, int) and missing > 0:
+                return self.fail(cid, "hardware", "the speech server's sound was cut off")
             if len(audio) > MAX_SPEECH_AUDIO:
                 return self.fail(cid, "bad_value", "the reading is too long for one answer: send fewer words")
             if self.speech != speech:
@@ -1167,6 +1173,9 @@ class Ai(Plugin):
                                 "audio": base64.b64encode(audio).decode("ascii")})
         except urllib.error.HTTPError as e:
             self.fail(cid, "hardware", "the speech server answered %d" % e.code)
+        except http.client.HTTPException:
+            # A chunked reply that broke off (IncompleteRead) or a malformed one: fail now, never leave it unanswered.
+            self.fail(cid, "hardware", "the speech server's sound was cut off")
         except (OSError, ValueError, urllib.error.URLError) as e:
             self.fail(cid, "hardware", "the speech server did not answer: %s" % (getattr(e, "reason", None) or e))
         finally:

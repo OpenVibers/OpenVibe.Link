@@ -61,6 +61,22 @@ class SpeechServer(http.server.BaseHTTPRequestHandler):
             audio = b""
         elif text == "huge":
             audio = b"\x00" * HUGE
+        elif text == "cut":
+            # The server promises more sound than it sends, then closes the connection.
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(SOUND) * 2))
+            self.end_headers()
+            self.wfile.write(SOUND)
+            return
+        elif text == "cut chunked":
+            # A chunked reply that breaks off inside its first chunk.
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(b"%x\r\n" % (len(SOUND) * 2) + SOUND)
+            return
         self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(audio)))
@@ -198,6 +214,12 @@ class SpeechTest(unittest.TestCase):
         for text, code in (("broken", "hardware"), ("json", "hardware"), ("silent", "hardware"), ("huge", "bad_value")):
             r = self.ask(self.read(text))
             self.assertEqual((r["op"], r["fault_code"]), ("nack", code), (text, r))
+        # Sound that was cut off is not a reading: it fails at once, and the slot is free for the next one.
+        for text in ("cut", "cut chunked"):
+            r = self.ask(self.read(text))
+            self.assertEqual((r["op"], r.get("fault_code")), ("nack", "hardware"), (text, r))
+            self.assertNotIn("audio", json.dumps(r))
+        self.assertEqual(self.ask(self.read())["op"], "ack")
         msgs = self.boot({"endpoint": self.chat, "speech": {"endpoint": "http://127.0.0.1:9", "voices": ["af_heart"]}})
         r = self.ask(self.read())
         self.assertEqual((r["op"], r["fault_code"]), ("nack", "hardware"), (msgs, r))
