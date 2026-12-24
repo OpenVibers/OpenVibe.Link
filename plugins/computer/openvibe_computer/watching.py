@@ -56,3 +56,11 @@ def folder(path):
     if not label:
         return None
     return {"surface": "folder", "label": label, "detail": _short(path, MAX_DETAIL)}
+
+
+def app(name):
+    """Watching for one app the person has open (plan 129, attach): its name, never its window's title."""
+    label = _short(name, MAX_LABEL)
+    if not label:
+        return None
+    return {"surface": "app", "label": label, "detail": "an app you have open"}
