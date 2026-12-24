@@ -69,7 +69,8 @@ class FakeProc:
 
 
 class DeskModuleTest(unittest.TestCase):
-    def make(self, have=("Xvfb", "dbus-daemon", "metacity"), displays=range(90, 100), bus_address=None, break_wm=False):
+    def make(self, have=("Xvfb", "dbus-daemon", "metacity"), displays=range(90, 100), bus_address=None, break_wm=False,
+             claim=0, wm_ends=False, python=sys.executable):
         self.started = []
         sockets = set()
 
@@ -78,6 +79,10 @@ class DeskModuleTest(unittest.TestCase):
                 raise OSError("fixture window manager failed")
             p = FakeProc(argv, kw)
             self.started.append(p)
+            if argv[:3] == [python, "-I", "-c"]:
+                p.code = claim       # the window manager's claim probe: 0 claimed, 1 not in time, None still asking
+            if argv[0] == "metacity" and wm_ends:
+                p.code = 1
             if argv[0] == "Xvfb":
                 sockets.add("/tmp/.X11-unix/X%s" % argv[1][1:])
             if os.path.basename(argv[0]) == "dbus-daemon" and bus_address is not None:
@@ -85,8 +90,9 @@ class DeskModuleTest(unittest.TestCase):
                 p.stdout = io.StringIO(bus_address(address) + "\n")
             return p
         desk = PrivateDesk(which=lambda n: "/usr/bin/" + n if n in have else None, popen=popen, sleep=lambda s: None,
-                           exists=lambda path: path in sockets, base_env=HOST_SESSION, displays=displays)
-        desk._kill = lambda proc: setattr(proc, "code", -15)
+                           exists=lambda path: path in sockets, base_env=HOST_SESSION, displays=displays, python=python)
+        # As _kill: one that has ended keeps its own exit code.
+        desk._kill = lambda proc: setattr(proc, "code", -15 if proc.code is None else proc.code)
         self.addCleanup(desk.stop)
         return desk
 
@@ -98,7 +104,9 @@ class DeskModuleTest(unittest.TestCase):
         xvfb = self.started[0]
         self.assertEqual(xvfb.argv, ["Xvfb", ":90", "-screen", "0", "1024x768x24", "-nolisten", "tcp", "-noreset"])
         self.assertTrue(xvfb.kw["start_new_session"], "its own process group")
-        self.assertEqual([os.path.basename(p.argv[0]) for p in self.started], ["Xvfb", "dbus-daemon", "metacity"])
+        self.assertEqual([os.path.basename(p.argv[0]) for p in self.started],
+                         ["Xvfb", "dbus-daemon", "metacity", os.path.basename(sys.executable)],
+                         "then the probe that waits for the window manager's claim")
         env = desk.env()
         runtime = env["XDG_RUNTIME_DIR"]
         address = next(arg[len("--address="):] for arg in self.started[1].argv if arg.startswith("--address="))
@@ -109,7 +117,7 @@ class DeskModuleTest(unittest.TestCase):
         self.assertNotIn("WAYLAND_DISPLAY", env, "nothing goes to the owner's session")
         self.assertEqual(self.started[2].kw["env"]["DISPLAY"], ":90", "the window manager runs on the desk")
         self.assertEqual(desk.start(1024, 768)["display"], ":90", "starting again keeps the running desk")
-        self.assertEqual(len(self.started), 3)
+        self.assertEqual(len(self.started), 4)
         self.assertEqual(desk.stop(), {"running": False, "stopped": True})
         self.assertTrue(all(p.code is not None for p in self.started), "every process it started has ended")
         self.assertFalse(os.path.exists(runtime), "stopping the desk owns and removes its own runtime directory")
@@ -126,6 +134,39 @@ class DeskModuleTest(unittest.TestCase):
         st = desk.start()
         self.assertIsNone(st["window_manager"])
         self.assertEqual(desk.env()["DBUS_SESSION_BUS_ADDRESS"], "disabled:", "no host discovery when the desk has no bus")
+
+    def test_start_returns_once_the_window_manager_has_claimed_the_screen(self):
+        # An app mapped into a window manager's start can lose its window for good (openbox: 12 in 40, 2026-12-24), so
+        # start asks the desk, after the window manager, whether it has claimed the screen, and returns after that.
+        desk = self.make()
+        desk.start(800, 600)
+        names = [os.path.basename(p.argv[0]) for p in self.started]
+        self.assertEqual(names[2:], ["metacity", os.path.basename(sys.executable)], "asked after the window manager")
+        probe = self.started[3]
+        self.assertEqual(probe.argv[:3], [sys.executable, "-I", "-c"])
+        self.assertIn("WM_S%d", probe.argv[3])
+        self.assertIn("_NET_SUPPORTING_WM_CHECK", probe.argv[3])
+        self.assertEqual(float(probe.argv[4]), 8.0, "it asks no longer than a desk may take to start")
+        self.assertEqual(probe.kw["env"]["DISPLAY"], ":90", "it asks the desk, never the owner's screen")
+        self.assertNotIn("XAUTHORITY", probe.kw["env"])
+        self.assertTrue(probe.kw["start_new_session"])
+        self.assertEqual(probe.code, 0, "start returned after the probe answered")
+        self.assertNotIn(probe, [p for _, p in desk.procs], "the probe is not one of the desk's processes")
+        desk.stop()
+
+    def test_a_window_manager_that_never_claims_or_ends_never_fails_the_start(self):
+        unclaimed = self.make(claim=1)   # the probe gave up: the desk still starts
+        self.assertTrue(unclaimed.start()["running"])
+        unclaimed.stop()
+        ended = self.make(claim=None, wm_ends=True)   # the window manager ended while the probe was still asking
+        self.assertTrue(ended.start()["running"])
+        self.assertEqual(self.started[3].code, -15, "the probe still asking is ended, not left behind")
+        ended.stop()
+        for kw in ({"have": ("Xvfb", "dbus-daemon")}, {"python": ""}):   # no window manager, or nothing to ask with
+            desk = self.make(**kw)
+            self.assertTrue(desk.start()["running"])
+            self.assertFalse([p for p in self.started if p.argv[1:3] == ["-I", "-c"]], kw)
+            desk.stop()
 
     def test_rejects_foreign_bus_and_cleans_up_start_failure(self):
         for publish in (lambda _: "tcp:host=fixture-only.invalid", lambda _: "unix:path=/fixture/host/bus",
@@ -1091,6 +1132,21 @@ def _pillow():
         return True
     except ImportError:
         return False
+
+
+@unittest.skipUnless(shutil.which("Xvfb") and sys.platform.startswith("linux") and PrivateDesk().window_manager(),
+                     "needs Xvfb and a window manager")
+class RealDeskWindowManagerTest(unittest.TestCase):
+    def test_the_window_manager_has_claimed_the_screen_when_start_returns(self):
+        # Before 2026-12-24 start returned as the window manager was launched, and the first app mapped into its start
+        # could lose its window (openbox: 12 in 40). Asked with no time to spare, the desk answers claimed at once.
+        from openvibe_computer.desk import WM_CLAIM_PROBE
+        desk = PrivateDesk()
+        self.addCleanup(desk.stop)
+        self.assertTrue(desk.start(800, 600)["window_manager"])
+        asked = subprocess.run([sys.executable, "-I", "-c", WM_CLAIM_PROBE, "0"], env=desk.env(), timeout=30,
+                               stdin=subprocess.DEVNULL, capture_output=True)
+        self.assertEqual(asked.returncode, 0, asked.stderr)
 
 
 # The screen's size comes from Pillow (without it a capture is a bare PNG): the real-desk tests need it like CI has it.

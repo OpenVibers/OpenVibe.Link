@@ -29,6 +29,59 @@ WINDOW_MANAGERS = ("metacity", "openbox", "xfwm4", "fluxbox")
 DISPLAYS = range(90, 100)
 START_TIMEOUT_S = 8.0
 
+# Whether the desk's window manager has claimed its screen yet (ICCCM's WM_S<n> selection has an owner, or EWMH's
+# _NET_SUPPORTING_WM_CHECK is on the root window). An app that maps its window while the window manager is still
+# starting can lose that window for good: openbox, mapped into during its start, left 12 windows in 40 never shown
+# (2026-12-24). It runs as a child of its own: libX11 ends the process whose display goes away, and that must not be
+# the plugin. Exit 0: claimed; 1: not within the time it was given; 2: no libX11 or no display to ask.
+WM_CLAIM_PROBE = r"""
+import ctypes, ctypes.util, sys, time
+from ctypes import POINTER, byref, c_char_p, c_int, c_long, c_ubyte, c_ulong, c_void_p
+try:
+    x = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
+except OSError:
+    sys.exit(2)
+x.XOpenDisplay.restype = c_void_p
+x.XOpenDisplay.argtypes = [c_char_p]
+x.XDefaultScreen.argtypes = [c_void_p]
+x.XRootWindow.restype = c_ulong
+x.XRootWindow.argtypes = [c_void_p, c_int]
+x.XInternAtom.restype = c_ulong
+x.XInternAtom.argtypes = [c_void_p, c_char_p, c_int]
+x.XGetSelectionOwner.restype = c_ulong
+x.XGetSelectionOwner.argtypes = [c_void_p, c_ulong]
+x.XGetWindowProperty.argtypes = [c_void_p, c_ulong, c_ulong, c_long, c_long, c_int, c_ulong, POINTER(c_ulong),
+                                 POINTER(c_int), POINTER(c_ulong), POINTER(c_ulong), POINTER(POINTER(c_ubyte))]
+x.XFree.argtypes = [c_void_p]
+d = x.XOpenDisplay(None)
+if not d:
+    sys.exit(2)
+screen = x.XDefaultScreen(d)
+root = x.XRootWindow(d, screen)
+selection = ("WM_S%d" % screen).encode()
+
+
+def checked():
+    t, fmt, n, after, data = c_ulong(), c_int(), c_ulong(), c_ulong(), POINTER(c_ubyte)()
+    check = x.XInternAtom(d, b"_NET_SUPPORTING_WM_CHECK", 1)   # 1: only an atom that exists, never a new one
+    if not check or x.XGetWindowProperty(d, root, check, 0, 1, 0, 0, byref(t), byref(fmt), byref(n), byref(after),
+                                         byref(data)) != 0:
+        return False
+    if data:
+        x.XFree(data)
+    return bool(t.value) and n.value > 0
+
+
+end = time.monotonic() + float(sys.argv[1])
+while True:
+    owned = x.XInternAtom(d, selection, 1)
+    if (owned and x.XGetSelectionOwner(d, owned)) or checked():
+        sys.exit(0)
+    if time.monotonic() >= end:
+        sys.exit(1)
+    time.sleep(0.02)
+"""
+
 
 # A Unix socket's path: at most 108 bytes on Linux, 104 on macOS (sockaddr_un.sun_path, with its NUL).
 SOCKET_PATH_MAX = 104 if sys.platform == "darwin" else 108
@@ -95,7 +148,7 @@ class PrivateDesk:
     kind = "desktop"
 
     def __init__(self, which=shutil.which, popen=subprocess.Popen, clock=time.time, sleep=time.sleep,
-                 exists=os.path.exists, base_env=None, displays=DISPLAYS):
+                 exists=os.path.exists, base_env=None, displays=DISPLAYS, python=sys.executable):
         self.which = which
         self.popen = popen
         self.clock = clock
@@ -103,6 +156,7 @@ class PrivateDesk:
         self.exists = exists
         self.base_env = dict(os.environ if base_env is None else base_env)
         self.displays = displays
+        self.python = python     # runs WM_CLAIM_PROBE; without one, start does not wait for the window manager
         self.mu = threading.Lock()
         self.procs = []          # (name, Popen) in start order: Xvfb, then the bus, then the window manager
         self.display = None
@@ -160,9 +214,10 @@ class PrivateDesk:
                 self.bus = self._start_bus()
                 self.wm = self.window_manager()
                 if self.wm:
-                    self.procs.append((self.wm, self.popen([self.wm], env=self._env_locked(), stdin=subprocess.DEVNULL,
-                                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                                           start_new_session=True)))
+                    wm = self.popen([self.wm], env=self._env_locked(), stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                    self.procs.append((self.wm, wm))
+                    self._wait_for_wm(wm)
                 return self._status_locked()
             except BaseException:
                 self._end_locked()
@@ -202,6 +257,19 @@ class PrivateDesk:
                 return True
             self.sleep(0.05)
         return ready()
+
+    def _wait_for_wm(self, wm):
+        """Return once the window manager has claimed the screen, so the first app started on the desk is not mapped
+        into its start. One that never says so, or ends, costs at most START_TIMEOUT_S and never fails the start."""
+        if not self.python:
+            return
+        probe = self.popen([self.python, "-I", "-c", WM_CLAIM_PROBE, str(START_TIMEOUT_S)], env=self._env_locked(),
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           start_new_session=True)
+        try:
+            self._wait_for(lambda: probe.poll() is not None or wm.poll() is not None)
+        finally:
+            self._kill(probe)
 
     def _start_bus(self):
         """A D-Bus session on this desk's own Unix socket, or None (never autolaunch)."""
