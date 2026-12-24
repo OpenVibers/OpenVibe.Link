@@ -20,7 +20,8 @@ from openvibe_computer import attach  # noqa: E402
 from openvibe_plugin import Runtime  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
 
-X_TOOLS = ("xdotool", "xprop", "import")
+X_TOOLS = ("xdotool", "xprop", "xwininfo", "import")
+NO_DISPLAY = "Error: Can't open display: (null)\nFailed creating new xdo instance\n"
 
 
 def tiny_png(path):
@@ -33,7 +34,10 @@ def tiny_png(path):
 
 
 class FakeX:
-    """The person's X11 session as xdotool and xprop see it: windows (id -> WM_CLASS class) and the front one."""
+    """The person's X11 session as xdotool, xprop and xwininfo see it: windows (id -> WM_CLASS class), the front one,
+    where each one is, which are shown, and their stacking order (top-most first; by default the front one on top)."""
+
+    ROOT = 1
 
     def __init__(self, windows, front):
         self.windows = dict(windows)
@@ -41,23 +45,75 @@ class FakeX:
         self.calls = []
         self.fail = None          # an argv[0] or argv[1] that fails (exit 2)
         self.on_front = []        # called on each getactivewindow, in turn (a clock moved on between looks)
+        self.on_cover = []        # called on each look at what lies over a window, in turn
+        self.no_display = False   # every tool answers as it does when the display cannot be opened
+        self.no_active = False    # a window manager that does not say which window is active
+        self.places = {}          # id -> (x, y, width, height); everything fills the screen by default
+        self.hidden = set()       # ids not shown (minimized, on another workspace)
+        self.stack = None         # top-level ids, top-most first
+        self.frames = {}          # client id -> the frame the window manager put it in
+
+    def _tops(self):
+        if self.stack is not None:
+            return list(self.stack)
+        clients = sorted(self.windows, key=lambda w: w != self.front)
+        return [self.frames.get(w, w) for w in clients]
+
+    def _place(self, w):
+        return self.places.get(w, (0, 0, 800, 600))
 
     def __call__(self, argv, **kw):
         self.calls.append(list(argv))
-        done = lambda rc, out="": subprocess.CompletedProcess(argv, rc, out, "")
+        done = lambda rc, out="", err="": subprocess.CompletedProcess(argv, rc, out, err)
+        if self.no_display:
+            return done(1, "", NO_DISPLAY if argv[0] == "xdotool" else "%s: unable to open display ':0'\n" % argv[0])
         if self.fail in (argv[0], argv[1]):
             return done(2)
         if argv[:2] == ["xdotool", "getactivewindow"]:
             if self.on_front:
                 self.on_front.pop(0)()
-            return done(0, self.front + "\n") if self.front else done(1)
+            if self.no_active:
+                return done(1, "", "Your windowmanager claims not to support _NET_ACTIVE_WINDOW, so the attempt to "
+                                   "query the active window aborted.\nxdo_get_active_window reported an error\n")
+            if not self.front:
+                return done(1, "", "XGetWindowProperty[_NET_ACTIVE_WINDOW] failed (code=1)\n"
+                                   "xdo_get_active_window reported an error\n")
+            return done(0, self.front + "\n")
         if argv[:2] == ["xdotool", "search"]:
             want = argv[-1][1:-1].replace("\\.", ".")
-            ids = [w for w, k in self.windows.items() if k.lower() == want]
+            ids = [w for w, k in self.windows.items() if k.lower() == want and w not in self.hidden]
             return done(0, "".join(w + "\n" for w in ids)) if ids else done(1)
         if argv[0] == "xprop":
             k = self.windows.get(argv[2])
             return done(0, 'WM_CLASS(STRING) = "inst", "%s"\n' % k) if k else done(1)
+        if argv[:3] == ["xwininfo", "-root", "-children"]:
+            tops = self._tops()
+            lines = ["", "xwininfo: Window id: 0x1 (the root window) (has no name)", "",
+                     "  Root window id: 0x1 (the root window) (has no name)", "  Parent window id: 0x0 (none)",
+                     "     %d child%s:" % (len(tops), "" if len(tops) == 1 else "ren")]
+            for t in tops:
+                x, y, w, h = self._place(t)
+                lines.append('     %#x (has no name): ()  %dx%d+%d+%d  +%d+%d' % (int(t), w, h, x, y, x, y))
+            return done(0, "\n".join(lines) + "\n")
+        if argv[:2] == ["xwininfo", "-id"]:
+            w = str(argv[2])
+            if "-stats" in argv and "-tree" in argv and self.on_cover:
+                self.on_cover.pop(0)()
+            known = w in self.windows or w in self.frames.values() or w in (self.stack or ())
+            if not known:
+                return done(1, "", "xwininfo: error: No such window with id %#x.\n" % int(w))
+            parent = next((f for c, f in self.frames.items() if c == w), None)
+            lines = ["", "xwininfo: Window id: %#x (has no name)" % int(w)]
+            if "-tree" in argv:
+                lines += ["", "  Root window id: %#x (the root window) (has no name)" % self.ROOT,
+                          "  Parent window id: %#x (has no name)" % int(parent or self.ROOT), "     0 children."]
+            if "-stats" in argv:
+                x, y, ww, hh = self._place(w)
+                hidden = w in self.hidden or any(f == w and c in self.hidden for c, f in self.frames.items())
+                lines += ["", "  Absolute upper-left X:  %d" % x, "  Absolute upper-left Y:  %d" % y,
+                          "  Width: %d" % ww, "  Height: %d" % hh,
+                          "  Map State: %s" % ("IsUnMapped" if hidden else "IsViewable")]
+            return done(0, "\n".join(lines) + "\n")
         raise AssertionError("unexpected %r" % argv)
 
 
@@ -192,6 +248,49 @@ class AttachTest(unittest.TestCase):
         self.x.on_front = [lambda: None, lambda: setattr(self.plugin, "attach_apps", ())]
         self.assert_nack(self.cmd("screen", {"app": "firefox"}), "not_allowed")
 
+    def test_a_window_over_the_app_gives_no_picture(self):
+        # X11 puts whatever lies over a window in its picture: Signal kept above Firefox, even with Firefox focused,
+        # would be in Firefox's picture.
+        self.boot(attach_apps=["firefox"])
+        self.x.stack = ["303", "101", "202"]
+        self.assert_nack(self.cmd("screen", {"app": "firefox"}), "not_ready", "lies over firefox")
+        self.assertEqual(self.shots, [], "nothing is taken while another window lies over it")
+        self.x.places = {"303": (900, 0, 200, 200)}   # Signal is kept above, but beside Firefox
+        self.assertEqual(self.cmd("screen", {"app": "firefox"})["op"], "ack")
+        self.x.places = {}
+        self.x.hidden = {"303"}                       # Signal is kept above, but minimized
+        self.assertEqual(self.cmd("screen", {"app": "firefox"})["op"], "ack")
+        self.assertEqual(self.shots, ["101", "101"])
+
+    def test_a_window_framed_by_the_window_manager_is_covered_by_the_frame_above(self):
+        self.boot(attach_apps=["firefox"])
+        self.x.frames = {"101": "9101", "202": "9202", "303": "9303"}
+        self.x.stack = ["9303", "9101", "9202"]
+        self.assert_nack(self.cmd("screen", {"app": "firefox"}), "not_ready", "lies over")
+        self.x.stack = ["9101", "9303", "9202"]
+        self.assertEqual(self.cmd("screen", {"app": "firefox"})["op"], "ack")
+        self.assertEqual(self.shots, ["101"])
+
+    def test_a_window_that_comes_over_the_app_while_its_picture_is_taken_sends_nothing(self):
+        self.boot(attach_apps=["firefox"])
+        self.x.on_cover = [lambda: None, lambda: setattr(self.x, "stack", ["303", "101", "202"])]
+        self.assert_nack(self.cmd("screen", {"app": "firefox"}), "not_ready", "came over firefox")
+        self.assertEqual(self.shots, ["101"], "the picture was taken, and not sent")
+
+    def test_a_display_that_cannot_be_reached_is_an_error_not_not_open(self):
+        self.boot(attach_apps=["firefox", "code"])
+        self.x.no_display = True
+        self.assert_nack(self.cmd("screen", {"apps": True}), "hardware", "could not tell")
+        self.assert_nack(self.cmd("screen", {"app": "firefox"}), "hardware")
+        self.x.no_display = False
+        self.x.no_active = True   # a window manager that does not say which window is active
+        self.assert_nack(self.cmd("screen", {"apps": True}), "hardware", "could not tell")
+        self.assert_nack(self.cmd("screen", {"app": "firefox"}), "hardware")
+        self.assertEqual(self.shots, [])
+        self.x.no_active = False
+        self.x.front = ""         # nothing has focus: that is an answer, not a failure
+        self.assert_nack(self.cmd("screen", {"app": "firefox"}), "not_ready", "not in front")
+
     def test_input_and_live_views_never_fall_back_to_the_whole_screen(self):
         self.boot("trusted", attach_apps=["firefox"])
         for kind, v in (("input", {"action": "click", "x": 5, "y": 5, "app": "firefox"}),
@@ -214,6 +313,58 @@ class AttachHelpersTest(unittest.TestCase):
         seen = []
         attach.windows(lambda argv, **k: seen.append(argv) or none(argv), {}, "org.gimp")
         self.assertEqual(seen[0][-1], "^org\\.gimp$")
+
+    def test_xwininfo_answers_that_cannot_be_read_are_errors(self):
+        x = FakeX({"101": "firefox"}, front="101")
+        self.assertFalse(attach.covered(x, {}, "101"))
+        x.fail = "xwininfo"
+        with self.assertRaises(attach.AttachError):
+            attach.covered(x, {}, "101")
+        x.fail = None
+
+        def short(argv, **k):   # it says two windows and lists one: a name it could not print in one line
+            got = x(argv, **k)
+            if argv[1:3] == ["-root", "-children"]:
+                got.stdout = got.stdout.replace("1 child:", "2 children:")
+            return got
+        with self.assertRaises(attach.AttachError):
+            attach.covered(short, {}, "101")
+
+        def odd(argv, **k):     # a line naming a window without its place
+            got = x(argv, **k)
+            if argv[1:3] == ["-root", "-children"]:
+                got.stdout = got.stdout.replace("  +0+0", "")
+            return got
+        with self.assertRaises(attach.AttachError):
+            attach.covered(odd, {}, "101")
+
+    def test_the_real_xwininfo_answer_is_read(self):
+        # Lines as xwininfo prints them under metacity (Xvfb), a frame with a negative place included.
+        children = (
+            "\nxwininfo: Window id: 0x4f7 (the root window) (has no name)\n\n"
+            "  Root window id: 0x4f7 (the root window) (has no name)\n  Parent window id: 0x0 (none)\n"
+            "     3 children:\n"
+            '     0x20000d "metacity": ("metacity" "Metacity")  1x1+-200+-200  +-200+-200\n'
+            "     0x2000fa (has no name): ()  252x289+24+27  +24+27\n"
+            "     0x200148 (has no name): ()  352x389+-26+-23  +-26+-23\n")
+        me = ("\nxwininfo: Window id: 0x40000a \"xclock\"\n\n  Root window id: 0x4f7 (the root window) (has no name)\n"
+              "  Parent window id: 0x200148 (has no name)\n     0 children.\n\n  Absolute upper-left X:  0\n"
+              "  Absolute upper-left Y:  37\n  Width: 300\n  Height: 300\n  Map State: IsViewable\n")
+        frame = "\n  Root window id: 0x4f7 (the root window) (has no name)\n  Parent window id: 0x4f7 (the root window)\n"
+        shown = {"0x2000fa": "IsViewable"}
+
+        def run(argv, **k):
+            ok = lambda out: subprocess.CompletedProcess(argv, 0, out, "")
+            if argv[1:3] == ["-root", "-children"]:
+                return ok(children)
+            if argv[2] == "4194314":
+                return ok(me)
+            if argv[2] == str(0x200148):
+                return ok(frame)
+            return ok("  Map State: %s\n" % shown["0x2000fa"])
+        self.assertTrue(attach.covered(run, {}, "4194314"), "xeyes' frame above lies over xclock")
+        shown["0x2000fa"] = "IsUnMapped"
+        self.assertFalse(attach.covered(run, {}, "4194314"), "a minimized window lies over nothing")
 
 
 if __name__ == "__main__":

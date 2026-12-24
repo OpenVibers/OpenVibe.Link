@@ -214,16 +214,19 @@ outline down. The `approval` event carries `copilot: true` and `editable`, and `
 An agent can be let into one app you already have open (the `attach` placement), and nothing else on your screen.
 You say yes for each app, on the machine: `attach_apps` lists them by their X11 class name (`xprop WM_CLASS` shows it:
 the second name, like `firefox` or `code`; up to 10). The list is empty by default, so nothing can be attached, and
-nothing in the cloud can add to it. It needs X11 with `xdotool`, `xprop` and ImageMagick's `import`; a desk host for
-other people refuses the setting.
+nothing in the cloud can add to it. It needs X11 with `xdotool`, `xprop`, `xwininfo` and ImageMagick's `import`; a
+desk host for other people refuses the setting.
 
 - **`{"kind": "screen", "apps": true}`** lists the apps you named, each `open` and `front` or not. It never names
   another app and never reads a window's title.
 - **`{"kind": "screen", "app": "firefox"}`** is a picture of that app's window alone (`max_width` as for `screen`),
   with `app` and `watching` (`{"surface": "app"}`) for the Now card. It is taken only while that app is the front
-  window, because X11 hands back whatever covers a window behind others: otherwise `not_ready` ("open but not in
-  front", or "not open"). The front window and its app are read again after the picture; if either changed, or you
-  took the app off the list meanwhile, nothing is sent. A lookup that fails is an error (`hardware`), never "not open".
+  window and no other window lies over it (a window kept above others, a panel, a popup, or another of its own
+  windows), because X11 puts whatever lies over a window in its picture: otherwise `not_ready` ("open but not in
+  front", "another window lies over it", or "not open"). The front window, its app and what lies over it are read
+  again after the picture; if any changed, or you took the app off the list meanwhile, nothing is sent. A lookup that
+  fails (no display, a window manager that does not say which window is active) is an error (`hardware`), never "not
+  open".
 - **Not yet:** mouse, keyboard, a live view or the browser inside one app. `input`, `screen_stream` and `browser` with
   `app` are refused (`unsupported`) rather than run on the whole screen.
 - The machine says what it allows in its capabilities: `attach: {apps, screen: true, input: false, stream: false,

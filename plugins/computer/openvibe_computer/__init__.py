@@ -30,9 +30,9 @@ Command kinds and their answers (the ack's ``data``):
 * ``screen`` ``{"max_width"?}`` → ``{format, width, height, content_b64}`` (JPEG through Pillow when it is installed),
   without a window title: a display capture does not identify a window.
 * ``screen`` ``{"app", "max_width"?}`` (plan 129): a picture of one app the person has open and named in ``attach_apps``
-  (none by default), taken only while it is the front window, with ``app`` and ``watching``; ``{"apps": true}`` lists
-  those apps, each ``open`` and ``front`` or not, and no other app. ``input``, ``screen_stream`` and ``browser`` with
-  ``app`` are refused (``attach.py``).
+  (none by default), taken only while it is the front window with nothing over it, with ``app`` and ``watching``;
+  ``{"apps": true}`` lists those apps, each ``open`` and ``front`` or not, and no other app. ``input``,
+  ``screen_stream`` and ``browser`` with ``app`` are refused (``attach.py``).
 * ``screen_stream`` ``{"action": "start", "seconds"?, "fps"?}`` → ``{streaming, seconds, fps, tool}``, or ``{"action":
   "stop"}``: the screen shown live to the machine's owner. The plugin captures a JPEG frame ``fps`` times a second (at
   most 5) with the same tools as ``screen`` and hands each to the core as video (``stream: "screen"``), which publishes
@@ -3200,10 +3200,11 @@ class Computer(Plugin):
 
     # ---- an app the person has open (plan 129, attach) ----------------------------------------------------------------
     def _attach_tool(self):
-        """The argv for a picture of one X11 window (wid, out), or None: attach needs X11, xdotool, xprop and import."""
+        """The argv for a picture of one X11 window (wid, out), or None: attach needs X11, xdotool, xprop, xwininfo (what
+        lies over the window) and import."""
         if not self.platform.startswith("linux") or not self.env.get("DISPLAY") or self.env.get("WAYLAND_DISPLAY"):
             return None
-        if not all(self.which(t) for t in ("xdotool", "xprop", "import")):
+        if not all(self.which(t) for t in ("xdotool", "xprop", "xwininfo", "import")):
             return None
         return lambda wid, out: ["import", "-silent", "-window", wid, out]
 
@@ -3253,12 +3254,19 @@ class Computer(Plugin):
                 if not _attach.windows(self.attach_run, env, app):
                     raise Fault("not_ready", "%s is not open on this computer" % app)
                 raise Fault("not_ready", "%s is open but not in front: bring it to the front so the agent sees only it" % app)
+            # In front is not enough: X11 puts whatever lies over the window (a window kept above, a panel, a popup) in
+            # its picture, so a window with anything over it gives none.
+            if _attach.covered(self.attach_run, env, wid):
+                raise Fault("not_ready", "another window lies over %s: move it away so the agent sees only %s" % (app, app))
             shot = self._screen(("attach", lambda out: tool(wid, out)), width, env=env)
             same = _attach.front(self.attach_run, env) == wid and _attach.app_of(self.attach_run, env, wid) == app
+            bare = same and not _attach.covered(self.attach_run, env, wid)
         except _attach.AttachError as e:
             raise Fault("hardware", "could not find %s's window: %s" % (app, e))
         if not same:
             raise Fault("not_ready", "%s left the front while its picture was taken: nothing was sent" % app)
+        if not bare:
+            raise Fault("not_ready", "another window came over %s while its picture was taken: nothing was sent" % app)
         self._attach_allowed(app)
         shot.update({"app": app, "watching": watching.app(app)})
         return shot
