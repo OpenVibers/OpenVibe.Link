@@ -210,6 +210,19 @@ jobs:
           OPENVIBE_WORKER_TESTS: require
         run: go test -count=1 -v -run "TestSkillRunnerJobOn|TestJobSandboxCommandRuns" ./internal/worker
       - run: go test -count=1 ./...
+      # ov-desk on macOS (plan 306): the live screen through CGDisplayStream's changed rectangles. Its tests are
+      # required; the live probe is not, since a hosted runner may not allow Screen Recording. Its log says which.
+      - name: ov-desk (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cargo test --quiet --locked --manifest-path desk/Cargo.toml
+          cargo build --quiet --release --locked --manifest-path desk/Cargo.toml
+      - name: ov-desk live screen probe (macOS)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        run: |
+          desk/target/release/ov-desk stream -seconds 2 > /tmp/screen.h264
+          test "$(head -c 4 /tmp/screen.h264 | od -An -tx1 | tr -d ' ')" = 00000001
 
   python:
     name: plugins (python ${{ matrix.python }})

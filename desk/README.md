@@ -46,6 +46,27 @@ every input (docs/computer.md).
 - **Exit 3** means no UDP path to the server. The core then falls back to the pipe and its own publisher, which can
   relay through TURN. It does the same for an ov-desk older than v0.77.
 
+## macOS (plan 306, not shipped)
+
+`ov-desk stream` (and `publish`) also builds on macOS. There the screen comes from CGDisplayStream, the window server's
+own capture (`desk/src/quartz.rs`):
+- each new frame comes with the rectangles that changed. Only those rows are copied out of it, and only the rows changed
+  since the last tick go on to the encoder. A still screen costs no copy. Without a list of rectangles, every row is read;
+- `-display :N` is the N-th active display (`:0`, the first, is the main one). It is read at its full pixel size, then
+  shrunk and encoded as on X11;
+- Screen Recording must already be allowed. Without it macOS would send the wallpaper alone, so ov-desk refuses to
+  start. A stream macOS stops (a display unplugged, the permission taken back) or one whose frames cannot be read ends
+  with an error, not a frozen picture;
+- when it ends it prints, for example, `ov-desk quartz: 150 frames, 3.2% of the screen's rows read`: X11 reads 100%;
+- Apple deprecated CGDisplayStream in macOS 14 for ScreenCaptureKit, so it is looked up when ov-desk starts, and a macOS
+  without it gets an error, not a binary that does not load;
+- SIGUSR1 asks for a keyframe, as on Linux. `shot`, `bench` and `desk-display` are still X11 there, and `browser` is
+  Linux only.
+
+Nothing uses it yet: the release has no macOS ov-desk, and the computer plugin offers `ov-desk stream` only on an X11
+session. CI builds it and runs its tests on macOS, then tries two seconds of a live screen, which a hosted runner may
+refuse for want of Screen Recording.
+
 ## How it makes pictures
 
 - **Capture.** The screen is read through MIT-SHM, where the X server writes into memory it shares with the helper.

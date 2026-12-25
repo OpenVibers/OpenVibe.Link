@@ -10,6 +10,7 @@
 //!   ov-desk stream [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500] [-seconds 0]
 //!
 //! It ends when stdout closes (the core stopped reading), on SIGTERM, or after -seconds.
+#[cfg(not(target_os = "macos"))]
 use crate::display::Display;
 use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, RateControlMode, UsageType};
 use openh264::formats::YUVSlices;
@@ -57,6 +58,10 @@ pub fn keyframe_flag() -> &'static AtomicBool { &KEYFRAME }
 /// The screen, captured and encoded at the paced rate: each access unit goes to `sink` with its time since the start;
 /// the loop ends when `sink` says false, after -seconds, or on a capture or encoder error. `stream` and `publish` share it.
 pub fn produce(o: &Options, keyframe: &AtomicBool, what: &str, mut sink: impl FnMut(&[u8], Duration) -> bool) -> Result<(), String> {
+    // macOS: the window server's own stream, which says what changed (quartz.rs); elsewhere X11.
+    #[cfg(target_os = "macos")]
+    let mut d = crate::quartz::Quartz::open(&o.display, o.fps)?;
+    #[cfg(not(target_os = "macos"))]
     let mut d = Display::open(&o.display)?;
     let (capture, _) = d.paths();
     let config = EncoderConfig::new()
