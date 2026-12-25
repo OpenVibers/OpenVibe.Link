@@ -10,6 +10,7 @@ import (
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/credentials"
 	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
+	"github.com/OpenVibers/OpenVibe.Link/internal/worker"
 )
 
 func jobID(n int) string { return fmt.Sprintf("job_01JAB2C3D4E5F6G7H8J9K%05d", n) }
@@ -199,5 +200,36 @@ func TestJobAnswersBounded(t *testing.T) {
 	}
 	if _, ok := j.answers[jobID(jobSeenMax)]; !ok {
 		t.Fatal("the newest id was forgotten")
+	}
+}
+
+// TestJobTransientRefusalsNotRemembered: a worker that is busy or shutting down refuses a job without remembering its
+// id, so the same job is admitted against free slots once the worker is ready again.
+func TestJobTransientRefusalsNotRemembered(t *testing.T) {
+	for _, fault := range []string{protocol.FaultNotReady, protocol.FaultShuttingDown} {
+		j := newJobs([]string{protocol.ClassFunction})
+		attempts := 0
+		j.admit = func(protocol.Job, worker.Origin) (string, string) {
+			attempts++
+			if attempts == 1 {
+				return fault, "try again"
+			}
+			return "", ""
+		}
+		req := protocol.JobRequest{Job: testJob(jobID(980))}
+		first, accepted := j.request(req)
+		if accepted || first.(protocol.Nack).FaultCode != fault {
+			t.Fatalf("%s: first answer %+v accepted=%v", fault, first, accepted)
+		}
+		if _, ok := j.answer(req.Job.ID); ok {
+			t.Fatalf("%s refusal was remembered", fault)
+		}
+		second, accepted := j.request(req)
+		if !accepted || attempts != 2 {
+			t.Fatalf("%s: second answer %+v accepted=%v attempts=%d", fault, second, accepted, attempts)
+		}
+		if _, ok := second.(protocol.Ack); !ok {
+			t.Fatalf("%s second answer %+v", fault, second)
+		}
 	}
 }

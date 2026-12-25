@@ -34,10 +34,32 @@ a key the Android Keystore holds, and nothing on the phone is backed up.
   constant, never a field): a QR or link that names another server is refused and says which.
 - **Approvals**: Actor's pending approvals for you. Approve or decline. **Money, passwords, deletions and a send to a
   new recipient ask for a fingerprint, a face or the device credential first** (BIOMETRIC_STRONG, with the device
-  credential behind it on Android 11+), and the answer is only sent after it succeeds.
+  credential behind it on Android 11+), and the answer is only sent after it succeeds. A **Phone notification**
+  request (Actor's `device.notify`) says before you answer whether it would pop up on this phone: phone
+  notifications come only while **Stay connected** is on, the phone is still paired, and Android allows the app's
+  notifications and its **Your agents** channel; otherwise the notice shows in Activity only (`data/NotifyReach.kt`).
 - **Activity**: the Dock's timeline, read-only.
 - **This phone**: what the phone is paired as, **Stay connected** (a foreground service with a notification you can
-  always see and stop), sign-in, and **Unpair**.
+  always see and stop), **What agents can use**, sign-in, and **Unpair**.
+
+### What agents can use
+
+The **This phone** card says, for each, what it is for and whether Android allows it now:
+- **Camera**: never held. The app has no camera permission; a photo request opens your camera app for one picture.
+- **Location**: shared once, approximate (about 1 km) unless you choose precise. On Android 13 and later the app gives
+  the permission back (`revokeSelfPermissionsOnKill`) as soon as Android's prompt answers, whatever it answered
+  (allowed, precise refused but approximate allowed, a request the screen lost, a share that failed), so it ends when
+  the app closes even if the prompt said "While using the app". Before Android 13 the app cannot, and says so after the
+  prompt. While Android still allows it, **Turn off location** turns it off in the app at once (a reading under way is
+  not sent, and new requests are refused until Android has removed it), then gives it back; before Android 13 it opens
+  Android's settings page for the app instead. That Off and a pending hand-back are kept in the app's preferences, so
+  they still hold after the app restarts while Android lists the grant (on 13+ the app asks Android again); a reading's
+  consent is not kept: a prompt answer the screen can no longer match to a request reads nothing.
+- **Photos**: a photo taken for a request whose screen was lost before the camera came back is deleted, never shared.
+- **Notifications**: your agents' notices come only while **Stay connected** is on, you are signed in and the phone is
+  still paired (once OpenVibe.Bot refuses the pairing, Stay connected stops polling), and only if Android lets both the
+  app's notifications and its **Your agents** channel through; the line says which one is missing. It is read again on
+  every return to the screen and whenever Stay connected, the sign-in or the link's state changes.
 
 Approvals and Activity need your OpenVibe account as well as the pairing: tap **Sign in to OpenVibe**. That is a public
 OAuth client (`link`) with PKCE S256 and no secret in the APK. The sign-in returns to
@@ -120,7 +142,8 @@ A second, non-blocking job takes screenshots on an emulator.
 ## Tests
 
 - `android/app/src/test`: the approval categories that need biometrics (`ApprovalRulesTest`), the share-intent
-  parsing (`ShareIntentsTest`), the pairing links and PKCE (`PairLinksTest`).
+  parsing (`ShareIntentsTest`), the pairing links and PKCE (`PairLinksTest`), camera, location and notification
+  access and how location is taken back (`DeviceAccessTest`).
 - `go test ./mobile`: pairing against a fake Network and Bot.
 - The rest of the Go tests are unchanged.
 

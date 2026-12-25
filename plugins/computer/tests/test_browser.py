@@ -525,8 +525,8 @@ class BrowserKindTest(unittest.TestCase):
 
 class BlindFillCDPTest(unittest.TestCase):
     def test_top_frame_only_and_origin_recheck(self):
-        b=Browser.__new__(Browser); b._need=lambda:None; b._follow=lambda:None
-        b.call=lambda method, params=None: {"frameTree":{"frame":{"url":"https://example.org/login","id":"top"}},"executionContextId":7}
+        b=Browser("chromium", "/nonexistent"); b._need=lambda:None; b._follow=lambda:None; b.session="S1"
+        b.call=lambda method, params=None, **kw: {"frameTree":{"frame":{"url":"https://example.org/login","id":"top"}},"executionContextId":7}
         seen=[]; b._eval=lambda script, **kwargs: seen.append((script,kwargs)) or {"ok":False,"reason":"no_fields"}
         self.assertEqual(b.active_origin(),{"origin":"https://example.org"})
         request_id = "fr_01JAB2C3D4E5F6G7H8J9K0MNPA"
@@ -535,9 +535,9 @@ class BlindFillCDPTest(unittest.TestCase):
         self.assertIn("document.querySelectorAll('input')",seen[0][0])
         self.assertNotIn("iframe",seen[0][0].lower(),"child frames are never searched")
         self.assertIn("if(false)",seen[0][0],"submit remains guarded by the user's choice")
-        self.assertEqual(seen[0][1], {"context_id":7,"sanitize_errors":True})
+        self.assertEqual(seen[0][1], {"context_id":7,"sanitize_errors":True,"session":"S1"}, "filled on the page it checked")
         self.assertEqual(b.blind_fill(request_id,"https://example.org","u","p"),{"outcome":"failed","reason":"reused"})
-        b.call=lambda method, params=None: {"frameTree":{"frame":{"url":"http://example.org/login","id":"top"}},"executionContextId":7}
+        b.call=lambda method, params=None, **kw: {"frameTree":{"frame":{"url":"http://example.org/login","id":"top"}},"executionContextId":7}
         self.assertEqual(b.active_origin(),{"origin":None},"plain HTTP cannot receive credentials")
 
     def test_blind_fill_evaluation_errors_do_not_echo_script_or_secret(self):
@@ -550,9 +550,9 @@ class BlindFillCDPTest(unittest.TestCase):
         self.assertNotIn("secret", str(caught.exception))
 
     def test_blind_fill_refuses_when_the_active_top_origin_changed(self):
-        b=Browser.__new__(Browser); b._need=lambda:None; b._follow=lambda:None
-        b.call=lambda method, params=None: {"frameTree":{"frame":{"url":"https://other.example/login","id":"top"}},"executionContextId":7}
-        b._eval=lambda script: self.fail("changed origin must be refused before filling")
+        b=Browser("chromium", "/nonexistent"); b._need=lambda:None; b._follow=lambda:None; b.session="S1"
+        b.call=lambda method, params=None, **kw: {"frameTree":{"frame":{"url":"https://other.example/login","id":"top"}},"executionContextId":7}
+        b._eval=lambda script, **kw: self.fail("changed origin must be refused before filling")
         self.assertEqual(b.blind_fill("fr_01JAB2C3D4E5F6G7H8J9K0MNPQ","https://example.org","u","p"),{"outcome":"failed","reason":"origin_changed"})
 
 
@@ -563,6 +563,7 @@ class SignInGuardTest(unittest.TestCase):
         # answers: what the check's script says ('ok', 'signin', ..., or an error), then fill's focus (True).
         b = Browser.__new__(Browser)
         b._need = b.start = b._follow = b._mark = lambda: None
+        b._before = lambda: {}   # main reads the page before it marks the tab it acts on; the check comes after the mark
         b.used_at = 0
         b.session = "page"
         self.sent, self.evals = [], []
@@ -737,10 +738,11 @@ class PageKeysTest(unittest.TestCase):
 
     def browser(self):
         b = Browser("chromium", "/nonexistent")
+        b.session = "S1"   # the page the keys go to (each action is sent to its page's session)
         self.sent = []
-        b.call = lambda method, params=None, **kw: self.sent.append(params) or {}
+        b.call = lambda method, params=None, **kw: (self.sent.append(params) if method.startswith("Input.") else None) or {}
         b.start = lambda: None
-        b._eval = lambda expression: {"url": "https://a/", "text": ""}
+        b._eval = lambda expression, **kw: {"url": "https://a/", "text": ""}
         b._settle = lambda *a: None
         b._signin_guard = lambda selector=None, session=None: None   # its own tests: SignInGuardTest
         return b
