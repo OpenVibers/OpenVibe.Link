@@ -18,10 +18,11 @@ sys.path.insert(0, HERE)
 
 from openvibe_computer import Computer  # noqa: E402
 from openvibe_computer import routine as R  # noqa: E402
-from openvibe_computer.browser import (KEY_CODES, ROUTINE_ACT_JS, ROUTINE_LOCATE_JS, Browser, BrowserError,  # noqa: E402
-                                       RoutineDriver, find_binary)
+from openvibe_computer.browser import (KEY_CODES, ROUTINE_ACT_JS, ROUTINE_LOCATE_JS, ROUTINE_SEEN_JS,  # noqa: E402
+                                       Browser, BrowserError, RoutineDriver, find_binary)
 from openvibe_plugin import Runtime  # noqa: E402
 from test_browser import PUBLIC, FakeBrowser, Handler  # noqa: E402
+from test_tab_owner import Chrome, TabBrowser, created  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
 
 ORIGIN = "https://example.org"
@@ -251,7 +252,9 @@ class SlowPage(Browser):
         super().__init__("/usr/bin/chromium", None)
         self.now, self.load_s, self.dialog = now, load_s, dialog
         self.proc = types.SimpleNamespace(poll=lambda: None)
-        self.session, self.target, self.loaded_at, self.clicks = "s1", "tab-1", None, 0
+        self.session, self.target, self.loaded_at, self.clicks = "s1", "T1", None, 0
+        self.tabs = {"T1": {"id": "tab-0000abcd-1", "kind": "main", "gen": self.generation}}   # the agent's own tab
+        self.focus_waits = []   # how long each document.hasFocus() reading may wait
 
     def call(self, method, params=None, session=True, timeout_s=None, **kw):
         if method == "Page.getFrameTree":
@@ -259,6 +262,9 @@ class SlowPage(Browser):
         if method != "Runtime.evaluate":
             return {}
         expr = params["expression"]
+        if expr == "document.hasFocus()":
+            self.focus_waits.append(timeout_s)
+            return {"result": {"value": True}}
         if expr.startswith(LOCATE_HEAD):
             return {"result": {"value": [1] * len(json.loads(expr[len(LOCATE_HEAD):-1]))}}
         if expr.startswith(ACT_HEAD):
@@ -267,17 +273,18 @@ class SlowPage(Browser):
                 self.now[0] += timeout_s or self.timeout_s
                 raise BrowserError("expired", "the browser did not answer Runtime.evaluate in time")
             with self.mu:
-                self.events.append("Page.frameStartedLoading")
+                self.events.append(("Page.frameStartedLoading", "s1"))
             self.loaded_at = self.now[0] + self.load_s
             return {"result": {"value": "ok"}}
         return {"result": {"value": self.loaded_at is not None and self.now[0] >= self.loaded_at}}   # "Sent" once loaded
 
-    def _wait_for(self, methods, timeout_s):
+    def _wait_for(self, methods, timeout_s, session=None):
+        assert session == "s1", "a settle waits for the acted tab's own load"
         if "Page.loadEventFired" in methods:   # the load, waited for at most timeout_s
             self.now[0] += max(0.0, min(timeout_s, self.loaded_at - self.now[0]))
             return self.now[0] >= self.loaded_at
         with self.mu:
-            return any(m in methods for m in self.events)
+            return any(m in methods and s == session for m, s in self.events)
 
 
 class PluginTest(unittest.TestCase):
@@ -453,6 +460,10 @@ class PluginTest(unittest.TestCase):
             self.assertEqual((out["op"], out["data"]["hold"], out["data"]["uncertain"]["id"]), ("ack", "uncertain", "send"))
             self.assertIn("resume", out["data"])
             self.assertEqual(self.made[0].clicks, 1)
+            self.assertTrue(self.made[0].focus_waits and all(w is not None and 0 <= w <= 1030 - 1 - 1024
+                                                              for w in self.made[0].focus_waits),
+                            "the tab's focus readings (before the click, on the answer) end in time too")
+            self.assertEqual(out["data"]["tab"]["id"], "tab-0000abcd-1", "the answer names the tab it ran on")
 
     def test_uncertain_receipt_through_the_plugin(self):
         self.boot("trusted")
@@ -480,6 +491,162 @@ class PluginTest(unittest.TestCase):
         r = reply(self.out, self.cmd({"action": "routine", "routine": routine(), "inputs": {"note": "x"}, "copilot": True}))
         self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"))
         self.assertEqual(self.made, [])
+
+
+SEEN_HEAD = ROUTINE_SEEN_JS.split("%s")[0]
+
+
+class TabChrome(Chrome):
+    """test_tab_owner's made-up DevTools, with a page that answers the routine's scripts: every element is there once,
+    and "Sent" shows on a page once a click landed there."""
+
+    def browser(self):
+        b = super().browser()
+        inner, self.shown = b.call, set()
+
+        def call(method, params=None, session=True, timeout_s=None, target_session=None):
+            expr = (params or {}).get("expression", "") if method == "Runtime.evaluate" else ""
+            if not expr.startswith((LOCATE_HEAD, ACT_HEAD, SEEN_HEAD)):
+                return inner(method, params, session, timeout_s, target_session=target_session)
+            sid = b._address(session, target_session)
+            self.sent.append((method, sid, params))
+            if expr.startswith(LOCATE_HEAD):
+                return {"result": {"value": [1] * len(json.loads(expr[len(LOCATE_HEAD):-1]))}}
+            if expr.startswith(ACT_HEAD):
+                if '"click"' in expr:
+                    self.shown.add(sid)
+                return {"result": {"value": "ok"}}
+            return {"result": {"value": sid in self.shown}}
+
+        b.call = call
+        b._wait_for = lambda methods, timeout_s, session=None: False   # no navigation on this page: nothing to wait for
+        return b
+
+    def effects(self):
+        """Each effect the routine sent, and the page session it went to."""
+        return [(m, s) for m, s, p in self.sent if m == "Input.insertText" or (
+            m == "Runtime.evaluate" and p["expression"].startswith(ACT_HEAD))]
+
+
+class TabBindingTest(unittest.TestCase):
+    """Main's rule (plan item 22): every read, check and effect of a browser command is on one tab of one browser
+    process. A routine is one command of many effects: each goes to the tab it is bound to, or the routine holds."""
+
+    def setUp(self):
+        self.chrome = TabChrome(self)
+        self.b = self.chrome.browser()
+        self.main = self.b.tab_receipt()["front"]["id"]
+        steps = routine()["steps"]
+        self.plan = check(routine(steps=[steps[0], dict(steps[1], confirm=False)]), {"note": SECRET})
+
+    def popup(self):
+        """A page script opens a popup of the routine's tab; the live view (another thread) follows it to the front."""
+        self.b.tab_events.append(created("T6", opener="T5"))
+        self.b._follow()
+
+    def run_routine(self, tab=None, guard=lambda: None):
+        self.chrome.sent.clear()
+        self.b.begin_command(tab)
+        try:
+            return R.replay(self.plan, {"note": SECRET}, RoutineDriver(self.b, sleep=lambda s: None), guard=guard)
+        finally:
+            self.b.end_command()
+
+    def test_tab_every_look_and_effect_goes_to_the_routine_s_own_tab(self):
+        for named in (True, False):   # the tab it names, else the tab in front at its first look
+            with self.subTest(named=named):
+                self.setUp()
+                out = self.run_routine(self.main if named else None)
+                self.assertEqual(out["state"], "done")
+                self.assertEqual(self.chrome.effects(), [("Runtime.evaluate", "S-T5"), ("Input.insertText", "S-T5"),
+                                                          ("Runtime.evaluate", "S-T5")])
+                looks = {s for m, s, p in self.chrome.sent if m in ("Page.getFrameTree", "Runtime.evaluate")}
+                self.assertEqual(looks, {"S-T5"}, "every read, check and focus reading went to that tab's session")
+
+    def test_tab_a_popup_that_came_forward_between_steps_holds_and_gets_nothing(self):
+        self.chrome.after["Input.insertText"] = self.popup   # once the note is typed
+        out = self.run_routine()
+        self.assertEqual((out["state"], out["hold"], out["at"]), ("held", "context", "send"))
+        self.assertNotIn("uncertain", out)
+        self.assertEqual(self.chrome.effects(), [("Runtime.evaluate", "S-T5"), ("Input.insertText", "S-T5")],
+                         "the click was sent to neither page")
+        routine_calls = {s for m, s, p in self.chrome.sent if m in ("Page.getFrameTree", "Input.insertText") or (
+            m == "Runtime.evaluate" and p["expression"].startswith((LOCATE_HEAD, ACT_HEAD, SEEN_HEAD)))}
+        self.assertEqual(routine_calls, {"S-T5"}, "the routine never read or touched the popup")
+
+    def test_tab_a_popup_after_the_last_look_before_an_effect_holds_with_nothing_sent(self):
+        # The guard is the last look before an effect. A popup followed right after it must not get the effect, nor
+        # may the routine's own tab once it is not in front: the step holds (context); nothing was sent, so it is not
+        # uncertain.
+        for named in (True, False):
+            with self.subTest(named=named):
+                self.setUp()
+                looks = []
+
+                def guard():
+                    looks.append(1)
+                    if len(looks) == 2:   # the fill's last look, after its element was found
+                        self.popup()
+                    return None
+                out = self.run_routine(self.main if named else None, guard=guard)
+                self.assertEqual((out["state"], out["hold"], out["at"]), ("held", "context", "type"))
+                self.assertNotIn("uncertain", out)
+                self.assertEqual(self.chrome.effects(), [], "no effect reached either page")
+
+    def test_tab_a_routine_for_a_tab_not_in_front_is_refused_before_it_reads_the_page(self):
+        self.popup()
+        with self.assertRaises(BrowserError) as e:
+            self.run_routine(self.main)
+        self.assertEqual(e.exception.code, "not_ready")
+        self.assertEqual(self.chrome.sent, [], "nothing was read or sent")
+
+
+class TabRoutineBrowser(TabBrowser, RoutineBrowser):
+    """The plugin's view: a browser that names its tabs (test_tab_owner) and runs a routine (Page)."""
+
+    def tab_receipt(self, timeout_s=None):
+        self.calls.append(("tab_receipt", timeout_s))
+        return TabBrowser.tab_receipt(self)
+
+
+class PluginTabTest(unittest.TestCase):
+    def setUp(self):
+        self.t = PluginTest()
+        self.t.boot("trusted")
+        self.t.plugin.browser_factory = lambda binary, profile, headless: self.t.made.append(
+            TabRoutineBrowser(binary, profile, headless)) or self.t.made[-1]
+
+    def approved(self, value):
+        cid = self.t.cmd(value)
+        self.t.approval(cid)
+        self.t.plugin.on_approval(cid, True)
+        return reply(self.t.out, cid)
+
+    def test_tab_the_answer_names_its_tab_and_a_routine_for_another_tab_keeps_its_hold(self):
+        first = {"action": "routine", "routine": routine(), "inputs": {"note": SECRET}, "tab": "tab-0000abcd-1"}
+        data = self.approved(first)["data"]
+        b = self.t.made[0]
+        self.assertEqual((data["state"], data["hold"]), ("held", "confirm"))
+        self.assertEqual(data["tab"], {"id": "tab-0000abcd-1", "kind": "main", "focus": "kept"})
+        self.assertEqual(data["front"], {"id": "tab-0000abcd-1", "kind": "main"})
+        self.assertIn(("begin", "tab-0000abcd-1"), b.calls)
+        bound = [c[1] for c in b.calls if c[0] == "tab_receipt"]
+        self.assertTrue(len(bound) == 1 and 0 < bound[0] <= 30 - 1, "its focus reading ends before the deadline")
+        again = dict(first, resume=data["resume"], confirm=["send"])
+        b.tab = "tab-0000abcd-2"   # a popup came to the front
+        refused = self.approved(again)
+        self.assertEqual((refused["op"], refused["fault_code"]), ("nack", "not_ready"))
+        self.assertEqual([a[0] for a in b.page.acts], ["type"], "nothing ran on the other tab")
+        b.tab = "tab-0000abcd-1"
+        done = self.approved(again)["data"]
+        self.assertEqual(done["state"], "done", "the refused command did not use up the hold")
+        self.assertEqual([a[0] for a in b.page.acts], ["type", "send"])
+        self.assertIsNone(b.pinned, "every command let its tab go")
+
+    def test_tab_is_a_handle_on_a_routine_too(self):
+        r = reply(self.t.out, self.t.cmd({"action": "routine", "routine": routine(), "inputs": {"note": SECRET}, "tab": "T1"}))
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"))
+        self.assertEqual(self.t.made, [])
 
 
 FIXTURE = (b"<!doctype html><title>Routine</title><input id=note><button class=primary>Draft</button>"
@@ -515,7 +682,7 @@ class RealPageTest(unittest.TestCase):
             self.assertEqual(d.act({"id": "x", "do": "click", "match": match}, 0, base, None), why)
         self.assertTrue(b.summary()["url"].startswith(base), "the link that leaves the origin was not followed")
         self.assertEqual(d.act(click, 1, "https://example.org", None), "left_origin", "the page script checks its origin")
-        self.assertEqual(d.context(), b.target)
+        self.assertEqual(d.context(), (b.generation, b.session), "the page in front, of this browser process")
 
 
 if __name__ == "__main__":

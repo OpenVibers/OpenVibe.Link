@@ -1,13 +1,18 @@
 """A desk host for other people (desk_isolation: sandbox, Node v0.32, Desks plan D5): browser desks only, each one's
 browser under `openvibe-link desk-sandbox`, its profile and downloads inside the sandbox, and nothing of the machine
-itself offered. The last test runs a real desk through the sandbox; it needs root, a delegated cgroup and the Node
-(OPENVIBE_DESK_SANDBOX_TESTS=require with OPENVIBE_LINK_EXE, as CI's root step runs it) and is skipped otherwise."""
+itself offered. The last two tests run real desks through the sandbox (one, then two tasks side by side); they need
+root, a delegated cgroup and the Node (OPENVIBE_DESK_SANDBOX_TESTS=require with OPENVIBE_LINK_EXE, as CI's root step
+runs them) and are skipped otherwise."""
 import io
+import json
 import os
+import re
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
+from pathlib import Path
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -16,6 +21,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 
 from openvibe_computer import SANDBOX_DOWNLOADS, SANDBOX_PROFILE, Computer  # noqa: E402
+from openvibe_computer import browser as browser_module  # noqa: E402
 from openvibe_computer.browser import Browser  # noqa: E402
 from openvibe_plugin import Fault, Runtime  # noqa: E402
 from desk_measure import enabled as desk_measure_enabled, exercise_desks  # noqa: E402
@@ -174,23 +180,56 @@ class SharedDeskHostTest(unittest.TestCase):
         self.assertEqual(p.signals, ["TERM"], "SIGTERM first: the sandbox removes its cgroup, network and root")
 
 
+class DownloadEvents:
+    """What the desks' browsers say about their downloads (Browser.downloadWillBegin and Browser.downloadProgress, with
+    their params). The plugin keeps only an event's name, so this reads each message as the browser module parses it.
+    A test waits on the condition for a download's last state: no sleeps, no guessing how long a browser takes."""
+
+    def __init__(self):
+        self.cv = threading.Condition()
+        self.names = {}    # guid -> the file name the page asked for
+        self.states = {}   # guid -> its last state: inProgress, completed or canceled
+
+    def __getattr__(self, name):   # the browser module's json: dumps and the rest unchanged
+        return getattr(json, name)
+
+    def loads(self, raw, *args, **kwargs):
+        msg = json.loads(raw, *args, **kwargs)
+        if isinstance(msg, dict) and msg.get("method") in ("Browser.downloadWillBegin", "Browser.downloadProgress"):
+            params = msg.get("params") or {}
+            with self.cv:
+                if params.get("suggestedFilename"):
+                    self.names[params.get("guid")] = params["suggestedFilename"]
+                if params.get("state"):
+                    self.states[params.get("guid")] = params["state"]
+                self.cv.notify_all()
+        return msg
+
+    def ended(self, name, timeout):
+        """The end states of every download of that file name, once all of them have ended ([] if none began in time)."""
+        def ends():
+            got = [self.states.get(g) for g, n in self.names.items() if n == name]
+            return got if got and all(s in ("completed", "canceled") for s in got) else None
+        with self.cv:
+            return self.cv.wait_for(ends, timeout) or []
+
+
 @unittest.skipUnless(os.environ.get("OPENVIBE_DESK_SANDBOX_TESTS"), "a real sandboxed desk needs root, a delegated cgroup and the Node")
 class RealSharedDeskTest(unittest.TestCase):
-    def test_a_real_desk_in_the_sandbox(self):
+    def host(self, **config):
+        """A real desk host: the plugin, as root, with every browser desk under `openvibe-link desk-sandbox`. Its cmd."""
         from openvibe_computer.browser import find_binary
         # Google Chrome's .deb, as a desk host installs it (a runner's chromium-browser may be a snap's launcher).
         binary = "/opt/google/chrome/chrome" if os.path.exists("/opt/google/chrome/chrome") else find_binary()
         self.assertTrue(binary and os.environ.get("OPENVIBE_LINK_EXE"), "CI's root step has Chrome and builds the Node")
         out = Out()
-        plugin = Computer(platform="linux")
+        self.plugin = plugin = Computer(platform="linux")
         tmp = tempfile.TemporaryDirectory(prefix="ov-desks-")
         self.addCleanup(tmp.cleanup)
         self.addCleanup(plugin.stop)
-        measure = desk_measure_enabled()
         rt = Runtime(plugin, infile=io.StringIO(""), outfile=out)
         rt.dispatch({"op": "hello", "config": {"level": "trusted", "notify": False, "desk_isolation": "sandbox", "desk_egress": "none",
-                                                "browser_path": binary, "desk_dir": tmp.name,
-                                                **({"max_desks": 2} if measure else {})}})
+                                                "browser_path": binary, "desk_dir": tmp.name, **config}})
         self.assertEqual(out.msgs()[-1]["op"], "ready", out.msgs())
         n = [0]
 
@@ -199,6 +238,12 @@ class RealSharedDeskTest(unittest.TestCase):
             cid = "r%d" % n[0]
             rt.dispatch({"op": "command", "id": cid, "kind": kind, "value": value, "deadline_ms": 60000})
             return out.wait_for(lambda m: m.get("id") == cid and m.get("op") in ("ack", "nack"), timeout=120)   # the browser gets STARTUP_S (90 s) for a first start
+        return cmd
+
+    def test_a_real_desk_in_the_sandbox(self):
+        measure = desk_measure_enabled()
+        cmd = self.host(**({"max_desks": 2} if measure else {}))
+        plugin = self.plugin
 
         def exercise(desk, shot):
             b = plugin.desk_browsers.get(desk)
@@ -210,6 +255,78 @@ class RealSharedDeskTest(unittest.TestCase):
             return b.proc
 
         exercise_desks(self, "browser", cmd, exercise, measure=measure)
+
+    def test_two_tasks_on_one_host_keep_their_own_cookies_downloads_and_typing(self):
+        """DESK-01: two tasks on the same host, the same steps on each. Each desk's browser runs in its own sandbox with
+        the same paths (/tmp/desk/profile, /tmp/desk/downloads), yet sees only its own cookies, files and typing; one
+        task ending leaves the other running. A shared desk denies downloads; the test allows them into each desk's own
+        folder (as a desk at level full would) only to show where a file lands."""
+        events = DownloadEvents()
+        patcher = mock.patch.object(browser_module, "json", events)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        cmd = self.host(max_desks=2)
+        desks = {"desk-a": "a", "desk-b": "b"}
+        b = {}
+        for desk in desks:
+            r = cmd("desk", {"action": "start", "desk": desk, "kind": "browser", "width": 800, "height": 600})
+            self.assertEqual(r["op"], "ack", r)
+        for desk in desks:
+            shot = cmd("screen", {"desk": desk, "max_width": 400})   # starts the desk's browser in its sandbox
+            b[desk] = page = self.plugin.desk_browsers.get(desk)
+            self.assertEqual(shot["op"], "ack", "%r\nthe sandbox said: %s" % (shot, "\n".join(page.stderr_tail) if page else "(no browser)"))
+            self.assertEqual((page.sandbox[1], page.profile, page.download_dir), ("desk-sandbox", SANDBOX_PROFILE, SANDBOX_DOWNLOADS))
+            self.assertEqual(page._downloads_state, "deny", "a desk for other people downloads nothing")
+        procs = {desk: page.proc for desk, page in b.items()}   # each desk's sandbox (a browser forgets its own on close)
+        self.assertNotEqual(procs["desk-a"].pid, procs["desk-b"].pid)
+
+        save = "(()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['task %s']));" \
+               "a.download='%s';document.body.append(a);a.click();return true})()"
+
+        def show(url):
+            """The desk's page at url, once loaded: its text."""
+            page._mark()
+            nav = page.call("Page.navigate", {"url": url})
+            self.assertNotIn("errorText", nav, nav)
+            self.assertTrue(page._wait_for(("Page.loadEventFired",), 20), "desk %s did not load %s" % (desk, url))
+            return page._eval("document.body.innerText") or ""
+
+        for desk, t in desks.items():
+            page = b[desk]
+            page._eval("document.body.innerHTML='<input id=f>';document.getElementById('f').focus();true")
+            r = cmd("input", {"action": "type", "text": "task " + t, "desk": desk})
+            self.assertEqual(r["op"], "ack", r)
+            # What a site's sign-in leaves: a cookie of the same name on the same site, a different value per task.
+            self.assertEqual(page.restore_cookies([{"name": "sid", "value": "task-" + t, "domain": "shop.example", "path": "/"}]), 1)
+            # The desk's own refusal, told to report what it refuses: the download ends canceled before anything else.
+            page.call("Browser.setDownloadBehavior", {"behavior": "deny", "eventsEnabled": True}, session=False)
+            page._eval(save % (t, "refused-%s.txt" % t))
+            self.assertEqual(events.ended("refused-%s.txt" % t, 20), ["canceled"], "desk %s refused its download" % desk)
+            page.call("Browser.setDownloadBehavior", {"behavior": "allow", "downloadPath": SANDBOX_DOWNLOADS, "eventsEnabled": True}, session=False)
+            page._eval(save % (t, "task-%s.txt" % t))
+            self.assertEqual(events.ended("task-%s.txt" % t, 20), ["completed"], "desk %s saved its file" % desk)
+
+        for desk, t in desks.items():
+            page = b[desk]
+            self.assertEqual(page._eval("document.getElementById('f').value"), "task " + t, "typing went to its own desk only")
+            self.assertEqual([(c["name"], c["value"]) for c in page.session_cookies() if c["domain"] == "shop.example"],
+                             [("sid", "task-" + t)], "each desk has its own cookies")
+            listing = show("file://%s/" % SANDBOX_DOWNLOADS)   # a completed download has its final name already
+            files = sorted(re.findall(r"^([\w.-]+\.(?:txt|crdownload))\t", listing, re.M))   # a part-written one too
+            self.assertEqual(files, ["task-%s.txt" % t], "desk %s: only its own download, the refused one nowhere\n%s" % (desk, listing))
+            self.assertEqual(show("file://%s/task-%s.txt" % (SANDBOX_DOWNLOADS, t)).strip(), "task " + t, "the file holds its own task's text")
+
+        r = cmd("desk", {"action": "stop", "desk": "desk-a"})
+        self.assertEqual(r["op"], "ack", r)
+        self.assertIsNotNone(procs["desk-a"].poll(), "desk a's sandbox ended with it")
+        self.assertIsNone(procs["desk-b"].poll(), "desk b runs on")
+        self.assertEqual([c["value"] for c in b["desk-b"].session_cookies() if c["domain"] == "shop.example"], ["task-b"])
+        listed = cmd("desk", {"action": "list"})
+        self.assertEqual([d["desk"] for d in listed["data"]["desks"]], ["desk-b"], listed)
+        r = cmd("desk", {"action": "stop", "desk": "desk-b"})
+        self.assertEqual(r["op"], "ack", r)
+        self.assertIsNotNone(procs["desk-b"].poll())
+        self.assertEqual([d.name for d in Path("/tmp").glob("openvibe-desk-*")], [], "both sandboxes removed their roots")
 
 
 if __name__ == "__main__":
