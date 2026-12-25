@@ -9,9 +9,13 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
 import kotlin.coroutines.resume
 
-/** One location reading after the person's tap and Android's permission prompt. No listener stays installed. */
+/**
+ * One location reading after the person's tap and Android's permission prompt. No listener stays installed. The tap's
+ * ticket is checked before the reading and again after it, so "Turn off location" stops a reading under way.
+ */
 object DeviceLocation {
-    suspend fun once(context: Context, precise: Boolean): Location = withTimeout(15_000) {
+    suspend fun once(context: Context, precise: Boolean, ticket: Long): Location = withTimeout(15_000) {
+        if (!LocationGrant.allows(ticket)) throw ApiException(TURNED_OFF)
         val manager = context.getSystemService(LocationManager::class.java)
             ?: throw ApiException("Location is unavailable on this phone.")
         val provider = if (precise) LocationManager.GPS_PROVIDER else LocationManager.NETWORK_PROVIDER
@@ -31,5 +35,7 @@ object DeviceLocation {
                 continuation.cancel(ApiException("Location permission was not granted."))
             }
         }
-    }
+    }.also { if (!LocationGrant.allows(ticket)) throw ApiException(TURNED_OFF) }
+
+    const val TURNED_OFF = "You turned location off, so nothing was shared."
 }
