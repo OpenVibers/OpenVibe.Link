@@ -3262,7 +3262,10 @@ class Computer(Plugin):
     @staticmethod
     def _input_argv(tool, action, at, v):
         if tool == "xdotool":
-            move = ["mousemove", "--sync", str(at[0]), str(at[1])] if at else []
+            # No --sync: it waits for the pointer to leave where it was, so a move to where it already is (a fresh
+            # desk's centre, the same point twice) never ends. One xdotool sends the move and the click in order on
+            # one X connection, so the click still lands at the new point.
+            move = ["mousemove", str(at[0]), str(at[1])] if at else []
             if action == "move":
                 return ["xdotool"] + move
             if action in ("click", "double_click", "right_click"):
