@@ -38,9 +38,10 @@ class FakeDesk:
     ROOT = 1271
 
     def __init__(self, wm="metacity", draws=True, survives=False, deaf=False, pointer=True, pid=True, fails=None,
-                 names=COUNTED, remaps=None):
+                 names=COUNTED, remaps=None, ends=None, minimize_exit=0):
         self.wm, self.draws, self.survives, self.deaf, self.names = wm, draws, survives, deaf, names
         self.pointer, self.pid, self.fails, self.remaps = pointer, pid, fails, remaps
+        self.ends, self.minimize_exit, self.dead = ends, minimize_exit, set()   # ends: (window number, how)
         self.now, self.windows, self.calls, self.running, self.at = 10 ** 12, [], [], False, None
 
     def clock(self):
@@ -80,13 +81,15 @@ class FakeDesk:
             return {"exit_code": 0, "stdout": "X=%d\nY=%d\nSCREEN=0\nWINDOW=%d\n" % (self.at + (under,))}
         if kind == "exec":
             win = self.windows[int(v["argv"][2]) - 1]
+            if self.minimize_exit:   # xdotool itself failed (a bad window, a lost display): nothing was asked of the desk
+                return {"exit_code": self.minimize_exit, "stdout": "", "stderr": "X Error: BadWindow"}
             if self.remaps == "adopted":   # a window manager that only now takes the window over: unmapped, mapped again
                 self.note(win["log"], "unmapped")
                 self.note(win["log"], "mapped")
             elif self.wm:
                 win["mapped"] = False
                 self.note(win["log"], "unmapped")
-            return {"code": 0}
+            return {"exit_code": 0, "stdout": "", "stderr": ""}
         if kind == "screen":
             from PIL import Image
             image = Image.new("RGB", (800, 600))
@@ -98,6 +101,13 @@ class FakeDesk:
             return {"content_b64": base64.b64encode(buf.getvalue()).decode(), "width": 800, "height": 600}
         if kind == "input":
             self.at = (v["x"], v["y"])
+            if self.ends:   # a window goes just before the click: its process ended (no log line), or it was unmapped
+                number, how = self.ends
+                self.windows[number - 1]["mapped"] = False
+                if how == "unmapped":
+                    self.note(self.windows[number - 1]["log"], "unmapped")
+                else:
+                    self.dead.add(number)
             if self.remaps == "late":   # the minimized window is mapped again before the click reaches the desk
                 for win in self.windows:
                     if not win["mapped"]:
@@ -112,7 +122,7 @@ class FakeDesk:
         raise AssertionError(kind)
 
     def alive(self, pid):
-        return self.running or self.survives
+        return pid not in self.dead and (self.running or self.survives)
 
 
 @unittest.skipUnless(_pillow(), "needs Pillow")
@@ -204,6 +214,26 @@ class FixtureRecordTest(unittest.TestCase):
         self.assertEqual((record["status"], record["landed_on"]), ("unknown", "unknown"), record)
         self.assertIn("mapped again", record["why"])
 
+    def test_a_window_gone_before_the_click_never_gives_a_measured_record(self):
+        # A window's process ends (its 60 s limit, a crash) or its window is unmapped while the click is on its way.
+        # The click then meets the desk's background, or the fixture a cover no longer hides: no result of the state.
+        for state, ends in (("foreground", (1, "ended")), ("covered", (2, "ended")), ("covered", (2, "unmapped")),
+                            ("minimized", (1, "ended"))):
+            record, _ = self.run_state(state, ends=ends)
+            self.assertEqual((record["status"], record["landed_on"], record["click_ms"]), ("unknown", "unknown", None),
+                             (state, ends, record))
+            self.assertIn("before the click", record["why"])
+        record, _ = self.run_state("covered", ends=(1, "ended"))   # the covered fixture ended: the cover's click is
+        self.assertEqual((record["status"], record["landed_on"]), ("unknown", "unknown"), record)   # no covered result
+
+    def test_a_minimize_request_that_failed_is_unknown_not_unsupported(self):
+        # The desk has a window manager, but xdotool itself failed: that says nothing about what the desk can minimize.
+        record, fake = self.run_state("minimized", minimize_exit=1)
+        self.assertEqual((record["status"], record["landed_on"]), ("unknown", None), record)
+        self.assertIn("windowminimize", record["why"])
+        self.assertNotIn(("input", "click"), fake.calls)
+        self.assertEqual(self.run_state("minimized", wm=None)[0]["status"], "unsupported", "no window manager stays so")
+
     # C2: a malformed or obsolete log line neither stops the record nor gives it a negative time.
 
     def test_an_earlier_runs_log_lines_are_not_this_runs_times(self):
@@ -261,15 +291,25 @@ class FakeLentDesk:
             on = any(w["mapped"] and w["box"][0] <= v["x"] < w["box"][2] and w["box"][1] <= v["y"] < w["box"][3]
                      for w in self.inner.windows)
             self.focus = "window" if on else "terminal" if v["y"] >= HEIGHT - 30 else None
+            if self.focus == "terminal":   # a click to type there is not the measured one: no window goes on it
+                ends, self.inner.ends = self.inner.ends, None
+                try:
+                    return self.inner.command(kind, v)
+                finally:
+                    self.inner.ends = ends
         elif kind == "input" and v["action"] == "type":
             self.line += v["text"] if self.focus == "terminal" else ""
             return {}
         elif kind == "input" and v["action"] == "key":
             line, self.line = self.line, ""
             if self.focus == "terminal" and v["keys"] == "Return" and line:
+                line, _, status = line.partition("; echo $? > ")   # the shell writes the command's exit code there
                 argv = [a for a in shlex.split(line) if a != "&"]
                 if argv[0] == "xdotool":
-                    self.inner.command("exec", {"argv": argv})
+                    done = self.inner.command("exec", {"argv": argv})
+                    if status:
+                        with open(os.path.join(self.home, os.path.basename(status)), "w") as f:
+                            f.write("%d\n" % done["exit_code"])
                 else:   # the sandbox's /tmp/desk/.logs is this fake's home
                     i = argv.index("--log") + 1
                     argv[i] = os.path.join(self.home, os.path.basename(argv[i]))
@@ -298,6 +338,10 @@ class FakeLentDesk:
         return {"logs": tails, "running": {"display": True, "wm": True, "terminal": True}}   # as every helper names them
 
     def xdotool(self, argv):
+        if argv[1] == "getwindowgeometry":   # BadWindow once the window's process ended and took it with it
+            number = int(argv[2])
+            ok = 0 < number <= len(self.inner.windows) and number not in self.inner.dead
+            return {"ok": ok, "out": "Window %d\n" % number if ok else "", "err": "" if ok else "X Error: BadWindow"}
         answer = self.inner.command("exec", {"argv": argv})
         return {"ok": answer["exit_code"] == 0, "out": answer["stdout"], "err": ""}
 
@@ -368,12 +412,31 @@ class LentDesktopRecordTest(unittest.TestCase):
 
     def test_a_window_on_the_terminal_keeps_the_typing_from_it(self):
         # The fixture drawn where the terminal is: the click meant for the terminal reaches the window, so the typed
-        # minimize goes nowhere and the state is unsupported, never a pass.
+        # minimize never runs. That is no pass, and no claim about what the desktop can minimize either: unknown.
         import native_fixture
         with mock.patch.object(native_fixture, "AT", (520, HEIGHT - 120)):
             record, fake = self.run_state("minimized")
         self.assertEqual(fake.focus, "window", "the terminal's click met the fixture")
-        self.assertEqual((record["status"], record["landed_on"]), ("unsupported", None), record)
+        self.assertEqual((record["status"], record["landed_on"]), ("unknown", None), record)
+        self.assertIn("windowminimize", record["why"])
+
+    def test_a_typed_minimize_that_failed_is_unknown_not_unsupported(self):
+        # The terminal ran xdotool and it failed: the request did not happen, which says nothing about the desktop.
+        record, fake = self.run_state("minimized", minimize_exit=1)
+        self.assertEqual((record["surface"], record["status"], record["landed_on"]), ("lent_desktop", "unknown", None),
+                         record)
+        self.assertIn("exit code 1", record["why"])
+        self.assertEqual(fake.calls.count(("input", "click")), 2, "the terminal's two clicks, none on the fixture")
+        self.assertEqual(self.run_state("minimized", wm=None)[0]["status"], "unsupported", "no window manager stays so")
+
+    def test_a_window_gone_before_the_click_is_unknown_on_the_lent_desktop_too(self):
+        # No pid from a terminal: whether a window still runs is asked of the desktop's display instead.
+        for state, ends in (("foreground", (1, "ended")), ("covered", (2, "ended")), ("covered", (2, "unmapped")),
+                            ("covered", (1, "ended")), ("minimized", (1, "ended"))):
+            record, _ = self.run_state(state, ends=ends)
+            self.assertEqual((record["surface"], record["status"], record["landed_on"], record["click_ms"]),
+                             ("lent_desktop", "unknown", "unknown", None), (state, ends, record))
+            self.assertIn("before the click", record["why"])
 
 
 EXPECT = os.environ.get("OPENVIBE_EXPECT_X11") == "1"
