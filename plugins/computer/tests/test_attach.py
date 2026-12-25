@@ -118,12 +118,12 @@ class FakeX:
 
 
 class AttachTest(unittest.TestCase):
-    def boot(self, level="observe", tools=X_TOOLS, env=None, **config):
+    def boot(self, level="observe", tools=X_TOOLS, env=None, platform="linux", **config):
         self.dir = tempfile.mkdtemp(prefix="ov-attach-")
         self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         self.out = Out()
         which = lambda name: "/usr/bin/" + name if name in tools else None
-        self.plugin = Computer(which=which, env={"DISPLAY": ":0"} if env is None else env, platform="linux")
+        self.plugin = Computer(which=which, env={"DISPLAY": ":0"} if env is None else env, platform=platform)
         self.x = FakeX({"101": "firefox", "202": "Code", "303": "Signal"}, front="101")
         self.plugin.attach_run = self.x
         self.src = os.path.join(self.dir, "window.png")
@@ -168,6 +168,23 @@ class AttachTest(unittest.TestCase):
         self.assertNotIn("attach", self.boot(attach_apps=["firefox"], tools=("xdotool", "xprop"))[0]["capabilities"],
                          "without import there is no picture of one window, so attach is not offered")
         self.assertNotIn("attach", self.boot(attach_apps=["firefox"], env={})[0]["capabilities"])
+
+    def test_attach_sits_beside_what_this_os_allows_and_never_makes_background_work_native(self):
+        # main's platform block (DESK-02) is still there with attach on: a covered window is never seen, which is
+        # attach's own front_only rule, so background stays limited to a desk or unavailable.
+        caps = self.boot(attach_apps=["firefox"])[0]["capabilities"]
+        self.assertTrue(caps["attach"]["front_only"])
+        self.assertEqual(caps["platform"]["session"], "x11")
+        self.assertNotEqual(caps["platform"]["surfaces"]["background"]["status"], "native")
+
+    def test_a_phone_is_presence_only_even_with_apps_named(self):
+        # A phone shows presence only (DESK-02): attach_apps on it offers nothing and every attach command is refused.
+        caps = self.boot(attach_apps=["firefox"], platform="android")[0]["capabilities"]
+        self.assertEqual(set(caps), {"platform"})
+        self.assert_nack(self.cmd("screen", {"apps": True}), "unsupported", "phone")
+        self.assert_nack(self.cmd("screen", {"app": "firefox"}), "unsupported", "phone")
+        self.assertEqual(self.x.calls, [], "nothing on the screen was looked at")
+        self.assertEqual(self.shots, [])
 
     def test_bad_lists_and_desk_hosts_for_other_people_are_refused(self):
         for bad in ("firefox", ["fire fox"], ["a" * 65], [""], ["^.*$"], ["x"] * 11, [3]):
