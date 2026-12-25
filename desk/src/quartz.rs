@@ -49,6 +49,7 @@ pub struct Kept {
     pub frames: u64,
     pub bad: u64,
     bad_run: u64,
+    missed: bool, // a frame was lost since the last one read: its rectangles were never copied
     rows_read: u64,
     rows_seen: u64,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -57,7 +58,8 @@ pub struct Kept {
 
 impl Kept {
     /// One complete frame: `src` is w×h BGRA, `stride` bytes a row. `rects` is what changed since the last frame, or None
-    /// when macOS could not say, and then every row is read. The first frame and a new size are read whole. Answers
+    /// when macOS could not say, and then every row is read. The first frame, a new size and the first good frame after
+    /// one that could not be read (whose changes `rects` no longer lists) are read whole. Answers
     /// false, keeping the old picture, for a frame that does not hold its own size.
     pub fn frame(&mut self, src: &[u8], stride: usize, w: usize, h: usize, rects: Option<&[Rect]>, scale: f64) -> bool {
         let row = w * 4;
@@ -68,9 +70,12 @@ impl Kept {
             self.pix.resize(row * h, 0);
             (self.w, self.h, self.pending) = (w, h, None);
             Some((0, h))
+        } else if self.missed {
+            Some((0, h))
         } else {
             match rects { None => Some((0, h)), Some(r) => dirty_band(r, scale, h) }
         };
+        self.missed = false;
         self.frames += 1;
         self.rows_seen += h as u64;
         if let Some((t, b)) = band {
@@ -93,7 +98,8 @@ impl Kept {
     pub fn size(&self) -> (usize, usize) { (self.w, self.h) }
 
     /// A complete frame that could not be read.
-    pub fn unreadable(&mut self) { self.bad += 1; self.bad_run += 1; }
+    /// The rectangles of the next good frame say only what changed since this one, so that frame is read whole.
+    pub fn unreadable(&mut self) { self.bad += 1; self.bad_run += 1; self.missed = true; }
 
     /// So many unreadable frames in a row that the stream is failing, not still (an error, not the old picture).
     pub fn failing(&self) -> bool { self.bad_run >= BAD_RUN }
@@ -396,5 +402,31 @@ mod tests {
         assert!(k.failing());
         assert!(k.frame(&screen(6, 4, 0, 0), 24, 6, 4, Some(&[]), 1.0));
         assert!(!k.failing());
+    }
+
+    #[test]
+    fn after_an_unreadable_frame_the_next_good_one_is_read_whole() {
+        // macOS's rectangles say what changed since the frame before. When that frame could not be read, what it
+        // changed was never copied, so the next good frame must be read whole, not only by its own rectangles.
+        let (w, h) = (4, 6);
+        let mut k = Kept::default();
+        let mut out = Vec::new();
+        assert!(k.frame(&screen(w, h, 0, 0), w * 4, w, h, Some(&[]), 1.0));
+        assert!(k.take(&mut out));
+        // The screen changes in a frame whose surface cannot be locked (on_frame) or that is short (frame).
+        k.unreadable();
+        // The next frame says only row 4 changed since that one; the screen now shows the new rows 1, 2 and 4.
+        assert!(k.frame(&screen(w, h, 0, 0x80), w * 4, w, h, Some(&[r(0.0, 4.0, 1.0, 1.0)]), 1.0));
+        assert!(k.take(&mut out));
+        assert_eq!(out, screen(w, h, 0, 0x80), "rows changed in the unreadable frame stay stale");
+        // The same after a frame refused as short.
+        assert!(!k.frame(&[0u8; 10], w * 4, w, h, Some(&[]), 1.0));
+        assert!(k.frame(&screen(w, h, 0, 0x40), w * 4, w, h, Some(&[r(0.0, 0.0, 1.0, 1.0)]), 1.0));
+        assert!(k.take(&mut out));
+        assert_eq!(out, screen(w, h, 0, 0x40));
+        // And once read whole, the rectangles count again.
+        assert!(k.frame(&screen(w, h, 0, 0x20), w * 4, w, h, Some(&[r(0.0, 5.0, 1.0, 1.0)]), 1.0));
+        assert!(k.take(&mut out));
+        assert_eq!((out[0], out[5 * w * 4]), (0x40, 5 ^ 0x20));
     }
 }
