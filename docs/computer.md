@@ -106,7 +106,7 @@ latch, never this computer.
 | `exec`   | `argv` (a program and its arguments: never a shell line), `cwd`, `timeout_s`, `stdin` (≤ 64 KB), `desk`, `detach` (Link v0.26.0: see "Programs on a desk") | `exit_code`, `stdout`, `stderr` (each cut at `max_output_bytes`), `truncated`, `timed_out`, `duration_ms`; detached: `started`, `pid`, `desk` |
 | `fs`     | `op` `list` / `stat` / `read` (`offset`, `length`) / `write` (`content_b64`, `mode` `create`, `overwrite` or `append`) / `mkdir`, and an absolute `path` | `entries` (≤ 1000), the stat, `content_b64` (≤ `max_read_bytes`), `written`, `created` |
 | `probe`  | `target`: `http(s)://…` (one GET, no redirect followed) or `tcp://host:port`; `timeout_s` | `status`, `content_type`, `etag`, `last_modified`, `body` (≤ 64 KB), `ms`; or `open`, `ms` |
-| `screen` | `max_width` (default 1280)                                                                    | `format` (`jpeg` with Pillow, else `png` ≤ 300 KB), `width`, `height`, `content_b64` |
+| `screen` | `max_width` (default 1280)                                                                    | `format` (`jpeg` with Pillow, else `png` ≤ 300 KB), `width`, `height`, `content_b64`; on a desk also `frame` (`seq`, `changed`, `blank`) |
 | `input`  | `action`: `move`, `click`, `double_click`, `right_click` (`x`, `y`), `scroll` (`dy` clicks, ±20), `type` (`text`, ≤ 2000), `key` (`keys`: one key or chord, `ctrl+s`, `Return`); `width`, `height`: the picture `x`, `y` are measured in; `copilot`: propose it first (see "Copilot") | `done`, `action`, and the real `x`, `y` it used |
 | `browser` | `action`: `open` (`url`, http or https), `click` (`selector`, or the `text` a button or link shows), `fill` (`selector`, `text` ≤ 2000), `press` (`key`: Enter, Tab, Escape, Backspace, Delete, arrows, PageUp, PageDown, Home, End, Space), `back`, `read`, `screenshot` (`max_width`), `close` | a page: `url`, `title`, `text` (visible text, capped at 20,000 serialized bytes), `truncated`, `links` (up to 60); `screenshot`: `format`, `width`, `height`, `content_b64`; `fill`: `done`, `chars` |
 
@@ -366,6 +366,23 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   the mouse and keyboard on the desk (points scale to the desk's own size), and the agent's browser shown on the desk
   in a profile of its own (`browser_profile` + `-desk`). Without `desk` (or with `main`) they act on your own screen,
   as before.
+- **What a desk's picture shows** (plan item 170). A picture with a size is not yet a picture of anything: in the
+  12-13 checks of Computer's live view, the still loaded and stayed white. So every `screen` of a desk (a browser desk,
+  a whole desk, a desktop lent to other people's agents) also answers `frame`: `seq` (how many different pictures this
+  run of the desk has shown; it moves only when the picture changes, and starts again with each run: a stop, the local
+  stop, or a desk that ended on its own and was started again), `changed` (this picture differs from the desk's last
+  one) and, with Pillow, `blank` (every pixel is the same colour, such as an empty white page; a light grey loading bar
+  is not blank). Pixels are compared, not bytes: the same picture at another `max_width`, as PNG or at another JPEG
+  quality is not a new one, and a small change (one character typed) still is, also when two viewers at two widths ask
+  in turn: the last picture at each width is compared exactly. A picture that turns blank or stops being blank is a new
+  one, unless the blank one is smaller and what the other shows (a faint line, a dot) is lost when shrunk and encoded
+  as it was: then two viewers at
+  two widths do not see a fresh picture at every look; when that cannot be told, `changed` is left out and `seq` stays.
+  Without Pillow a picture at another size or format cannot be compared, so `changed` is left out and `seq` stays. A
+  picture taken as its desk stopped, or one that comes back after a picture asked for later was counted (two looks at
+  once), carries no `frame`. A viewer can then say "nothing has
+  loaded yet" rather than paint a white box, and skip a still it already has. Your own screen's `screen` answer is
+  unchanged.
 - **Several desks at once** (Link v0.19.0, the Desks plan's step D1). Every `desk` command and every `screen`,
   `screen_stream`, `input` and `browser` command may name a desk: `"desk": "desk-<name>"` (lower-case letters, digits
   and dashes, up to 24 after `desk-`; `private` is the first desk, as before). Each desk is a separate computer for
