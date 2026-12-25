@@ -48,6 +48,8 @@ data class ActionItem(
     val deviceWhy: String? get() = if (deviceKind != null) summary?.substringAfter(" · ") else null
     val preciseRequested: Boolean get() = summary?.startsWith("device.location.precise · ") == true
     val isNotify: Boolean get() = service == "actor" && id.startsWith("ntf_") && summary?.startsWith("notify · ") == true
+    /** A `device.notify` approval: the agent asks to notify this phone (NotifyReach). */
+    val isNotifyRequest: Boolean get() = NotifyReach.isRequest(service, kind, summary)
 }
 
 /** `network.me-actions-result@1`: the buckets, the counts, and whether a source did not answer. */
