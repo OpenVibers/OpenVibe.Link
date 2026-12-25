@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -36,6 +37,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import android.os.Build
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import network.openvibe.link.data.DeviceAccess
+import network.openvibe.link.data.LocationGrant
 import network.openvibe.link.data.LinkController
 import network.openvibe.link.data.Session
 import network.openvibe.link.data.Store
@@ -131,6 +136,8 @@ fun PhoneScreen(previewInfo: JSONObject? = null, preview: Boolean = false) {
             }
         }
 
+        AgentAccessCard(preview)
+
         if (Store.signedIn) {
             Text("Signed in to your OpenVibe account.", style = MaterialTheme.typography.bodyMedium)
             OutlinedButton(
@@ -186,6 +193,49 @@ fun PhoneScreen(previewInfo: JSONObject? = null, preview: Boolean = false) {
     }
 }
 
+/** What agents can use here: the camera is never held, location is given back, notices only with Stay connected and a session. */
+@Composable
+private fun AgentAccessCard(preview: Boolean) {
+    val context = LocalContext.current
+    var checked by remember { mutableStateOf(0) }
+    if (!preview) LifecycleResumeEffect(Unit) {
+        checked++
+        onPauseOrDispose { }
+    }
+    val location = remember(checked, LocationGrant.changes) {
+        if (preview) DeviceAccess.Location.OFF else LocationGrant.state(context)
+    }
+    // Read again on every return to the screen and whenever Stay connected, the sign-in or the link's state changes, so
+    // turning Stay connected on here shows what Android has for the app and the "Your agents" channel now, and a phone
+    // OpenVibe.Bot unpaired (its notice poll has stopped) does not read "On".
+    val notices = remember(checked, Store.stayConnected, Store.signedIn, LinkController.state) {
+        if (preview) DeviceAccess.notificationsLine(Store.stayConnected, Store.signedIn, linkRevoked = false, appAllowed = true, channelAllowed = true)
+        else StayConnectedService.noticesLine(context)
+    }
+    LinkCard {
+        Text("What agents can use", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
+        AccessRow("Camera", DeviceAccess.CAMERA_LINE)
+        AccessRow("Location", DeviceAccess.locationLine(location, Store.stayConnected, Build.VERSION.SDK_INT))
+        DeviceAccess.locationAction(location, Build.VERSION.SDK_INT)?.let { label ->
+            OutlinedButton(
+                onClick = {
+                    LocationGrant.turnOff(context)
+                    checked++
+                },
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+            ) { Text(label) }
+        }
+        AccessRow("Notifications", notices)
+    }
+}
+
+@Composable
+private fun AccessRow(label: String, line: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(label, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface)
+        Text(line, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
 
 private fun statusLine(): String = when (LinkController.state) {
     "connected" -> "Connected to OpenVibe."

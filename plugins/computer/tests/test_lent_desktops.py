@@ -12,8 +12,10 @@ import struct
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 import zlib
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -21,7 +23,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 
 from openvibe_computer import Computer  # noqa: E402
-from openvibe_computer.sandbox_desk import HELPER, SandboxDesktop  # noqa: E402
+from openvibe_computer.sandbox_desk import HELPER, PROTO, SandboxDesktop  # noqa: E402
 from openvibe_plugin import Fault, Runtime  # noqa: E402
 from desk_measure import enabled as desk_measure_enabled, exercise_desks  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
@@ -116,7 +118,8 @@ class LentDesktopTest(unittest.TestCase):
 
     def test_it_lends_desktops_when_its_owner_says_so(self):
         caps = self.boot(desk_shared_kinds=["browser", "desktop"], desk_desktop_memory_mb=3072)[0]["capabilities"]
-        self.assertEqual(list(caps), ["desk"], "still nothing of the machine itself")
+        self.assertEqual(list(caps), ["desk", "platform"], "still nothing of the machine itself")
+        self.assertEqual(sorted(caps["platform"]["surfaces"]), ["desk_browser", "desk_desktop"], "the lent desks only")
         desk = caps["desk"]
         self.assertEqual((desk["kinds"], desk["isolation"], desk["window_manager"]), (["browser", "desktop"], "sandbox", "openbox"))
         self.assertEqual(desk["desktop_limits"], {"memory_mb": 3072, "cpu_millis": 2000, "disk_mb": 1024, "pids": 1024})
@@ -280,6 +283,151 @@ class HelperPipeTest(unittest.TestCase):
         with self.assertRaises(Fault):
             d.shot()
 
+    def test_only_a_helper_of_its_own_protocol_on_the_asked_screen(self):
+        serve = """
+            for line in rd:
+                req = json.loads(line)
+                say({"id": req["id"], "ok": True})
+                if req["op"] == "stop":
+                    sys.exit(0)
+            """
+        d = self.stand_in('\n            say({"ready": True, "native": True, "proto": 1, "width": 800, "height": 600})' + serve)
+        st = d.start(800, 600)
+        self.assertEqual((st["width"], st["screen"]), (800, "verified"), "its own protocol on the screen asked for")
+        d.stop()
+        d = self.stand_in('\n            say({"ready": True, "native": True})' + serve)
+        st = d.start(800, 600)
+        self.assertEqual((st["running"], st["screen"]), (True, "unknown"), "a helper from before the protocol: its screen is not known")
+        d.stop()
+        unsaid = "did not say the screen it opened"
+        for hello, why in (({"proto": 2, "width": 800, "height": 600}, "desk protocol 2"),
+                           ({"proto": "1"}, "desk protocol 1 and this Link speaks 1"),
+                           ({"proto": 1, "width": 1280, "height": 800}, "opened a 1280x800 screen, not the 800x600"),
+                           ({"proto": 1}, unsaid),
+                           ({"proto": 1, "width": 800}, unsaid),
+                           ({"proto": 1, "height": 600}, unsaid),
+                           ({"proto": 1, "width": 800, "height": None}, unsaid),
+                           ({"proto": 1, "width": "800", "height": 600}, unsaid),
+                           ({"proto": 1, "width": True, "height": 600}, unsaid),
+                           ({"proto": 1, "width": 0, "height": 0}, unsaid)):
+            d = self.stand_in("\n            say(%r)" % dict(hello, ready=True) + serve)
+            with self.assertRaises(Fault) as e:
+                d.start(800, 600)
+            self.assertIn(why, e.exception.message)
+            self.assertFalse(d.running(), "a helper it cannot trust is ended: %r" % hello)
+            with self.assertRaises(Fault):
+                d.shot()
+
+    def test_legacy_and_modern_geometry(self):
+        """Only a helper that says nothing of its screen is taken as legacy; a size it does report must be whole and the
+        one asked for, with or without a protocol."""
+        serve = """
+            for line in rd:
+                req = json.loads(line)
+                say({"id": req["id"], "ok": True})
+                if req["op"] == "stop":
+                    sys.exit(0)
+            """
+        for hello, screen in (({}, "unknown"),
+                              ({"proto": 1, "width": 800, "height": 600}, "verified"),
+                              ({"width": 800, "height": 600}, "unknown")):
+            d = self.stand_in("\n            say(%r)" % dict(hello, ready=True, native=True) + serve)
+            st = d.start(800, 600)
+            self.assertEqual((st["running"], st["width"], st["height"], st["screen"]), (True, 800, 600, screen), hello)
+            d.stop()
+        unsaid = "did not say the screen it opened"
+        for hello, why in (({"width": 1280, "height": 800}, "opened a 1280x800 screen, not the 800x600"),
+                           ({"proto": 1, "width": 1280, "height": 800}, "opened a 1280x800 screen, not the 800x600"),
+                           ({"width": 800}, unsaid),
+                           ({"height": 600}, unsaid),
+                           ({"width": None, "height": None}, unsaid),
+                           ({"width": 800, "height": "600"}, unsaid),
+                           ({"width": 0, "height": 0}, unsaid),
+                           ({"width": True, "height": 600}, unsaid),
+                           ({"proto": 1, "width": 800}, unsaid)):
+            d = self.stand_in("\n            say(%r)" % dict(hello, ready=True, native=True) + serve)
+            with self.assertRaises(Fault) as e:
+                d.start(800, 600)
+            self.assertIn(why, e.exception.message, hello)
+            self.assertFalse(d.running(), "a helper whose screen does not add up is ended: %r" % hello)
+            self.assertEqual(d.status()["running"], False)
+
+    def real_helper(self, geometry):
+        """The real HELPER on the pipe, with Xvfb, the apps and xdotool stood in for: xdotool getdisplaygeometry answers
+        geometry ("fail": it fails)."""
+        d = tempfile.mkdtemp(prefix="ov-helper-")
+        self.addCleanup(lambda: shutil.rmtree(d, ignore_errors=True))
+        path = os.path.join(d, "sandbox.py")
+        with open(path, "w") as f:
+            f.write(textwrap.dedent("""\
+                import os, subprocess, sys, time
+                geometry, home = sys.argv[1], sys.argv[2]
+                i = sys.argv.index("-c")
+                source, sys.argv = sys.argv[i + 1], ["-c"] + sys.argv[i + 2:]
+                os.environ["HOME"] = home
+                class Proc:
+                    pid = 0
+                    def __init__(self, argv, **kw):
+                        pass
+                    def poll(self):
+                        return None
+                    def terminate(self):
+                        pass
+                    def wait(self, timeout=None):
+                        return 0
+                    def kill(self):
+                        pass
+                class Done:
+                    def __init__(self, code, out):
+                        self.returncode, self.stdout, self.stderr = code, out, b""
+                def run(argv, **kw):
+                    if argv == ["xdotool", "getdisplaygeometry"]:
+                        return Done(1, b"") if geometry == "fail" else Done(0, geometry.encode())
+                    return Done(0, b"")
+                subprocess.Popen, subprocess.run = Proc, run
+                X = "/tmp/.X11-unix"
+                exists, makedirs, chmod = os.path.exists, os.makedirs, os.chmod
+                os.path.exists = lambda p: p == X + "/X0" or exists(p)
+                os.makedirs = lambda p, *a, **k: None if p == X else makedirs(p, *a, **k)
+                os.chmod = lambda p, *a, **k: None if p == X else chmod(p, *a, **k)
+                time.sleep = lambda s: None
+                exec(compile(source, "<helper>", "exec"), {"__name__": "__main__"})
+                """))
+        home = os.path.join(d, "home")
+        os.mkdir(home)
+        return SandboxDesktop(sandbox_argv=lambda: [sys.executable, path, geometry, home, "--"],
+                              apps=lambda w, h: [["wm", ["/usr/bin/openbox"]]], which=lambda n: "/usr/bin/" + n, exists=lambda p: True)
+
+    def test_the_python_helper_says_the_screen_x_opened(self):
+        d = self.real_helper("800 600\n")
+        st = d.start(800, 600)
+        self.assertEqual((st["running"], st["width"], st["height"], st["screen"]), (True, 800, 600, "verified"))
+        self.assertEqual(d.xdotool(["xdotool", "key", "--", "Return"])["ok"], True)
+        self.assertEqual(d.stop(), {"running": False, "stopped": True})
+        d = self.real_helper("1024 768\n")
+        with self.assertRaises(Fault) as e:
+            d.start(800, 600)
+        self.assertIn("opened a 1024x768 screen, not the 800x600", e.exception.message)
+        self.assertFalse(d.running())
+        for geometry in ("fail", "800\n", "wide tall\n"):
+            d = self.real_helper(geometry)
+            with self.assertRaises(Fault) as e:
+                d.start(800, 600)
+            self.assertIn("the display's size could not be read", e.exception.message, geometry)
+            self.assertFalse(d.running())
+
+    def test_every_helper_says_the_same_protocol(self):
+        self.assertEqual(PROTO, 1)
+        self.assertIn('"proto": 1', HELPER)
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..")
+        for path, line in (("internal/deskdisplay/serve.go", "const Proto = %d" % PROTO),
+                           ("desk/src/serve.rs", "pub const PROTO: u32 = %d;" % PROTO)):
+            full = os.path.join(root, path)
+            if not os.path.exists(full):
+                self.skipTest("the plugin runs outside the Link's tree")
+            with open(full, encoding="utf-8") as f:
+                self.assertIn(line, f.read(), path)
+
     def test_what_the_machine_lacks(self):
         d = SandboxDesktop(sandbox_argv=lambda: [], apps=lambda w, h: [], which=lambda n: None, exists=lambda p: False)
         self.assertEqual(d.missing(), ["python3", "Xvfb", "xdotool", "imagemagick", "openbox"])
@@ -295,18 +443,17 @@ class HelperPipeTest(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("OPENVIBE_DESK_SANDBOX_TESTS"), "a real lent desktop needs root, a delegated cgroup and the Node")
 class RealLentDesktopTest(unittest.TestCase):
-    def test_a_real_desktop_in_the_sandbox(self):
+    def host(self, **config):
+        """A real desk host lending desktops: the plugin, as root, each desktop in its own `openvibe-link desk-sandbox`. Its cmd."""
         self.assertTrue(os.environ.get("OPENVIBE_LINK_EXE"), "CI's root step builds the Node")
         out = Out()
-        plugin = Computer(platform="linux")
+        self.plugin = plugin = Computer(platform="linux")
         tmp = tempfile.TemporaryDirectory(prefix="ov-desks-")
         self.addCleanup(tmp.cleanup)
         self.addCleanup(plugin.stop)
-        measure = desk_measure_enabled()
         rt = Runtime(plugin, infile=io.StringIO(""), outfile=out)
         rt.dispatch({"op": "hello", "config": {"level": "trusted", "notify": False, "desk_isolation": "sandbox", "desk_egress": "none",
-                                                "desk_shared_kinds": ["desktop"], "desk_dir": tmp.name,
-                                                **({"max_desks": 2} if measure else {})}})
+                                                "desk_shared_kinds": ["desktop"], "desk_dir": tmp.name, **config}})
         self.assertEqual(out.msgs()[-1]["op"], "ready", out.msgs())
         self.assertEqual(out.msgs()[0]["capabilities"]["desk"]["kinds"], ["desktop"],
                          "CI's root step installs Xvfb, xdotool, ImageMagick, openbox and xterm: %r" % plugin.sandbox_desktop_factory().missing())
@@ -317,6 +464,12 @@ class RealLentDesktopTest(unittest.TestCase):
             cid = "d%d" % n[0]
             rt.dispatch({"op": "command", "id": cid, "kind": kind, "value": value, "deadline_ms": 60000})
             return out.wait_for(lambda m: m.get("id") == cid and m.get("op") in ("ack", "nack"), timeout=120)
+        return cmd
+
+    def test_a_real_desktop_in_the_sandbox(self):
+        measure = desk_measure_enabled()
+        cmd = self.host(**({"max_desks": 2} if measure else {}))
+        plugin = self.plugin
 
         def exercise(desk, shot):
             lent = plugin.desks.get(desk)
@@ -337,6 +490,84 @@ class RealLentDesktopTest(unittest.TestCase):
             return lent.proc
 
         exercise_desks(self, "desktop", cmd, exercise, measure=measure)
+
+    def test_two_tasks_on_one_host_keep_their_own_files_and_typing(self):
+        """DESK-01, as RealSharedDeskTest does for browser desks: two desktops lent on the same host, the same steps on
+        each. Both have the same paths (HOME /tmp/desk, display :0), yet each task's typing reaches only its own terminal
+        and each sees only its own files; stopping one task leaves the other running and taking input."""
+        roots = set(Path("/tmp").glob("openvibe-desk-*"))   # the sandboxes' roots before these two
+        cmd = self.host(max_desks=2)
+        desks = {"desk-a": "a", "desk-b": "b"}
+        lent = {}
+        for desk in desks:
+            r = cmd("desk", {"action": "start", "desk": desk, "kind": "desktop", "width": 800, "height": 600})
+            self.assertEqual(r["op"], "ack", r)
+            lent[desk] = self.plugin.desks.get(desk)
+        procs = {desk: d.proc for desk, d in lent.items()}   # each desktop's sandbox (a desktop forgets its own on stop)
+        self.assertNotEqual(procs["desk-a"].pid, procs["desk-b"].pid)
+        for desk in desks:
+            shot = cmd("screen", {"desk": desk, "max_width": 400})
+            self.assertEqual(shot["op"], "ack", "%r\nthe sandbox said: %s" % (shot, "\n".join(lent[desk].stderr_tail)))
+
+        def shown(desk, cls):
+            """The desktop's visible windows of that class (xdotool search answers nothing, not ok, when there are none)."""
+            return lent[desk].xdotool(["xdotool", "search", "--onlyvisible", "--class", cls])["out"].split()
+
+        def type_line(desk, x, line):
+            """What a task's agent does: once its terminal (along the bottom) and its browser (which takes the focus when
+            it shows) are on its screen, a click on the terminal, a line typed there, Return."""
+            want = ["xterm"] + (["chrom"] if "browser" in lent[desk].logs()["running"] else [])
+            deadline = time.monotonic() + 60
+            while not all(shown(desk, c) for c in want):
+                if time.monotonic() > deadline:
+                    self.fail("desk %s never showed %s: %r" % (desk, want, lent[desk].logs()))
+                time.sleep(0.2)
+            r = cmd("input", {"action": "click", "x": x, "y": 580, "desk": desk})
+            self.assertEqual((r["op"], r.get("data", {}).get("x"), r.get("data", {}).get("y")), ("ack", x, 580), r)
+            focus = lent[desk].xdotool(["xdotool", "getwindowfocus"])["out"].strip()
+            self.assertIn(focus, shown(desk, "xterm"), "desk %s: the click gave its own terminal the keyboard" % desk)
+            for value in ({"action": "type", "text": line}, {"action": "key", "keys": "Return"}):
+                r = cmd("input", dict(value, desk=desk))
+                self.assertEqual(r["op"], "ack", r)
+
+        def files(desk, want=None, timeout=20):
+            """The task files in the desktop's own /tmp/desk ({name: text}), read inside its sandbox by its helper; with
+            want, once that file is there (a typed line runs a moment after its Return) or timeout s have passed."""
+            deadline = time.monotonic() + timeout
+            while True:
+                r = lent[desk].xdotool(["xdotool", "exec", "--sync", "/bin/sh", "-c",
+                                        'for f in /tmp/desk/task-*.txt; do [ -e "$f" ] && echo "${f##*/}=$(cat "$f")"; done; true'])
+                self.assertTrue(r["ok"], r)
+                got = dict(line.split("=", 1) for line in r["out"].splitlines() if "=" in line)
+                if want is None or want in got or time.monotonic() > deadline:
+                    return got
+                time.sleep(0.2)
+
+        for desk, t in desks.items():
+            type_line(desk, 700, "echo task %s > /tmp/desk/task-%s.txt" % (t, t))
+        for desk, t in desks.items():
+            files(desk, "task-%s.txt" % t)
+        for desk, t in desks.items():
+            self.assertEqual(files(desk), {"task-%s.txt" % t: "task " + t},
+                             "desk %s: its own typing made its own file, and nothing of the other task's is there" % desk)
+
+        r = cmd("desk", {"action": "stop", "desk": "desk-a"})
+        self.assertEqual(r["op"], "ack", r)
+        self.assertIsNotNone(procs["desk-a"].poll(), "desk a's sandbox ended with it")
+        self.assertIsNone(procs["desk-b"].poll(), "desk b runs on")
+        listed = cmd("desk", {"action": "list"})
+        self.assertEqual([d["desk"] for d in listed["data"]["desks"]], ["desk-b"], listed)
+        r = cmd("input", {"action": "type", "text": "echo late", "desk": "desk-a"})
+        self.assertEqual((r["op"], r.get("fault_code")), ("nack", "not_ready"), "typing for the stopped task lands nowhere: %r" % r)
+        type_line("desk-b", 660, "echo still b > /tmp/desk/task-b2.txt")
+        files("desk-b", "task-b2.txt")
+        self.assertEqual(files("desk-b"), {"task-b.txt": "task b", "task-b2.txt": "still b"}, "desk b still takes its own input")
+        self.assertEqual(cmd("screen", {"desk": "desk-b", "max_width": 400})["op"], "ack")
+
+        r = cmd("desk", {"action": "stop", "desk": "desk-b"})
+        self.assertEqual(r["op"], "ack", r)
+        self.assertIsNotNone(procs["desk-b"].poll())
+        self.assertEqual(set(Path("/tmp").glob("openvibe-desk-*")) - roots, set(), "both sandboxes removed their roots")
 
 
 

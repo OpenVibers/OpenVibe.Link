@@ -114,4 +114,19 @@ class PhoneStopTest {
         assertTrue("the switch changes only through PhoneStop.turn", store.contains("PhoneStop.turn(") && store.contains(".commit()"))
         assertFalse("the switch is not set beside the write", store.contains("agentsStopped = on"))
     }
+
+    @Test fun theStopHoldsUnderTheOneReadingLocationTicket() {
+        val screen = File("src/main/java/network/openvibe/link/ui/ApprovalsScreen.kt").readText()
+        val callback = screen.substringAfter("RequestMultiplePermissions()) { grants ->").substringBefore("val askLocation")
+        val stop = callback.indexOf("if (Store.agentsStopped)")
+        assertTrue("the prompt's answer asks the stop", stop >= 0)
+        assertTrue("the stop is asked before any reading", stop < callback.indexOf("DeviceLocation.once("))
+        val refused = callback.substring(stop).substringBefore("} else if")
+        assertTrue("a stopped answer says why", refused.contains("PhoneStop.REFUSED"))
+        assertTrue("a stopped answer gives the reading's ticket back", refused.contains("LocationGrant.finish(ticket)"))
+        for (label in listOf("Take a photo", "Share where I am once", "Share precise location once")) {
+            val button = screen.substringBefore("{ Text(\"$label\") }").substringAfterLast("Button(")
+            assertTrue("$label is greyed out while stopped", button.contains("enabled = canShare"))
+        }
+    }
 }
