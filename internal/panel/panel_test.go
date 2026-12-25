@@ -456,3 +456,31 @@ func TestTransferSwitchesStartOffAndCanBeTurnedOn(t *testing.T) {
 		t.Fatalf("the switches did not turn on: clipboard=%v auto_accept=%v", st.Clipboard, st.AutoAccept)
 	}
 }
+
+func TestPanelPageViewHook(t *testing.T) {
+	type view struct {
+		method, path string
+		status       int
+		bytes        int64
+		duration     time.Duration
+	}
+	var views []view
+	srv := testServer(t, Options{State: func() State { return State{} }, OnPageView: func(method, path string, status int, bytes int64, duration time.Duration) {
+		views = append(views, view{method, path, status, bytes, duration})
+	}})
+	w := do(t, srv, http.MethodGet, "/panel/", "", "", "")
+	if w.Code != http.StatusOK || len(views) != 1 {
+		t.Fatalf("GET /panel/ code %d views %+v", w.Code, views)
+	}
+	if views[0].method != http.MethodGet || views[0].path != "/panel" || views[0].status != http.StatusOK || views[0].bytes != int64(w.Body.Len()) || views[0].duration < 0 {
+		t.Fatalf("view %+v", views[0])
+	}
+	do(t, srv, http.MethodHead, "/panel/", "", "", "")
+	do(t, srv, http.MethodGet, "/panel/panel.css", "", "", "")
+	do(t, srv, http.MethodGet, "/panel/panel.js", "", "", "")
+	do(t, srv, http.MethodGet, "/panel/api/state", testToken, "", "")
+	do(t, srv, http.MethodGet, "/panel/nope", "", "", "")
+	if len(views) != 1 {
+		t.Fatalf("non-page requests counted as page views: %+v", views)
+	}
+}
