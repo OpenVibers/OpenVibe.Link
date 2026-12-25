@@ -108,7 +108,7 @@ latch, never this computer.
 | `probe`  | `target`: `http(s)://…` (one GET, no redirect followed) or `tcp://host:port`; `timeout_s` | `status`, `content_type`, `etag`, `last_modified`, `body` (≤ 64 KB), `ms`; or `open`, `ms` |
 | `screen` | `max_width` (default 1280)                                                                    | `format` (`jpeg` with Pillow, else `png` ≤ 300 KB), `width`, `height`, `content_b64`; on a desk also `frame` (`seq`, `changed`, `blank`) |
 | `input`  | `action`: `move`, `click`, `double_click`, `right_click` (`x`, `y`), `scroll` (`dy` clicks, ±20), `type` (`text`, ≤ 2000), `key` (`keys`: one key or chord, `ctrl+s`, `Return`); `width`, `height`: the picture `x`, `y` are measured in; `copilot`: propose it first (see "Copilot") | `done`, `action`, and the real `x`, `y` it used |
-| `browser` | `action`: `open` (`url`, http or https), `click` (`selector`, or the `text` a button or link shows), `fill` (`selector`, `text` ≤ 2000), `press` (`key`: Enter, Tab, Escape, Backspace, Delete, arrows, PageUp, PageDown, Home, End, Space), `back`, `read`, `screenshot` (`max_width`), `close` | a page: `url`, `title`, `text` (visible text, capped at 20,000 serialized bytes), `truncated`, `links` (up to 60); `screenshot`: `format`, `width`, `height`, `content_b64`; `fill`: `done`, `chars` |
+| `browser` | `action`: `open` (`url`, http or https), `click` (`selector`, or the `text` a button or link shows), `fill` (`selector`, `text` ≤ 2000), `press` (`key`: Enter, Tab, Escape, Backspace, Delete, arrows, PageUp, PageDown, Home, End, Space), `back`, `read`, `screenshot` (`max_width`), `close`; optional `tab` (run only on that tab) | a page: `url`, `title`, `text` (visible text, capped at 20,000 serialized bytes), `truncated`, `links` (up to 60); `screenshot`: `format`, `width`, `height`, `content_b64`; `fill`: `done`, `chars`; each names its `tab` and `front` |
 
 A program runs in its own process group with the Link account's rights, at most 2 at a time, and is killed at
 `timeout_s` (the owner's `timeout_s` is the cap). A write with `overwrite` replaces the file atomically. Screens come
@@ -320,6 +320,27 @@ text and keys are passed to the tool as arguments, never through a shell, and `k
   the receipt. When it closes (a sign-in popup closes itself), the page it came from is in front again
   (`"page": "closed"`). Pages are followed at most 5 deep, and only pages opened from the followed ones. The agent's
   clicks count as a person's (user activation), so a site may open its sign-in popup from them.
+- **One owner per tab** (plan item 22). The browser reserves a tab for the agent before it attaches to it, and attaches
+  only to tabs it reserved in the browser process that is running: its first page and the popups those pages open. A
+  tab a person opens in the same browser is never driven. A tab's handle (`tab-<8 hex>-<n>`) is drawn once in the
+  plugin's life, across the main browser and every desk's, so it never names another desk's tab, a tab of a browser
+  that was closed or restarted, or one from before the plugin restarted. Every page answer (not saved sign-ins) carries
+  `tab`, the tab the command acted on (or, for a read, the tab it read), and `front`, the tab whose page the answer
+  shows (read after the action; without such a read, the tab in front when it answered); they differ when the action
+  opened a popup (`front` is the popup, its `from` the tab it came from) or closed its own page (`tab` then says
+  `"closed": true`). Each has its handle and `kind` (`main` or `popup`); an action on a page that is not one of the
+  agent's tabs answers `"tab": null`, never the front's name. After an action `tab` also carries `focus`,
+  read before and after on that tab's own page: `kept`, `taken` (its window took the focus: DevTools never raises it, a
+  page can), `lost`, or `unknown` when either reading could not be made (the tab closed, the browser restarted, the page
+  would not say). Every command is bound to one tab until it acts: the tab it names (`tab`, a handle from an earlier
+  `front`), else the tab its first read finds in front. Its reads and checks (the page, the top origin, a screenshot, a
+  click's link checked against the task's origins, a desk point scaled to the page) and its action all run on that
+  tab's page session in the same browser process, each addressed to that page explicitly; if another tab comes to the
+  front, that tab closes or the browser restarts in between, the step is refused with `not_ready` before the page is
+  touched. So a popup that comes forward meanwhile (a desk's live view follows it) never receives the step, and a call
+  for a tab of a browser that restarted is never sent to the new one. A step whose own page closes fails rather than
+  run again on the page behind it, and waiting for an action to settle waits for that tab's own navigation, never
+  another tab's.
 - **Closing.** It closes after `browser_idle_s` without a command and at the kill switch.
 - **Platforms.** Linux and macOS; not offered on Windows yet.
 
