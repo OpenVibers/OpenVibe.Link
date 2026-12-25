@@ -109,15 +109,15 @@ func TestAssignmentReceiptLinksToItsWork(t *testing.T) {
 func TestOnlyTheNewestReceiptForAJobLinks(t *testing.T) {
 	n := receiptAgent()
 	const id = "job_01JAB2C3D4E5F6G7H8J9K00811"
-	n.addReceipt("first", id, true)
+	n.addReceipt("first", protocol.Job{ID: id}, true)
 	n.addActivity("Resumed")
-	n.addReceipt("second", id, true)
+	n.addReceipt("second", protocol.Job{ID: id}, true)
 	lines := n.panelActivity(Status{Jobs: []worker.JobInfo{{ID: id, State: "running"}}})
 	if lines[0].Text != "second" || lines[0].Stop != "job:"+id || lines[2].Text != "first" || lines[2].Stop != "" {
 		t.Fatalf("links %+v", lines)
 	}
 	// A refusal naming the id the running job holds links to nothing and leaves the accepted line its links.
-	n.addReceipt("refused", id, false)
+	n.addReceipt("refused", protocol.Job{ID: id}, false)
 	lines = n.panelActivity(Status{Jobs: []worker.JobInfo{{ID: id, State: "running"}}})
 	if lines[0].Text != "refused" || lines[0].Stop != "" || lines[1].Text != "second" || lines[1].Stop != "job:"+id {
 		t.Fatalf("after a refusal: %+v", lines)
@@ -133,9 +133,52 @@ func TestPanelStateLinksReceipts(t *testing.T) {
 	defer os.RemoveAll(dir)
 	n := panelTestNode(t, config.HomePaths(dir))
 	const task, id = "tsk_01JAB2C3D4E5F6G7H8J9K0M0N3", "job_01JAB2C3D4E5F6G7H8J9K00821"
-	n.codes.accepted(receiptCodesJob(id, `{"task_id":"`+task+`"}`))
-	n.addReceipt("Job handed over by you", id, true)
+	n.addReceipt("Job handed over by you", receiptCodesJob(id, `{"task_id":"`+task+`"}`), true)
 	if a := receiptLine(t, n.panelState().Activity, "Job handed over by you"); a.Watch != "https://openvibe.codes/tasks/"+task {
 		t.Fatalf("state's receipt has no Watch: %+v", a)
+	}
+}
+
+// TestReceiptWatchAfterARestart: Watch is the Codes task the accepted job itself named, fixed when it was accepted.
+// Today's Codes tasks outlive a restart, the receipts, remembered answers and the worker's table do not: a relayed
+// function job reusing the id of a Codes job that ran before the restart must not offer that task's page.
+func TestReceiptWatchAfterARestart(t *testing.T) {
+	dir := t.TempDir()
+	const task = "tsk_01JAB2C3D4E5F6G7H8J9K0M0P1"
+	const reused = "job_01JAB2C3D4E5F6G7H8J9K00831"
+	before := receiptAgent()
+	before.codes = loadCodesTasks(dir, "/home/alex", nil)
+	before.job(protocol.JobRequest{Job: receiptCodesJob(reused, `{"agent":"claude-code","task_id":"`+task+`"}`)})
+	zero := 0
+	before.sendJobFrame(protocol.JobExit{ID: reused, Reason: protocol.ExitExited, Code: &zero})
+
+	n := receiptAgent() // the restart
+	n.codes = loadCodesTasks(dir, "/home/alex", nil)
+	fn := receiptCodesJob(reused, `{}`)
+	fn.Class, fn.Artifact = protocol.ClassFunction, &protocol.Artifact{Name: "thumbnail", Version: "1.2.0"}
+	if err := n.jobRelayed(protocol.JobRequest{Job: fn, Relayed: true}, relaySource{to: "lnk_sender", scope: "worker"}); err != nil {
+		t.Fatal(err)
+	}
+	if a := receiptLine(t, n.panelActivity(Status{}), "machine lnk_sender through a grant"); a.Watch != "" {
+		t.Fatalf("a relayed function job offers another job's Codes task: %q", a.Watch)
+	}
+}
+
+// TestReceiptWatchWhenATaskIsHandedOverAgain: Codes handing the same task over again under a new job id gives the task
+// to the new job; the first job's line still watches the task it ran.
+func TestReceiptWatchWhenATaskIsHandedOverAgain(t *testing.T) {
+	n := receiptAgent()
+	n.codes = loadCodesTasks(t.TempDir(), "/home/alex", nil)
+	const task = "tsk_01JAB2C3D4E5F6G7H8J9K0M0P2"
+	first, again := "job_01JAB2C3D4E5F6G7H8J9K00832", "job_01JAB2C3D4E5F6G7H8J9K00833"
+	n.job(protocol.JobRequest{Job: receiptCodesJob(first, `{"agent":"claude-code","model":"opus","task_id":"`+task+`"}`)})
+	zero := 0
+	n.sendJobFrame(protocol.JobExit{ID: first, Reason: protocol.ExitExited, Code: &zero})
+	n.job(protocol.JobRequest{Job: receiptCodesJob(again, `{"agent":"codex","task_id":"`+task+`"}`)})
+	lines := n.panelActivity(Status{})
+	for _, want := range []string{"Claude Code, model opus · accepted", "Codex, model its default · accepted"} {
+		if a := receiptLine(t, lines, want); a.Watch != "https://openvibe.codes/tasks/"+task {
+			t.Fatalf("%q watches %q", want, a.Watch)
+		}
 	}
 }

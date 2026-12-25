@@ -657,15 +657,16 @@ func (n *Agent) addActivity(text string) {
 	n.appendActivityLocked(text)
 }
 
-func (n *Agent) appendActivityLocked(text string) { n.appendLineLocked(text, "") }
+func (n *Agent) appendActivityLocked(text string) { n.appendLineLocked(text, "", "") }
 
-// appendLineLocked records a line; job is the accepted job an assignment receipt is about, "" for any other line.
-func (n *Agent) appendLineLocked(text, job string) {
+// appendLineLocked records a line; job is the accepted job an assignment receipt is about and task the Codes task it
+// named, "" for any other line.
+func (n *Agent) appendLineLocked(text, job, task string) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return
 	}
-	n.activity = append([]activityLine{{Activity: panel.Activity{At: time.Now().UTC(), Text: text}, job: job}}, n.activity...)
+	n.activity = append([]activityLine{{Activity: panel.Activity{At: time.Now().UTC(), Text: text}, job: job, task: task}}, n.activity...)
 	if len(n.activity) > 30 {
 		n.activity = n.activity[:30]
 	}

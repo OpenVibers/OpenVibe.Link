@@ -104,15 +104,17 @@ func receiptHost() string {
 }
 
 // activityLine is one line of "What happened here"; job is set on an accepted assignment receipt only, so a refusal
-// never links to a job that holds the same id.
+// never links to a job that holds the same id. task is the Codes task that job named when it was accepted, "" for a
+// job that is not Codes': Watch never looks a task up by a job id another job may have held before.
 type activityLine struct {
 	panel.Activity
-	job string
+	job, task string
 }
 
 // addReceipt records an assignment receipt. An accepted one keeps its job id, and an older line that named the same id
 // lets go of it: one job, one linked receipt.
-func (n *Agent) addReceipt(text, jobID string, accepted bool) {
+func (n *Agent) addReceipt(text string, j protocol.Job, accepted bool) {
+	jobID := j.ID
 	if !accepted || jobID == "" {
 		n.addActivity(text)
 		return
@@ -121,17 +123,17 @@ func (n *Agent) addReceipt(text, jobID string, accepted bool) {
 	defer n.mu.Unlock()
 	for i := range n.activity {
 		if n.activity[i].job == jobID {
-			n.activity[i].job = ""
+			n.activity[i].job, n.activity[i].task = "", ""
 		}
 	}
-	n.appendLineLocked(text, jobID)
+	n.appendLineLocked(text, jobID, codesTaskOf(j))
 }
 
 // runningJobID is the id the window's Running list and Stop use for a worker job.
 func runningJobID(jobID string) string { return "job:" + jobID }
 
 // panelActivity is "What happened here" as the window reads it. Each accepted receipt links to its work, read now:
-// Watch while a Codes task here holds the job, Stop while the worker has the job admitted or running (not once it is
+// Watch is the Codes task the job named (kept after it ends), Stop while the worker has the job admitted or running (not once it is
 // stopping or ended), the same stop as Running's.
 func (n *Agent) panelActivity(st Status) []panel.Activity {
 	n.mu.Lock()
@@ -150,9 +152,7 @@ func (n *Agent) panelActivity(st Status) []panel.Activity {
 			if live[l.job] {
 				a.Stop = runningJobID(l.job)
 			}
-			if n.codes != nil {
-				a.Watch = n.codes.pageForJob(l.job)
-			}
+			a.Watch = codesTaskPage(l.task)
 		}
 		out = append(out, a)
 	}
