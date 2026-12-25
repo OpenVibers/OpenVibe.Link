@@ -976,7 +976,9 @@ class Ai(Plugin):
                                  "role": (("head" if runtime.machine == runtime.doc["head"] else "member") if runtime else None),
                                  "state": ("stopped" if self.pool_killed.is_set() else "waiting" if not runtime
                                            else "serving" if not runtime.paused else "paused"),
-                                 "problem": (self.pool_error or "")[:200] or None}
+                                 "problem": (self.pool_error or "")[:200] or None,
+                                 # Its engine's priority as the system reports it while it runs (AW-03).
+                                 **(runtime.engine_priority() if runtime else {})}
         return out
 
     def setup(self, config):
