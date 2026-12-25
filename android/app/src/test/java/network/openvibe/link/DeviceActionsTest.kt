@@ -26,4 +26,14 @@ class DeviceActionsTest {
         assertFalse(notice.copy(id = "tsk_1").isNotify)
         assertFalse(notice.copy(service = "chat").isNotify)
     }
+
+    @Test fun aNotifyApprovalIsMarkedButItsNoticeIsNot() {
+        val ask = ActionItem(service = "actor", id = "apr_notify", kind = "approval",
+            summary = "notifying your phone · Weekly report")
+        assertTrue(ask.isNotifyRequest)
+        assertEquals(null, ask.deviceKind)
+        assertFalse(ask.isNotify)
+        assertFalse(ActionItem(service = "actor", id = "ntf_notify", kind = "agent_task",
+            summary = "notify · The report is ready").isNotifyRequest)
+    }
 }
