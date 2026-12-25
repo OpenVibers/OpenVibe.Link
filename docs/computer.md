@@ -106,9 +106,9 @@ latch, never this computer.
 | `exec`   | `argv` (a program and its arguments: never a shell line), `cwd`, `timeout_s`, `stdin` (≤ 64 KB), `desk`, `detach` (Link v0.26.0: see "Programs on a desk") | `exit_code`, `stdout`, `stderr` (each cut at `max_output_bytes`), `truncated`, `timed_out`, `duration_ms`; detached: `started`, `pid`, `desk` |
 | `fs`     | `op` `list` / `stat` / `read` (`offset`, `length`) / `write` (`content_b64`, `mode` `create`, `overwrite` or `append`) / `mkdir`, and an absolute `path` | `entries` (≤ 1000), the stat, `content_b64` (≤ `max_read_bytes`), `written`, `created` |
 | `probe`  | `target`: `http(s)://…` (one GET, no redirect followed) or `tcp://host:port`; `timeout_s` | `status`, `content_type`, `etag`, `last_modified`, `body` (≤ 64 KB), `ms`; or `open`, `ms` |
-| `screen` | `max_width` (default 1280)                                                                    | `format` (`jpeg` with Pillow, else `png` ≤ 300 KB), `width`, `height`, `content_b64` |
+| `screen` | `max_width` (default 1280)                                                                    | `format` (`jpeg` with Pillow, else `png` ≤ 300 KB), `width`, `height`, `content_b64`; on a desk also `frame` (`seq`, `changed`, `blank`) |
 | `input`  | `action`: `move`, `click`, `double_click`, `right_click` (`x`, `y`), `scroll` (`dy` clicks, ±20), `type` (`text`, ≤ 2000), `key` (`keys`: one key or chord, `ctrl+s`, `Return`); `width`, `height`: the picture `x`, `y` are measured in; `copilot`: propose it first (see "Copilot") | `done`, `action`, and the real `x`, `y` it used |
-| `browser` | `action`: `open` (`url`, http or https), `click` (`selector`, or the `text` a button or link shows), `fill` (`selector`, `text` ≤ 2000), `press` (`key`: Enter, Tab, Escape, Backspace, Delete, arrows, PageUp, PageDown, Home, End, Space), `back`, `read`, `screenshot` (`max_width`), `close` | a page: `url`, `title`, `text` (visible text, capped at 20,000 serialized bytes), `truncated`, `links` (up to 60); `screenshot`: `format`, `width`, `height`, `content_b64`; `fill`: `done`, `chars` |
+| `browser` | `action`: `open` (`url`, http or https), `click` (`selector`, or the `text` a button or link shows), `fill` (`selector`, `text` ≤ 2000), `press` (`key`: Enter, Tab, Escape, Backspace, Delete, arrows, PageUp, PageDown, Home, End, Space), `back`, `read`, `screenshot` (`max_width`), `close`; optional `tab` (run only on that tab) | a page: `url`, `title`, `text` (visible text, capped at 20,000 serialized bytes), `truncated`, `links` (up to 60); `screenshot`: `format`, `width`, `height`, `content_b64`; `fill`: `done`, `chars`; each names its `tab` and `front` |
 
 A program runs in its own process group with the Link account's rights, at most 2 at a time, and is killed at
 `timeout_s` (the owner's `timeout_s` is the cap). A write with `overwrite` replaces the file atomically. Screens come
@@ -330,6 +330,9 @@ text and keys are passed to the tool as arguments, never through a shell, and `k
   - **Ending it.** `guide_end` takes the outline away. When the field leaves the page the outline goes with it and the
     check answers `gone`; a refused new `guide` leaves the earlier one as it was; closing the browser ends it, and
     `guide_check`/`guide_end` never start a browser.
+  - **Its tab.** A `guide` is drawn on the tab its command is bound to (the `tab` it names, else the agent's tab in
+    front). `guide_check` and `guide_end` read that tab's own page, even when a popup came forward meanwhile, and their
+    answer's `tab` names it; one that names another tab is refused with `not_ready` and leaves the guide as it was.
   - **What it reads.** Only facts: whether a file is there, whether it is a picture, and its pixel size. Never a file
     name, the file's contents or a typed value. It runs in its own isolated world, so the page's scripts can neither
     read the agent's words nor change what the check reports.
@@ -349,6 +352,27 @@ text and keys are passed to the tool as arguments, never through a shell, and `k
   the receipt. When it closes (a sign-in popup closes itself), the page it came from is in front again
   (`"page": "closed"`). Pages are followed at most 5 deep, and only pages opened from the followed ones. The agent's
   clicks count as a person's (user activation), so a site may open its sign-in popup from them.
+- **One owner per tab** (plan item 22). The browser reserves a tab for the agent before it attaches to it, and attaches
+  only to tabs it reserved in the browser process that is running: its first page and the popups those pages open. A
+  tab a person opens in the same browser is never driven. A tab's handle (`tab-<8 hex>-<n>`) is drawn once in the
+  plugin's life, across the main browser and every desk's, so it never names another desk's tab, a tab of a browser
+  that was closed or restarted, or one from before the plugin restarted. Every page answer (not saved sign-ins) carries
+  `tab`, the tab the command acted on (or, for a read, the tab it read), and `front`, the tab whose page the answer
+  shows (read after the action; without such a read, the tab in front when it answered); they differ when the action
+  opened a popup (`front` is the popup, its `from` the tab it came from) or closed its own page (`tab` then says
+  `"closed": true`). Each has its handle and `kind` (`main` or `popup`); an action on a page that is not one of the
+  agent's tabs answers `"tab": null`, never the front's name. After an action `tab` also carries `focus`,
+  read before and after on that tab's own page: `kept`, `taken` (its window took the focus: DevTools never raises it, a
+  page can), `lost`, or `unknown` when either reading could not be made (the tab closed, the browser restarted, the page
+  would not say). Every command is bound to one tab until it acts: the tab it names (`tab`, a handle from an earlier
+  `front`), else the tab its first read finds in front. Its reads and checks (the page, the top origin, a screenshot, a
+  click's link checked against the task's origins, a desk point scaled to the page) and its action all run on that
+  tab's page session in the same browser process, each addressed to that page explicitly; if another tab comes to the
+  front, that tab closes or the browser restarts in between, the step is refused with `not_ready` before the page is
+  touched. So a popup that comes forward meanwhile (a desk's live view follows it) never receives the step, and a call
+  for a tab of a browser that restarted is never sent to the new one. A step whose own page closes fails rather than
+  run again on the page behind it, and waiting for an action to settle waits for that tab's own navigation, never
+  another tab's.
 - **Closing.** It closes after `browser_idle_s` without a command and at the kill switch.
 - **Platforms.** Linux and macOS; not offered on Windows yet.
 
@@ -395,6 +419,23 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   the mouse and keyboard on the desk (points scale to the desk's own size), and the agent's browser shown on the desk
   in a profile of its own (`browser_profile` + `-desk`). Without `desk` (or with `main`) they act on your own screen,
   as before.
+- **What a desk's picture shows** (plan item 170). A picture with a size is not yet a picture of anything: in the
+  12-13 checks of Computer's live view, the still loaded and stayed white. So every `screen` of a desk (a browser desk,
+  a whole desk, a desktop lent to other people's agents) also answers `frame`: `seq` (how many different pictures this
+  run of the desk has shown; it moves only when the picture changes, and starts again with each run: a stop, the local
+  stop, or a desk that ended on its own and was started again), `changed` (this picture differs from the desk's last
+  one) and, with Pillow, `blank` (every pixel is the same colour, such as an empty white page; a light grey loading bar
+  is not blank). Pixels are compared, not bytes: the same picture at another `max_width`, as PNG or at another JPEG
+  quality is not a new one, and a small change (one character typed) still is, also when two viewers at two widths ask
+  in turn: the last picture at each width is compared exactly. A picture that turns blank or stops being blank is a new
+  one, unless the blank one is smaller and what the other shows (a faint line, a dot) is lost when shrunk and encoded
+  as it was: then two viewers at
+  two widths do not see a fresh picture at every look; when that cannot be told, `changed` is left out and `seq` stays.
+  Without Pillow a picture at another size or format cannot be compared, so `changed` is left out and `seq` stays. A
+  picture taken as its desk stopped, or one that comes back after a picture asked for later was counted (two looks at
+  once), carries no `frame`. A viewer can then say "nothing has
+  loaded yet" rather than paint a white box, and skip a still it already has. Your own screen's `screen` answer is
+  unchanged.
 - **Several desks at once** (Link v0.19.0, the Desks plan's step D1). Every `desk` command and every `screen`,
   `screen_stream`, `input` and `browser` command may name a desk: `"desk": "desk-<name>"` (lower-case letters, digits
   and dashes, up to 24 after `desk-`; `private` is the first desk, as before). Each desk is a separate computer for
@@ -486,6 +527,39 @@ A whole desk is a whole computer, so an agent can work in real applications ther
   editor. On a desk host, install the applications its desks should have (`apt install libreoffice xterm`).
 - `exec` keeps its rules: the folders you allow, the level (approved one by one at `ask`), and `allow_exec`.
   `describe` says `terminal.desks: true`.
+
+**A measured native window (plan card 22, DESK-02, a test fixture only).** `plugins/computer/tests/native_fixture.py`
+puts a harmless window on a fresh Linux desk. The window is one solid colour, with no files or network, and ends
+after 60 s at most. The fixture uses only the plugin's own `desk`, `exec` (detach), `screen` and `input` commands, as
+an agent would. It writes one `link.desk-native-fixture@1` record for each state:
+
+| `state` | what happens on the desk | what a record on Linux X11 shows |
+|---|---|---|
+| `foreground` | the window is on top | `visible: true`, `landed_on: "fixture"` |
+| `covered` | a second window is put on top of it | `visible: false`, `landed_on: "cover"` |
+| `minimized` | `xdotool windowminimize`; this needs the desk's window manager | `visible: false`, `landed_on: "nothing"`; with no window manager, `status: "unsupported"` |
+
+Each record also has these times, in milliseconds from the launch:
+- `app_drawn_ms`: the window's first Expose.
+- `first_frame_ms`: the first desk frame that shows the window. This includes the time the capture takes.
+
+`click_ms` runs from the `input` command to the click reaching a window. `landed_on: "nothing"` needs the desk to
+say the pointer is over a window that is not the fixture's (`xdotool getmouselocation`). When no window logs the click
+and the desk does not say where it landed, the record is `status: "unknown"` with `landed_on: "unknown"`, never
+`measured`. A minimized window counts only while it stays unmapped: a window manager that takes it over late unmaps
+it and maps it straight back, which is `unsupported`, and a window mapped again before the click is measured makes the
+record `unknown`. So does a window that ended or was unmapped before the click was measured (a covered fixture
+whose cover went, a window whose process ended), and a `windowminimize` that failed itself, since that says nothing
+about what the desk can minimize. `teardown` is `clean` when the desk's stop ended every window, and `unknown` when a window's start gave no
+pid to check. The windows' logs are read as untrusted: a line that is not a whole record, or one from before this run's
+launch, is skipped, so it can't stop a record or give it a negative time. A state that can't be measured at all is an
+`unknown` record of its own and never costs the other states theirs. One passing state proves nothing about another. A covered or minimized window gets no click:
+the plugin never claims to control a window in the background on its own. Run it on a test machine, never on a
+person's desktop:
+
+```sh
+OPENVIBE_EXPECT_X11=1 python3 plugins/computer/tests/test_native_fixture.py -v RealNativeFixtureTest
+```
 
 ### Kept profiles (`"profile": "<name>"`, Link v0.24.0)
 
@@ -611,6 +685,16 @@ only where both are on.
   round trip) is 0.04 ms either way. The same crate is where native capture goes next: Windows, macOS and Wayland. The plugin trusts
   nothing the helper answers beyond its shape, its size (32 MB) and its time. `browser` on a desktop is refused (its
   browser is a window there), as are `exec`, `fs`, `screen_stream` and everything else of the machine.
+- **One protocol, one screen.** Each helper's ready message names its protocol (`proto: 1`) and the screen X opened
+  (`width`, `height`, as the X server says it; the Python helper asks `xdotool getdisplaygeometry` and does not start
+  when it cannot). The plugin ends a helper of another protocol ("install the Link and ov-desk from the same release"),
+  one that names its protocol but not both `width` and `height`, and one whose screen is not the size it asked for, since
+  every click is scaled to that size. Its status says `screen: "verified"`. A helper from before the protocol says
+  none of `proto`, `width` and `height`: it is taken as speaking 1 and its status says `screen: "unknown"`, never
+  verified. One without `proto` that does say a size is held to the same rule: missing one of the two, not a whole
+  number above 0, or not the size asked for, it is ended; else it too is `"unknown"`. A `desk start` on any desk
+  that already runs takes it back only at the size asked for: one without `width` and `height` takes it as it runs, and
+  another size is refused (`not_ready`, "stop it first") instead of quietly handing back the old screen.
 - **What `describe` says.** `desk.kinds` lists `desktop` when it is lent and the machine has everything a desktop needs
   (else only `browser`, and starting one says what is missing), with `window_manager` and `desktop_limits`. A desktop
   counts as a whole desk against `max_desks`.

@@ -19,11 +19,13 @@ sys.path.insert(0, HERE)
 
 from openvibe_computer import Computer  # noqa: E402
 from openvibe_computer.browser import Browser, BrowserError, find_binary  # noqa: E402
-from openvibe_computer.guide import (COLOURS, EDGE, STYLE, GuideError, clean_expect, clean_why, contrast,  # noqa: E402
-                                     holds_sign_in, verdict)
+from openvibe_computer.guide import (COLOURS, EDGE, GUIDE_CHECK_JS, GUIDE_END_JS, GUIDE_FIND_JS, GUIDE_SAY_JS,  # noqa: E402
+                                     GUIDE_SHOW_JS, STYLE, GuideError, clean_expect, clean_why, contrast, holds_sign_in,
+                                     verdict)
 from openvibe_plugin import Runtime  # noqa: E402
 from test_browser import PUBLIC, FakeBrowser  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
+from test_tab_owner import Chrome, created  # noqa: E402
 
 SQUARE = clean_expect({"aspect": "1:1", "min_width": 400})
 
@@ -165,7 +167,7 @@ class StaleAnswerTest(unittest.TestCase):
 
     def test_a_busy_page_refuses_a_new_guide_instead_of_drawing_twice(self):
         b = self.busy([BrowserError("expired", "the browser did not answer Runtime.evaluate in time")])
-        b.session, b._need = "s", lambda: None
+        b.session, b._need, b._on = "s", lambda: None, lambda: "s"   # the tab the command is bound to (plan item 22)
         with self.assertRaises(BrowserError) as refused:
             b.guide("#avatar", "Choose your profile photo", SQUARE)
         self.assertEqual(refused.exception.code, "expired")
@@ -185,7 +187,7 @@ class StaleAnswerTest(unittest.TestCase):
                 return {"frameTree": {"frame": {"id": "main"}}}
             return {"executionContextId": 8}
         b = Browser.__new__(Browser)
-        b.session, b._need, b.call = "s", lambda: None, call
+        b.session, b._need, b._on, b.call = "s", lambda: None, lambda: "s", call
         with self.assertRaises(BrowserError):
             b.guide("#avatar", "Choose your profile photo", SQUARE)
         self.assertIn("DOM.describeNode", sent)
@@ -196,6 +198,75 @@ class StaleAnswerTest(unittest.TestCase):
         b = Browser.__new__(Browser)
         self.assertEqual(b.guide_check()["state"], "gone")
         self.assertEqual(b.guide_end(), {"done": True, "was_shown": False})
+
+
+class GuideTabTest(unittest.TestCase):
+    """One owner per tab (plan item 22): a guide is drawn on the tab its command is bound to; a later check or end reads
+    that tab's own page, names it on the answer, and a command for another tab is refused and leaves the guide."""
+
+    def setUp(self):
+        self.chrome = Chrome(self)
+        b = self.b = self.chrome.browser()
+        self.main = b.tab_receipt()["front"]["id"]
+        self.guided = []   # (which guide script, the page session it went to)
+        inner = b.call
+        head = lambda js: js.split("%")[0]
+
+        def call(method, params=None, session=True, timeout_s=None, target_session=None):
+            sid = b._address(session, target_session)
+            expression = (params or {}).get("expression", "")
+            if method == "DOM.describeNode":
+                return {"node": {"nodeType": 1, "nodeName": "INPUT", "attributes": ["type", "file"], "children": []}}
+            if method == "Runtime.releaseObjectGroup":
+                return {}
+            if method == "Runtime.evaluate" and params.get("contextId") == 7:   # the guide's own world
+                for name, js, value in (("find", GUIDE_FIND_JS, None), ("show", GUIDE_SHOW_JS, ""),
+                                        ("check", GUIDE_CHECK_JS, {"found": True, "kind": "file", "has_file": False, "seq": 1}),
+                                        ("say", GUIDE_SAY_JS, "ok"), ("end", GUIDE_END_JS, True)):
+                    if expression.startswith(head(js)):
+                        self.guided.append((name, sid))
+                        return {"result": {"objectId": "field"}} if name == "find" else {"result": {"value": value}}
+            return inner(method, params, session, timeout_s, target_session=target_session)
+        b.call = call
+
+    def command(self, run, tab=None):
+        b = self.b
+        b.begin_command(tab)
+        try:
+            return run(), b.tab_receipt()
+        finally:
+            b.end_command()
+
+    def popup_in_front(self):
+        self.b.tab_events = [created("T6", opener="T5")]
+        self.b._follow()
+        return self.b.tab_receipt()["front"]["id"]
+
+    def test_the_guide_is_drawn_on_its_tab_and_checked_there_with_a_popup_in_front(self):
+        out, tabs = self.command(lambda: self.b.guide("#avatar", "Choose your profile photo", SQUARE))
+        self.assertEqual((out["state"], tabs["tab"]["id"]), ("waiting", self.main))
+        drawn = {s for m, s, p in self.chrome.sent if m in ("Page.getFrameTree", "Page.createIsolatedWorld")}
+        self.assertEqual(drawn | {s for _, s in self.guided}, {"S-T5"}, "looked up, checked and drawn on its own tab")
+        popup = self.popup_in_front()
+        self.guided.clear()
+        out, tabs = self.command(self.b.guide_check)
+        self.assertEqual(out["state"], "waiting")
+        self.assertEqual(tabs["tab"]["id"], self.main, "the answer names the guide's tab, not %s in front" % popup)
+        self.assertEqual({s for _, s in self.guided}, {"S-T5"}, "the popup in front was never read")
+
+    def test_a_check_or_end_meant_for_another_tab_is_refused_and_leaves_the_guide(self):
+        self.command(lambda: self.b.guide("#avatar", "Choose your profile photo", SQUARE))
+        popup = self.popup_in_front()
+        self.guided.clear()
+        for run in (self.b.guide_check, self.b.guide_end):
+            with self.assertRaises(BrowserError) as refused:
+                self.command(run, tab=popup)
+            self.assertEqual(refused.exception.code, "not_ready")
+            self.assertIn(self.main, refused.exception.message, "it says which tab shows the guide")
+        self.assertEqual(self.guided, [], "no guide script ran on either page")
+        self.assertIsNotNone(self.b._guide, "the guide is still shown")
+        out, _ = self.command(self.b.guide_end)
+        self.assertEqual((out, self.guided), ({"done": True, "was_shown": True}, [("end", "S-T5")]))
 
 
 class SignInTreeTest(unittest.TestCase):

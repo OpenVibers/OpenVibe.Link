@@ -133,7 +133,7 @@ from openvibe_plugin import Deferred, Fault, Plugin
 
 from . import support, watching
 from .guide import GuideError, clean_expect, clean_why, verdict as guide_verdict
-from .browser import PROFILE_MAX_BYTES, KEY_CODES, Browser, BrowserError, find_binary, find_headless_shell, profile_bytes
+from .browser import PROFILE_MAX_BYTES, KEY_CODES, TAB_HANDLE, Browser, BrowserError, find_binary, find_headless_shell, profile_bytes
 from .origins import OriginError, allowed as origins_allow, parse_origins
 from .curtain import (Curtain, EnvPrintDetector, Hotkey, PasswordFieldDetector, SecretFileDetector, SiteDetector,
                       _active_window, install_sigusr1)
@@ -142,6 +142,7 @@ from .sandbox_desk import SandboxDesktop
 from .egress import EgressProxy, not_public
 from .stream import PageScreencast, capture_kinds, desktop_capture
 from .files import Files, Handles
+from .frames import Frames
 from . import copilot as _copilot
 from . import ocr as _ocr
 
@@ -451,6 +452,7 @@ class Computer(Plugin):
         self.allow_desk = True
         self.desk_browsers = {}    # desk name -> the agent's browser on that desk (its own profile, shown there)
         self.desk_used = {}        # desk name -> when a command last used it (clock), for desk_idle_s
+        self.desk_frames = Frames()  # desk name -> its last picture's digest and change counter (plan item 170)
         self.desk_profiles = {}    # desk name -> the kept profile it started with (Node v0.24.0)
         self.desk_restored = set() # desks whose browser started from their kept profile (so it is saved back on stop)
         self.profile_locks = {}    # profile name -> one copy in or out at a time
@@ -721,6 +723,7 @@ class Computer(Plugin):
         errors.extend(self._close_desk_browsers())
         self._end_desk_programs()
         self.desks.stop_all()
+        self.desk_frames.forget_all()   # every desk's count starts again with its next run
         self._drop_desk_profiles()
         self._kill_exec_descendants()
         self._reap_orphans()
@@ -1126,7 +1129,8 @@ class Computer(Plugin):
         page = bool(desk_name) and self.desks.kind(desk_name) == "browser"   # a browser desk: its page is its screen
         if cmd.kind == "screen" and page:
             width = _int(v.get("max_width"), "max_width", 320, 3840, 1280)
-            return self._start(cmd, lambda: self._page_shot(desk_name, width, env=desk_env))
+            life = self.desk_frames.life(desk_name)
+            return self._start(cmd, lambda: self.desk_frames.note(desk_name, self._page_shot(desk_name, width, env=desk_env), life))
         if cmd.kind == "screen":
             tool = self._x11_tool() if desk_env else self._screen_tool()
             if not tool:
@@ -1138,6 +1142,10 @@ class Computer(Plugin):
                 width = _int(v.get("max_width"), "max_width", 640, 3840, 2560)
                 return self._start(cmd, lambda: self._find_on_screen(tool, width, query, env=desk_env))
             width = _int(v.get("max_width"), "max_width", 320, 3840, 1280)
+            if desk_name:
+                # A desk's picture says whether it is new and whether it shows anything (plan item 170).
+                life = self.desk_frames.life(desk_name)
+                return self._start(cmd, lambda: self.desk_frames.note(desk_name, self._screen(tool, width, env=desk_env), life))
             return self._start(cmd, lambda: self._screen(tool, width, env=desk_env))
         if cmd.kind == "screen_stream":
             return self._screen_stream(v, env=desk_env, desk=desk_name, page=page)
@@ -1273,7 +1281,8 @@ class Computer(Plugin):
         self.desk_used[name] = self.clock()
         if cmd.kind == "screen":
             width = _int(v.get("max_width"), "max_width", 320, 3840, 1280)
-            return self._start(cmd, lambda: self._lent_shot(lent, width))
+            life = self.desk_frames.life(name)   # a lent desktop's picture says the same as any desk's (plan item 170)
+            return self._start(cmd, lambda: self.desk_frames.note(name, self._lent_shot(lent, width), life))
         if cmd.kind == "input":
             if not self.allow_input:
                 raise Fault("unsupported", "this machine does not allow mouse and keyboard input")
@@ -1457,7 +1466,13 @@ class Computer(Plugin):
                 self._check_identity()
                 with self._desk_lifecycle_lock(name):
                     # A running desk must never be rebound to a different kept profile.
-                    active = self.desks.status(name).get("running")
+                    now = self.desks.status(name)
+                    active = now.get("running")
+                    # A running desk is handed back only at the size asked for: a different screen would put every
+                    # click in the wrong place. Asking for no size takes the desk as it runs.
+                    if active and any(v.get(k) is not None and now.get(k) != size for k, size in (("width", width), ("height", height))):
+                        raise Fault("not_ready", "%s already runs at %sx%s: stop it first to start it at another size"
+                                    % (what, now.get("width"), now.get("height")))
                     old = self.desk_profiles.get(name)
                     if getattr(self.desk_browsers.get(name), "retired", False):
                         raise Fault("not_ready", "stop this desk again before restarting its browser")
@@ -1474,6 +1489,9 @@ class Computer(Plugin):
                             self.profile_writers[profile] = claim
                     try:
                         st = self.desks.start(name, width, height, kind)
+                        if not active:
+                            # A new run of the desk (also after one that ended on its own): its count starts again.
+                            self.desk_frames.forget(name)
                         with self.mu:
                             if self._generation_changed():
                                 self.desks.stop(name)
@@ -1516,6 +1534,7 @@ class Computer(Plugin):
         saved = self._end_desk_browser(name)
         self._end_desk_programs(name)
         out = self.desks.stop(name)
+        self.desk_frames.forget(name)
         self.desk_profiles.pop(name, None)
         self._release_writer(profile, name)
         return dict(out, profile_saved=saved) if saved is not None else out
@@ -1609,9 +1628,9 @@ class Computer(Plugin):
         """act(browser) on a browser desk's page, one action at a time on that desk; a browser error is a fault."""
         b = self._desk_browser(desk, env=env)
         try:
-            with self._desk_lock(desk):
+            with self._desk_lock(desk), self._browser_command(b):
                 b.page()
-                return self._browser_result(b, act(b))
+                return self._tab_receipt(b, self._browser_result(b, act(b)))
         except BrowserError as e:
             raise Fault(e.code, e.message)
 
@@ -1750,6 +1769,35 @@ class Computer(Plugin):
                 self.desk_profiles.pop(desk, None)
                 self.desk_restored.discard(desk)
                 shutil.rmtree(self._desk_profile_dir(desk), ignore_errors=True)
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _browser_command(b, tab=None):
+        """One command on that browser: bound to the tab it names (Browser.begin_command), and let go when it ends, answered
+        or failed. A browser that cannot name its tabs refuses a command that names one."""
+        begin, end = getattr(b, "begin_command", None), getattr(b, "end_command", None)
+        if begin is None:
+            if tab is not None:
+                raise Fault("unsupported", "this browser cannot name its tabs")
+            yield
+            return
+        try:
+            begin(tab)
+            yield
+        finally:
+            end()
+
+    @staticmethod
+    def _tab_receipt(b, out, action=None):
+        """Name on a browser answer the tab it acted on or read (`tab`, with what happened to that window's focus) and the
+        tab whose page the answer shows (`front`): see Browser.tab_receipt. Not on saved sign-ins, which belong to the
+        profile."""
+        receipt = getattr(b, "tab_receipt", None)
+        if isinstance(out, dict) and receipt is not None and not (action or "").startswith("profile_"):
+            tabs = receipt()
+            if tabs:
+                out["tab"], out["front"] = tabs.get("tab"), tabs.get("front")
+        return out
 
     @staticmethod
     def _browser_result(b, value):
@@ -2839,6 +2887,14 @@ class Computer(Plugin):
             except GuideError as e:
                 raise Fault("bad_value", str(e))
         width = _int(v.get("max_width"), "max_width", 320, 2560, 1280)
+        # tab: the handle of the tab this command is meant for (an earlier answer's "front" or "tab"); it runs only while
+        # that tab, of this browser process, is the one in front, so a popup that came forward, a restarted browser or
+        # another desk's tab never takes the step. A command that names none is bound the same way to the tab its first
+        # read finds (Browser._on): a click's link is checked against the task's origins on the tab it then clicks.
+        want_tab = v.get("tab")
+        if want_tab is not None and (action == "close" or action.startswith("profile_")
+                                     or not isinstance(want_tab, str) or not TAB_HANDLE.fullmatch(want_tab)):
+            raise Fault("bad_value", "tab is a handle from an earlier answer (tab-…), on a page action")
 
         lock_key = desk if env else "main"
 
@@ -2885,7 +2941,8 @@ class Computer(Plugin):
             else:
                 b = browser()
             try:
-                with lock():   # one action at a time in each browser; two desks' browsers act in parallel
+                # One action at a time in each browser; two desks' browsers act in parallel.
+                with lock(), self._browser_command(b, want_tab):
                     if origins is not None and action == "click":
                         href = b.click_href(selector=selector, text=None if selector else text)
                         if href and not origins_allow(href, origins):
@@ -2933,6 +2990,7 @@ class Computer(Plugin):
                     else:
                         out = b.back()
                     self._browser_result(b, out)
+                    self._tab_receipt(b, out, action)
                     if isinstance(out, dict) and "text" in out and "url" in out and "watching" not in out:
                         named = watching.page(out)   # the page, named for the Now card (a post is its title)
                         if named:
