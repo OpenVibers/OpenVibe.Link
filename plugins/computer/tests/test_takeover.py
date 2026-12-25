@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import threading
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -199,14 +200,17 @@ class TakeoverTest(unittest.TestCase):
         self.boot("trusted")
         reply(self.out, self.cmd({"action": "read"}))
         self.take(True)
-        self.made[0].used_at = 1.0   # the agent's last step was long ago: the person has been working in its tabs since
+        # The agent's last step was long ago: the person has been working in its tabs since. Long ago on the clock
+        # poll() reads (time.monotonic, as Browser.used_at), not the instant 1.0: a runner booted minutes ago is not
+        # yet browser_idle_s past it, and the idle close would then wait for the wrong reason.
+        self.made[0].used_at = time.monotonic() - self.plugin.browser_idle_s - 1
         self.plugin.poll()
         self.assertFalse(self.made[0].retired, "the idle close shut the person's browser under them")
         self.assertIs(self.plugin.browser, self.made[0])
         self.take(False)
         self.plugin.poll()   # given back: the idle close counts from the hand back
         self.assertIs(self.plugin.browser, self.made[0])
-        self.made[0].used_at = 1.0
+        self.made[0].used_at = time.monotonic() - self.plugin.browser_idle_s - 1
         self.plugin.poll()   # given back and idle since: closed as before
         self.assertIsNone(self.plugin.browser)
         self.assertTrue(self.made[0].retired)
