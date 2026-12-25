@@ -2,15 +2,16 @@
 //! desk-display`, internal/deskdisplay) exactly, so the computer plugin can run either:
 //!
 //!   ov-desk desk-display WIDTH HEIGHT APPS_JSON     (the plugin's pipe on fds 3 and 4)
-//!   ov-desk stream [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500]   (live H.264 on stdout)
+//!   ov-desk stream [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500] [-skip-still] [-encoder openh264|vaapi]   (live H.264 on stdout)
 //!   ov-desk bench [-display :97] [-seconds 60] [-fps 30] [-width 0] [-moves 2000]
-//!   ov-desk bench-h264 [-display :0] [-seconds 10] [-fps 15] [-encoder openh264|vaapi]   (the live screen's encoder timed)
+//!   ov-desk bench-h264 [-display :0] [-seconds 10] [-fps 15] [-skip-still] [-encoder openh264|vaapi]   (the live screen's encoder timed)
 //!
 //! Why Rust (2026-11-17, the owner: "use rust … for the most ultimate maximized optimized efficient agent workers"): on
 //! the same loop and the same libjpeg-turbo it measured less CPU a frame and less memory than the Go helper (the race
 //! in docs/computer.md), and its platform bindings are the way to native capture on Windows and macOS.
 mod display;
 mod annexb;
+mod damage;
 mod browser;
 mod keys;
 mod publish;
@@ -22,7 +23,11 @@ mod yuv;
 use std::os::fd::FromRawFd;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: ov-desk desk-display WIDTH HEIGHT APPS_JSON\n       ov-desk stream [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500] [-seconds 0]\n       ov-desk bench [-display :0] [-seconds 10] [-fps 30] [-width 0] [-moves 2000]\n       ov-desk bench-h264 [-display :0] [-seconds 10] [-fps 15] [-encoder openh264|vaapi]\n";
+const USAGE: &str = "usage: ov-desk desk-display WIDTH HEIGHT APPS_JSON
+       ov-desk stream [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500] [-seconds 0] [-skip-still] [-encoder openh264|vaapi]
+       ov-desk bench [-display :0] [-seconds 10] [-fps 30] [-width 0] [-moves 2000]
+       ov-desk bench-h264 [-display :0] [-seconds 10] [-fps 15] [-skip-still] [-encoder openh264|vaapi]
+";
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|x| x == name).and_then(|i| args.get(i + 1)).cloned()
@@ -115,7 +120,7 @@ fn bench_h264(args: &[String]) -> i32 {
     let (cpu0, _) = rusage();
     let (kids0, _) = rusage_of(libc::RUSAGE_CHILDREN);
     let (mut bytes, start) = (0usize, Instant::now());
-    let st = match stream::produce(&o, &std::sync::atomic::AtomicBool::new(false), "bench-h264", |au, _| { bytes += au.len(); true }) {
+    let st = match stream::produce(&o, &std::sync::atomic::AtomicBool::new(false), "bench-h264", |au, _| { bytes += au.len(); stream::Delivery::Sent }) {
         Ok(st) => st,
         Err(e) => { eprintln!("ov-desk bench-h264: {e}"); return 1; }
     };

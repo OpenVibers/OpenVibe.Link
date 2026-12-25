@@ -204,16 +204,40 @@ fn annexb(data: &[u8], len_size: usize, params: &[u8]) -> Option<Vec<u8>> {
     Some(au)
 }
 
+/// One FLV tag (the previous tag's size, the 11-byte header, the body), for the tests here and in stream.rs.
+#[cfg(test)]
+pub(crate) fn tag(kind: u8, body: &[u8]) -> Vec<u8> {
+    let n = body.len() as u32;
+    let mut t = vec![0, 0, 0, 0, kind, (n >> 16) as u8, (n >> 8) as u8, n as u8, 0, 0, 0, 0, 0, 0, 0];
+    t.extend_from_slice(body);
+    t
+}
+
+/// A stand-in for ffmpeg: it says the FLV header, the avcC and one keyframe at once, then runs `then` in sh.
+#[cfg(test)]
+pub(crate) fn stub(then: &str, w: usize, h: usize, stall: Duration) -> Vaapi {
+    let mut flv = b"FLV\x01\x01\x00\x00\x00\x09".to_vec();
+    flv.extend(tag(9, &[0x17, 0, 0, 0, 0, 1, 0x42, 0, 0x1f, 0xff, 0xe1, 0, 3, 0x67, 0x42, 0x1f, 1, 0, 2, 0x68, 0xce]));
+    flv.extend(tag(9, &[0x17, 1, 0, 0, 0, 0, 0, 0, 3, 0x65, 0x88, 0x84]));
+    let octal: String = flv.iter().map(|b| format!("\\{b:03o}")).collect();
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c").arg(format!("printf '{octal}'; {then}"));
+    let mut v = Vaapi::spawn(cmd, w, h).expect("sh runs");
+    v.stall = stall;
+    v
+}
+
+/// The sh that answers each w×h NV12 frame it reads with one P frame (after the stand-in's keyframe).
+#[cfg(test)]
+pub(crate) fn keeps_up(w: usize, h: usize) -> String {
+    let one = tag(9, &[0x27, 1, 0, 0, 0, 0, 0, 0, 2, 0x41, 0x9a]);
+    let octal: String = one.iter().map(|b| format!("\\{b:03o}")).collect();
+    format!("while dd bs={} count=1 iflag=fullblock of=/dev/null 2>/dev/null; do printf '{octal}'; done", w * h * 3 / 2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn tag(kind: u8, body: &[u8]) -> Vec<u8> {
-        let n = body.len() as u32;
-        let mut t = vec![0, 0, 0, 0, kind, (n >> 16) as u8, (n >> 8) as u8, n as u8, 0, 0, 0, 0, 0, 0, 0];
-        t.extend_from_slice(body);
-        t
-    }
 
     #[test]
     fn flv_tags_become_annex_b_access_units_with_parameters_before_keyframes() {
@@ -242,19 +266,6 @@ mod tests {
         for want in ["-vaapi_device /dev/dri/renderD128", "-s 1600x900", "-c:v h264_vaapi", "-profile:v constrained_baseline", "-bf 0", "-g 30", "-b:v 2500k", "-f flv pipe:1"] {
             assert!(a.contains(want), "{want} in {a}");
         }
-    }
-
-    /// A stand-in for ffmpeg: it says the FLV header, the avcC and one keyframe at once, then does `then`.
-    fn stub(then: &str, w: usize, h: usize, stall: Duration) -> Vaapi {
-        let mut flv = b"FLV\x01\x01\x00\x00\x00\x09".to_vec();
-        flv.extend(tag(9, &[0x17, 0, 0, 0, 0, 1, 0x42, 0, 0x1f, 0xff, 0xe1, 0, 3, 0x67, 0x42, 0x1f, 1, 0, 2, 0x68, 0xce]));
-        flv.extend(tag(9, &[0x17, 1, 0, 0, 0, 0, 0, 0, 3, 0x65, 0x88, 0x84]));
-        let octal: String = flv.iter().map(|b| format!("\\{b:03o}")).collect();
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c").arg(format!("printf '{octal}'; {then}"));
-        let mut v = Vaapi::spawn(cmd, w, h).expect("sh runs");
-        v.stall = stall;
-        v
     }
 
     fn frame(w: usize, h: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) { (vec![16; w * h], vec![128; w * h / 4], vec![128; w * h / 4]) }
@@ -295,9 +306,7 @@ mod tests {
     #[test]
     fn an_encoder_that_keeps_up_is_never_given_up() {
         // One picture for each 64×64 NV12 frame read (6144 bytes): thirty frames, thirty access units, no error.
-        let one = tag(9, &[0x27, 1, 0, 0, 0, 0, 0, 0, 2, 0x41, 0x9a]);
-        let octal: String = one.iter().map(|b| format!("\\{b:03o}")).collect();
-        let mut v = stub(&format!("while dd bs=6144 count=1 iflag=fullblock of=/dev/null 2>/dev/null; do printf '{octal}'; done"), 64, 64, Duration::from_millis(300));
+        let mut v = stub(&keeps_up(64, 64), 64, 64, Duration::from_millis(300));
         let (y, u, p) = frame(64, 64);
         let mut units = 0;
         for _ in 0..30 { units += v.encode(&y, &u, &p, Instant::now(), Duration::from_millis(20)).expect("a working encoder").len(); }
