@@ -2,7 +2,7 @@
 //! desk-display`, internal/deskdisplay) exactly, so the computer plugin can run either:
 //!
 //!   ov-desk desk-display WIDTH HEIGHT APPS_JSON     (the plugin's pipe on fds 3 and 4)
-//!   ov-desk stream [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500]   (live H.264 on stdout)
+//!   ov-desk stream [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500] [-skip-still]   (live H.264 on stdout)
 //!   ov-desk bench [-display :97] [-seconds 60] [-fps 30] [-width 0] [-moves 2000]
 //!
 //! Why Rust (2026-11-17, the owner: "use rust … for the most ultimate maximized optimized efficient agent workers"): on
@@ -10,6 +10,7 @@
 //! in docs/computer.md), and its platform bindings are the way to native capture on Windows and macOS.
 mod display;
 mod annexb;
+mod damage;
 #[cfg(target_os = "linux")] // its pipe is Linux's pipe2
 mod browser;
 mod keys;
@@ -23,7 +24,7 @@ mod yuv;
 use std::os::fd::FromRawFd;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: ov-desk desk-display WIDTH HEIGHT APPS_JSON\n       ov-desk stream [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500] [-seconds 0]\n       ov-desk bench [-display :0] [-seconds 10] [-fps 30] [-width 0] [-moves 2000]\n";
+const USAGE: &str = "usage: ov-desk desk-display WIDTH HEIGHT APPS_JSON\n       ov-desk stream [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500] [-seconds 0] [-skip-still]\n       ov-desk bench [-display :0] [-seconds 10] [-fps 30] [-width 0] [-moves 2000]\n";
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|x| x == name).and_then(|i| args.get(i + 1)).cloned()
@@ -36,11 +37,18 @@ fn pct(v: &[f64], p: f64) -> f64 {
     s[(p * (s.len() - 1) as f64) as usize]
 }
 
+/// CPU time so far (ms, user + system) and peak memory in KB. Linux gives ru_maxrss in KB, macOS in bytes (getrusage(2)),
+/// so the done line's max_rss_kb means the same on both.
 fn rusage() -> (f64, i64) {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
-    ((ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) as f64 * 1000.0 + (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) as f64 / 1000.0, ru.ru_maxrss)
+    ((ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) as f64 * 1000.0 + (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) as f64 / 1000.0,
+     maxrss_kb(ru.ru_maxrss as i64, MAXRSS_IN_BYTES))
 }
+
+const MAXRSS_IN_BYTES: bool = cfg!(any(target_os = "macos", target_os = "ios"));
+
+fn maxrss_kb(raw: i64, in_bytes: bool) -> i64 { if in_bytes { raw / 1024 } else { raw } }
 
 /// One picture of an X display, as the computer plugin's `screen` sends it (Link v0.78): JPEG at most max_width wide and
 /// max_bytes long (quality, then width, step down as the plugin's own encoder does), as one JSON line on stdout:
@@ -128,4 +136,19 @@ fn main() {
         _ => { eprint!("{USAGE}"); 2 }
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peak_memory_is_in_kb_on_macos_as_on_linux() {
+        // 50 MB peak: Linux's getrusage says 51200 (KB), macOS's 52428800 (bytes); both are 51200 KB.
+        assert_eq!(maxrss_kb(51200, false), 51200);
+        assert_eq!(maxrss_kb(52_428_800, true), 51200);
+        assert_eq!(MAXRSS_IN_BYTES, cfg!(target_os = "macos"));
+        let (_, kb) = rusage();
+        assert!(kb > 0 && kb < 64 * 1024 * 1024, "peak memory {kb} KB is not in KB");
+    }
 }
