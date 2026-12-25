@@ -158,6 +158,92 @@ class DeskMountTest(MountFixture):
         self.assertTrue(os.path.isfile(os.path.join(outside, "keep.txt")))
 
 
+@unittest.skipUnless(os.name == "posix", "desks run on Linux and macOS")
+class DeskFolderShapeTest(MountFixture):
+    """What an app on the desk can make of the desk's own folders: deeper than Python's recursion limit, read-only,
+    unreadable, or swapped for a link. Stop removes what is the desk's, never raises, and its answer stays small."""
+
+    def desks(self):
+        desk = self.private_desk()
+        desks = Desks(factory=lambda: desk)
+        desks.start("private")
+        return desk, desks
+
+    def test_a_folder_nested_past_the_recursion_limit_goes_and_the_kill_switch_keeps_going(self):
+        desk, desks = self.desks()
+        tmp = desks.env("private")["TMPDIR"]
+        runtime = desks.env("private")["XDG_RUNTIME_DIR"]
+        self.addCleanup(shutil.rmtree, tmp, True)
+        limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(200)   # a low limit keeps the tree small (one open folder per level while it walks)
+        self.addCleanup(sys.setrecursionlimit, limit)
+        fd = os.open(tmp, os.O_RDONLY)
+        for _ in range(300):
+            os.mkdir("d", dir_fd=fd)
+            inner = os.open("d", os.O_RDONLY, dir_fd=fd)
+            os.close(fd)
+            fd = inner
+        os.close(fd)
+        self.assertEqual(desks.stop_all(), ["private"])   # raised RecursionError before: the kill switch stopped there
+        sys.setrecursionlimit(limit)
+        self.assertFalse(os.path.lexists(tmp))
+        self.assertFalse(os.path.lexists(runtime))
+        self.assertFalse(desk.running())
+
+    def test_a_read_only_folder_goes_as_before_and_the_answer_stays_small(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can delete in a read-only folder anyway")
+        desk, desks = self.desks()
+        runtime = desks.env("private")["XDG_RUNTIME_DIR"]
+        tmp = desks.env("private")["TMPDIR"]
+        for root in (runtime, tmp):
+            ro = os.path.join(root, "cache", "mod")
+            os.makedirs(ro)
+            for i in range(500):
+                open(os.path.join(ro, "f%03d" % i), "w").close()
+            os.chmod(ro, 0o500)
+            os.chmod(os.path.dirname(ro), 0o500)
+        # TemporaryDirectory removed a read-only folder in the runtime folder; the stop answered one path per file.
+        self.assertEqual(desks.stop("private"), {"running": False, "stopped": True, "desk": "private"})
+        self.assertFalse(os.path.lexists(runtime))
+        self.assertFalse(os.path.lexists(tmp))
+
+    def test_what_cannot_go_is_named_in_a_short_list(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can read an unreadable folder")
+        desk, desks = self.desks()
+        tmp = desks.env("private")["TMPDIR"]
+        locked = [os.path.join(os.path.realpath(tmp), "locked%03d" % i) for i in range(100)]
+        for path in locked:
+            os.mkdir(path, 0o000)
+
+        def unlock():
+            for path in locked:
+                if os.path.isdir(path):
+                    os.chmod(path, 0o700)
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.addCleanup(unlock)
+        out = desks.stop("private")
+        self.assertLessEqual(len(out["left"]), 20, "a hundred paths are not all named")
+        self.assertEqual(out["left"][-1], os.path.realpath(tmp), "the folder stands for the rest")
+        self.assertTrue(set(out["left"][:-1]) <= set(locked))
+
+    def test_a_link_in_the_temp_folder_place_is_removed_not_followed(self):
+        outside = tempfile.mkdtemp(prefix="ov-outside-")
+        self.addCleanup(shutil.rmtree, outside)
+        with open(os.path.join(outside, "keep.txt"), "w") as f:
+            f.write("the person's, not the desk's")
+        desk, desks = self.desks()
+        tmp = desks.env("private")["TMPDIR"]
+        os.rmdir(tmp)
+        os.symlink(outside, tmp)   # an app on the desk swapped its TMPDIR for a link
+        self.addCleanup(lambda: os.path.islink(tmp) and os.unlink(tmp))
+        out = desks.stop("private")
+        self.assertTrue(os.path.isfile(os.path.join(outside, "keep.txt")), "nothing is deleted through the link")
+        self.assertFalse(os.path.lexists(tmp), "the link itself goes")
+        self.assertNotIn("left", out)
+
+
 def _gvfs_tools():
     tools = ["Xvfb", "dbus-daemon", "fusermount3"]
     return (sys.platform.startswith("linux") and os.path.exists("/dev/fuse") and os.path.exists("/usr/libexec/gvfsd-fuse")

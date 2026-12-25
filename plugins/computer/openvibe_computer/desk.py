@@ -100,10 +100,19 @@ def _unmount(path):
     return False
 
 
+# The most paths a stop answer names: a folder an app filled with what can't go must not make the answer too large for
+# the core to read (it reads a plugin's lines up to 4 MiB, and stops reading at a longer one).
+LEFT_MAX = 20
+
+
 def remove_desk_folder(root):
     """Remove a folder the desk owns, and never raise: unmount what its apps mounted there, never delete through a
-    mount or a symlink, and keep what can't go. The paths left behind ([] when it is all gone)."""
-    root = os.path.realpath(root)
+    mount or a symlink (the folder's own name included), and keep what can't go. The paths left behind ([] when it is
+    all gone; at most LEFT_MAX, the folder itself standing for the rest)."""
+    root = os.path.abspath(root)
+    # Only the folder's parent is resolved (the mount list names real paths): an app on the desk can swap the folder
+    # itself for a link, and what the link points to is not the desk's.
+    root = os.path.join(os.path.realpath(os.path.dirname(root)), os.path.basename(root))
     if not hasattr(os, "O_DIRECTORY") or not {os.open, os.stat, os.unlink, os.rmdir} <= os.supports_dir_fd:
         shutil.rmtree(root, ignore_errors=True)   # desks run on Linux and macOS, which both have these
         return [root] if os.path.lexists(root) else []
@@ -115,39 +124,27 @@ def remove_desk_folder(root):
     left = []
     flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
 
-    def empty(fd, path, dev):
+    def writable(fd, op):
+        # A folder an app made read-only (a module cache, chmod -R a-w): make the open folder the desk's own writable
+        # again and try once more, as TemporaryDirectory's cleanup did.
         try:
-            entries = [e.name for e in os.scandir(fd)]
+            op()
+        except PermissionError:
+            os.fchmod(fd, stat.S_IRWXU)
+            op()
+
+    def opened(name, dir_fd, path, st):
+        """The folder open (and its names), or None when it is kept: a mount, another device, a swap, unreadable."""
+        if path in kept or st.st_dev != dev:
+            return None   # a mount: what is inside belongs to someone else
+        fd = os.open(name, flags, dir_fd=dir_fd)
+        try:
+            if os.path.samestat(st, os.fstat(fd)):
+                return [fd, path, [e.name for e in os.scandir(fd)], True]
         except OSError:
-            left.append(path)
-            return False
-        clean = True
-        for name in entries:
-            sub = os.path.join(path, name)
-            try:
-                st = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                if stat.S_ISDIR(st.st_mode):
-                    if sub in kept or st.st_dev != dev:
-                        left.append(sub)   # a mount: what is inside belongs to someone else
-                        clean = False
-                        continue
-                    sub_fd = os.open(name, flags, dir_fd=fd)
-                    try:
-                        inside = os.path.samestat(st, os.fstat(sub_fd)) and empty(sub_fd, sub, dev)
-                    finally:
-                        os.close(sub_fd)
-                    if not inside:
-                        clean = False
-                        continue
-                    os.rmdir(name, dir_fd=fd)
-                else:
-                    os.unlink(name, dir_fd=fd)
-            except FileNotFoundError:
-                pass
-            except OSError:
-                left.append(sub)
-                clean = False
-        return clean
+            pass
+        os.close(fd)
+        return None
 
     try:
         top = os.lstat(root)
@@ -155,17 +152,63 @@ def remove_desk_folder(root):
         return []
     except OSError:
         return [root]
-    if root in kept or not stat.S_ISDIR(top.st_mode):
+    if root in kept:
         return [root]
+    if not stat.S_ISDIR(top.st_mode):
+        try:
+            os.unlink(root)   # a link (or a file) in the folder's place: the name goes, what it points to stays
+            return []
+        except FileNotFoundError:
+            return []
+        except OSError:
+            return [root]
+    dev = top.st_dev
     try:
-        fd = os.open(root, flags)
+        frame = opened(root, None, root, top)
     except OSError:
+        frame = None
+    if frame is None:
         return [root]
-    try:
-        whole = os.path.samestat(top, os.fstat(fd)) and empty(fd, root, top.st_dev)
-    finally:
-        os.close(fd)
-    if whole:
+    # Depth first without recursion: a folder nested past the recursion limit must not raise RecursionError (which
+    # would end the kill switch's stop_all before the rest of its work).
+    stack = [frame]
+    while stack:
+        fd, path, names, _ = frame = stack[-1]
+        if not names:
+            stack.pop()
+            os.close(fd)
+            if not stack:
+                break
+            parent = stack[-1]
+            if frame[3]:
+                try:
+                    writable(parent[0], lambda: os.rmdir(os.path.basename(path), dir_fd=parent[0]))
+                    continue
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    left.append(path)
+            parent[3] = False
+            continue
+        name = names.pop()
+        sub = os.path.join(path, name)
+        try:
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISDIR(st.st_mode):
+                inner = opened(name, fd, sub, st)
+                if inner is None:
+                    left.append(sub)
+                    frame[3] = False
+                else:
+                    stack.append(inner)
+            else:
+                writable(fd, lambda: os.unlink(name, dir_fd=fd))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            left.append(sub)
+            frame[3] = False
+    if frame[3]:
         try:
             os.rmdir(root)
         except FileNotFoundError:
@@ -174,6 +217,8 @@ def remove_desk_folder(root):
             left.append(root)
     elif not left:
         left.append(root)
+    if len(left) > LEFT_MAX:
+        left = [path for path in left if path != root][:LEFT_MAX - 1] + [root]
     return left
 
 
