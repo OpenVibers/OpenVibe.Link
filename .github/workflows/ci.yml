@@ -120,7 +120,10 @@ jobs:
               mkdir "$cg/openvibe-link" && echo $$ > "$cg/openvibe-link/cgroup.procs"
               echo "+memory +pids +cpu +io" > "$cg/cgroup.subtree_control"
               : | "$OPENVIBE_LINK_EXE" desk-sandbox --memory-mb 256 -- /bin/sh -c "echo desk-sandbox runs >&4" 3<&0 4>&1 | cat
-              python3 plugins/computer/tests/test_shared_desks.py -v RealSharedDeskTest &&
+              python3 plugins/computer/tests/test_shared_desks.py -v RealSharedDeskTest > /tmp/shared-desks.log 2>&1; rc=$?
+              cat /tmp/shared-desks.log
+              # Both real desks ran (one desk, then two tasks side by side) and none skipped: "OK (skipped=1)" fails.
+              [ $rc = 0 ] && grep -q "^Ran 2 tests" /tmp/shared-desks.log && grep -qx OK /tmp/shared-desks.log &&
               exec python3 plugins/computer/tests/test_lent_desktops.py -v RealLentDesktopTest'
 
   build:
