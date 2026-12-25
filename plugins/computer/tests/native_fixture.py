@@ -86,7 +86,7 @@ def measure(state, command, workdir, *, desk="private", python=None, clock=time.
     record = {"schema": SCHEMA, "state": state, "status": "measured", "visible": None, "landed_on": None,
               "app_drawn_ms": None, "first_frame_ms": None, "click_ms": None}
     logs = {name: os.path.join(workdir, "%s-%s.jsonl" % (state, name)) for name in ("fixture", "cover")}
-    pids = []
+    pids, pid_of = [], {}
 
     def ms(start, end):
         return round((end - start) / 1e6, 3) if end >= start else None   # never a negative time
@@ -123,7 +123,8 @@ def measure(state, command, workdir, *, desk="private", python=None, clock=time.
                 "--size", "%dx%d" % size]
         launched[name] = clock()
         pid = command("exec", {"argv": argv, "desk": desk, "detach": True}).get("pid")
-        pids.append(pid if isinstance(pid, int) and not isinstance(pid, bool) else None)
+        pid_of[name] = pid if isinstance(pid, int) and not isinstance(pid, bool) else None
+        pids.append(pid_of[name])
         return launched[name]
 
     def shows(colour):
@@ -150,8 +151,11 @@ def measure(state, command, workdir, *, desk="private", python=None, clock=time.
                 return stop_here("unsupported", "the cover window did not cover the fixture")
         elif state == "minimized":
             asked = clock()   # a window manager that adopts the window unmaps it once too: only what follows counts
-            command("exec", {"argv": ["xdotool", "windowminimize", str(drawn["window"])], "desk": desk,
-                             "timeout_s": 5})
+            done = command("exec", {"argv": ["xdotool", "windowminimize", str(drawn["window"])], "desk": desk,
+                                    "timeout_s": 5})
+            code = (done or {}).get("exit_code")
+            if code != 0:   # the request itself failed: that says nothing about what this desk can minimize
+                return stop_here("unknown", "xdotool windowminimize did not run (exit code %r)" % (code,))
             if not wait(lambda: minimized_since(asked)):
                 return stop_here("unsupported", "nothing on this desk minimized the window")
 
@@ -162,6 +166,27 @@ def measure(state, command, workdir, *, desk="private", python=None, clock=time.
                 return stop_here("unknown", "the minimized window was mapped again before the click was measured")
             return None
 
+        def held(hit, clicked):
+            """Every window of this state was still there while the click was measured. One that logged the click was;
+            any other must still run (a process that ended took its window with it: a click then meets nothing, or the
+            fixture a cover no longer hides) and, but for the minimized fixture, stayed mapped from the click on."""
+            for name in launched:
+                if name == hit:
+                    continue
+                pid = pid_of.get(name)
+                gone = pid is None or not is_alive(pid)
+                if not gone and not (state == "minimized" and name == "fixture"):
+                    marks = [e for e in events(logs[name]) if e["event"] in ("unmapped", "mapped") and
+                             e["t"] >= launched[name]]
+                    before = [e["event"] for e in marks if e["t"] < clicked]
+                    gone = (before[-1:] == ["unmapped"] or
+                            any(e["event"] == "unmapped" for e in marks if e["t"] >= clicked))
+                if gone:
+                    record.update(landed_on="unknown", click_ms=None)
+                    return stop_here("unknown", "the %s window ended or was unmapped before the click was measured"
+                                     % name)
+            return None
+
         record["visible"] = shows(FIXTURE)
         clicked = clock()
         command("input", {"action": "click", "x": cx, "y": cy, "desk": desk})
@@ -170,7 +195,7 @@ def measure(state, command, workdir, *, desk="private", python=None, clock=time.
         if hit:
             record["landed_on"] = hit
             record["click_ms"] = ms(clicked, first(hit, "click", since=clicked)["t"])
-            return remapped() or record
+            return remapped() or held(hit, clicked) or record
         # No window of the fixture's logged the click. "nothing" needs the desk to say the pointer is over a window
         # that is not one of them (its background); a silence alone is not a result.
         try:
@@ -185,7 +210,7 @@ def measure(state, command, workdir, *, desk="private", python=None, clock=time.
             record["landed_on"] = "unknown"
             return stop_here("unknown", "no window confirmed the click and the desk did not say where it landed")
         record["landed_on"] = "nothing"   # the desk's background, not a window of the fixture's
-        return remapped() or record
+        return remapped() or held(None, clicked) or record
     finally:
         command("desk", {"action": "stop", "desk": desk})
         if None in pids:   # a start without a pid: nothing here can check that it ended

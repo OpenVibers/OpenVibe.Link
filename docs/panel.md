@@ -86,3 +86,12 @@ the plugin already offers, and it cannot raise the computer's level.
 what that means (the capability's `confirm` text); the first-run answer never turns them on. They were gated until
 the 11-05 review's fixes landed (Link #102-#104, 2026-11-06); [computer.md](computer.md) says what a program run at
 `trusted` can reach. At level `observe` nothing can be turned on from the panel: the level is set on the machine.
+
+## Analytics
+
+Link's desktop window can report one anonymous page event (`site: openvibe.link`, `route: /panel`, `client_class:
+link`, `device_class: desktop`, `kind: page`) to the network's analytics ingest each time the panel page opens. It is
+off by default: `config.json` must set `analytics.enabled`, and the bearer token is read from
+`analytics.token_env` (default `OPENVIBE_ANALYTICS_TOKEN`) in the daemon's environment, never from the config file.
+The default endpoint is `https://openvibe.network/api/v1/analytics/ingest`. Without the token the panel still runs
+and nothing is sent; a failed send never affects the window.
