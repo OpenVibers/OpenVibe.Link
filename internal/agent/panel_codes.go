@@ -391,12 +391,28 @@ func (s *codesTaskState) list() []panel.CodesTask {
 	for _, t := range s.tasks {
 		ct := panel.CodesTask{ID: t.ID, Title: t.Title, Folder: shortHome(t.Folder, s.home), Agent: t.Agent,
 			State: t.State, StartedAt: t.StartedAt}
-		if strings.HasPrefix(t.ID, "tsk_") {
-			ct.URL = codesURL + url.PathEscape(t.ID)
-		}
+		ct.URL = codesTaskPage(t)
 		out = append(out, ct)
 	}
 	return out
+}
+
+// pageForJob is the Codes page of the task this job id runs or ran, "" when no task here has one.
+func (s *codesTaskState) pageForJob(jobID string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t := s.byJobLocked(jobID); t != nil {
+		return codesTaskPage(t)
+	}
+	return ""
+}
+
+// codesTaskPage is a task's page on OpenVibe.Codes; only a task Codes named (tsk_…) has one.
+func codesTaskPage(t *codesTaskRecord) string {
+	if strings.HasPrefix(t.ID, "tsk_") {
+		return codesURL + url.PathEscape(t.ID)
+	}
+	return ""
 }
 
 func (s *codesTaskState) findLocked(id string) *codesTaskRecord {

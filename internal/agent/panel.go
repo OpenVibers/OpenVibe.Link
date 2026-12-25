@@ -373,8 +373,8 @@ func (n *Agent) panelState() panel.State {
 		Shares:       n.panelShares(st),
 		Codes:        n.panelCodes(),
 	}
+	out.Activity = n.panelActivity(st)
 	n.mu.Lock()
-	out.Activity = append([]panel.Activity(nil), n.activity...)
 	out.FirstRun = n.panelFirst == nil || !n.panelFirst.Answered
 	out.Clipboard = n.panelClipboard
 	out.AutoAccept = n.panelAutoAccept
@@ -402,7 +402,7 @@ func (n *Agent) panelRunning(st Status) []panel.Running {
 			Detail: "Waiting for your approval", StartedAt: time.UnixMilli(a.At).UTC()})
 	}
 	for _, j := range st.Jobs {
-		r := panel.Running{ID: "job:" + j.ID, Kind: "agent", Title: j.Function, Detail: j.State}
+		r := panel.Running{ID: runningJobID(j.ID), Kind: "agent", Title: j.Function, Detail: j.State}
 		if j.StartedMS > 0 {
 			r.StartedAt = time.UnixMilli(j.StartedMS).UTC()
 		}
@@ -657,12 +657,15 @@ func (n *Agent) addActivity(text string) {
 	n.appendActivityLocked(text)
 }
 
-func (n *Agent) appendActivityLocked(text string) {
+func (n *Agent) appendActivityLocked(text string) { n.appendLineLocked(text, "") }
+
+// appendLineLocked records a line; job is the accepted job an assignment receipt is about, "" for any other line.
+func (n *Agent) appendLineLocked(text, job string) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return
 	}
-	n.activity = append([]panel.Activity{{At: time.Now().UTC(), Text: text}}, n.activity...)
+	n.activity = append([]activityLine{{Activity: panel.Activity{At: time.Now().UTC(), Text: text}, job: job}}, n.activity...)
 	if len(n.activity) > 30 {
 		n.activity = n.activity[:30]
 	}

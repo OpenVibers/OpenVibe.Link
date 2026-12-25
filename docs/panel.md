@@ -73,6 +73,11 @@ another machine sending an id already in use gets a refused receipt of its own. 
 was not ready or shutting down is not remembered, so its next frame is decided again and writes its own receipt. The
 prompt, folder and other
 arguments are never repeated there.
+An accepted receipt links to its work, read again on every `state`: `watch` is its Codes task's page (a task Codes
+named, `https://openvibe.codes/tasks/tsk_…`, kept after it ends), and `stop`, only while the worker has the job
+admitted or running, is the Running id that `POST /panel/api/running/:id/stop` takes, the same stop as Running's. A
+refused receipt has neither, even when another job holds its id, and a later accepted receipt for the same id takes
+the links from an older line. The window shows them as Watch and Stop on the line.
 
 `codes` is the desktop's Codes module: `agents` are the coding CLIs on this machine, read the way OpenVibe.Codes reads
 them (installed on PATH, signed in by the CLI's own login file, the version the binary reports); `tasks` are the jobs

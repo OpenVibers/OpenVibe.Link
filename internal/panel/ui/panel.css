@@ -135,6 +135,9 @@ a.lk-btn.is-primary { color: var(--on-accent); }
 .lk-activity li { display: grid; grid-template-columns: 74px minmax(0, 1fr); gap: 10px; padding: 7px 0; border-top: 1px solid var(--line); font-size: 13px; }
 .lk-activity li:first-child { border-top: 0; }
 .lk-activity time { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.lk-activity span { overflow-wrap: anywhere; }
+.lk-activity .lk-act-links { grid-column: 2; display: flex; flex-wrap: wrap; gap: 8px; }
+@media (pointer: coarse) { .lk-activity .lk-btn { min-height: 44px; } }
 
 .lk-foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; color: var(--muted); font-size: 13px; }
 

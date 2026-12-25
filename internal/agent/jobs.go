@@ -132,7 +132,7 @@ func (n *Agent) job(r protocol.JobRequest) {
 	}
 	answer, accepted, fresh := n.jobs.decide(r, "")
 	if fresh {
-		n.addActivity(assignmentReceipt(r, "", receiptHost(), answer))
+		n.addReceipt(assignmentReceipt(r, "", receiptHost(), answer), r.Job.ID, accepted)
 	}
 	if nk, ok := answer.(protocol.Nack); ok {
 		n.log.Info("job refused", "id", r.Job.ID, "class", r.Job.Class, "reason", nk.Message, "err", r.Err)
@@ -185,7 +185,7 @@ func (n *Agent) jobRelayed(r protocol.JobRequest, source relaySource) error {
 	}
 	answer, accepted, fresh := n.jobs.decide(r, source.to)
 	if fresh {
-		n.addActivity(assignmentReceipt(handed, source.to, receiptHost(), answer))
+		n.addReceipt(assignmentReceipt(handed, source.to, receiptHost(), answer), id, accepted)
 	}
 	if !accepted {
 		if !fresh && !sentBefore() {

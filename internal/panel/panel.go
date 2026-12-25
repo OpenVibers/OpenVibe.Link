@@ -103,6 +103,10 @@ type Earnings struct {
 type Activity struct {
 	At   time.Time `json:"at"`
 	Text string    `json:"text"`
+	// Watch and Stop link an accepted assignment receipt to its work: Watch is its Codes task's page, and Stop, only
+	// while the job runs here, is the running id POST running/:id/stop takes.
+	Watch string `json:"watch,omitempty"`
+	Stop  string `json:"stop,omitempty"`
 }
 
 // CodesAgent is one coding-agent CLI on this computer: ready, needs signing in (Hint is the command), or missing
