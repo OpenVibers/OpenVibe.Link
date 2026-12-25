@@ -54,7 +54,9 @@ class SharedDeskHostTest(unittest.TestCase):
     def test_it_offers_browser_desks_and_nothing_of_the_machine(self):
         msgs = self.boot(desk_memory_mb=768, desk_pids=99999)
         caps = msgs[0]["capabilities"]
-        self.assertEqual(list(caps), ["desk"], "no files, terminal, screen, input, probe or main browser")
+        self.assertEqual(list(caps), ["desk", "platform"], "no files, terminal, screen, input, probe or main browser")
+        self.assertEqual({k: s["status"] for k, s in caps["platform"]["surfaces"].items()}, {"desk_browser": "limited"},
+                         "what the OS allows, for the lent desk only")
         self.assertEqual((caps["desk"]["kinds"], caps["desk"]["isolation"], caps["desk"]["profiles"], caps["desk"]["egress"]),
                          (["browser"], "sandbox", False, "public"))
         self.assertEqual(caps["desk"]["limits"], {"memory_mb": 768, "cpu_millis": 1000, "disk_mb": 512, "pids": 8192})
