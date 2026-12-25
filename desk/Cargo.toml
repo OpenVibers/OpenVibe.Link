@@ -9,6 +9,8 @@ license = "AGPL-3.0-only"
 # The live screen (`ov-desk stream`): OpenH264 built from source, BSD-2-Clause; 0.9.9 and its sys crate pinned.
 openh264 = "=0.9.9"
 openh264-sys2 = "=0.9.9"
+# The `done {…}` line `ov-desk stream` writes when it ends (and the plugin's pipe on Linux).
+serde_json = "1"
 
 # Everything else runs on Linux so far: X11 capture and input (MIT-SHM, XTest), the JPEG shots, the plugin's pipe, the
 # browser relay and `ov-desk publish`.
@@ -16,7 +18,6 @@ openh264-sys2 = "=0.9.9"
 x11rb = { version = "0.13", features = ["shm", "xtest"] }
 libc = "0.2"
 libloading = "0.8"
-serde_json = "1"
 base64 = "0.22"
 jpeg-encoder = { version = "0.6", features = ["simd"] }
 # `ov-desk publish` (Link v0.77): WebRTC by str0m (MIT/Apache-2.0, sans-IO, no async runtime). The crypto backend is a
@@ -26,7 +27,7 @@ ureq = { version = "2", default-features = false, features = ["tls"] }
 
 # Windows capture for `ov-desk stream` (plan 306): DXGI Desktop Duplication, which hands over only the rows that changed.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
 [features]
 aws-lc = ["str0m/aws-lc-rs"]

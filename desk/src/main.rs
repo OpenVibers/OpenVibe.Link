@@ -2,7 +2,7 @@
 //! desk-display`, internal/deskdisplay) exactly, so the computer plugin can run either:
 //!
 //!   ov-desk desk-display WIDTH HEIGHT APPS_JSON     (the plugin's pipe on fds 3 and 4)
-//!   ov-desk stream [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500]   (live H.264 on stdout)
+//!   ov-desk stream [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500] [-skip-still]   (live H.264 on stdout)
 //!   ov-desk bench [-display :97] [-seconds 60] [-fps 30] [-width 0] [-moves 2000]
 //!
 //! Why Rust (2026-11-17, the owner: "use rust … for the most ultimate maximized optimized efficient agent workers"): on
@@ -16,6 +16,7 @@ mod display;
 mod annexb;
 #[cfg(unix)]
 mod browser;
+mod damage;
 #[cfg(windows)]
 mod dxgi;
 #[cfg(unix)]
@@ -34,16 +35,16 @@ use std::os::fd::FromRawFd;
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
-const USAGE: &str = "usage: ov-desk stream [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500] [-seconds 0]\n";
+const USAGE: &str = "usage: ov-desk stream [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500] [-seconds 0] [-skip-still]\n";
 #[cfg(unix)]
-const USAGE: &str = "usage: ov-desk desk-display WIDTH HEIGHT APPS_JSON\n       ov-desk stream [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500] [-seconds 0]\n       ov-desk bench [-display :0] [-seconds 10] [-fps 30] [-width 0] [-moves 2000]\n";
+const USAGE: &str = "usage: ov-desk desk-display WIDTH HEIGHT APPS_JSON\n       ov-desk stream [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500] [-seconds 0] [-skip-still]\n       ov-desk bench [-display :0] [-seconds 10] [-fps 30] [-width 0] [-moves 2000]\n";
 
 #[cfg(unix)]
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|x| x == name).and_then(|i| args.get(i + 1)).cloned()
 }
 
-#[cfg(unix)]
+/// The p-th share (0..1) of v, sorted; 0 for none. `bench` and the `done` line of `stream` use it.
 fn pct(v: &[f64], p: f64) -> f64 {
     if v.is_empty() { return 0.0; }
     let mut s = v.to_vec();
@@ -51,11 +52,31 @@ fn pct(v: &[f64], p: f64) -> f64 {
     s[(p * (s.len() - 1) as f64) as usize]
 }
 
+/// The whole process's CPU time so far in ms (user and system) and its peak memory in KB.
 #[cfg(unix)]
 fn rusage() -> (f64, i64) {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
     ((ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) as f64 * 1000.0 + (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) as f64 / 1000.0, ru.ru_maxrss)
+}
+
+/// The same on Windows, for the `done` line of `stream`: kernel and user time (100 ns units) and the peak working set.
+/// A call Windows refuses counts as 0.
+#[cfg(windows)]
+fn rusage() -> (f64, i64) {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let ticks = |t: FILETIME| ((t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64) as f64 / 10_000.0;
+    let (mut created, mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    let cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let mut mem = PROCESS_MEMORY_COUNTERS { cb, ..Default::default() };
+    unsafe {
+        let me = GetCurrentProcess();
+        let cpu = if GetProcessTimes(me, &mut created, &mut exited, &mut kernel, &mut user).is_ok() { ticks(kernel) + ticks(user) } else { 0.0 };
+        let peak = if GetProcessMemoryInfo(me, &mut mem, cb).is_ok() { (mem.PeakWorkingSetSize / 1024) as i64 } else { 0 };
+        (cpu, peak)
+    }
 }
 
 /// One picture of an X display, as the computer plugin's `screen` sends it (Link v0.78): JPEG at most max_width wide and
@@ -150,4 +171,21 @@ fn main() {
         _ => { eprint!("{USAGE}"); 2 }
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    /// The `done` line's CPU and memory come from this process on every platform (getrusage, or GetProcessTimes and the
+    /// peak working set on Windows), not a 0 standing in for them.
+    #[test]
+    fn rusage_measures_this_process() {
+        let (cpu0, peak) = super::rusage();
+        assert!(peak > 1024, "peak memory {peak} KB");
+        let start = std::time::Instant::now();
+        let mut x = 1u64;
+        while super::rusage().0 <= cpu0 && start.elapsed() < std::time::Duration::from_secs(5) {
+            for _ in 0..100_000 { x = std::hint::black_box(x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1)); }
+        }
+        assert!(super::rusage().0 > cpu0, "no CPU time counted after {:?} of work", start.elapsed());
+    }
 }
