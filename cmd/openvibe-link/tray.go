@@ -58,6 +58,7 @@ type trayView struct {
 	Header  string // the first, disabled menu line
 	Level   string // the computer plugin's level, "" without it
 	Stopped bool
+	Online  bool
 	Waiting []agent.Approval
 	Panel   string // the machines page on the Bot this Link is paired with, "" if unknown
 }
@@ -72,6 +73,7 @@ func viewOf(st *agent.Status, list []agent.Approval, err error) trayView {
 		v.Level = lv
 	}
 	v.Stopped = st.Latch.Local || st.Latch.Remote || st.Latch.Computer
+	v.Online = st.Link.Connected
 	link := "offline"
 	if st.Link.Connected {
 		link = "online"
@@ -137,6 +139,24 @@ func slotLabel(a agent.Approval) string {
 type traySlot struct {
 	Label    string
 	Approval agent.Approval
+	// Held: a stop is latched, so Approve is off (the Link refuses it too) and only Deny answers here.
+	Held bool
+	// Browser is "Answer in a browser" for a machine's request while stopped or offline: the machines page of the
+	// Bot this Link is paired with, never an address the request carried. "" for none.
+	Browser string
+}
+
+// trayHeldNote heads a notification raised while a stop is latched.
+const trayHeldNote = "Stopped: Approve waits until you resume. Deny still works."
+
+// slotFor is one waiting request's menu line, its buttons as the stop and the link allow them now (the phone's
+// "Stop agents on this phone" and its "Answer in a browser" work the same way).
+func slotFor(v trayView, a agent.Approval) traySlot {
+	s := traySlot{Label: slotLabel(a), Approval: a, Held: v.Stopped}
+	if a.Plugin == "machine-access" && (v.Stopped || !v.Online) && v.Panel != "" {
+		s.Browser = v.Panel
+	}
+	return s
 }
 
 // trayUI is the notification-area side (systray on Linux and Windows; a fake in tests).
@@ -238,14 +258,18 @@ func (t *trayCore) tick() trayView {
 		t.note.Close(id)
 	}
 	for _, a := range fresh {
-		t.note.Ask(a, "")
+		if v.Stopped {
+			t.note.Ask(a, trayHeldNote)
+		} else {
+			t.note.Ask(a, "")
+		}
 	}
 	slots := make([]traySlot, 0, traySlots)
 	for i, a := range v.Waiting {
 		if i == traySlots {
 			break
 		}
-		slots = append(slots, traySlot{Label: slotLabel(a), Approval: a})
+		slots = append(slots, slotFor(v, a))
 	}
 	t.ui.SetIcon(v.State)
 	t.ui.SetTooltip(v.Tooltip)
@@ -468,6 +492,18 @@ func forwardTrayClicks(clicks <-chan struct{}, answers chan<- trayAnswer, nonce 
 		for range clicks {
 			select {
 			case answers <- trayAnswer{ID: nonce, Approved: approved}:
+			default:
+			}
+		}
+	}()
+}
+
+// forwardTrayOpens is forwardTrayClicks for "Answer in a browser": the address is the one drawn with the item.
+func forwardTrayOpens(clicks <-chan struct{}, opens chan<- string, u string) {
+	go func() {
+		for range clicks {
+			select {
+			case opens <- u:
 			default:
 			}
 		}
