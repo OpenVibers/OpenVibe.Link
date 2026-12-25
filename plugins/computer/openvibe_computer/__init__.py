@@ -1462,7 +1462,13 @@ class Computer(Plugin):
                 self._check_identity()
                 with self._desk_lifecycle_lock(name):
                     # A running desk must never be rebound to a different kept profile.
-                    active = self.desks.status(name).get("running")
+                    now = self.desks.status(name)
+                    active = now.get("running")
+                    # A running desk is handed back only at the size asked for: a different screen would put every
+                    # click in the wrong place. Asking for no size takes the desk as it runs.
+                    if active and any(v.get(k) is not None and now.get(k) != size for k, size in (("width", width), ("height", height))):
+                        raise Fault("not_ready", "%s already runs at %sx%s: stop it first to start it at another size"
+                                    % (what, now.get("width"), now.get("height")))
                     old = self.desk_profiles.get(name)
                     if getattr(self.desk_browsers.get(name), "retired", False):
                         raise Fault("not_ready", "stop this desk again before restarting its browser")

@@ -599,6 +599,16 @@ only where both are on.
   round trip) is 0.04 ms either way. The same crate is where native capture goes next: Windows, macOS and Wayland. The plugin trusts
   nothing the helper answers beyond its shape, its size (32 MB) and its time. `browser` on a desktop is refused (its
   browser is a window there), as are `exec`, `fs`, `screen_stream` and everything else of the machine.
+- **One protocol, one screen.** Each helper's ready message names its protocol (`proto: 1`) and the screen X opened
+  (`width`, `height`, as the X server says it; the Python helper asks `xdotool getdisplaygeometry` and does not start
+  when it cannot). The plugin ends a helper of another protocol ("install the Link and ov-desk from the same release"),
+  one that names its protocol but not both `width` and `height`, and one whose screen is not the size it asked for, since
+  every click is scaled to that size. Its status says `screen: "verified"`. A helper from before the protocol says
+  none of `proto`, `width` and `height`: it is taken as speaking 1 and its status says `screen: "unknown"`, never
+  verified. One without `proto` that does say a size is held to the same rule: missing one of the two, not a whole
+  number above 0, or not the size asked for, it is ended; else it too is `"unknown"`. A `desk start` on any desk
+  that already runs takes it back only at the size asked for: one without `width` and `height` takes it as it runs, and
+  another size is refused (`not_ready`, "stop it first") instead of quietly handing back the old screen.
 - **What `describe` says.** `desk.kinds` lists `desktop` when it is lent and the machine has everything a desktop needs
   (else only `browser`, and starting one says what is missing), with `window_manager` and `desktop_limits`. A desktop
   counts as a whole desk against `max_desks`.
