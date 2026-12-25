@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/access"
+	linkanalytics "github.com/OpenVibers/OpenVibe.Link/internal/analytics"
 	"github.com/OpenVibers/OpenVibe.Link/internal/codesrunner"
 	"github.com/OpenVibers/OpenVibe.Link/internal/config"
 	"github.com/OpenVibers/OpenVibe.Link/internal/connect"
@@ -77,12 +78,13 @@ type Options struct {
 
 // Agent is a running device agent.
 type Agent struct {
-	opt   Options
-	mic   *video.MicSource // the camera stream's microphone (video.audio), or nil
-	log   *slog.Logger
-	latch *safety.Latch
-	dedup *safety.Dedup
-	jobs  *jobs
+	opt       Options
+	mic       *video.MicSource // the camera stream's microphone (video.audio), or nil
+	log       *slog.Logger
+	analytics *linkanalytics.Reporter
+	latch     *safety.Latch
+	dedup     *safety.Dedup
+	jobs      *jobs
 	// worker runs function jobs; nil unless config.worker is enabled on Linux and its boot-time probe passed.
 	worker *worker.Worker
 	// fleet is what this machine's coding agents have left (Codes C9c): the Codes runner's own logins probe, sent
@@ -258,9 +260,16 @@ func New(opt Options) (*Agent, error) {
 	if err != nil {
 		opt.Log.Error("latch", "err", err)
 	}
+	var reporter *linkanalytics.Reporter
+	if opt.Config != nil && opt.Config.Analytics.Enabled {
+		reporter, err = linkanalytics.NewReporter(opt.Config.Analytics, os.Getenv, opt.Log)
+		if err != nil {
+			opt.Log.Warn("analytics off: invalid configuration", "err", err)
+		}
+	}
 	panelOff, panelFirst := loadPanel(opt.Paths.StateDir, opt.Creds != nil)
 	panelClipboard, panelAutoAccept := loadPanelSettings(opt.Paths.StateDir)
-	n := &Agent{opt: opt, log: opt.Log, latch: latch, dedup: safety.NewDedup(commandAnswersKept, commandAnswerTTL),
+	n := &Agent{opt: opt, log: opt.Log, analytics: reporter, latch: latch, dedup: safety.NewDedup(commandAnswersKept, commandAnswerTTL),
 		jobs: newJobs(nil), telemetry: map[string]map[string]any{}, telemMS: 500, approvals: map[string]Approval{}, inputs: map[string]bool{},
 		panelOff: panelOff, panelFirst: panelFirst, panelClipboard: panelClipboard, panelAutoAccept: panelAutoAccept, localAgents: loadLocalAgents(opt.Paths.StateDir), relayWaiting: map[string]chan relayReply{}, relayOpening: map[string]chan relayOpened{}, relaySessions: map[string]*machineRelay{}, relaySources: map[string]relaySource{}, agentResults: map[string]chan string{}, remoteJobs: map[string]string{}}
 	home, _ := os.UserHomeDir()

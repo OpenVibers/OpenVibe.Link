@@ -48,7 +48,7 @@ computer's models** for the machine on openvibe.link/machines.
 
 | key | default | meaning |
 |---|---|---|
-| `endpoint` | the first that answers above | the model server's OpenAI-compatible base, without `/v1` |
+| `endpoint` | the first that answers above | the model server's OpenAI-compatible base, without `/v1`; loopback, private or link-local only (a public host is refused before any connection) |
 | `models` | everything the server lists | the models you offer (a list) |
 | `max_tokens` | `2048` | the most one reply may be (at most 32768) |
 | `timeout_s` | `180` | how long one reply may take (at most 900) |
@@ -77,6 +77,14 @@ to the shared node and to people's own machines). Name them in the plugin's `ser
   connection, as before.
 - **Health:** the plugin waits for `/health`, restarts a server that exits (with a backoff), and stops them all when it
   stops. Its status says what each model is doing: fetching, starting, ready, or why not.
+- **Fit (plan 243):** the plugin measures before it does anything heavy. A download that would leave less than 512 MB
+  free on the disk is not started (the size is the catalog's, or the server's Content-Length; a download that grows
+  past it is stopped), and a model whose file is larger than the memory free now (`MemAvailable`) is not started:
+  its weights would be read from the disk over and over. Either is a `problem` in words, and nothing is left behind.
+  Each entry of `ai.serving` in `describe` carries `fit`: `file_mb`, `memory_free_mb` and `disk_free_mb` measured when
+  it started (or when it was refused), `rss_mb` (the memory its `llama-server` holds now) while it runs, and `fits`.
+  Only numbers measured on this machine are sent; one it cannot read (memory on a system without `/proc`) is left out.
+  Bot passes them on to OpenVibe.AI with the rest of the machine's status.
 - **Routing:** the `ai` command routes by model alias to that model's server; `models` narrows which of the ready ones
   are offered.
 
@@ -188,7 +196,12 @@ says `ai.embed: true`. OpenVibe.AI uses it to run embeddings on the shared node 
 `{"image": base64}` (a data URL is fine; at most 2 MB, 8 images per request) for a model that embeds images, such as CLIP.
 `extra_endpoints` (at most 4 bases) names more OpenAI-compatible servers on the machine, each answering the models it
 lists: Vision's CLIP server (`npm run clip-server` in OpenVibe.Vision, `http://127.0.0.1:7997`) beside Ollama gives
-`clip-vit-b-32`, and its requests go to it even while Ollama is down.
+`clip-vit-b-32`, and its requests go to it even while Ollama is down. Both `endpoint` and `extra_endpoints` must be on
+this machine's own network (loopback, private or link-local); a public address is refused before contact, never tried
+as an external fallback. Discovery, chat and embeddings never follow a redirect or proxy off an approved local server
+(a redirect is refused) while model/build downloads keep their separate provisioning transport. The whole config is
+validated before any setting or readiness changes, so a refused config leaves the accepted one in place. Turning on an
+own model never turns on the network offer, and the desktop/browser plugins have separate controls and permissions.
 
 ## Machine pools (Linux)
 
