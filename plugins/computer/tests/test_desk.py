@@ -69,7 +69,8 @@ class FakeProc:
 
 
 class DeskModuleTest(unittest.TestCase):
-    def make(self, have=("Xvfb", "dbus-daemon", "metacity"), displays=range(90, 100), bus_address=None, break_wm=False):
+    def make(self, have=("Xvfb", "dbus-daemon", "metacity"), displays=range(90, 100), bus_address=None, break_wm=False,
+             **kw):
         self.started = []
         sockets = set()
 
@@ -85,7 +86,7 @@ class DeskModuleTest(unittest.TestCase):
                 p.stdout = io.StringIO(bus_address(address) + "\n")
             return p
         desk = PrivateDesk(which=lambda n: "/usr/bin/" + n if n in have else None, popen=popen, sleep=lambda s: None,
-                           exists=lambda path: path in sockets, base_env=HOST_SESSION, displays=displays)
+                           exists=lambda path: path in sockets, base_env=HOST_SESSION, displays=displays, **kw)
         desk._kill = lambda proc: setattr(proc, "code", -15)
         self.addCleanup(desk.stop)
         return desk
@@ -140,6 +141,88 @@ class DeskModuleTest(unittest.TestCase):
             failing.start()
         self.assertFalse(os.path.exists(self.started[0].kw["env"]["XDG_RUNTIME_DIR"]))
         self.assertTrue(all(p.code is not None for p in self.started))
+
+    A11Y_TOOLS = ("Xvfb", "dbus-daemon", "dbus-send", "metacity", "at-spi2-registryd")
+
+    def registry(self, answer="   boolean true\n", code=0):
+        """dbus-send's answer to NameHasOwner(org.a11y.atspi.Registry), recorded; an exception is raised as is."""
+        self.asked = []
+
+        def run(argv, **kw):
+            self.asked.append((argv, kw))
+            if isinstance(answer, BaseException):
+                raise answer
+            return subprocess.CompletedProcess(argv, code, answer, "")
+        return run
+
+    def test_accessibility_runs_on_the_desks_own_bus_only_when_asked(self):
+        desk = self.make(have=self.A11Y_TOOLS, run=self.registry())
+        self.assertFalse(desk.start()["accessibility"], "off by default")
+        self.assertEqual([os.path.basename(p.argv[0]) for p in self.started], ["Xvfb", "dbus-daemon", "metacity"])
+        env = desk.env()
+        self.assertEqual(env["NO_AT_BRIDGE"], "1")
+        self.assertNotIn("AT_SPI_BUS_ADDRESS", env)
+        desk.stop()
+
+        wanted = [True]
+        desk = self.make(have=self.A11Y_TOOLS, run=self.registry(), accessibility=lambda: wanted[0])
+        st = desk.start()
+        self.assertTrue(st["accessibility"], st)
+        self.assertEqual([os.path.basename(p.argv[0]) for p in self.started],
+                         ["Xvfb", "dbus-daemon", "dbus-daemon", "at-spi2-registryd", "metacity"])
+        env = desk.env()
+        runtime = env["XDG_RUNTIME_DIR"]
+        own = "unix:path=%s,guid=%s" % (os.path.join(runtime, "a11y"), "a" * 32)
+        self.assertEqual(env["AT_SPI_BUS_ADDRESS"], own, "the desk's apps publish to the desk's own bus")
+        self.assertNotIn("NO_AT_BRIDGE", env)
+        self.assertNotIn("ATSPI_BUS_ADDRESS", env, "never the owner's")
+        registryd = self.started[3]
+        self.assertEqual(registryd.argv, ["/usr/bin/at-spi2-registryd"])
+        self.assertTrue(registryd.kw["start_new_session"], "its own process group, ended by handle")
+        self.assertEqual(registryd.kw["env"]["AT_SPI_BUS_ADDRESS"], own)
+        self.assertEqual(registryd.kw["env"]["DISPLAY"], env["DISPLAY"])
+        argv, _ = self.asked[0]
+        self.assertEqual(argv[1], "--bus=" + own, "readiness is asked of the desk's own bus")
+        self.assertEqual(argv[-1], "string:org.a11y.atspi.Registry")
+        self.assertEqual(desk.start()["accessibility"], True)
+        self.assertEqual(len(self.started), 5, "a second start keeps the running desk's registry, not a second one")
+        desk.stop()
+        self.assertTrue(all(p.code is not None for p in self.started), "the registry and its bus end with the desk")
+        self.assertFalse(os.path.exists(runtime))
+
+        wanted[0] = False   # the switch is read at each start
+        self.assertFalse(desk.start()["accessibility"])
+        self.assertEqual(desk.env()["NO_AT_BRIDGE"], "1")
+
+    def test_a_registry_that_does_not_answer_is_no_accessibility(self):
+        for run in (self.registry("   boolean false\n"), self.registry("", code=1),
+                    self.registry(OSError("no dbus-send")), self.registry(subprocess.TimeoutExpired("dbus-send", 2))):
+            ticks = iter(range(10 ** 6))   # each look at the clock is a second later: the wait runs out, not hangs
+            desk = self.make(have=self.A11Y_TOOLS, run=run, accessibility=True, clock=lambda: next(ticks))
+            st = desk.start()
+            self.assertTrue(st["running"])
+            self.assertFalse(st["accessibility"], "an error or a no is never read as a running registry")
+            self.assertEqual([name for name, _ in desk.procs], ["Xvfb", "dbus-daemon", "metacity"])
+            self.assertTrue(all(p.code is not None for p in self.started[2:4]), "its bus and registry were ended")
+            env = desk.env()
+            self.assertEqual(env["NO_AT_BRIDGE"], "1")
+            self.assertNotIn("AT_SPI_BUS_ADDRESS", env)
+            desk.stop()
+        def popen(argv, **kw):
+            if argv[0].endswith("at-spi2-registryd"):
+                raise OSError("fixture registry cannot start")
+            return real(argv, **kw)
+        desk = self.make(have=self.A11Y_TOOLS, run=self.registry(), accessibility=True)
+        real, desk.popen = desk.popen, popen
+        st = desk.start()
+        self.assertEqual((st["running"], st["accessibility"]), (True, False))
+        self.assertIsNotNone(self.started[2].code, "the accessibility bus it started for the registry was ended")
+        desk.stop()
+        for missing in ("at-spi2-registryd", "dbus-send"):
+            desk = self.make(have=tuple(t for t in self.A11Y_TOOLS if t != missing), run=self.registry(), accessibility=True)
+            self.assertFalse(desk.start()["accessibility"], missing)
+            self.assertEqual(len(self.started), 3, missing)
+            desk.stop()
 
     @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("dbus-daemon") and shutil.which("dbus-send"),
                          "needs the Linux D-Bus test tools (not a host display)")
@@ -389,6 +472,29 @@ class DeskPluginTest(unittest.TestCase):
         caps = self.boot("trusted")[0]["capabilities"]
         self.assertEqual(caps["desk"], {"level": "trusted", "window_manager": "metacity", "input": True, "screen": True,
                                         "named": True, "max_desks": default_max_desks(), "kinds": ["desktop", "browser"], "profiles": True})
+
+    def test_desk_accessibility_is_off_by_default_and_never_for_a_lent_desk(self):
+        caps = self.boot("trusted")[0]["capabilities"]
+        self.assertNotIn("accessibility", caps["desk"])
+        self.assertFalse(self.plugin.desk_accessibility)
+        caps = self.boot("trusted", desk_accessibility=True)[0]["capabilities"]
+        self.assertEqual(caps["desk"]["accessibility"], "unavailable", "asked for, but this machine has no registry")
+        self.desk.registryd = lambda: "/usr/libexec/at-spi2-registryd"
+        config = {"level": "trusted", "roots": [tempfile.gettempdir()], "notify": False, "desk_accessibility": True}
+        self.assertEqual(self.plugin.describe(config)["desk"]["accessibility"], "at-spi")
+        for bad in ("yes", 1):
+            with self.assertRaises(Fault) as e:
+                self.plugin._configure(dict(config, desk_accessibility=bad))
+            self.assertEqual(e.exception.code, "bad_value")
+        with self.assertRaises(Fault) as e:
+            self.plugin._configure(dict(config, desk_isolation="sandbox"))
+        self.assertIn("lent", e.exception.message)
+        # The plugin's own desks read the switch when they start, not when they were made.
+        plugin = Computer(env={"DISPLAY": ":0"}, platform="linux", which=lambda n: None)
+        self.assertFalse(plugin.desk.accessibility())
+        plugin._configure(config)
+        self.assertTrue(plugin.desk.accessibility())
+        self.assertTrue(plugin.desk_factory().accessibility())
 
     def test_observe_reports_but_does_not_start(self):
         self.boot("observe")
