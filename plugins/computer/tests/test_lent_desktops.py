@@ -12,8 +12,10 @@ import struct
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 import zlib
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -116,7 +118,8 @@ class LentDesktopTest(unittest.TestCase):
 
     def test_it_lends_desktops_when_its_owner_says_so(self):
         caps = self.boot(desk_shared_kinds=["browser", "desktop"], desk_desktop_memory_mb=3072)[0]["capabilities"]
-        self.assertEqual(list(caps), ["desk"], "still nothing of the machine itself")
+        self.assertEqual(list(caps), ["desk", "platform"], "still nothing of the machine itself")
+        self.assertEqual(sorted(caps["platform"]["surfaces"]), ["desk_browser", "desk_desktop"], "the lent desks only")
         desk = caps["desk"]
         self.assertEqual((desk["kinds"], desk["isolation"], desk["window_manager"]), (["browser", "desktop"], "sandbox", "openbox"))
         self.assertEqual(desk["desktop_limits"], {"memory_mb": 3072, "cpu_millis": 2000, "disk_mb": 1024, "pids": 1024})
@@ -295,18 +298,17 @@ class HelperPipeTest(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("OPENVIBE_DESK_SANDBOX_TESTS"), "a real lent desktop needs root, a delegated cgroup and the Node")
 class RealLentDesktopTest(unittest.TestCase):
-    def test_a_real_desktop_in_the_sandbox(self):
+    def host(self, **config):
+        """A real desk host lending desktops: the plugin, as root, each desktop in its own `openvibe-link desk-sandbox`. Its cmd."""
         self.assertTrue(os.environ.get("OPENVIBE_LINK_EXE"), "CI's root step builds the Node")
         out = Out()
-        plugin = Computer(platform="linux")
+        self.plugin = plugin = Computer(platform="linux")
         tmp = tempfile.TemporaryDirectory(prefix="ov-desks-")
         self.addCleanup(tmp.cleanup)
         self.addCleanup(plugin.stop)
-        measure = desk_measure_enabled()
         rt = Runtime(plugin, infile=io.StringIO(""), outfile=out)
         rt.dispatch({"op": "hello", "config": {"level": "trusted", "notify": False, "desk_isolation": "sandbox", "desk_egress": "none",
-                                                "desk_shared_kinds": ["desktop"], "desk_dir": tmp.name,
-                                                **({"max_desks": 2} if measure else {})}})
+                                                "desk_shared_kinds": ["desktop"], "desk_dir": tmp.name, **config}})
         self.assertEqual(out.msgs()[-1]["op"], "ready", out.msgs())
         self.assertEqual(out.msgs()[0]["capabilities"]["desk"]["kinds"], ["desktop"],
                          "CI's root step installs Xvfb, xdotool, ImageMagick, openbox and xterm: %r" % plugin.sandbox_desktop_factory().missing())
@@ -317,6 +319,12 @@ class RealLentDesktopTest(unittest.TestCase):
             cid = "d%d" % n[0]
             rt.dispatch({"op": "command", "id": cid, "kind": kind, "value": value, "deadline_ms": 60000})
             return out.wait_for(lambda m: m.get("id") == cid and m.get("op") in ("ack", "nack"), timeout=120)
+        return cmd
+
+    def test_a_real_desktop_in_the_sandbox(self):
+        measure = desk_measure_enabled()
+        cmd = self.host(**({"max_desks": 2} if measure else {}))
+        plugin = self.plugin
 
         def exercise(desk, shot):
             lent = plugin.desks.get(desk)
@@ -337,6 +345,84 @@ class RealLentDesktopTest(unittest.TestCase):
             return lent.proc
 
         exercise_desks(self, "desktop", cmd, exercise, measure=measure)
+
+    def test_two_tasks_on_one_host_keep_their_own_files_and_typing(self):
+        """DESK-01, as RealSharedDeskTest does for browser desks: two desktops lent on the same host, the same steps on
+        each. Both have the same paths (HOME /tmp/desk, display :0), yet each task's typing reaches only its own terminal
+        and each sees only its own files; stopping one task leaves the other running and taking input."""
+        roots = set(Path("/tmp").glob("openvibe-desk-*"))   # the sandboxes' roots before these two
+        cmd = self.host(max_desks=2)
+        desks = {"desk-a": "a", "desk-b": "b"}
+        lent = {}
+        for desk in desks:
+            r = cmd("desk", {"action": "start", "desk": desk, "kind": "desktop", "width": 800, "height": 600})
+            self.assertEqual(r["op"], "ack", r)
+            lent[desk] = self.plugin.desks.get(desk)
+        procs = {desk: d.proc for desk, d in lent.items()}   # each desktop's sandbox (a desktop forgets its own on stop)
+        self.assertNotEqual(procs["desk-a"].pid, procs["desk-b"].pid)
+        for desk in desks:
+            shot = cmd("screen", {"desk": desk, "max_width": 400})
+            self.assertEqual(shot["op"], "ack", "%r\nthe sandbox said: %s" % (shot, "\n".join(lent[desk].stderr_tail)))
+
+        def shown(desk, cls):
+            """The desktop's visible windows of that class (xdotool search answers nothing, not ok, when there are none)."""
+            return lent[desk].xdotool(["xdotool", "search", "--onlyvisible", "--class", cls])["out"].split()
+
+        def type_line(desk, x, line):
+            """What a task's agent does: once its terminal (along the bottom) and its browser (which takes the focus when
+            it shows) are on its screen, a click on the terminal, a line typed there, Return."""
+            want = ["xterm"] + (["chrom"] if "browser" in lent[desk].logs()["running"] else [])
+            deadline = time.monotonic() + 60
+            while not all(shown(desk, c) for c in want):
+                if time.monotonic() > deadline:
+                    self.fail("desk %s never showed %s: %r" % (desk, want, lent[desk].logs()))
+                time.sleep(0.2)
+            r = cmd("input", {"action": "click", "x": x, "y": 580, "desk": desk})
+            self.assertEqual((r["op"], r.get("data", {}).get("x"), r.get("data", {}).get("y")), ("ack", x, 580), r)
+            focus = lent[desk].xdotool(["xdotool", "getwindowfocus"])["out"].strip()
+            self.assertIn(focus, shown(desk, "xterm"), "desk %s: the click gave its own terminal the keyboard" % desk)
+            for value in ({"action": "type", "text": line}, {"action": "key", "keys": "Return"}):
+                r = cmd("input", dict(value, desk=desk))
+                self.assertEqual(r["op"], "ack", r)
+
+        def files(desk, want=None, timeout=20):
+            """The task files in the desktop's own /tmp/desk ({name: text}), read inside its sandbox by its helper; with
+            want, once that file is there (a typed line runs a moment after its Return) or timeout s have passed."""
+            deadline = time.monotonic() + timeout
+            while True:
+                r = lent[desk].xdotool(["xdotool", "exec", "--sync", "/bin/sh", "-c",
+                                        'for f in /tmp/desk/task-*.txt; do [ -e "$f" ] && echo "${f##*/}=$(cat "$f")"; done; true'])
+                self.assertTrue(r["ok"], r)
+                got = dict(line.split("=", 1) for line in r["out"].splitlines() if "=" in line)
+                if want is None or want in got or time.monotonic() > deadline:
+                    return got
+                time.sleep(0.2)
+
+        for desk, t in desks.items():
+            type_line(desk, 700, "echo task %s > /tmp/desk/task-%s.txt" % (t, t))
+        for desk, t in desks.items():
+            files(desk, "task-%s.txt" % t)
+        for desk, t in desks.items():
+            self.assertEqual(files(desk), {"task-%s.txt" % t: "task " + t},
+                             "desk %s: its own typing made its own file, and nothing of the other task's is there" % desk)
+
+        r = cmd("desk", {"action": "stop", "desk": "desk-a"})
+        self.assertEqual(r["op"], "ack", r)
+        self.assertIsNotNone(procs["desk-a"].poll(), "desk a's sandbox ended with it")
+        self.assertIsNone(procs["desk-b"].poll(), "desk b runs on")
+        listed = cmd("desk", {"action": "list"})
+        self.assertEqual([d["desk"] for d in listed["data"]["desks"]], ["desk-b"], listed)
+        r = cmd("input", {"action": "type", "text": "echo late", "desk": "desk-a"})
+        self.assertEqual((r["op"], r.get("fault_code")), ("nack", "not_ready"), "typing for the stopped task lands nowhere: %r" % r)
+        type_line("desk-b", 660, "echo still b > /tmp/desk/task-b2.txt")
+        files("desk-b", "task-b2.txt")
+        self.assertEqual(files("desk-b"), {"task-b.txt": "task b", "task-b2.txt": "still b"}, "desk b still takes its own input")
+        self.assertEqual(cmd("screen", {"desk": "desk-b", "max_width": 400})["op"], "ack")
+
+        r = cmd("desk", {"action": "stop", "desk": "desk-b"})
+        self.assertEqual(r["op"], "ack", r)
+        self.assertIsNotNone(procs["desk-b"].poll())
+        self.assertEqual(set(Path("/tmp").glob("openvibe-desk-*")) - roots, set(), "both sandboxes removed their roots")
 
 
 
