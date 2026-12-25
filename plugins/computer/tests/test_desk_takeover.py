@@ -166,6 +166,31 @@ class DeskTakeoverTest(unittest.TestCase):
         self.assertEqual(len(self.made), 1, "no other browser was started on the person's desk")
         self.assertNotIn(("open", "https://example.org/task"), a.calls)
 
+    def test_a_step_for_a_tab_that_waited_for_the_browser_touches_no_tab_under_the_person(self):
+        # One owner per browser tab (#261) binds a command to its tab once it holds the browser's action lock. A step
+        # that waited for that lock while the person took the desk over is refused before it binds or reads any tab.
+        self.assertEqual(self.open("desk-a")["op"], "ack")
+        a = self.made[0]
+        bound = []
+        a.begin_command, a.end_command = (lambda tab=None: bound.append(tab)), (lambda: None)
+        gate = Gate()
+        self.plugin.browser_locks["desk-a"] = gate
+        gate.lock.acquire()
+        self.n += 1
+        cid = "t%d" % self.n
+        step = {"action": "read", "tab": "tab-0000abcd-1", "desk": "desk-a"}
+        sent = threading.Thread(target=self.rt.dispatch, args=({"op": "command", "id": cid, "kind": "browser", "value": step, "deadline_ms": 30000},))
+        sent.start()
+        self.assertTrue(gate.waiting.wait(10), "the step waits for the browser")
+        self.take()
+        gate.lock.release()
+        r = reply(self.out, cid)
+        sent.join(10)
+        self.assertEqual((r["op"], r.get("fault_code")), ("nack", "not_ready"), r)
+        self.assertIn("took over this desk", r["message"])
+        self.assertEqual(bound, [], "no tab of the person's browser was bound or followed")
+        self.assertNotIn("read", [c[0] for c in a.calls])
+
     def test_a_desk_stop_sent_before_the_takeover_never_acts(self):
         self.plugin.level = "ask"
         self.n += 1
