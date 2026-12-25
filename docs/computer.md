@@ -106,7 +106,7 @@ latch, never this computer.
 | `exec`   | `argv` (a program and its arguments: never a shell line), `cwd`, `timeout_s`, `stdin` (≤ 64 KB), `desk`, `detach` (Link v0.26.0: see "Programs on a desk") | `exit_code`, `stdout`, `stderr` (each cut at `max_output_bytes`), `truncated`, `timed_out`, `duration_ms`; detached: `started`, `pid`, `desk` |
 | `fs`     | `op` `list` / `stat` / `read` (`offset`, `length`) / `write` (`content_b64`, `mode` `create`, `overwrite` or `append`) / `mkdir`, and an absolute `path` | `entries` (≤ 1000), the stat, `content_b64` (≤ `max_read_bytes`), `written`, `created` |
 | `probe`  | `target`: `http(s)://…` (one GET, no redirect followed) or `tcp://host:port`; `timeout_s` | `status`, `content_type`, `etag`, `last_modified`, `body` (≤ 64 KB), `ms`; or `open`, `ms` |
-| `screen` | `max_width` (default 1280)                                                                    | `format` (`jpeg` with Pillow, else `png` ≤ 300 KB), `width`, `height`, `content_b64` |
+| `screen` | `max_width` (default 1280)                                                                    | `format` (`jpeg` with Pillow, else `png` ≤ 300 KB), `width`, `height`, `content_b64`; on a desk also `frame` (`seq`, `changed`, `blank`) |
 | `input`  | `action`: `move`, `click`, `double_click`, `right_click` (`x`, `y`), `scroll` (`dy` clicks, ±20), `type` (`text`, ≤ 2000), `key` (`keys`: one key or chord, `ctrl+s`, `Return`); `width`, `height`: the picture `x`, `y` are measured in; `copilot`: propose it first (see "Copilot") | `done`, `action`, and the real `x`, `y` it used |
 | `browser` | `action`: `open` (`url`, http or https), `click` (`selector`, or the `text` a button or link shows), `fill` (`selector`, `text` ≤ 2000), `press` (`key`: Enter, Tab, Escape, Backspace, Delete, arrows, PageUp, PageDown, Home, End, Space), `back`, `read`, `screenshot` (`max_width`), `close` | a page: `url`, `title`, `text` (visible text, capped at 20,000 serialized bytes), `truncated`, `links` (up to 60); `screenshot`: `format`, `width`, `height`, `content_b64`; `fill`: `done`, `chars` |
 
@@ -331,6 +331,34 @@ text and keys are passed to the tool as arguments, never through a shell, and `k
 - **Closing.** It closes after `browser_idle_s` without a command and at the kill switch.
 - **Platforms.** Linux and macOS; not offered on Windows yet.
 
+### What this OS allows (`platform`, plan DESK-02)
+
+`describe` also carries `platform`: `os`, `session` (`x11`, `wayland`, `macos`, `windows`, `mobile` or `none`) and
+`surfaces`. Each surface (`screen`, `input`, `background`, `desk_desktop`, `desk_browser`) has one `status` and a short
+`why`:
+- `native`: verified native support. The OS's own screen or input, through a tool found here, on a session where that
+  tool works (X11 with `import`, `scrot` or `gnome-screenshot`, and `xdotool`).
+- `limited`: a limited fallback, with the limit in `why`. On a desk the plugin made (Xvfb or a browser page of its
+  own), never your screen or windows; or an X11 tool on Wayland, which sees only XWayland windows.
+- `unknown`: it depends on something checked only by trying. On macOS, screen and input need the Screen Recording and
+  Accessibility permissions; on Wayland, `grim` works only where the compositor allows screencopy.
+- `unavailable`: no way here: Windows screen and input, Wayland input, a missing tool, a phone, or your switch is off.
+
+The statuses follow what `describe` offers: a tool or browser that is installed but turned off (`allow_input`,
+`allow_desk`, `allow_browser`) is `unavailable`, and says so. `background` (a covered or minimized window, or while
+you use the machine) is never `native`: the plugin sees and clicks only the visible screen, so background work is
+`limited` to a desk, and `unavailable` when no desk is offered. `allow_input: false` holds on desks too: no mouse or
+keyboard command reaches one and its `input` is `false`. Its `why` says "seen only" only where nothing else acts on it;
+otherwise it names what still does: browser steps (`click`, `fill`, `press`) on a browser desk's page, or on a whole
+desk where a browser is offered, and programs (`exec`) on a whole desk's display while `allow_exec` is on. A phone is
+presence only: every surface is `unavailable`, `describe` offers nothing but `platform` (no files, terminal, probe,
+browser or desk, whatever is installed or switched on) and every command is refused.
+
+On a desk host for other people (`desk_isolation: sandbox`), `platform` describes only the isolated desks it lends:
+`session` and `isolation` are `sandbox`, and `surfaces` holds `desk_browser` and/or `desk_desktop` (`limited`, each in a
+sandbox of its own). With `allow_input` off a lent desktop is seen only, and a lent browser desk's page still takes
+browser steps. Nothing of the machine's own session, screen or input is described, since none of it is offered.
+
 ### The private desk (`desk`, Link v0.15.0)
 
 An agent can work on a desk of its own instead of your screen (plan track K: Vibe's agent mode):
@@ -346,6 +374,23 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   the mouse and keyboard on the desk (points scale to the desk's own size), and the agent's browser shown on the desk
   in a profile of its own (`browser_profile` + `-desk`). Without `desk` (or with `main`) they act on your own screen,
   as before.
+- **What a desk's picture shows** (plan item 170). A picture with a size is not yet a picture of anything: in the
+  12-13 checks of Computer's live view, the still loaded and stayed white. So every `screen` of a desk (a browser desk,
+  a whole desk, a desktop lent to other people's agents) also answers `frame`: `seq` (how many different pictures this
+  run of the desk has shown; it moves only when the picture changes, and starts again with each run: a stop, the local
+  stop, or a desk that ended on its own and was started again), `changed` (this picture differs from the desk's last
+  one) and, with Pillow, `blank` (every pixel is the same colour, such as an empty white page; a light grey loading bar
+  is not blank). Pixels are compared, not bytes: the same picture at another `max_width`, as PNG or at another JPEG
+  quality is not a new one, and a small change (one character typed) still is, also when two viewers at two widths ask
+  in turn: the last picture at each width is compared exactly. A picture that turns blank or stops being blank is a new
+  one, unless the blank one is smaller and what the other shows (a faint line, a dot) is lost when shrunk and encoded
+  as it was: then two viewers at
+  two widths do not see a fresh picture at every look; when that cannot be told, `changed` is left out and `seq` stays.
+  Without Pillow a picture at another size or format cannot be compared, so `changed` is left out and `seq` stays. A
+  picture taken as its desk stopped, or one that comes back after a picture asked for later was counted (two looks at
+  once), carries no `frame`. A viewer can then say "nothing has
+  loaded yet" rather than paint a white box, and skip a still it already has. Your own screen's `screen` answer is
+  unchanged.
 - **Several desks at once** (Link v0.19.0, the Desks plan's step D1). Every `desk` command and every `screen`,
   `screen_stream`, `input` and `browser` command may name a desk: `"desk": "desk-<name>"` (lower-case letters, digits
   and dashes, up to 24 after `desk-`; `private` is the first desk, as before). Each desk is a separate computer for
@@ -562,6 +607,16 @@ only where both are on.
   round trip) is 0.04 ms either way. The same crate is where native capture goes next: Windows, macOS and Wayland. The plugin trusts
   nothing the helper answers beyond its shape, its size (32 MB) and its time. `browser` on a desktop is refused (its
   browser is a window there), as are `exec`, `fs`, `screen_stream` and everything else of the machine.
+- **One protocol, one screen.** Each helper's ready message names its protocol (`proto: 1`) and the screen X opened
+  (`width`, `height`, as the X server says it; the Python helper asks `xdotool getdisplaygeometry` and does not start
+  when it cannot). The plugin ends a helper of another protocol ("install the Link and ov-desk from the same release"),
+  one that names its protocol but not both `width` and `height`, and one whose screen is not the size it asked for, since
+  every click is scaled to that size. Its status says `screen: "verified"`. A helper from before the protocol says
+  none of `proto`, `width` and `height`: it is taken as speaking 1 and its status says `screen: "unknown"`, never
+  verified. One without `proto` that does say a size is held to the same rule: missing one of the two, not a whole
+  number above 0, or not the size asked for, it is ended; else it too is `"unknown"`. A `desk start` on any desk
+  that already runs takes it back only at the size asked for: one without `width` and `height` takes it as it runs, and
+  another size is refused (`not_ready`, "stop it first") instead of quietly handing back the old screen.
 - **What `describe` says.** `desk.kinds` lists `desktop` when it is lent and the machine has everything a desktop needs
   (else only `browser`, and starting one says what is missing), with `window_manager` and `desktop_limits`. A desktop
   counts as a whole desk against `max_desks`.
@@ -580,7 +635,7 @@ only where both are on.
 | `copilot`            | `false`        | `true`: every mouse, keyboard and browser step is a proposal you accept, edit or skip, at every level that acts (see "Copilot"); a command cannot turn it off |
 | `notify`             | `true`         | the plugin's own prompt when a request waits and no tray shows it (graphical session only) |
 | `probe`              | `true`         | `false`: no probes (OpenVibe.Watch's `node` source) |
-| `allow_input`        | `true`         | `false`: never use the mouse or keyboard (no `input` capability) |
+| `allow_input`        | `true`         | `false`: never use the mouse or keyboard (no `input` capability, and `desk.input` is `false`) |
 | `allow_desk`         | `true`         | `false`: never start a private desk (no `desk` capability) |
 | `max_desks`          | memory / 2 GiB, 1 to 8 | how many whole desks run at once (1 to 10); a browser desk counts as half |
 | `desk_idle_s`        | `900`          | a desk no command used this long is stopped (60 to 86400) |
