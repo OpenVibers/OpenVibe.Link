@@ -130,7 +130,7 @@ import urllib.parse
 
 from openvibe_plugin import Deferred, Fault, Plugin
 
-from . import watching
+from . import support, watching
 from .browser import PROFILE_MAX_BYTES, KEY_CODES, Browser, BrowserError, find_binary, find_headless_shell, profile_bytes
 from .origins import OriginError, allowed as origins_allow, parse_origins
 from .curtain import (Curtain, EnvPrintDetector, Hotkey, PasswordFieldDetector, SecretFileDetector, SiteDetector,
@@ -582,19 +582,25 @@ class Computer(Plugin):
             self._configure(config)
         except Fault:
             return {}
+        if support.is_mobile(self.platform):
+            # A phone is presence only: no files, terminal, probe, screen, input, browser or desk, whatever is installed
+            # or switched on. The platform block says so, and handle refuses every command.
+            return {"platform": support.describe(self.platform, self.env, None, None, ())}
         if self._shared():
             # A desk host for other people offers its desks, each sandboxed, and nothing of the machine itself: browser
             # desks, and whole desktops where its owner lends them and the machine has what one needs.
             kinds = self._desk_kinds()
             if not kinds:
                 return {}
-            desk = {"level": self.level, "window_manager": None, "input": True, "screen": True, "named": True,
+            # Mouse and keyboard on a lent desk follow the owner's allow_input, as handle does (_lent_desktop_cmd).
+            desk = {"level": self.level, "window_manager": None, "input": self.allow_input, "screen": True, "named": True,
                     "max_desks": self.desks.max_desks, "kinds": kinds, "profiles": False,
                     "isolation": "sandbox", "limits": dict(self.desk_limits), "egress": self.desk_egress}
             if "desktop" in kinds:
                 desk["window_manager"] = self.sandbox_desktop_factory().window_manager()
                 desk["desktop_limits"] = dict(self.desktop_limits)
-            return {"desk": desk}
+            # What this OS allows, for the lent desks only: each is isolated, and nothing of the machine is offered.
+            return {"desk": desk, "platform": support.describe_lent(self.platform, kinds, self.allow_input)}
         caps = {"files": {"level": self.level, "roots": self.roots, "max_read_bytes": self.max_read}}
         if self.allow_exec:
             caps["terminal"] = {"level": self.level, "timeout_s": self.timeout_s, "max_output_bytes": self.max_output,
@@ -620,20 +626,37 @@ class Computer(Plugin):
                                    "hotkey": self.desk_stream_hotkey, "allow_sites": True}
         if kinds:
             # A browser desk's screen and input are its page's own (the browser's pipe); a whole desk's need X tools.
+            # Input on any desk follows the owner's allow_input, as handle does: off means no input on a desk either.
             whole, page = "desktop" in kinds, "browser" in kinds
             caps["desk"] = {"level": self.level, "window_manager": self.desks.window_manager() if whole else None,
-                            "input": page or (whole and bool(self.which("xdotool"))),
+                            "input": self.allow_input and (page or (whole and bool(self.which("xdotool")))),
                             "screen": page or (whole and bool(self._x11_tool())),
                             "named": True, "max_desks": self.desks.max_desks, "kinds": kinds,
                             "profiles": self._kept_profiles_supported()}
+        caps["platform"] = self._platform_support(tool, kinds, caps.get("desk"))
         return caps
+
+    def _platform_support(self, tool, kinds, desk):
+        """What this OS allows, surface by surface (support.py), from what describe offers: the desks it offers (not
+        every helper installed here) and the owner's switches, which say why an installed tool is not offered."""
+        missing = []
+        if desk and "desktop" in kinds:
+            if self.allow_input and not self.which("xdotool"):
+                missing.append(("xdotool", "clicked"))
+            if not self._x11_tool():
+                missing.append(("import or scrot", "seen"))
+        switches = {"allow_input": self.allow_input, "allow_desk": self.allow_desk, "allow_browser": self.allow_browser,
+                    "allow_exec": self.allow_exec}
+        return support.describe(self.platform, self.env, tool[0] if tool else None, self._input_tool(), kinds,
+                                switches, missing)
 
     def _kept_profiles_supported(self):
         return self.platform.startswith("linux") or self.platform == "darwin"
 
     def _desk_kinds(self):
-        """The kinds of desk this machine runs: desktop (Linux with Xvfb) and browser (a Chromium-family browser)."""
-        if not self.allow_desk:
+        """The kinds of desk this machine runs: desktop (Linux with Xvfb) and browser (a Chromium-family browser). None
+        on a phone: it is presence only (support.py), whatever is installed."""
+        if not self.allow_desk or support.is_mobile(self.platform):
             return []
         if self._shared():
             # Lent desks only, each in its own sandbox: a browser, and a desktop when the owner lends them and this
@@ -1083,6 +1106,8 @@ class Computer(Plugin):
     def handle(self, cmd):
         # Every command is an execution gate: the account must still be the one setup accepted.
         self._check_identity()
+        if support.is_mobile(self.platform):
+            raise Fault("unsupported", "a phone shows presence only: no command runs on it")
         v = cmd.value
         if not isinstance(v, dict):
             raise Fault("bad_value", "value must be an object")
@@ -1440,7 +1465,13 @@ class Computer(Plugin):
                 self._check_identity()
                 with self._desk_lifecycle_lock(name):
                     # A running desk must never be rebound to a different kept profile.
-                    active = self.desks.status(name).get("running")
+                    now = self.desks.status(name)
+                    active = now.get("running")
+                    # A running desk is handed back only at the size asked for: a different screen would put every
+                    # click in the wrong place. Asking for no size takes the desk as it runs.
+                    if active and any(v.get(k) is not None and now.get(k) != size for k, size in (("width", width), ("height", height))):
+                        raise Fault("not_ready", "%s already runs at %sx%s: stop it first to start it at another size"
+                                    % (what, now.get("width"), now.get("height")))
                     old = self.desk_profiles.get(name)
                     if getattr(self.desk_browsers.get(name), "retired", False):
                         raise Fault("not_ready", "stop this desk again before restarting its browser")
@@ -2691,8 +2722,8 @@ class Computer(Plugin):
     # ---- input -----------------------------------------------------------------------------------------------------
     # ---- browser ---------------------------------------------------------------------------------------------------
     def _browser_binary(self):
-        if not self.allow_browser or self.platform.startswith("win"):
-            return None
+        if not self.allow_browser or self.platform.startswith("win") or support.is_mobile(self.platform):
+            return None   # no browser on Windows yet, and a phone is presence only (support.py)
         return find_binary(self.which, self.platform, self.browser_path)
 
     def _egress_blocked(self, ip, port):
@@ -3165,7 +3196,10 @@ class Computer(Plugin):
     @staticmethod
     def _input_argv(tool, action, at, v):
         if tool == "xdotool":
-            move = ["mousemove", "--sync", str(at[0]), str(at[1])] if at else []
+            # No --sync: it waits for the pointer to leave where it was, so a move to where it already is (a fresh
+            # desk's centre, the same point twice) never ends. One xdotool sends the move and the click in order on
+            # one X connection, so the click still lands at the new point.
+            move = ["mousemove", str(at[0]), str(at[1])] if at else []
             if action == "move":
                 return ["xdotool"] + move
             if action in ("click", "double_click", "right_click"):

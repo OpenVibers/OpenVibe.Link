@@ -72,11 +72,21 @@ class AimedTest(FromOne):
         with mock.patch.dict(sys.modules, {"PIL": None}):
             seq = f.note("d", a)["frame"]["seq"]
             self.assertEqual(f.aimed("d", seq), (640, 400))
-            now = f.note("d", b)["frame"]["seq"]
-            self.assertNotEqual(now, seq, "it may be another picture: it has a number of its own")
+            # Main's rule (#263): a picture that cannot be compared leaves out changed and keeps seq.
+            self.assertEqual(f.note("d", b)["frame"], {"seq": seq})
+            with self.assertRaises(frames.Stale):
+                f.aimed("d", seq, 640, 400)      # aimed at A: A may not be what the desk shows now
+            with self.assertRaises(ValueError):
+                f.aimed("d", seq)                # without its size it cannot tell A's aim from B's
+            self.assertEqual(f.aimed("d", seq, 1280, 800), (1280, 800))
+            # Another format at the same size (a PNG after a JPEG) cannot be told apart either: refused.
+            f.note("d", shot(b"\x89PNG not compared", "png"))
             with self.assertRaises(frames.Stale):
                 f.aimed("d", seq, 640, 400)
-            self.assertEqual(f.aimed("d", now), (1280, 800))
+            # A picture that does change (the same encoding, other bytes) has a new number, and no doubt is left.
+            fresh = f.note("d", shot(b"\x89PNG another", "png"))["frame"]
+            self.assertEqual(fresh, {"seq": seq + 1, "changed": True})
+            self.assertEqual(f.aimed("d", seq + 1), (640, 400))
 
     def test_a_picture_answered_after_a_later_one_is_not_the_current_one(self):
         # Review of aa172d8: a picture asked for first and answered last (a slow capture) became the desk's newest
