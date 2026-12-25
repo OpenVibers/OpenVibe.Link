@@ -1320,8 +1320,17 @@ func (n *Agent) meshDirectory(ctx context.Context) (mesh.Directory, error) {
 	if json.Unmarshal(machines, &listed) != nil || json.Unmarshal(grants, &held) != nil || listed.Machines == nil || held.Grants == nil {
 		return dir, errors.New("Network returned an invalid machine list")
 	}
+	// Network lists only a machine's newest meshGrantPage grants, revoked and expired ones included, and says nothing
+	// of older ones. A full page may leave out an older grant that still connects a machine, and the list would then
+	// call that machine not connected: refuse it rather than show less access than there is.
+	if len(*held.Grants) >= meshGrantPage {
+		return dir, fmt.Errorf("Network lists only this machine's newest %d grants, ended ones included, so a grant that still connects a machine may be missing", meshGrantPage)
+	}
 	return mesh.Directory{Self: n.opt.Creds.Principal, Machines: *listed.Machines, Grants: *held.Grants}, nil
 }
+
+// meshGrantPage is how many grants Network's GET /api/v1/link/self/access-grants returns at most (newest first).
+const meshGrantPage = 100
 
 // panelNetwork is Link's window's "Your private network": the same read as `mesh preview`, with its own time limit.
 func (n *Agent) panelNetwork() (mesh.Directory, error) {
