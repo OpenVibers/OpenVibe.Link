@@ -586,6 +586,19 @@ class DeskPluginTest(unittest.TestCase):
         r = reply(self.out, self.cmd("desk", {"action": "stop"}))
         self.assertEqual(r["data"], {"running": False, "stopped": True, "desk": "private"})
 
+    def test_a_running_desk_comes_back_only_at_its_own_size(self):
+        self.boot("trusted")
+        r = reply(self.out, self.cmd("desk", {"action": "start", "width": 1000, "height": 500}))
+        self.assertEqual((r["op"], r["data"]["width"]), ("ack", 1000))
+        r = reply(self.out, self.cmd("desk", {"action": "start", "width": 1000, "height": 500}))
+        self.assertEqual(r["op"], "ack", "the same size takes the running desk")
+        r = reply(self.out, self.cmd("desk", {"action": "start"}))
+        self.assertEqual((r["op"], r["data"]["height"]), ("ack", 500), "no size takes the desk as it runs")
+        r = reply(self.out, self.cmd("desk", {"action": "start", "height": 800}))
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_ready"))
+        self.assertIn("already runs at 1000x500", r["message"])
+        self.assertTrue(self.desk.on, "the running desk is left as it was")
+
     @unittest.skipIf(os.name == "nt", "Unix socket paths: desks run on Linux and macOS")
     def test_a_desk_temp_folder_fits_chromes_socket(self):
         # macOS's TMPDIR (/var/folders/…/T/) left Chrome's SingletonSocket at 109 bytes, over the 104 a Unix socket
