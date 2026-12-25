@@ -98,3 +98,50 @@ func TestPrepareBlindFillRefusesAReusedGrant(t *testing.T) {
 		t.Fatalf("the same grant opened twice: %v", err)
 	}
 }
+
+// A fill for a named browser tab (plan item 22) reaches the plugin with that tab, so the plugin fills it or nothing; a
+// handle that is not one is refused before the grant is opened or claimed.
+func TestPrepareBlindFillKeepsTheTabItIsFor(t *testing.T) {
+	n, raw := blindFillTestNode(t)
+	at := time.UnixMilli(1893455970000)
+	withTab := func(tab any) []byte {
+		var v map[string]any
+		_ = json.Unmarshal([]byte(raw), &v)
+		v["tab"] = tab
+		b, _ := json.Marshal(v)
+		return b
+	}
+	filledMu.Lock()
+	filledSeen = map[string]time.Time{}
+	filledMu.Unlock()
+	for _, bad := range []any{"", "tab-1", "tab-ABCDEF12-1", "tab-0123abcd-1 ", 7} {
+		if _, _, err := n.prepareBlindFillAt(withTab(bad), at); err == nil {
+			t.Fatalf("tab %#v was accepted", bad)
+		}
+	}
+	plugin, clear, err := n.prepareBlindFillAt(withTab("tab-0123abcd-2"), at)
+	if err != nil {
+		t.Fatalf("a refused tab claimed the grant, or a good tab was refused: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(plugin, &got); err != nil {
+		t.Fatal(err)
+	}
+	clear()
+	if got["tab"] != "tab-0123abcd-2" || got["password"] != "vector-password" {
+		t.Fatalf("the plugin was not told which tab the fill is for: tab %#v", got["tab"])
+	}
+	filledMu.Lock()
+	filledSeen = map[string]time.Time{}
+	filledMu.Unlock()
+	plugin, clear, err = n.prepareBlindFillAt([]byte(raw), at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = nil
+	_ = json.Unmarshal(plugin, &got)
+	clear()
+	if _, named := got["tab"]; named {
+		t.Fatal("a fill that names no tab must not name one to the plugin")
+	}
+}
