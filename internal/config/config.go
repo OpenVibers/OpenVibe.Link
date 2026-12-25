@@ -129,6 +129,46 @@ type Config struct {
 	// FileSend lets an agent send one file from this computer to another of the owner's own machines (fs send,
 	// through Link Send). Off unless the owner sets it here.
 	FileSend bool `json:"file_send,omitempty"`
+	// Analytics sends one Link desktop page event when the local panel window opens. Off (the default) until
+	// enabled; the bearer token is read from the environment variable TokenEnv, never from the config file.
+	Analytics AnalyticsConfig `json:"analytics,omitzero"`
+}
+
+// AnalyticsConfig is the gated Link desktop analytics reporter (plan-analytics P2). It is off unless the owner
+// enables it here and sets the token environment variable; the token never appears in config.json.
+type AnalyticsConfig struct {
+	Enabled  bool   `json:"enabled,omitempty"`
+	Endpoint string `json:"endpoint,omitempty"`  // default DefaultAnalyticsEndpoint; https only
+	TokenEnv string `json:"token_env,omitempty"` // default DefaultAnalyticsTokenEnv
+}
+
+const (
+	DefaultAnalyticsEndpoint = "https://openvibe.network/api/v1/analytics/ingest"
+	DefaultAnalyticsTokenEnv = "OPENVIBE_ANALYTICS_TOKEN"
+)
+
+// WithDefaults fills the endpoint and token environment variable name.
+func (a AnalyticsConfig) WithDefaults() AnalyticsConfig {
+	if a.Endpoint == "" {
+		a.Endpoint = DefaultAnalyticsEndpoint
+	}
+	if a.TokenEnv == "" {
+		a.TokenEnv = DefaultAnalyticsTokenEnv
+	}
+	return a
+}
+
+func (a AnalyticsConfig) validate() error {
+	if a.Endpoint != "" {
+		u, err := url.Parse(a.Endpoint)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path == "" || u.Path == "/" {
+			return errors.New("config: analytics.endpoint must be an https:// URL with a path and no credentials, query or fragment")
+		}
+	}
+	if a.TokenEnv != "" && !envNameRe.MatchString(a.TokenEnv) {
+		return fmt.Errorf("config: analytics.token_env %q is not an environment variable name", a.TokenEnv)
+	}
+	return nil
 }
 
 // PartyPoolConfig is this machine's part in OpenVibe's own computer pool: the Link asks Chat, as this machine, what
@@ -552,6 +592,9 @@ func (c *Config) Validate() error {
 		if l != nil && (*l < 0 || *l > 1) {
 			return errors.New("config: limits must be between 0 and 1")
 		}
+	}
+	if err := c.Analytics.validate(); err != nil {
+		return err
 	}
 	return c.Worker.validate()
 }
