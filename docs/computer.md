@@ -323,6 +323,34 @@ text and keys are passed to the tool as arguments, never through a shell, and `k
 - **Closing.** It closes after `browser_idle_s` without a command and at the kill switch.
 - **Platforms.** Linux and macOS; not offered on Windows yet.
 
+### What this OS allows (`platform`, plan DESK-02)
+
+`describe` also carries `platform`: `os`, `session` (`x11`, `wayland`, `macos`, `windows`, `mobile` or `none`) and
+`surfaces`. Each surface (`screen`, `input`, `background`, `desk_desktop`, `desk_browser`) has one `status` and a short
+`why`:
+- `native`: verified native support. The OS's own screen or input, through a tool found here, on a session where that
+  tool works (X11 with `import`, `scrot` or `gnome-screenshot`, and `xdotool`).
+- `limited`: a limited fallback, with the limit in `why`. On a desk the plugin made (Xvfb or a browser page of its
+  own), never your screen or windows; or an X11 tool on Wayland, which sees only XWayland windows.
+- `unknown`: it depends on something checked only by trying. On macOS, screen and input need the Screen Recording and
+  Accessibility permissions; on Wayland, `grim` works only where the compositor allows screencopy.
+- `unavailable`: no way here: Windows screen and input, Wayland input, a missing tool, a phone, or your switch is off.
+
+The statuses follow what `describe` offers: a tool or browser that is installed but turned off (`allow_input`,
+`allow_desk`, `allow_browser`) is `unavailable`, and says so. `background` (a covered or minimized window, or while
+you use the machine) is never `native`: the plugin sees and clicks only the visible screen, so background work is
+`limited` to a desk, and `unavailable` when no desk is offered. `allow_input: false` holds on desks too: no mouse or
+keyboard command reaches one and its `input` is `false`. Its `why` says "seen only" only where nothing else acts on it;
+otherwise it names what still does: browser steps (`click`, `fill`, `press`) on a browser desk's page, or on a whole
+desk where a browser is offered, and programs (`exec`) on a whole desk's display while `allow_exec` is on. A phone is
+presence only: every surface is `unavailable`, `describe` offers nothing but `platform` (no files, terminal, probe,
+browser or desk, whatever is installed or switched on) and every command is refused.
+
+On a desk host for other people (`desk_isolation: sandbox`), `platform` describes only the isolated desks it lends:
+`session` and `isolation` are `sandbox`, and `surfaces` holds `desk_browser` and/or `desk_desktop` (`limited`, each in a
+sandbox of its own). With `allow_input` off a lent desktop is seen only, and a lent browser desk's page still takes
+browser steps. Nothing of the machine's own session, screen or input is described, since none of it is offered.
+
 ### The private desk (`desk`, Link v0.15.0)
 
 An agent can work on a desk of its own instead of your screen (plan track K: Vibe's agent mode):
@@ -572,7 +600,7 @@ only where both are on.
 | `copilot`            | `false`        | `true`: every mouse, keyboard and browser step is a proposal you accept, edit or skip, at every level that acts (see "Copilot"); a command cannot turn it off |
 | `notify`             | `true`         | the plugin's own prompt when a request waits and no tray shows it (graphical session only) |
 | `probe`              | `true`         | `false`: no probes (OpenVibe.Watch's `node` source) |
-| `allow_input`        | `true`         | `false`: never use the mouse or keyboard (no `input` capability) |
+| `allow_input`        | `true`         | `false`: never use the mouse or keyboard (no `input` capability, and `desk.input` is `false`) |
 | `allow_desk`         | `true`         | `false`: never start a private desk (no `desk` capability) |
 | `max_desks`          | memory / 2 GiB, 1 to 8 | how many whole desks run at once (1 to 10); a browser desk counts as half |
 | `desk_idle_s`        | `900`          | a desk no command used this long is stopped (60 to 86400) |
