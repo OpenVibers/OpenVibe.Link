@@ -68,6 +68,25 @@ class FakeProc:
     kill = terminate
 
 
+class Watched:
+    """A lock that says when a second caller waits for it (the stop, behind a start that holds it)."""
+
+    def __init__(self, owner):
+        self.lock, self.calls = owner.mu, 0
+        self.waiting = threading.Event()
+        owner.mu = self
+
+    def __enter__(self):
+        self.calls += 1
+        if self.calls >= 2:
+            self.waiting.set()
+        self.lock.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.lock.release()
+
+
 class DeskModuleTest(unittest.TestCase):
     def make(self, have=("Xvfb", "dbus-daemon", "metacity"), displays=range(90, 100), bus_address=None, break_wm=False,
              **kw):
@@ -223,6 +242,50 @@ class DeskModuleTest(unittest.TestCase):
             self.assertFalse(desk.start()["accessibility"], missing)
             self.assertEqual(len(self.started), 3, missing)
             desk.stop()
+
+    def stop_during_registry_wait(self, through_desks):
+        """A desk starting with a registry that never answers, and a stop sent while it waits: the registry is asked
+        once, the stop comes in (and waits for the lock the start holds), then the registry still says no. The fake
+        clock moves only when the desk sleeps. With through_desks the start and the stop are the plugin's own:
+        Desks.start and Desks.stop_all (the kill switch). Answers (the desk's start status, how often the registry
+        was asked, the fake seconds the start waited, the stop's answer)."""
+        now = [0.0]
+        desk = self.make(have=self.A11Y_TOOLS, accessibility=True, clock=lambda: now[0])
+        desk.sleep = lambda s: now.__setitem__(0, now[0] + s)
+        desks = Desks(lambda: desk, private=desk)
+        owner = desks if through_desks else desk
+        start = (lambda: desks.start("private")) if through_desks else desk.start
+        stop = desks.stop_all if through_desks else desk.stop
+        stopping = Watched(owner)
+        asked, got, stopped = [], [], []
+        stopper = threading.Thread(target=lambda: stopped.append(stop()), daemon=True)
+
+        def run(argv, **kw):
+            asked.append(now[0])
+            if len(asked) == 1:
+                stopper.start()
+                self.assertTrue(stopping.waiting.wait(10), "the stop never came to the lock")
+            return subprocess.CompletedProcess(argv, 0, "   boolean false\n", "")
+        desk.run = run
+        starter = threading.Thread(target=lambda: got.append(start()))
+        starter.start()
+        starter.join(30)
+        self.assertFalse(starter.is_alive())
+        self.assertEqual(len(got), 1, "the start answered")
+        stopper.join(30)
+        self.assertEqual(len(stopped), 1, "the stop answered")
+        self.assertFalse(desk.running(), "and the desk it stopped is gone")
+        return got[0], len(asked), now[0], stopped
+
+    def test_a_stop_ends_the_wait_for_a_registry_at_once(self):
+        # A stop must not wait out START_TIMEOUT_S (8 s) for a registry that does not answer: before, the start kept
+        # asking it for 8 s while the stop waited for the desk's lock.
+        for through_desks in (False, True):   # the desk's own stop, and the kill switch (Desks.stop_all)
+            st, asked, waited, stopped = self.stop_during_registry_wait(through_desks)
+            self.assertFalse(st["accessibility"], "a halted wait is a desk without accessibility")
+            self.assertEqual(asked, 1, "no question to the registry after the stop came in (%s)" % through_desks)
+            self.assertLess(waited, 1.0)
+            self.assertTrue(all(p.code is not None for p in self.started[2:4]), "its bus and registry were ended")
 
     @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("dbus-daemon") and shutil.which("dbus-send"),
                          "needs the Linux D-Bus test tools (not a host display)")
