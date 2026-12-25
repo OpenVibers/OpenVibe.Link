@@ -72,11 +72,16 @@ def wait(check, seconds=60, what='pool condition'):
 
 
 def refused(address):
+    """Nothing listens at address. A port in the ephemeral range (50052, 50053) can be "connected" with nothing
+    listening: the kernel may pick that very port as the probe's own source, and TCP's simultaneous open joins the
+    socket to itself. A listener holds its port, so the kernel never picks it as a source: a socket joined to itself
+    is a refusal."""
     try:
-        socket.create_connection(address, timeout=.3).close()
+        conn = socket.create_connection(address, timeout=.3)
     except OSError:
         return True
-    return False
+    with conn:
+        return conn.getsockname() == conn.getpeername()
 
 
 def engines(root):

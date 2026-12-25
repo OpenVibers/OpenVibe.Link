@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/OpenVibers/OpenVibe.Link/internal/egress"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -334,6 +335,7 @@ func (n *Agent) startPanel(ctx context.Context) {
 		SendAccept:    transfer.accept,
 		SendDecline:   transfer.decline,
 		SendComplete:  transfer.complete,
+		OnPageView:    n.notePanelView,
 		Log:           n.log,
 		// A Link that is not paired for Send has no service: the window then says sync is not available.
 		SendClipboardHold:    transfer.hold,
@@ -820,4 +822,20 @@ func (n *Agent) answer(nonce string, approved bool, edit *string) error {
 	}
 	n.addActivity(fmt.Sprintf("You %s: %s", verb, strings.TrimSpace(a.Summary)))
 	return nil
+}
+
+// notePanelView reports one desktop app page view when Link's own window opens, only if analytics is enabled and
+// configured. It never blocks or fails the panel.
+func (n *Agent) notePanelView(method, path string, status int, bytes int64, duration time.Duration) {
+	if n.analytics == nil || method != http.MethodGet || path != "/panel" || status != http.StatusOK {
+		return
+	}
+	at := time.Now()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := n.analytics.PageView(ctx, "openvibe.link", "/panel", http.MethodGet, status, bytes, duration, at); err != nil {
+			n.log.Warn("analytics page view not sent", "err", err)
+		}
+	}()
 }

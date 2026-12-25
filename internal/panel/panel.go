@@ -220,7 +220,10 @@ type Options struct {
 	// is then "checked": false, and the window saves the text as a file instead of asking for another try.
 	SendClipboardBefore func(id string) error
 	SendClipboardLanded func(id, text string) (bool, error)
-	Log                 *slog.Logger
+	// OnPageView, when set, is told after the panel page itself (GET /panel/) has been served. Static assets,
+	// HEAD requests and API calls do not count as a page view; a failure here never affects the response.
+	OnPageView func(method, path string, status int, bytes int64, duration time.Duration)
+	Log        *slog.Logger
 }
 
 // Server is one running panel server.
@@ -308,10 +311,15 @@ func (s *Server) files() http.Handler {
 			http.NotFound(w, r)
 			return
 		}
+		start := time.Now()
+		page := name == "" || name == "index.html"
 		w.Header().Set("Content-Type", typ)
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		_, _ = w.Write(b)
+		if page && r.Method == http.MethodGet && s.opt.OnPageView != nil {
+			s.opt.OnPageView(r.Method, "/panel", http.StatusOK, int64(len(b)), time.Since(start))
+		}
 	})
 }
 

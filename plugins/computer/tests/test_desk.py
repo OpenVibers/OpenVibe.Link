@@ -406,11 +406,11 @@ class DeskPluginTest(unittest.TestCase):
         r = reply(self.out, self.cmd("input", {"action": "click", "x": 50, "y": 50, "width": 100, "height": 100, "desk": "private"}))
         self.assertEqual(r["op"], "ack")
         argv, env = self.calls[-1]
-        self.assertEqual(argv, ["xdotool", "mousemove", "--sync", "500", "250", "click", "1"], "scaled to the desk's own 1000×500")
+        self.assertEqual(argv, ["xdotool", "mousemove", "500", "250", "click", "1"], "scaled to the desk's own 1000×500")
         self.assertEqual(env["DISPLAY"], ":91", "on the desk, never the owner's :0")
         r = reply(self.out, self.cmd("input", {"action": "click", "x": 50, "y": 50, "width": 100, "height": 100}))
         argv, env = self.calls[-1]
-        self.assertEqual(argv[3:5], ["1000", "500"], "desk main is the owner's 2000×1000 screen")
+        self.assertEqual(argv[2:4], ["1000", "500"], "desk main is the owner's 2000×1000 screen")
         self.assertIsNone(env)
         r = reply(self.out, self.cmd("screen", {"desk": "neighbour"}))
         self.assertEqual(r["fault_code"], "bad_value")
@@ -599,7 +599,7 @@ class DeskPluginTest(unittest.TestCase):
         self.boot("trusted", max_desks=2)
         reply(self.out, self.cmd("desk", {"action": "start", "desk": "desk-a", "width": 1000, "height": 500}))
         reply(self.out, self.cmd("input", {"action": "click", "x": 50, "y": 50, "width": 100, "height": 100, "desk": "desk-a"}))
-        self.assertEqual(self.calls[-1][0][3:5], ["500", "250"])
+        self.assertEqual(self.calls[-1][0][2:4], ["500", "250"])
 
     def test_a_mac_runs_browser_desks(self):
         out = Out()
