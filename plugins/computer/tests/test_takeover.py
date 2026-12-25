@@ -52,6 +52,7 @@ class PipeBrowser(Browser):
     def __init__(self, binary, profile, headless):
         super().__init__(binary, profile, headless)
         self.out, self.proc, self.target = Pipe(self), Running(), "page-1"
+        self._reserve("page-1", "main")   # the agent's own first tab, as start() reserves it: only its tabs are driven
         self.between = lambda: None
 
     def click(self, selector=None, text=None):
@@ -85,7 +86,8 @@ class ActingPipe(Pipe):
         with self.browser.mu:
             slot = self.browser.waiting[msg["id"]]
             if gesture:
-                self.browser.events += ["Page.frameStartedLoading", "Page.loadEventFired"]
+                # Each event is (method, the page's session it came from), as Browser's reader records it.
+                self.browser.events += [(m, msg.get("sessionId")) for m in ("Page.frameStartedLoading", "Page.loadEventFired")]
         slot[1] = {"id": msg["id"], "result": {"result": {"value": True}} if gesture else {}}
         slot[0].set()
         if gesture:
@@ -275,6 +277,24 @@ class TakeoverTest(unittest.TestCase):
         r = reply(self.out, self.cmd({"action": "click", "selector": "#buy"}))
         self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_ready"), r)
         self.assertNotIn("Runtime.evaluate", self.made[0].out.sent[1:])
+
+    def test_a_step_naming_its_tab_is_refused_before_it_binds_while_the_person_has_the_browser(self):
+        # A step may name the agent's tab it is meant for (plan item 22, one owner per tab). While the person has the
+        # browser it is refused before binding that tab sends anything; after the hand back the same tab is driven.
+        self.boot("trusted", kind=ClickingBrowser)
+        self.assertEqual(reply(self.out, self.cmd({"action": "read"}))["op"], "ack")
+        b = self.made[0]
+        handle = b.tabs["page-1"]["id"]
+        before = list(b.out.sent)
+        self.take(True)
+        r = reply(self.out, self.cmd({"action": "click", "selector": "#buy", "tab": handle}))
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_ready"), r)
+        self.assertIn("took over", r["message"])
+        self.assertEqual(b.out.sent, before, "nothing reached the person's browser")
+        self.take(False)
+        r = reply(self.out, self.cmd({"action": "read", "tab": handle}))
+        self.assertEqual(r["op"], "ack", r)
+        self.assertEqual(b.tab_receipt()["tab"]["id"], handle, "the step ran on the tab it named")
 
     def test_an_edited_proposal_sent_before_the_takeover_never_runs_after_the_hand_back(self):
         # Copilot: the agent proposed typing into a field; the person took the browser over and gave it back. Accept
