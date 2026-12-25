@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -225,12 +226,64 @@ func TestScreenNativeRunsOnlyOvDeskOnAnXDisplay(t *testing.T) {
 		{&screenNative{Exe: exe, Display: ":0; rm -rf /"}, false},
 		{&screenNative{Exe: exe, Display: ":0", XAuthority: "relative"}, false},
 	} {
-		argv, _, err := c.n.command(15)
+		argv, _, err := c.n.command(15, nil)
 		if (err == nil) != c.ok {
 			t.Fatalf("%+v: err %v", c.n, err)
 		}
 		if c.ok && (argv[0] != exe || argv[1] != "stream") {
 			t.Fatalf("argv %q", argv)
 		}
+	}
+}
+
+// Plan 306: with this machine's screen.encoder set to vaapi, the core starts ov-desk publish, and the stream it falls
+// back to, with -encoder vaapi; unset (every config made before the setting), neither gets it.
+func TestScreenStreamPassesTheLocalEncoderToOvDesk(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("ov-desk captures X11 on Linux; the plugin offers it nowhere else")
+	}
+	for _, encoder := range []string{"", "vaapi"} {
+		bin := t.TempDir()
+		argvFile := filepath.Join(bin, "argv")
+		fake := "#!/bin/sh\necho \"$@\" >> '" + argvFile + "'\n[ \"$1\" = publish ] && exit 2\nexec sleep 30\n"
+		exe := filepath.Join(bin, "ov-desk")
+		if err := os.WriteFile(exe, []byte(fake), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		e, _ := startComputerWith(t, "observe", func(pc *config.PluginConfig, o *Options) {
+			pc.Env["DISPLAY"] = ":99"
+			pc.Env["OPENVIBE_DESK_EXE"] = exe
+			delete(pc.Env, "WAYLAND_DISPLAY")
+			pc.Config["notify"] = false
+			o.VideoLoopback = true
+			o.Config.Screen.Encoder = encoder
+		})
+		_, url := screenWHIP(t)
+		if d := dataOf(t, e.computerCmd("n1", protocol.KindScreenStream, map[string]any{"action": "start", "whip_url": url, "publish_key": "ork_screen_test_key", "seconds": 60}, 20*time.Second)); d["native"] != true {
+			t.Fatalf("not the native screen: %+v", d)
+		}
+		tail := ""
+		if encoder == "vaapi" {
+			tail = " -encoder vaapi"
+		}
+		want := []string{
+			"publish -whip " + url + " -display :99 -fps 15 -max-width 1600 -kbps 2500" + tail,
+			"stream -display :99 -fps 15 -max-width 1600 -kbps 2500" + tail,
+		}
+		deadline := time.Now().Add(20 * time.Second)
+		for {
+			got, _ := os.ReadFile(argvFile)
+			if lines := strings.Split(strings.TrimSpace(string(got)), "\n"); len(lines) >= 2 {
+				if lines[0] != want[0] || lines[1] != want[1] {
+					t.Fatalf("encoder %q: ov-desk ran with %q, want %q", encoder, lines, want)
+				}
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("encoder %q: ov-desk ran with %q", encoder, got)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		dataOf(t, e.computerCmd("n2", protocol.KindScreenStream, map[string]any{"action": "stop"}, 10*time.Second))
 	}
 }

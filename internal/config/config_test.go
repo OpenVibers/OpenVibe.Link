@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -39,6 +40,27 @@ func TestSaveLoadValidate(t *testing.T) {
 		`{"typo":1}`,
 	}
 	for _, b := range bad {
+		os.WriteFile(p, []byte(b), 0o600)
+		if _, err := Load(p); err == nil {
+			t.Errorf("accepted %s", b)
+		}
+	}
+}
+
+// Plan 306: screen.encoder is openh264 unless this machine's config says vaapi; anything else is refused.
+func TestScreenEncoder(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "config.json")
+	for b, want := range map[string]string{`{}`: "", `{"screen":{"encoder":"openh264"}}`: "", `{"screen":{"encoder":"vaapi"}}`: "-encoder vaapi"} {
+		os.WriteFile(p, []byte(b), 0o600)
+		c, err := Load(p)
+		if err != nil {
+			t.Fatalf("%s: %v", b, err)
+		}
+		if got := strings.Join(c.Screen.DeskArgs(), " "); got != want {
+			t.Fatalf("%s: %q, want %q", b, got, want)
+		}
+	}
+	for _, b := range []string{`{"screen":{"encoder":"nvenc"}}`, `{"screen":{"encoder":"VAAPI"}}`, `{"screen":{"encoder":"vaapi -x"}}`} {
 		os.WriteFile(p, []byte(b), 0o600)
 		if _, err := Load(p); err == nil {
 			t.Errorf("accepted %s", b)
