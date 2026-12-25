@@ -13,6 +13,10 @@ It speaks exactly the protocol of the Go helper (`openvibe-link desk-display`, `
 | `logs` | each program's last output and whether it runs |
 | `stop` | ends the desktop |
 
+Its ready message says `proto: 1` (the protocol, `PROTO` in serve.rs, the Go helper's `deskdisplay.Proto`) and the
+screen's `width` and `height` as X reports them; the plugin drives only a helper of its own protocol that names both
+and opened the screen it asked for.
+
 So the plugin can run either helper. It prefers `ov-desk` where the sandbox sees it (under /usr, /bin or /opt), then
 the Link's own binary, then the Python helper.
 
@@ -32,6 +36,35 @@ ov-desk bench -display :99 -seconds 10 -fps 30     # the desk loop timed on a di
 - OpenH264 encodes it in its screen-content mode;
 - it runs at 15 a second, at most 1600 px wide, with a keyframe every 2 seconds;
 - SIGUSR1 makes the next frame a keyframe: the Link's core sends it when a viewer asks for one (a PLI, a new viewer).
+
+`-skip-still` (plan 306, off unless asked for; the core does not pass it yet) uses what changed since the last frame:
+- each frame is compared with the last one, row by row (one memcmp for an unchanged row), and the box around the
+  changed pixels is kept;
+- only the changed rows are converted to YUV;
+- a still screen is encoded 5 times a second instead of at the full rate. This is the heartbeat the Go desk recipe keeps
+  (mpdecimate max=fps/5-1);
+- as in that recipe, a keyframe still comes every 2 seconds of wall clock, however few frames were encoded, and a
+  keyframe request is never skipped: it is asked again until the encoder makes the IDR;
+- OpenH264's rate control goes by the frames' timestamps (its timestamp mode) instead of draining its buffer per frame
+  given (its bitrate mode, used without the flag), as libx264 does in the Go recipe. Fed 5 frames a second, the bitrate
+  mode held the next change back: at 600 kbit/s and 30 a second, 266 ms after 1.5 s of still screen, against 0 ms with
+  every frame encoded. The table below was measured with the bitrate mode.
+
+When it ends, `ov-desk stream` writes one `done {…}` line to stderr with frames (taken), still_skipped, failed, encoded,
+and what became of the encoded ones: codec_skipped (the encoder's rate control made nothing), emitted, dropped (the
+publisher's queue was full) and unsent (the reader had gone). Then rows_converted_pct (whole 2-row chroma pairs),
+frame_ms_p50/p99 (capture to encoded frame, for the frames emitted), cpu_ms_per_frame and max_rss_kb. Measured on Xvfb
+1600×900 at 15 a second, 8 s each (2026-12-22, rust 1.100, release build):
+
+| screen | flag | CPU a frame | frame p50 / p99 | peak memory |
+| --- | --- | --- | --- | --- |
+| still | off | 12.9 ms | 13.9 / 21.9 ms | 42.8 MB |
+| still | `-skip-still` | 4.7 ms | 12.2 / 36.7 ms | 48.4 MB |
+| xclock ticking | off | 11.6 ms | 12.2 / 17.7 ms | 42.9 MB |
+| xclock ticking | `-skip-still` | 3.6 ms | 9.1 / 13.0 ms | 48.2 MB |
+
+The cost is the kept frame: about 5.5 MB at this size. Hardware encoding, and the Windows and macOS capture paths,
+still need the same measurements.
 
 `ov-desk publish` (v0.77) is the same capture, published over WHIP by ov-desk itself, with no pipe and no Go in
 between. The owner asked for Rust wherever it gains at all, and the Go media path (frames, RTP, SRTP) lost to Rust on
