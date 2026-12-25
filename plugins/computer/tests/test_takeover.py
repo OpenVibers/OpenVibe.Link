@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import threading
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -89,6 +90,9 @@ class TakeoverTest(unittest.TestCase):
     def take(self, taken):
         self.rt.dispatch({"op": "takeover", "taken": taken})
 
+    def long_ago(self):
+        return time.monotonic() - self.plugin.browser_idle_s - 1
+
     def inputs(self):
         return [m for m in self.made[0].out.sent if m.startswith("Input.")] if self.made else []
 
@@ -159,14 +163,17 @@ class TakeoverTest(unittest.TestCase):
         self.boot("trusted")
         reply(self.out, self.cmd({"action": "read"}))
         self.take(True)
-        self.made[0].used_at = 1.0   # the agent's last step was long ago: the person has been working in its tabs since
+        # The agent's last step was long ago: the person has been working in its tabs since. Long ago is counted back
+        # from now, not a fixed 1.0: time.monotonic() is the machine's uptime on Windows, under the idle limit on a
+        # runner that just booted.
+        self.made[0].used_at = self.long_ago()
         self.plugin.poll()
         self.assertFalse(self.made[0].retired, "the idle close shut the person's browser under them")
         self.assertIs(self.plugin.browser, self.made[0])
         self.take(False)
         self.plugin.poll()   # given back: the idle close counts from the hand back
         self.assertIs(self.plugin.browser, self.made[0])
-        self.made[0].used_at = 1.0
+        self.made[0].used_at = self.long_ago()
         self.plugin.poll()   # given back and idle since: closed as before
         self.assertIsNone(self.plugin.browser)
         self.assertTrue(self.made[0].retired)
