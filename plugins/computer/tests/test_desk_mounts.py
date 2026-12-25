@@ -1,0 +1,218 @@
+"""A mount in a desk's own folder (plan card 22, DESK-02): gvfs puts a FUSE mount at $XDG_RUNTIME_DIR/gvfs as soon as
+an app on the desk's bus asks for it. Stopping the desk unmounts it, or keeps it and says so, and never fails with an
+OSError ("Transport endpoint is not connected", seen 2026-12-22) or deletes through it.
+
+The fixture tests read a mount list written here; the real one mounts gvfsd-fuse on a real desk where it is installed
+(OPENVIBE_EXPECT_GVFS=1 makes a missing tool a failure, not a skip)."""
+import io
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.dirname(HERE))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
+
+from openvibe_computer import desk as desk_module  # noqa: E402
+from openvibe_computer.desk import BrowserDesk, Desks, PrivateDesk  # noqa: E402
+
+LINE = "41 30 0:52 / %s rw,nosuid,nodev,relatime shared:23 - fuse.gvfsd-fuse gvfsd-fuse rw,user_id=1000,group_id=1000\n"
+
+
+class FakeProc:
+    pid = 4242
+
+    def __init__(self, argv):
+        self.code = None
+        address = next((a[len("--address="):] for a in argv if a.startswith("--address=")), "")
+        self.stdout = io.StringIO(address + ",guid=" + "a" * 32 + "\n")
+
+    def poll(self):
+        return self.code
+
+
+class MountFixture(unittest.TestCase):
+    def setUp(self):
+        fd, self.mountinfo = tempfile.mkstemp(prefix="ov-mountinfo-")
+        os.close(fd)
+        self.addCleanup(os.unlink, self.mountinfo)
+        self.mounted, self.unmounts, self.allow = [], [], False
+
+        def unmount(path):
+            self.unmounts.append(path)
+            if self.allow and path in self.mounted:
+                self.mounted.remove(path)
+                self.write()
+                return True
+            return False
+        for patch in (mock.patch.object(desk_module, "MOUNTINFO", self.mountinfo, create=True),
+                      mock.patch.object(desk_module, "_unmount", unmount, create=True)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def write(self):
+        with open(self.mountinfo, "w") as f:
+            f.write("22 1 259:2 / / rw,relatime shared:1 - ext4 /dev/root rw\n")
+            for path in self.mounted:
+                f.write(LINE % path.replace("\\", "\\134").replace(" ", "\\040"))
+
+    def mount(self, runtime, name="gvfs"):
+        """A stand-in for gvfs: a folder listed as a mount, holding a file that belongs to the remote share."""
+        point = os.path.join(os.path.realpath(runtime), name)
+        os.makedirs(os.path.join(point, "sftp:host=share"))
+        with open(os.path.join(point, "sftp:host=share", "remote.txt"), "w") as f:
+            f.write("not the desk's to delete")
+        os.makedirs(os.path.join(runtime, "pulse"))
+        open(os.path.join(runtime, "pulse", "native"), "w").close()
+        self.mounted.append(point)
+        self.write()
+        return point
+
+    def private_desk(self):
+        sockets = set()
+
+        def popen(argv, **kw):
+            if argv[0] == "Xvfb":
+                sockets.add("/tmp/.X11-unix/X" + argv[1][1:])
+            return FakeProc(argv)
+        desk = PrivateDesk(which=lambda n: "/usr/bin/" + n if n in ("Xvfb", "dbus-daemon") else None, popen=popen,
+                           sleep=lambda s: None, exists=sockets.__contains__, base_env={"HOME": "/fixture"})
+        desk._kill = lambda proc: setattr(proc, "code", -15)
+        return desk
+
+
+@unittest.skipUnless(os.name == "posix", "desks run on Linux and macOS")
+class DeskMountTest(MountFixture):
+    def test_a_mount_that_will_not_unmount_is_kept_and_named_never_deleted_through(self):
+        desk = self.private_desk()
+        desks = Desks(factory=lambda: desk)
+        desks.start("private")
+        runtime = desks.env("private")["XDG_RUNTIME_DIR"]
+        point = self.mount(runtime)
+        out = desks.stop("private")   # raised OSError, or emptied the share, before
+        self.assertEqual(out["stopped"], True)
+        self.assertEqual(out["left"], [point], "the stop answer names what it could not remove")
+        self.assertEqual(self.unmounts[0], point, "it tried to unmount first")
+        self.assertTrue(os.path.isfile(os.path.join(point, "sftp:host=share", "remote.txt")),
+                        "nothing is deleted through a mount")
+        self.assertFalse(os.path.exists(os.path.join(runtime, "pulse")), "the rest of the desk's folder is gone")
+        self.assertEqual(sorted(os.listdir(runtime)), ["gvfs"])
+        self.assertEqual(desk.status()["running"], False)
+        shutil.rmtree(runtime)
+
+    def test_a_mount_that_unmounts_leaves_nothing(self):
+        self.allow = True
+        desk = self.private_desk()
+        desk.start()
+        runtime = desk.env()["XDG_RUNTIME_DIR"]
+        self.mount(runtime, "gvfs inner")   # the list escapes a space as \040
+        self.assertEqual(desk.stop(), {"running": False, "stopped": True})
+        self.assertFalse(os.path.exists(runtime))
+        self.assertEqual(self.mounted, [])
+
+    def test_a_browser_desk_and_the_kill_switch_keep_going(self):
+        if not sys.platform.startswith("linux"):
+            self.skipTest("a browser desk has a runtime folder on Linux only")
+        first, second = BrowserDesk(base_env={}), self.private_desk()
+        desks = Desks(factory=lambda: second, browser_factory=lambda: first)
+        desks.start("desk-a", kind="browser")
+        desks.start("private")
+        points = [self.mount(desks.env(n)["XDG_RUNTIME_DIR"]) for n in ("desk-a", "private")]
+        self.assertEqual(sorted(desks.stop_all()), ["desk-a", "private"], "one kept mount does not stop the others")
+        self.assertFalse(first.running() or second.running())
+        for point in points:
+            self.assertTrue(os.path.isfile(os.path.join(point, "sftp:host=share", "remote.txt")))
+            shutil.rmtree(os.path.dirname(point))
+
+    def test_a_mount_in_the_desk_temp_folder_is_kept_too(self):
+        desk = self.private_desk()
+        desks = Desks(factory=lambda: desk)
+        desks.start("private")
+        tmp = desks.env("private")["TMPDIR"]
+        point = os.path.join(os.path.realpath(tmp), "gvfs")
+        os.makedirs(os.path.join(point, "sftp:host=share", "nested"))
+        self.mounted.append(point)
+        self.write()
+        out = desks.stop("private")
+        self.assertEqual(out["left"], [point])
+        self.assertTrue(os.path.isdir(os.path.join(point, "sftp:host=share", "nested")))
+        shutil.rmtree(tmp)
+
+    def test_a_symlink_out_of_the_folder_is_removed_not_followed(self):
+        outside = tempfile.mkdtemp(prefix="ov-outside-")
+        self.addCleanup(shutil.rmtree, outside)
+        open(os.path.join(outside, "keep.txt"), "w").close()
+        desk = self.private_desk()
+        desk.start()
+        runtime = desk.env()["XDG_RUNTIME_DIR"]
+        os.symlink(outside, os.path.join(runtime, "link"))
+        self.assertEqual(desk.stop(), {"running": False, "stopped": True})
+        self.assertFalse(os.path.lexists(runtime))
+        self.assertTrue(os.path.isfile(os.path.join(outside, "keep.txt")))
+
+
+def _gvfs_tools():
+    tools = ["Xvfb", "dbus-daemon", "fusermount3"]
+    return (sys.platform.startswith("linux") and os.path.exists("/dev/fuse") and os.path.exists("/usr/libexec/gvfsd-fuse")
+            and all(shutil.which(t) for t in tools))
+
+
+@unittest.skipUnless(_gvfs_tools() or os.environ.get("OPENVIBE_EXPECT_GVFS") == "1",
+                     "needs Xvfb, dbus-daemon, fusermount3, /dev/fuse and gvfsd-fuse")
+class RealGvfsMountTest(unittest.TestCase):
+    """gvfsd-fuse on a real desk, outliving the desk's bus the way a daemon that left its process group does: its mount
+    answers "Transport endpoint is not connected", which made the desk's stop raise OSError."""
+
+    def start(self):
+        desk = PrivateDesk()
+        desk.start(640, 480)
+        self.addCleanup(desk.stop)
+        env = desk.env()
+        point = os.path.join(os.path.realpath(env["XDG_RUNTIME_DIR"]), "gvfs")
+        os.mkdir(point)
+        fuse = subprocess.Popen(["/usr/libexec/gvfsd-fuse", point, "-f"], env=env, start_new_session=True,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(self.end, fuse, point)
+        deadline = time.monotonic() + 10
+        while point not in desk_module._mounts_under(os.path.dirname(point)) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertIn(point, desk_module._mounts_under(os.path.dirname(point)), "gvfsd-fuse mounted")
+        return desk, point
+
+    @staticmethod
+    def end(fuse, point):
+        if fuse.poll() is None:
+            os.kill(fuse.pid, signal.SIGTERM)
+            try:
+                fuse.wait(5)
+            except subprocess.TimeoutExpired:
+                os.kill(fuse.pid, signal.SIGKILL)
+                fuse.wait(5)
+        with open("/proc/self/mountinfo") as f:   # the test's own check, not the code under test
+            if any(line.split(" ")[4] == point for line in f):
+                subprocess.run(["fusermount3", "-u", "-z", point], check=False)
+        shutil.rmtree(os.path.dirname(point), ignore_errors=True)
+
+    def test_stop_unmounts_gvfs(self):
+        desk, point = self.start()
+        self.assertEqual(desk.stop(), {"running": False, "stopped": True})
+        self.assertNotIn(point, desk_module._mounts_under(os.path.dirname(point)))
+        self.assertFalse(os.path.exists(os.path.dirname(point)))
+
+    def test_stop_without_fusermount_keeps_gvfs_and_says_so(self):
+        desk, point = self.start()
+        with mock.patch.object(desk_module, "_unmount", lambda path: False):
+            out = desk.stop()
+        self.assertEqual(out, {"running": False, "stopped": True, "left": [point]})
+        self.assertIn(point, desk_module._mounts_under(os.path.dirname(point)))
+
+
+if __name__ == "__main__":
+    unittest.main()

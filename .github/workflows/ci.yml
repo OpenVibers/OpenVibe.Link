@@ -248,6 +248,13 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq xvfb x11-utils xdotool
           OPENVIBE_EXPECT_X11=1 python -m pytest -q -rs plugins/computer/tests/test_copilot_x11.py | tee /tmp/x11.log
           grep -qE '[0-9]+ passed' /tmp/x11.log && ! grep -q skipped /tmp/x11.log
+      # A real gvfs FUSE mount in a real desk's runtime folder (DESK-02): stop unmounts it, or keeps it and says so.
+      - name: computer plugin desk stop with a gvfs mount (Xvfb, gvfsd-fuse)
+        if: matrix.python == '3.11'
+        run: |
+          sudo apt-get install -y -qq xvfb dbus gvfs-fuse
+          OPENVIBE_EXPECT_GVFS=1 python -m pytest -q -rs plugins/computer/tests/test_desk_mounts.py | tee /tmp/gvfs.log
+          grep -qE '[0-9]+ passed' /tmp/gvfs.log && ! grep -q skipped /tmp/gvfs.log
       - run: python -m pytest -q plugins/voice/tests
       # The machine-pool tests run llama.cpp RPC's stand-ins in their own user and network namespaces.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true

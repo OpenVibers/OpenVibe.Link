@@ -15,12 +15,14 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
 import tempfile
 import signal
 import subprocess
 import sys
 import threading
 import time
+import weakref
 from urllib.parse import quote, unquote
 
 from openvibe_plugin import Fault
@@ -60,9 +62,136 @@ OWNER_SESSION = BASE_SESSION | frozenset((
 ))
 
 
+# Where Linux lists this process's mounts; the desk's apps can mount inside the desk's own folders (gvfs puts a FUSE
+# mount at $XDG_RUNTIME_DIR/gvfs as soon as an app opens a file dialog or a `gio` call on the desk's bus).
+MOUNTINFO = "/proc/self/mountinfo"
+UNMOUNT_TIMEOUT_S = 3
+
+
+def _mounts_under(root, mountinfo=None):
+    """The mount points at root or below it, deepest first ([] when the list can't be read: not Linux)."""
+    try:
+        with open(mountinfo or MOUNTINFO, "rb") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return []
+    found = set()
+    for line in lines:
+        fields = line.split(b" ")
+        if len(fields) > 4:
+            point = os.fsdecode(re.sub(rb"\\([0-7]{3})", lambda m: bytes((int(m.group(1), 8),)), fields[4]))
+            if point == root or point.startswith(root + os.sep):
+                found.add(point)
+    return sorted(found, key=lambda p: (-p.count(os.sep), p))
+
+
+def _unmount(path):
+    """Detach a FUSE mount the desk's apps made (lazily, so a busy or dead one goes too); True when a tool said yes."""
+    for tool in ("fusermount3", "fusermount"):
+        exe = shutil.which(tool)
+        if not exe:
+            continue
+        try:
+            if subprocess.run([exe, "-u", "-z", path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=UNMOUNT_TIMEOUT_S).returncode == 0:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return False
+
+
+def remove_desk_folder(root):
+    """Remove a folder the desk owns, and never raise: unmount what its apps mounted there, never delete through a
+    mount or a symlink, and keep what can't go. The paths left behind ([] when it is all gone)."""
+    root = os.path.realpath(root)
+    if not hasattr(os, "O_DIRECTORY") or not {os.open, os.stat, os.unlink, os.rmdir} <= os.supports_dir_fd:
+        shutil.rmtree(root, ignore_errors=True)   # desks run on Linux and macOS, which both have these
+        return [root] if os.path.lexists(root) else []
+    for _ in range(3):   # a mount can sit over another one
+        points = _mounts_under(root)
+        if not points or not any([_unmount(point) for point in points]):
+            break
+    kept = set(_mounts_under(root))
+    left = []
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+
+    def empty(fd, path, dev):
+        try:
+            entries = [e.name for e in os.scandir(fd)]
+        except OSError:
+            left.append(path)
+            return False
+        clean = True
+        for name in entries:
+            sub = os.path.join(path, name)
+            try:
+                st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if stat.S_ISDIR(st.st_mode):
+                    if sub in kept or st.st_dev != dev:
+                        left.append(sub)   # a mount: what is inside belongs to someone else
+                        clean = False
+                        continue
+                    sub_fd = os.open(name, flags, dir_fd=fd)
+                    try:
+                        inside = os.path.samestat(st, os.fstat(sub_fd)) and empty(sub_fd, sub, dev)
+                    finally:
+                        os.close(sub_fd)
+                    if not inside:
+                        clean = False
+                        continue
+                    os.rmdir(name, dir_fd=fd)
+                else:
+                    os.unlink(name, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                left.append(sub)
+                clean = False
+        return clean
+
+    try:
+        top = os.lstat(root)
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return [root]
+    if root in kept or not stat.S_ISDIR(top.st_mode):
+        return [root]
+    try:
+        fd = os.open(root, flags)
+    except OSError:
+        return [root]
+    try:
+        whole = os.path.samestat(top, os.fstat(fd)) and empty(fd, root, top.st_dev)
+    finally:
+        os.close(fd)
+    if whole:
+        try:
+            os.rmdir(root)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            left.append(root)
+    elif not left:
+        left.append(root)
+    return left
+
+
+class _RuntimeDir:
+    """A desk's runtime folder ($XDG_RUNTIME_DIR): mode 0700, made per start, removed once by remove_desk_folder (on
+    stop, or when a desk that was never stopped is collected or the plugin exits)."""
+
+    def __init__(self, name):
+        self.name = name
+        self._remove = weakref.finalize(self, remove_desk_folder, name)
+
+    def cleanup(self):
+        return self._remove() or []
+
+
 def _new_runtime():
     # A short, mode-0700, per-start directory, not a link to the user's runtime.
-    return tempfile.TemporaryDirectory(prefix="ov-desk-run-", dir=short_tmp_root("desk-run"))
+    return _RuntimeDir(tempfile.mkdtemp(prefix="ov-desk-run-", dir=short_tmp_root("desk-run")))
 
 
 def _session_env(base, runtime=None, display=None, bus=None):
@@ -171,8 +300,8 @@ class PrivateDesk:
     def stop(self):
         with self.mu:
             was = self._running()
-            self._end_locked()
-            return {"running": False, "stopped": was}
+            left = self._end_locked()
+            return dict({"running": False, "stopped": was}, **({"left": left} if left else {}))
 
     def env(self):
         """The environment for a tool or app that should run on the desk (its display and its own bus)."""
@@ -236,7 +365,8 @@ class PrivateDesk:
         self.display = self.width = self.height = self.since = self.bus = self.wm = None
         if self.runtime:
             runtime, self.runtime = self.runtime, None
-            runtime.cleanup()
+            return runtime.cleanup()
+        return []
 
     @staticmethod
     def _kill(proc):
@@ -303,11 +433,12 @@ class BrowserDesk:
     def stop(self):
         with self.mu:
             was, self.on = self.on, False
+            left = []
             if self.runtime:
                 runtime, self.runtime = self.runtime, None
-                runtime.cleanup()
+                left = runtime.cleanup()
             self.width = self.height = self.since = None
-        return {"running": False, "stopped": was}
+        return dict({"running": False, "stopped": was}, **({"left": left} if left else {}))
 
     def env(self):
         with self.mu:
@@ -421,8 +552,8 @@ class Desks:
         if d is None:
             return {"running": False, "stopped": False, "desk": name}
         out = dict(d.stop(), desk=name)
-        self._drop_tmp(name)
-        return out
+        left = out.pop("left", []) + self._drop_tmp(name)
+        return dict(out, left=left) if left else out
 
     def stop_all(self):
         with self.mu:
@@ -468,8 +599,7 @@ class Desks:
     def _drop_tmp(self, name):
         with self.mu:
             tmp = self.tmpdirs.pop(name, None)
-        if tmp:
-            shutil.rmtree(tmp, ignore_errors=True)
+        return remove_desk_folder(tmp) if tmp else []
 
     def dir(self, name, part):
         """A folder of the desk's own (downloads, …), 0700, under base_dir; None without one."""
