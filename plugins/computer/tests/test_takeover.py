@@ -64,13 +64,51 @@ class PipeBrowser(Browser):
         self.call("Runtime.evaluate", {"expression": "document.title"})
         return {"url": "https://example.org/", "title": "Example", "text": "", "links": []}
 
+    def fill(self, selector, text):
+        self.call("Input.insertText", {"text": text})
+        return {"done": True, "selector": selector, "chars": len(text)}
+
+
+class ActingPipe(Pipe):
+    """A pipe that answers the page's scripts as Chrome would: the click's script (a user gesture) finds its button,
+    and its navigation loads at once. acted() runs right after the click went out: the moment the person takes over
+    while the step reads the page it changed."""
+
+    def __init__(self, browser):
+        super().__init__(browser)
+        self.acted = lambda: None
+
+    def write(self, data):
+        msg = json.loads(data.rstrip(b"\0").decode("utf-8"))
+        self.sent.append(msg["method"])
+        gesture = msg["method"] == "Runtime.evaluate" and msg["params"].get("userGesture") is True
+        with self.browser.mu:
+            slot = self.browser.waiting[msg["id"]]
+            if gesture:
+                self.browser.events += ["Page.frameStartedLoading", "Page.loadEventFired"]
+        slot[1] = {"id": msg["id"], "result": {"result": {"value": True}} if gesture else {}}
+        slot[0].set()
+        if gesture:
+            self.acted()
+
+
+class ClickingBrowser(PipeBrowser):
+    """PipeBrowser with Browser's own click, press and summary (the receipt read after an act)."""
+
+    def __init__(self, binary, profile, headless):
+        super().__init__(binary, profile, headless)
+        self.out, self.session = ActingPipe(self), "session-1"
+
+    click = Browser.click
+    read = Browser.read
+
 
 class TakeoverTest(unittest.TestCase):
-    def boot(self, level):
+    def boot(self, level, kind=None):
         self.made = []
 
         def factory(binary, profile, headless):
-            b = PipeBrowser(binary, profile, headless)
+            b = (kind or PipeBrowser)(binary, profile, headless)
             self.made.append(b)
             return b
 
@@ -89,9 +127,6 @@ class TakeoverTest(unittest.TestCase):
 
     def take(self, taken):
         self.rt.dispatch({"op": "takeover", "taken": taken})
-
-    def long_ago(self):
-        return time.monotonic() - self.plugin.browser_idle_s - 1
 
     def inputs(self):
         return [m for m in self.made[0].out.sent if m.startswith("Input.")] if self.made else []
@@ -115,7 +150,9 @@ class TakeoverTest(unittest.TestCase):
         reply(self.out, self.cmd({"action": "read"}))
         self.made[0].between = lambda: self.take(True)
         r = reply(self.out, self.cmd({"action": "click", "selector": "#go"}))
-        self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_ready"))
+        # Its press went out before the takeover: not "send it again" (that would click twice), but "it may have acted".
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "local_stop"))
+        self.assertIn("may have acted", r["message"])
         self.assertEqual(self.inputs(), ["Input.dispatchMouseEvent"], "the release never went out")
 
     def test_a_step_waiting_at_the_takeover_never_runs_even_after_the_hand_back(self):
@@ -163,17 +200,17 @@ class TakeoverTest(unittest.TestCase):
         self.boot("trusted")
         reply(self.out, self.cmd({"action": "read"}))
         self.take(True)
-        # The agent's last step was long ago: the person has been working in its tabs since. Long ago is counted back
-        # from now, not a fixed 1.0: time.monotonic() is the machine's uptime on Windows, under the idle limit on a
-        # runner that just booted.
-        self.made[0].used_at = self.long_ago()
+        # The agent's last step was long ago: the person has been working in its tabs since. Long ago on the clock
+        # poll() reads (time.monotonic, as Browser.used_at), not the instant 1.0: a runner booted minutes ago is not
+        # yet browser_idle_s past it, and the idle close would then wait for the wrong reason.
+        self.made[0].used_at = time.monotonic() - self.plugin.browser_idle_s - 1
         self.plugin.poll()
         self.assertFalse(self.made[0].retired, "the idle close shut the person's browser under them")
         self.assertIs(self.plugin.browser, self.made[0])
         self.take(False)
         self.plugin.poll()   # given back: the idle close counts from the hand back
         self.assertIs(self.plugin.browser, self.made[0])
-        self.made[0].used_at = self.long_ago()
+        self.made[0].used_at = time.monotonic() - self.plugin.browser_idle_s - 1
         self.plugin.poll()   # given back and idle since: closed as before
         self.assertIsNone(self.plugin.browser)
         self.assertTrue(self.made[0].retired)
@@ -215,6 +252,45 @@ class TakeoverTest(unittest.TestCase):
         self.assertFalse(self.made[0].retired, "the person's browser was closed under them")
         self.assertIs(self.plugin.browser, self.made[0])
         self.assertEqual(len(self.made), 1, "no browser was started in its place")
+
+    def test_a_click_that_acted_before_the_takeover_is_not_answered_send_it_again(self):
+        # The click went out; the person took over while the step read the page it changed (its receipt). Answering
+        # not_ready ("send it again") would have the agent click a second time after the hand back: a second order,
+        # a second payment. The answer says the step may have acted, under a code nothing retries by itself.
+        self.boot("trusted", kind=ClickingBrowser)
+        self.assertEqual(reply(self.out, self.cmd({"action": "read"}))["op"], "ack")
+        b = self.made[0]
+        b.out.acted = lambda: self.take(True)
+        r = reply(self.out, self.cmd({"action": "click", "selector": "#buy"}))
+        self.assertEqual(b.out.sent.count("Runtime.evaluate") >= 3, True, b.out.sent)
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "local_stop"), r)
+        self.assertIn("may have acted", r["message"])
+        self.assertNotIn("send it again", r["message"])
+
+    def test_a_click_stopped_before_its_first_message_still_says_send_it_again(self):
+        # Refused before anything reached the browser: resending it is safe, and the answer says so.
+        self.boot("trusted", kind=ClickingBrowser)
+        reply(self.out, self.cmd({"action": "read"}))
+        self.take(True)
+        r = reply(self.out, self.cmd({"action": "click", "selector": "#buy"}))
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_ready"), r)
+        self.assertNotIn("Runtime.evaluate", self.made[0].out.sent[1:])
+
+    def test_an_edited_proposal_sent_before_the_takeover_never_runs_after_the_hand_back(self):
+        # Copilot: the agent proposed typing into a field; the person took the browser over and gave it back. Accept
+        # refuses the step (it was meant for a page they may have changed); Edit must refuse it the same way, not
+        # make a new step out of it that types into whatever the selector finds now.
+        self.boot("trusted")
+        reply(self.out, self.cmd({"action": "read"}))
+        cid = self.cmd({"action": "fill", "selector": "#q", "text": "old", "copilot": True})
+        self.out.wait_for(lambda m: m.get("op") == "event" and m.get("name") == "approval" and m.get("id") == cid)
+        self.take(True)
+        self.take(False)
+        self.plugin.on_approval_edited(cid, {"text": "new"})
+        r = reply(self.out, cid)
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_ready"), r)
+        self.assertIn("after this step was sent", r["message"])
+        self.assertNotIn("Input.insertText", self.made[0].out.sent)
 
 
 if __name__ == "__main__":

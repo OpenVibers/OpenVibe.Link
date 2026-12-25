@@ -360,6 +360,13 @@ def find_binary(which, platform, configured=None):
     return None
 
 
+class _StepSent:
+    """How many messages one of the agent's steps sent to the browser (Browser.step)."""
+
+    def __init__(self):
+        self.messages = 0
+
+
 class Browser:
     def __init__(self, binary, profile, headless=True, timeout_s=15.0, popen=subprocess.Popen, extra_args=(), env=None,
                  sandbox=None, relay=None):
@@ -416,12 +423,14 @@ class Browser:
     def step(self, check):
         """Run one of the agent's steps on this thread with check() called before every message it sends to the
         browser: a check that raises (the person took over the browser) stops the step at its next message, so work
-        already running cannot act again. The live view and closing the browser are not steps."""
-        self._step.check = check
+        already running cannot act again. The live view and closing the browser are not steps. It yields the step's
+        count of messages sent (messages): a step stopped after its first may already have acted."""
+        sent = _StepSent()
+        self._step.check, self._step.sent = check, sent
         try:
-            yield
+            yield sent
         finally:
-            self._step.check = None
+            self._step.check = self._step.sent = None
 
     def agent_tabs(self):
         """How many tabs the agent works in: the page in front and the pages it was opened from (0: not running)."""
@@ -632,11 +641,14 @@ class Browser:
         msg = {"id": mid, "method": method, "params": params or {}}
         if sid:
             msg["sessionId"] = sid
+        sent = getattr(self._step, "sent", None) if check is not None else None
         try:
             try:
                 with self.write_mu:
                     if self.retired and method != "Browser.close":
                         raise BrowserError("not_ready", "this browser was stopped")
+                    if sent is not None:
+                        sent.messages += 1   # counted before the write: a write that fails part way may have arrived
                     self.out.write(json.dumps(msg).encode("utf-8") + b"\0")
             except (OSError, ValueError, AttributeError):
                 raise BrowserError("hardware", "the browser is not running")

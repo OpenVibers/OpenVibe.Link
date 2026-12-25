@@ -132,9 +132,12 @@ over** makes those tabs the person's:
   browser"), `close` too, and the idle close waits, so the browser is never closed under them (its idle time counts
   again from the hand back);
 - a step already running stops at its next message to the browser, so it cannot click or type again, and one waiting
-  to replace the browser for another task's origins leaves it alone;
+  to replace the browser for another task's origins leaves it alone. When it had already sent something (a click, a
+  key, a navigation) it answers `local_stop` "it may have acted", never "send it again": the agent reads the page
+  after the hand back before it repeats anything;
 - a step sent before the takeover or during it (waiting for its approval, or for the browser) is refused even after
-  the hand back: the agent sends it again, against the page as the person left it.
+  the hand back, a copilot proposal accepted with an edit too: the agent sends it again, against the page as the
+  person left it.
 
 **Give back** lets new steps run. The window sends the takeover to the plugin as the Node's own `takeover` message,
 never as a command, so nothing from the network can take the browser over or give it back without the person's yes

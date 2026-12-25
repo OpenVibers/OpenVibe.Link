@@ -144,7 +144,7 @@ class TakeoverAskTest(unittest.TestCase):
     def test_the_persons_yes_is_not_held_off_by_an_agent_busy_with_its_steps(self):
         # The agent keeps every running slot busy (one click stopped between its two messages, another queued behind
         # it). The person's yes still takes the browser over, as Link's window would, and the click in the middle
-        # stops at its next message.
+        # stops at its next message, answered as a step that may have acted.
         self.boot()
         self.open_tab()
         go, entered = threading.Event(), threading.Event()
@@ -163,9 +163,14 @@ class TakeoverAskTest(unittest.TestCase):
         r = reply(self.out, take)
         self.assertEqual((r["op"], r.get("data")), ("ack", {"held": True, "tabs": 1, "changed": True}), r)
         go.set()
-        for cid in (first, second):
-            r = reply(self.out, cid)
-            self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_ready"), cid)
+        # The click in the middle had sent its press: it may have acted, so it is not answered "send it again" (that
+        # would click twice after the hand back). The one queued behind it sent nothing: resending it is safe.
+        r = reply(self.out, first)
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "local_stop"), r)
+        self.assertIn("may have acted", r["message"])
+        r = reply(self.out, second)
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_ready"), r)
+        self.assertIn("took over", r["message"])
         self.assertEqual(self.made[0].out.sent.count("Input.dispatchMouseEvent"), 1, "only the press sent before the yes")
         self.assertTrue(self.held())
 
