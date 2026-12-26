@@ -237,24 +237,35 @@ GUIDE_SHOW_JS = r"""function (field, selector, why, style, deadline) {
   };
   const fieldsIn = (p) => Array.from(p.querySelectorAll('input,select,textarea,[contenteditable]')).filter((c) =>
     (c.getAttribute('type') || '').toLowerCase() !== 'hidden' && (c.getAttribute('contenteditable') || '').toLowerCase() !== 'false');
+  // Does this place take the person to this field: the field itself, a label that controls it, or the one shown element
+  // that holds it and no other field (placeOf's button)? A press inside a label goes to that label's own control, so a
+  // place inside a label for another field (or for none), or one that holds such a label, does not lead here: a label
+  // that wraps this field but whose for names another one (for="cover") opens that other picker. Asked of every place
+  // placeOf offers, at the start and when it is found again, and again at every frame and every check.
+  const leadsTo = (t) => {
+    if (!t || !t.isConnected) return false;
+    if (t === field) return true;
+    const around = t.closest('label');
+    if (around && around.control !== field) return false;
+    if (around === t) return true;
+    if (!t.contains(field)) return false;
+    const inside = fieldsIn(t);
+    return inside.length === 1 && inside[0] === field && Array.from(t.querySelectorAll('label')).every((l) =>
+      l.control === field || (l.control === null && !l.contains(field)));
+  };
   const placeOf = (field) => {
     if (shown(field)) return field;
     const isFile = field.tagName.toLowerCase() === 'input' && (field.getAttribute('type') || '').toLowerCase() === 'file';
     if (!isFile) return null;   // a hidden text field is not outlined at whatever holds it
-    const label = field.labels && Array.from(field.labels).find(shown);
+    const label = field.labels && Array.from(field.labels).find((l) => shown(l) && leadsTo(l));
     if (label) return label;
     for (let p = field.parentElement; p && p !== doc.body && p !== html; p = p.parentElement) {
       const inside = fieldsIn(p);
       if (inside.length !== 1 || inside[0] !== field) return null;   // holds another field too: not this slot's own button
-      if (shown(p)) return p;
+      if (shown(p)) return leadsTo(p) ? p : null;   // what holds it holds that label too: no place further out leads here
     }
     return null;
   };
-  // Does this place still take the person to this field: the field itself, a label that controls it, or the one shown
-  // element that holds it and no other field (placeOf's button)? Asked again at every frame, not only at the start.
-  const leadsTo = (t) => !!t && t.isConnected && (t === field
-    || (t.tagName.toLowerCase() === 'label' ? t.control === field
-        : t.contains(field) && fieldsIn(t).length === 1 && fieldsIn(t)[0] === field));
   // A person reaches it when the pointer reaches the middle of any of its boxes (the browser's click check, PICK_JS and
   // STATE_JS, decides the same way): a label that wraps onto a second line has two boxes, and the middle of both
   // together is often the plain words between them.
@@ -413,6 +424,7 @@ GUIDE_SHOW_JS = r"""function (field, selector, why, style, deadline) {
   // The words and the colour of a check's state, only while that check is the newest, its file still in the slot and
   // the other file slots as it read them.
   g.say = (seq, state, text) => {
+    if (live && window.__ovGuide === g && signedIn()) return 'sign_in';   // made a sign-in while it was read
     if (!live || window.__ovGuide !== g || !replaced()) return turnedOff ? 'off' : 'gone';   // its place may have changed, or been turned off, while it was read
     if (seq !== g.seq || current() !== g.checked || (isFile && othersFresh() !== g.others)) return 'stale';
     box.className = 'box' + (state === 'ready' ? ' ready' : (state === 'waiting' || state === 'checking' ? '' : ' wrong'));
@@ -438,6 +450,10 @@ GUIDE_CHECK_JS = r"""(() => { const g = window.__ovGuide; if (g) return g.check(
 # shadow root or a frame the page added under it since); null when there is no guide.
 GUIDE_FIELD_JS = r"""(() => { const g = window.__ovGuide; return g ? g.field : null; })()"""
 
-GUIDE_SAY_JS = r"""(() => { const g = window.__ovGuide; return g ? g.say(%d, %s, %s) : 'gone'; })()"""
+# With no guide left (a frame ended it between the check and the words), the reason that frame left is told, as the next
+# check would tell it: the page made it a sign-in, or turned it off; else the page changed.
+GUIDE_SAY_JS = r"""(() => { const g = window.__ovGuide; if (g) return g.say(%d, %s, %s);
+  const signIn = !!window.__ovGuideSignIn, off = !!window.__ovGuideOff; delete window.__ovGuideSignIn; delete window.__ovGuideOff;
+  return signIn ? 'sign_in' : (off ? 'off' : 'gone'); })()"""
 
 GUIDE_END_JS = r"""(() => { const g = window.__ovGuide; if (!g) return false; g.stop(); return true; })()"""

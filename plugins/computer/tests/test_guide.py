@@ -171,6 +171,11 @@ class StaleAnswerTest(unittest.TestCase):
         self.assertEqual(b.guide_check(), {"state": "gone", "say": OFF}, "turned off before the words: never ready")
         self.assertIsNone(b._guide)
 
+    def test_a_field_made_a_sign_in_while_it_was_read_says_so(self):
+        b = self.browser([dict(VerdictTest.picture(600, 600), seq=1), "sign_in", False])
+        self.assertEqual(b.guide_check(), {"state": "gone", "say": SIGN_IN}, "made a sign-in before the words")
+        self.assertIsNone(b._guide)
+
     def busy(self, answers):
         """A Browser whose page answers from answers, a BrowserError for each the page did not answer in time."""
         b = Browser.__new__(Browser)
@@ -608,6 +613,13 @@ PAGES = {
                     b"<p style='width:21ch;font:16px/20px monospace;margin:0'>aaaaaaaaaaaaa <label id=wrap for=wrapfile "
                     b"style='display:inline;padding:0;border:0'>Upload it</label> bbbbbbbbbbbbbbbbb</p>"
                     b"<input id=wrapfile type=file accept='image/*' style='display:none'><p><input id=on></p>"),
+    # A file slot hidden inside the label that wraps it, and labels around or inside a slot's place that name another
+    # field: a press there opens that other picker.
+    "/wrapped": HEAD + (b"<title>Wrapped</title><label id=wrapick>Upload photo<input id=avatar type=file accept='image/*'"
+                        b" style='display:none'></label><p>Cover</p><input id=cover type=file accept='image/*'>"
+                        b"<p><label id=wrongpick for=cover>Upload<input id=stray type=file style='display:none'></label></p>"
+                        b"<div class=btn id=box>Upload <label for=cover>cover</label>"
+                        b"<input id=boxed type=file style='display:none'></div>"),
     "/tall": HEAD + (b"<title>Tall</title><p>About you</p><textarea id=bio style='width:96%;height:1500px'></textarea>"
                      b"<p>End</p><input id=last style='margin-bottom:2px'>"),
     "/form": HEAD + (b"<title>Form</title><label><input id=terms type=checkbox> I agree</label>"
@@ -807,6 +819,68 @@ class RealGuideTest(unittest.TestCase):
         b._eval("document.getElementById('drop').append(Object.assign(document.createElement('input'), { type: 'file' }))")
         self.assertEqual(b.guide_check()["state"], "gone", "the button now opens two slots: the ring goes")
         self.assertEqual(self.overlays(), 0)
+
+    def test_a_label_wrapping_the_slot_is_never_its_place_once_it_names_another(self):
+        # The hidden avatar field sits inside its visible label; the page points that label at the cover slot. A press on
+        # the label now opens the cover picker, though it still holds the avatar field: it is no place for the ring.
+        frames = ("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() =>"
+                  " r(document.querySelectorAll('[data-ov-guide]').length))))")
+        b = self.open("/wrapped")
+        self.assertEqual(b.guide("#avatar", "Choose your profile photo", SQUARE)["state"], "waiting")
+        self.assertEqual(self.world("g.target.id"), "wrapick")
+        self.assertEqual(self.press_ring(), "avatar", "the wrapping label opens the avatar picker")
+        b._eval("document.getElementById('wrapick').htmlFor = 'cover'")
+        self.assertEqual(b._eval(frames), 0, "no ring on a label that opens the cover picker, even before anyone checks")
+        self.assertEqual(b.guide_check()["state"], "gone")
+
+        # Checked before any frame ran: the check finds no place that leads to the avatar field and ends the guide.
+        b = self.open("/wrapped")
+        b.guide("#avatar", "Choose your profile photo", SQUARE)
+        self.assertEqual(self.world("(document.getElementById('wrapick').htmlFor = 'cover', g.check(3000))"), {"found": False})
+        self.assertEqual(self.overlays(), 0)
+
+        # A label of its own elsewhere still leads to the slot: the ring moves there, and a press opens the avatar picker.
+        b = self.open("/wrapped")
+        b.guide("#avatar", "Choose your profile photo", SQUARE)
+        b._eval("(() => { const l = document.createElement('label'); l.id = 'pick2'; l.htmlFor = 'avatar';"
+                " l.textContent = 'Choose a photo'; document.getElementById('cover').before(l);"
+                " document.getElementById('wrapick').htmlFor = 'cover'; })()")
+        self.assertEqual(self.world("g.target.id"), "pick2")
+        self.assertEqual(self.press_ring(), "avatar")
+        self.assertEqual(b.guide_check()["state"], "waiting")
+
+        # At the start too: a wrapping label that names another field, or a button that holds a label for another field,
+        # is no place for this slot, so the slot is refused rather than outlined there.
+        for selector in ("#stray", "#boxed"):
+            b = self.open("/wrapped")
+            with self.assertRaises(BrowserError, msg=selector) as refused:
+                b.guide(selector, "Choose your photo", SQUARE)
+            self.assertEqual(refused.exception.code, "bad_value", selector)
+            self.assertEqual(self.overlays(), 0, selector)
+
+    def test_a_frame_that_ends_the_guide_before_its_words_leaves_its_reason(self):
+        # The check read the slot; before its words are painted a frame finds the field turned off (or made a sign-in)
+        # and ends the guide. The person and the agent are told that reason, not a generic "the page changed".
+        b = self.b
+        plain = b._guide_eval
+        self.addCleanup(lambda: b.__dict__.pop("_guide_eval", None))
+        for make, said in (("wrapfile.disabled = true", OFF),
+                           ("wrapfile.setAttribute('autocomplete', 'one-time-code')", SIGN_IN)):
+            self.open("/off")
+            b.guide("#wrapfile", "Choose your photo", SQUARE)
+            self.put("#wrapfile", self.files["square"])
+
+            def between(expression, where, make=make):
+                out = plain(expression, where)
+                if expression.startswith(GUIDE_CHECK_JS.split("%")[0]):
+                    plain("(async () => { %s; await new Promise((r) => requestAnimationFrame(() =>"
+                          " requestAnimationFrame(r))); return true; })()" % make, where)
+                return out
+            b._guide_eval = between
+            self.assertEqual(b.guide_check(), {"state": "gone", "say": said}, make)
+            del b._guide_eval
+            self.assertIsNone(b._guide, make)
+            self.assertEqual(self.overlays(), 0, make)
 
     def test_the_page_cannot_read_or_steer_the_guide(self):
         b = self.open()

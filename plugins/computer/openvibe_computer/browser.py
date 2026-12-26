@@ -1626,9 +1626,10 @@ class Browser:
                 return out
             if painted is self.GUIDE_BUSY:
                 return {"state": "checking", "say": GUIDE_CHECKING}
-            if painted != "stale":   # its place changed, or the page turned the field off, while it was read
+            if painted != "stale":   # its place changed, the page turned the field off or made it a sign-in, while it was read
                 self._guide_drop(g)
-                return guide_verdict({"off": True} if painted == "off" else None, None)
+                return guide_verdict({"off": True} if painted == "off" else
+                                     ({"sign_in": True} if painted == "sign_in" else None), None)
         return {"state": "checking", "say": GUIDE_CHECKING}
 
     def guide_end(self):
