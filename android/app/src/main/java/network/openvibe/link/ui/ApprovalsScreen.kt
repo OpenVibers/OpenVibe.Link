@@ -1,7 +1,11 @@
 package network.openvibe.link.ui
 
 import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
 import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -27,6 +31,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -47,14 +52,19 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
+import network.openvibe.link.LinkApplication
 import network.openvibe.link.approval.ApprovalCategory
 import network.openvibe.link.approval.ApprovalRules
 import network.openvibe.link.approval.Biometrics
 import network.openvibe.link.data.ActionItem
 import network.openvibe.link.data.Api
+import network.openvibe.link.data.ApiException
+import network.openvibe.link.data.DeviceAccess
 import network.openvibe.link.data.DeviceLocation
 import network.openvibe.link.data.LinkController
+import network.openvibe.link.data.LocationGrant
 import network.openvibe.link.data.NotifyReach
+import network.openvibe.link.data.PhoneStop
 import network.openvibe.link.data.Store
 import network.openvibe.link.service.StayConnectedService
 
@@ -87,11 +97,14 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
     val scope = rememberCoroutineScope()
     var working by remember { mutableStateOf<String?>(null) }
     var capture by remember { mutableStateOf<Pair<ActionItem, File>?>(null) }
-    var locationRequest by remember { mutableStateOf<Pair<ActionItem, Boolean>?>(null) }
+    var locationRequest by remember { mutableStateOf<Triple<ActionItem, Boolean, Long>?>(null) }
 
     val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
         val pending = capture
         capture = null
+        // The camera came back to a screen that lost its request (recreated while the camera app was open): the photo
+        // is never shared, so it does not stay on the phone either.
+        if (pending == null) DeviceAccess.discardPhotos(File(context.cacheDir, LinkApplication.DEVICE_PHOTOS))
         if (pending != null) {
             val (item, file) = pending
             if (saved) {
@@ -114,30 +127,67 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
         }
     }
     val locationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
+        // Every answer to Android's prompt hands the grant back first: allowed, partly allowed, or arriving after the
+        // screen lost its pending request. The reading below still works; Android removes it when the app closes.
+        val stillAllowed = LocationGrant.afterPrompt(context)
         val pending = locationRequest
         locationRequest = null
-        if (pending != null) {
-            val (item, precise) = pending
-            val coarse = grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true ||
-                ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
-            val fine = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
-                ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-            if (!coarse || (precise && !fine)) {
-                Messages.show(if (precise) "Precise location was not allowed. You can choose approximate sharing." else "Location was not allowed.")
-            } else {
-                working = item.id
-                scope.launch {
-                    try {
-                        val point = DeviceLocation.once(context, precise)
-                        Api.answerDevice(item, Api.locationAnswer(point, precise))
-                        ActionsRepo.refresh()
-                        Messages.show("Your location was shared once.")
-                    } catch (e: Exception) {
-                        Messages.show(e.message ?: "The location was not shared.")
-                    } finally { working = null }
+        if (pending == null) {
+            // The screen no longer knows which request this answered: nothing is read, and the ticket that was out is void.
+            LocationGrant.abandon()
+            Messages.show(stillAllowed)
+            return@rememberLauncherForActivityResult
+        }
+        val (item, precise, ticket) = pending
+        val coarse = grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val fine = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (Store.agentsStopped) {
+            // Stopped while Android's prompt was out: nothing is read, and the ticket goes back like any other refusal.
+            LocationGrant.finish(ticket)
+            Messages.show(listOfNotNull(PhoneStop.REFUSED, stillAllowed).joinToString(" "))
+        } else if (!coarse || (precise && !fine)) {
+            LocationGrant.finish(ticket)
+            Messages.show(listOfNotNull(
+                if (precise) "Precise location was not allowed. You can choose approximate sharing." else "Location was not allowed.",
+                stillAllowed,
+            ).joinToString(" "))
+        } else {
+            working = item.id
+            scope.launch {
+                try {
+                    val point = DeviceLocation.once(context, precise, ticket)
+                    if (!LocationGrant.allows(ticket)) throw ApiException(DeviceLocation.TURNED_OFF)
+                    Api.answerDevice(item, Api.locationAnswer(point, precise))
+                    ActionsRepo.refresh()
+                    Messages.show(listOfNotNull("Your location was shared once.", stillAllowed).joinToString(" "))
+                } catch (e: Exception) {
+                    Messages.show(e.message ?: "The location was not shared.")
+                } finally {
+                    LocationGrant.finish(ticket)
+                    working = null
                 }
             }
         }
+    }
+    // The person's tap on "Share … once": refused while their "Turn off location" waits for Android to finish.
+    val askLocation: (ActionItem, Boolean) -> Unit = { item, precise ->
+        val ticket = LocationGrant.begin(context)
+        if (ticket == null) {
+            Messages.show(DeviceAccess.refusedWhileOff(Build.VERSION.SDK_INT))
+        } else {
+            locationRequest = Triple(item, precise, ticket)
+            locationPermission.launch(
+                if (precise) arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION)
+                else arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION),
+            )
+        }
+    }
+
+    // Leaving the screen with Android's prompt still out abandons that request: its answer reads nothing.
+    DisposableEffect(Unit) {
+        onDispose { locationRequest?.let { LocationGrant.finish(it.third) } }
     }
 
     LaunchedEffect(Store.signedIn) {
@@ -240,32 +290,42 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
                         Text(reach.line, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-                if (deviceKind != null && preview == null && !LinkController.connected) {
-                    Text("This phone is offline. Connect it before answering; you can use the approval page in a browser.",
+                val offline = deviceKind != null && preview == null && !LinkController.connected
+                if (deviceKind != null && Store.agentsStopped) {
+                    Text(PhoneStop.REFUSED, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                } else if (offline) {
+                    Text("This phone is offline. Connect it before answering, or answer in a browser.",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                 }
+                val canShare = working == null && !Store.agentsStopped && (preview != null || LinkController.connected)
                 if (deviceKind == "camera") {
-                    Button(enabled = working == null && (preview != null || LinkController.connected),
+                    Button(enabled = canShare,
                         onClick = {
-                            val folder = File(context.cacheDir, "device-photos").apply { mkdirs() }
+                            val folder = File(context.cacheDir, LinkApplication.DEVICE_PHOTOS).apply { mkdirs() }
                             val file = File(folder, "${UUID.randomUUID()}.jpg")
                             val uri = FileProvider.getUriForFile(context, "${context.packageName}.devicephotos", file)
                             capture = item to file
                             camera.launch(uri)
                         }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Take a photo") }
                 } else if (deviceKind == "location") {
-                    Button(enabled = working == null && (preview != null || LinkController.connected),
-                        onClick = {
-                            locationRequest = item to false
-                            locationPermission.launch(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION))
-                        }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Share where I am once") }
+                    Text("Shared once, about 1 km wide unless you choose precise.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Button(enabled = canShare,
+                        onClick = { askLocation(item, false) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Share where I am once") }
                     if (item.preciseRequested) {
-                        OutlinedButton(enabled = working == null && (preview != null || LinkController.connected),
-                            onClick = {
-                                locationRequest = item to true
-                                locationPermission.launch(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION))
-                            }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Share precise location once") }
+                        OutlinedButton(enabled = canShare,
+                            onClick = { askLocation(item, true) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Share precise location once") }
                     }
+                }
+                val page = PhoneStop.browserPage(item)
+                if (page != null && (Store.agentsStopped || offline)) {
+                    OutlinedButton(onClick = {
+                        try {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(page)))
+                        } catch (_: ActivityNotFoundException) {
+                            Messages.show("No browser answered. Install one and try again.")
+                        }
+                    }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Answer in a browser") }
                 }
                 if (deviceKind != null) {
                     OutlinedButton(enabled = working == null, onClick = {

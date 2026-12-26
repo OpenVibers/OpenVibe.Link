@@ -56,7 +56,7 @@ func TestScreenEncoder(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", b, err)
 		}
-		if got := strings.Join(c.Screen.DeskArgs(), " "); got != want {
+		if got := strings.Join(c.Screen.EncoderArgs(), " "); got != want {
 			t.Fatalf("%s: %q, want %q", b, got, want)
 		}
 	}
@@ -284,6 +284,43 @@ func TestPartyPool(t *testing.T) {
 		os.WriteFile(p, []byte(body), 0o600)
 		if _, err := Load(p); err == nil {
 			t.Errorf("accepted %s", body)
+		}
+	}
+}
+
+func TestAnalyticsConfigGatedAndValidated(t *testing.T) {
+	c, err := Load(filepath.Join(t.TempDir(), "none.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Analytics.Enabled {
+		t.Fatal("analytics must start off")
+	}
+	p := filepath.Join(t.TempDir(), "config.json")
+	good := `{"plugins":[{"name":"dryrun"}],"analytics":{"enabled":true,"endpoint":"https://openvibe.network/api/v1/analytics/ingest","token_env":"MY_ANALYTICS_TOKEN"}}`
+	if err := os.WriteFile(p, []byte(good), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if c, err = Load(p); err != nil || !c.Analytics.Enabled || c.Analytics.TokenEnv != "MY_ANALYTICS_TOKEN" {
+		t.Fatalf("valid analytics config rejected: %+v, %v", c, err)
+	}
+	got := AnalyticsConfig{}.WithDefaults()
+	if got.Endpoint != DefaultAnalyticsEndpoint || got.TokenEnv != DefaultAnalyticsTokenEnv {
+		t.Fatalf("defaults %+v", got)
+	}
+	bad := []string{
+		`{"analytics":{"enabled":true,"endpoint":"http://openvibe.network/api/v1/analytics/ingest"}}`,
+		`{"analytics":{"enabled":true,"endpoint":"https://user:pw@openvibe.network/api/v1/analytics/ingest"}}`,
+		`{"analytics":{"enabled":true,"endpoint":"https://openvibe.network/api/v1/analytics/ingest?x=1"}}`,
+		`{"analytics":{"enabled":true,"endpoint":"https://openvibe.network/"}}`,
+		`{"analytics":{"enabled":true,"token_env":"BAD-NAME"}}`,
+	}
+	for _, b := range bad {
+		if err := os.WriteFile(p, []byte(b), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(p); err == nil {
+			t.Errorf("accepted %s", b)
 		}
 	}
 }
