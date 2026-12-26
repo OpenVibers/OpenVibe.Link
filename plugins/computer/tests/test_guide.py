@@ -447,10 +447,10 @@ class GuideCommandTest(unittest.TestCase):
         self.rt.dispatch({"op": "hello", "config": {"level": level, "roots": [HERE]}})
         self.n = 0
 
-    def cmd(self, value):
+    def cmd(self, value, deadline_ms=30000):
         self.n += 1
         cid = "g%d" % self.n
-        self.rt.dispatch({"op": "command", "id": cid, "kind": "browser", "value": value, "deadline_ms": 30000})
+        self.rt.dispatch({"op": "command", "id": cid, "kind": "browser", "value": value, "deadline_ms": deadline_ms})
         return reply(self.out, cid)
 
     def test_guiding_draws_without_asking_and_never_acts(self):
@@ -526,8 +526,30 @@ class GuideCommandTest(unittest.TestCase):
         self.queue_behind(20.0)
         got = self.cmd({"action": "guide", "selector": "#cover", "why": "Now the cover"})
         self.assertEqual(got["op"], "ack", got)
-        self.assertIsNotNone(self.made[0].left)
-        self.assertTrue(0 < self.made[0].left <= 10.0, "30 s asked, 20 s spent waiting: %r" % self.made[0].left)
+        self.assertEqual(self.made[0].left, 10.0, "30 s asked, 20 s spent waiting: the 10 s it really has")
+
+    def test_a_guide_with_under_a_second_left_still_draws(self):
+        # Under a second left is still time: the guide draws within it (bounded by it), never answered expired.
+        self.boot("ask")
+        self.queue_behind(29.25)
+        got = self.cmd({"action": "guide", "selector": "#avatar", "why": "Choose your profile photo"})
+        self.assertEqual((got["op"], got["data"]["state"]), ("ack", "waiting"), got)
+        self.assertEqual(self.made[0].left, 0.75, "the 750 ms it really has bound the drawing")
+
+    def test_an_idle_browser_guides_a_command_with_750_ms(self):
+        self.boot("ask")
+        self.queue_behind(0.0)
+        got = self.cmd({"action": "guide", "selector": "#avatar", "why": "Choose your profile photo"}, deadline_ms=750)
+        self.assertEqual((got["op"], got["data"]["state"]), ("ack", "waiting"), got)
+        self.assertEqual(self.made[0].left, 0.75)
+
+    def test_a_guide_whose_deadline_came_exactly_while_it_waited_draws_nothing(self):
+        self.boot("ask")
+        self.cmd({"action": "guide", "selector": "#avatar", "why": "Choose your profile photo"})
+        self.queue_behind(30.0)
+        got = self.cmd({"action": "guide", "selector": "#cover", "why": "Now the cover"})
+        self.assertEqual((got["op"], got["fault_code"]), ("nack", "expired"), got)
+        self.assertEqual([c[:2] for c in self.made[0].calls], [("guide", "#avatar")], "nothing drawn at the deadline itself")
 
     def test_what_it_refuses_before_any_browser_starts(self):
         self.boot("ask")
