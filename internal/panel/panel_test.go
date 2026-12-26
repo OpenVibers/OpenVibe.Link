@@ -4,12 +4,15 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -148,6 +151,7 @@ func TestStateShapeMatchesTheDesign(t *testing.T) {
 		Machine:       &Machine{ID: "dev_1", Name: "Workshop desktop", OS: "linux", Online: true, Paused: false, NeedsYou: 1},
 		Running:       []Running{{ID: "r_1", Kind: "agent", Title: "t", Detail: "d", StartedAt: now}},
 		Capabilities:  []Capability{{ID: "files", Name: "n", Who: "w", On: true}},
+		Roles:         []Role{{ID: "codes.worker", Name: "n", State: RoleOn, On: true, Note: "On here"}},
 		Shares:        []Share{{Port: 3000, URL: "https://x", ExpiresAt: now}},
 		Devices:       []Device{{Name: "d", Kind: "desktop", Online: true, Here: true}},
 		GPU:           &GPU{Name: "RTX", VRAMGB: 24, Models: []Model{{Name: "m", TPS: 41, Loaded: true}}},
@@ -182,7 +186,7 @@ func keysOf(m map[string]json.RawMessage) []string {
 func TestEmptySectionsAreOmitted(t *testing.T) {
 	srv := testServer(t, Options{State: func() State { return State{Machine: &Machine{Name: "x"}} }})
 	w := do(t, srv, http.MethodGet, "/panel/api/state", testToken, "", "")
-	for _, k := range []string{"running", "capabilities", "shares", "devices", "gpu", "earnings_today", "activity"} {
+	for _, k := range []string{"running", "capabilities", "roles", "shares", "devices", "gpu", "earnings_today", "activity"} {
 		if strings.Contains(w.Body.String(), `"`+k+`"`) {
 			t.Fatalf("an empty section (%s) was written: %s", k, w.Body)
 		}
@@ -455,6 +459,56 @@ func TestTransferSwitchesStartOffAndCanBeTurnedOn(t *testing.T) {
 	if st := state(); !st.Clipboard || !st.AutoAccept {
 		t.Fatalf("the switches did not turn on: clipboard=%v auto_accept=%v", st.Clipboard, st.AutoAccept)
 	}
+}
+
+// A role's note is small text: it must reach WCAG AA (4.5:1) on the role's own background, in the dark and the light
+// scheme alike (the light --muted on --surface-2 was 4.21:1).
+func TestRoleNoteContrast(t *testing.T) {
+	raw, err := fs.ReadFile(Assets(), "ui/panel.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	css := string(raw)
+	rule := func(sel, prop string) string {
+		m := regexp.MustCompile(regexp.QuoteMeta(sel) + `\s*\{[^}]*?` + prop + `:\s*var\((--[a-z0-9-]+)\)`).FindStringSubmatch(css)
+		if m == nil {
+			t.Fatalf("no %s in %q", prop, sel)
+		}
+		return m[1]
+	}
+	fg, bg := rule(".lk-roles small", "color"), rule(".lk-roles li", "background")
+	light := css[strings.Index(css, "@media (prefers-color-scheme: light)"):]
+	for name, block := range map[string]string{"dark": css[:strings.Index(css, "@media")], "light": light[:strings.Index(light, "\n}")]} {
+		token := func(v string) string {
+			m := regexp.MustCompile(regexp.QuoteMeta(v) + `:\s*(#[0-9a-fA-F]{6})`).FindStringSubmatch(block)
+			if m == nil {
+				t.Fatalf("%s: no %s", name, v)
+			}
+			return m[1]
+		}
+		if r := contrast(token(fg), token(bg)); r < 4.5 {
+			t.Errorf("%s: the role note (%s %s on %s %s) is %.2f:1, want at least 4.5:1", name, fg, token(fg), bg, token(bg), r)
+		}
+	}
+}
+
+// contrast is the WCAG 2 contrast ratio of two #rrggbb colours.
+func contrast(a, b string) float64 {
+	lum := func(hex string) float64 {
+		var c [3]float64
+		for i := range c {
+			v, _ := strconv.ParseUint(hex[1+2*i:3+2*i], 16, 8)
+			x := float64(v) / 255
+			if x <= 0.04045 {
+				c[i] = x / 12.92
+			} else {
+				c[i] = math.Pow((x+0.055)/1.055, 2.4)
+			}
+		}
+		return 0.2126*c[0] + 0.7152*c[1] + 0.0722*c[2]
+	}
+	la, lb := lum(a), lum(b)
+	return (math.Max(la, lb) + 0.05) / (math.Min(la, lb) + 0.05)
 }
 
 func TestPanelPageViewHook(t *testing.T) {
