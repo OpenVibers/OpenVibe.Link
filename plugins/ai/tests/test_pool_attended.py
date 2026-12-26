@@ -1,0 +1,166 @@
+"""Someone at a pool machine keeps working while the pool's engine runs there (plan card 15, AW-03).
+
+A member of a machine pool runs the pool's `rpc-server` in its own network namespace (bubblewrap or unshare), started by
+the plugin's real PoolRuntime and Namespace. Here a throwaway `rpc-server` (it listens only inside that namespace and is
+reached only through the member's private socket) keeps busy worker processes, as an engine does while it computes.
+Meanwhile the "person" (this test, at its normal priority) does CPU work of their own on the same core. It checks:
+
+* the namespace, the engine and its workers run below the person (their nice value, read from the system), and the
+  plugin's describe says so from the same reading;
+* the person gets at least twice the CPU of one of the engine's workers (about the same without the change);
+* the answer through the private socket carries a word only this run's engine knows, and the plugin's opener is never
+  asked for anything (nothing beyond the machine is contacted).
+
+The head's `llama-server --rpc` starts through the same Namespace. Machine pools run on Linux only; docs/ai.md lists the
+platform where this was run, and a platform not listed there was not measured.
+"""
+import json
+import os
+from pathlib import Path
+import platform
+import secrets
+import shutil
+import subprocess
+import socket
+import statistics
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE.parent.parent / "sdk"))
+from openvibe_ai import Ai, serve  # noqa: E402
+from openvibe_ai.pool import Identity  # noqa: E402
+from openvibe_ai.pool_runtime import Namespace, PoolRuntime, isolation_method  # noqa: E402
+from test_attended import LOAD_S, MIN_RATIO, WINDOW_S, WORKERS, autogroup_nice, cpu_s, work  # noqa: E402
+from test_pool import ENGINE, HEAD, MEMBER, record  # noqa: E402
+
+METHOD = isolation_method() if sys.platform == "linux" else None
+
+# The throwaway rpc-server: on each connection it runs WORKERS busy processes for LOAD_S seconds, writes its own and their
+# pids to MARK, and answers with this run's sentinel.
+RPC = r'''#!%(py)s
+import json, os, socket, subprocess, sys
+args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+SPIN = "import time\nend = time.monotonic() + %(load)r\nwhile time.monotonic() < end: pass\n"
+s = socket.socket(); s.bind((args["--host"], int(args["--port"]))); s.listen(4)
+while True:
+    c, _ = s.accept(); c.recv(64)
+    workers = [subprocess.Popen([sys.executable, "-c", SPIN]) for _ in range(%(workers)d)]
+    with open(%(mark)r + ".part", "w") as f:
+        json.dump({"server": os.getpid(), "workers": [w.pid for w in workers]}, f)
+    os.replace(%(mark)r + ".part", %(mark)r)
+    c.sendall(b"rpc %(sentinel)s"); c.close()
+    for w in workers: w.wait()
+'''
+
+
+class Refused:
+    """The plugin's opener: refuses every request without contacting anything, and keeps it."""
+
+    def __init__(self):
+        self.asked = []
+
+    def __call__(self, req, timeout=None):
+        self.asked.append(getattr(req, "full_url", req))
+        raise OSError("refused by the test")
+
+
+@unittest.skipIf(METHOD is None, "machine pools run on Linux, in a namespace bubblewrap or unshare can make here")
+class PoolAttendedTest(unittest.TestCase):
+    def test_the_person_keeps_working_while_the_pools_engine_runs(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        mark, sentinel = root / "load.json", secrets.token_hex(8)
+        rpc = root / "rpc-server"
+        rpc.write_text(RPC % {"py": sys.executable, "load": LOAD_S, "workers": WORKERS, "mark": str(mark), "sentinel": sentinel})
+        rpc.chmod(0o755)
+        directories = {HEAD: root / "head", MEMBER: root / "member"}
+        doc = record(*(Identity.approve(directories[m] / "identity") for m in (HEAD, MEMBER)))
+        engine = dict(ENGINE, rpc_binary=str(rpc))
+
+        # One core for the person and, inherited, the namespace, the engine and its workers (set before any of them starts).
+        cores = os.sched_getaffinity(0)
+        os.sched_setaffinity(0, {max(cores)})
+        self.addCleanup(os.sched_setaffinity, 0, cores)
+        below = min(19, os.getpriority(os.PRIO_PROCESS, 0) + serve.YIELD_NICE)
+
+        # This machine is the pool's member: the real runtime starts its rpc-server in the real namespace.
+        runtime = PoolRuntime(doc, MEMBER, directories[MEMBER], engine, lambda: False, lambda: doc)
+        self.addCleanup(runtime.close)
+        opener = Refused()
+        plugin = Ai(opener=opener, busy_probe=lambda: (False, None))
+        cfg = {"pool_directory": str(directories[MEMBER]), "pool_engine": engine, "offer": {"enabled": True}}
+        plugin._configure(cfg, start=False)
+        plugin.pool_runtime = runtime
+        self.assertNotIn("nice", plugin.describe(cfg)["ai"]["pool"], "no engine runs yet: no nice is claimed")
+        runtime.launch()
+
+        socket_path = directories[MEMBER] / "rpc.sock"
+        answer, until = b"", time.monotonic() + 15
+        while not answer and time.monotonic() < until:
+            try:   # the private socket may be up a moment before rpc-server listens
+                with socket.socket(socket.AF_UNIX) as conn:
+                    conn.settimeout(5)
+                    conn.connect(str(socket_path))
+                    conn.sendall(b"tensor")
+                    answer = conn.recv(64)
+            except OSError:
+                time.sleep(.1)
+        self.assertEqual(answer, b"rpc " + sentinel.encode(), "answered by this run's engine, through its private socket")
+        with open(mark) as f:
+            load = json.load(f)
+        time.sleep(0.5)   # every worker has started
+        alive = [pid for pid in load["workers"] if cpu_s(pid) is not None]
+        start = {pid: cpu_s(pid) for pid in alive}
+        t0 = time.monotonic()
+        mine = work(WINDOW_S)
+        wall = time.monotonic() - t0
+        theirs = [cpu_s(pid) - start[pid] for pid in alive if cpu_s(pid) is not None]
+        namespace = runtime.worker.process.pid
+        nices = {pid: serve.priority(pid) for pid in [namespace, load["server"]] + load["workers"]}
+        group = autogroup_nice(load["server"])
+        pool = plugin.describe(cfg)["ai"]["pool"]
+
+        worker = statistics.median(theirs)
+        sys.stderr.write("\npool attended: %s %s, %d logical cores, autogroup %s, %d busy engine workers on the person's core "
+                         "for %.1f s: the person got %.0f%% of what ran there, one worker %.0f%% (x%.1f)\n"
+                         % (platform.system(), platform.machine(), os.cpu_count() or 0,
+                            "nice %s" % group if group is not None else "off", WORKERS, wall,
+                            100 * mine / (mine + sum(theirs)), 100 * worker / (mine + sum(theirs)), mine / max(worker, 1e-3)))
+        self.assertEqual(len(theirs), WORKERS, "every worker ran through the person's window")
+        self.assertTrue(all(n is not None and n >= below for n in nices.values()),
+                        "the namespace and everything the engine runs is below the person: %s" % nices)
+        self.assertGreaterEqual(pool.get("nice", -20), below, "describe reports the engine's measured nice: %s" % pool)
+        self.assertEqual(pool.get("nice_scope"), serve.nice_scope(namespace), "and where it counts, as the system says")
+        if group is not None:
+            self.assertGreaterEqual(group, serve.YIELD_NICE, "its session group is lowered too")
+        self.assertEqual(opener.asked, [], "nothing beyond this machine was asked")
+        self.assertGreaterEqual(mine, MIN_RATIO * worker, "the person gets the CPU before the engine's work does")
+
+        runtime.pause()
+        self.assertNotIn("nice", plugin.describe(cfg)["ai"]["pool"], "a paused pool claims no nice")
+
+    @unittest.skipUnless(autogroup_nice(os.getpid()) is not None, "Linux's autogroup is off here")
+    def test_its_session_group_is_lowered_when_another_start_took_the_kernels_slot(self):
+        # The kernel takes one autogroup change per 0.1 s from the whole machine: a served model (or anything else)
+        # lowering its own group just before the pool's engine starts makes the engine's first try fail.
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        rpc = root / "rpc-server"
+        rpc.write_text("#!%s\nimport time\ntime.sleep(30)\n" % sys.executable)
+        rpc.chmod(0o755)
+        other = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        self.assertTrue(serve.yield_group(other.pid), "the other start lowered its group")
+        engine = Namespace({"role": "member", "rpc_binary": str(rpc), "rpc_port": 50052, "rpc_socket": str(root / "rpc.sock")})
+        self.addCleanup(engine.close)
+        self.assertGreaterEqual(autogroup_nice(engine.process.pid), serve.YIELD_NICE, "the engine's session group too")
+
+
+if __name__ == "__main__":
+    unittest.main()
