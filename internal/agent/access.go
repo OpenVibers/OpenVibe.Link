@@ -415,10 +415,17 @@ func (n *Agent) machineUse(raw json.RawMessage) localctl.Response {
 	if len(args.Data) == 0 {
 		args.Data = json.RawMessage(`{}`)
 	}
+	level := ""
 	if args.Scope == "computer" {
-		var object map[string]any
-		if json.Unmarshal(args.Data, &object) != nil || object == nil {
+		var ok bool
+		if level, args.Data, ok = computerRelayData(args.Data); !ok {
 			return localctl.Response{Error: "a computer action must be a JSON object"}
+		}
+	}
+	if args.Scope == "worker" && (args.Action == "cancel" || args.Action == "status") {
+		// Refused here, before Network is asked for a grant token, as the target refuses it.
+		if _, err := workerJobRef(args.Data); err != nil {
+			return localctl.Response{Error: err.Error()}
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -478,7 +485,6 @@ func (n *Agent) machineUse(raw json.RawMessage) localctl.Response {
 	}
 	body := map[string]any{"id": bodyID, "action": args.Action, "data": args.Data}
 	if args.Scope == "computer" {
-		level := requestedComputerLevel(args.Data)
 		body["level"] = level
 	}
 	bodyJSON, err := json.Marshal(body)
@@ -569,6 +575,19 @@ func requestedComputerLevel(raw json.RawMessage) string {
 	return "ask"
 }
 
+// computerRelayData splits the level a caller asks for out of a computer action's data. The level travels beside the
+// data in the relay body, where the target checks it against its own; the data goes to the computer plugin, which
+// refuses any field its kind does not read (plan item 13), so "level" must not stay in it. The level is read as
+// requestedComputerLevel reads it and taken out as withoutRelayLevel does (any letter case, as encoding/json matches
+// it), so the sender and the target agree on what the level was. ok is false when the data is not a JSON object.
+func computerRelayData(raw json.RawMessage) (level string, data json.RawMessage, ok bool) {
+	var object map[string]json.RawMessage
+	if json.Unmarshal(raw, &object) != nil || object == nil {
+		return "", raw, false
+	}
+	return requestedComputerLevel(raw), withoutRelayLevel(raw), true
+}
+
 // withoutRelayLevel is a relayed computer action's data without the level the sender put in it (requestedComputerLevel
 // reads it there; every Link release does). The level belongs to the relay, which has already checked it against this
 // machine's own: it is no field of the command, and a plugin that refuses fields it does not know (exec) must not see
@@ -607,6 +626,26 @@ func computerRank(level string) int {
 		return 3
 	}
 	return -1
+}
+
+// workerJobRef reads the data of a worker cancel or status: exactly {"id":"job_…"}. Any other field, a key spelled
+// another way ("ID" would match a Go struct tag) or a value that is not a string is refused rather than ignored, so
+// the sender never believes an option it added was used.
+func workerJobRef(data json.RawMessage) (string, error) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(data, &fields) != nil || fields == nil {
+		return "", errors.New("invalid job id")
+	}
+	for name := range fields {
+		if name != "id" {
+			return "", errors.New(`worker cancel and status take only {"id"}`)
+		}
+	}
+	var id string
+	if json.Unmarshal(fields["id"], &id) != nil || !protocol.ValidJobID(id) {
+		return "", errors.New("invalid job id")
+	}
+	return id, nil
 }
 
 func validRelayAction(scope, action string) bool {
@@ -769,26 +808,24 @@ func (n *Agent) dispatchRelay(session *machineRelay, scope string, request relay
 		return true, map[string]any{"id": id}, err
 	case "worker":
 		if request.Action == "cancel" || request.Action == "status" {
-			var body struct {
-				ID string `json:"id"`
-			}
-			if json.Unmarshal(request.Data, &body) != nil || !protocol.ValidJobID(body.ID) {
-				return true, nil, errors.New("invalid job id")
+			id, err := workerJobRef(request.Data)
+			if err != nil {
+				return true, nil, err
 			}
 			n.mu.Lock()
-			owner := n.remoteJobs[body.ID]
+			owner := n.remoteJobs[id]
 			n.mu.Unlock()
 			if owner != session.Peer {
 				return true, nil, errors.New("job is not owned by this machine")
 			}
 			if request.Action == "status" {
-				result, ok := n.jobs.answer(body.ID)
+				result, ok := n.jobs.answer(id)
 				if !ok {
 					return true, nil, errors.New("job not found")
 				}
 				return true, result, nil
 			}
-			n.jobCancel(protocol.JobCancel{ID: body.ID})
+			n.jobCancel(protocol.JobCancel{ID: id})
 			return true, map[string]any{"cancelled": true}, nil
 		}
 		var job protocol.Job
@@ -806,6 +843,7 @@ func (n *Agent) dispatchRelay(session *machineRelay, scope string, request relay
 		}
 		value := request.Data
 		if scope == "computer" {
+			// A Link from before plan item 13 also leaves the level in the data; the plugin would refuse it there.
 			value = withoutRelayLevel(value)
 		}
 		n.mu.Lock()
