@@ -1,9 +1,10 @@
 """OpenVibe Link ai plugin: the person's own models for their own OpenVibe work (contracts 0.219.0, kind ``ai``).
 
 Many people already run models at home (Ollama, llama.cpp's server, LM Studio). This plugin lets OpenVibe use them for
-their owner, for Vibe's answers or an agent's thinking, without the prompt leaving the machine's network and with no
-open port: OpenVibe.AI asks OpenVibe.Bot, Bot sends the Link one ``ai`` command over the connection the Link already
-keeps, and this plugin relays it to the local model server and answers with the reply.
+their owner, for Vibe's answers or an agent's thinking, with no open port: OpenVibe.AI asks OpenVibe.Bot, Bot sends
+the Link one ``ai`` command over the connection the Link already keeps, and this plugin relays it to the local model
+server and answers with the reply. Whether a prompt then stays on this machine is said only once a privacy review has
+confirmed it (privacy.py, ``describe``'s ``ai.local``).
 
 It reaches one place only, the server in its config, and it reads and changes nothing else on the machine. A request
 runs at once up to the owner's ``offer.concurrency`` (1 by default: a model is heavy); another is refused as busy,
@@ -83,6 +84,7 @@ import urllib.request
 
 from openvibe_plugin import Deferred, Fault, Plugin
 
+from openvibe_ai import privacy
 from openvibe_ai import serve as served_models
 
 VERSION = "0.7.0"
@@ -572,6 +574,8 @@ class Ai(Plugin):
         # How room is measured (the disk, the memory free now, a server's resident memory); tests set their own.
         self.disk_free, self.memory_free, self.resident = served_models.disk_free, served_models.memory_free, served_models.resident
         self.nice_scope = served_models.nice_scope   # where a served model's nice counts (AW-03)
+        # The privacy review that lets describe say a prompt stays on this machine (privacy.REVIEW: none yet).
+        self.review = privacy.REVIEW
 
     # ---- the model server -----------------------------------------------------------------------------------------
     def _open(self, req, timeout):
@@ -823,12 +827,36 @@ class Ai(Plugin):
                         **({"nice": nice} if nice is not None else {}), **({"nice_scope": scope} if scope else {})})
         return out
 
-    def _endpoint_for(self, model):
+    def _route(self, model):
+        """Where a prompt for this model goes now: ("served", url) its own llama-server, ("pool", url) the pool's head,
+        ("server", url) a server the person runs, or ("none", None). A served model that is not ready goes nowhere, never
+        to another server; the reply paths and describe's ``ai.local`` both read this."""
+        if self.cfg.get("pool_directory"):
+            return "pool", self.endpoint
         running = self.served.get(model)
         if running is not None and running.ready:
-            return running.endpoint
-        extra = getattr(self, "extra", {}).get(model)
-        return extra or self.endpoint
+            return "served", running.endpoint
+        if self.cfg.get("serve") is not None:
+            return "none", None
+        url = getattr(self, "extra", {}).get(model) or self.endpoint
+        return ("server", url) if url else ("none", None)
+
+    def _endpoint_for(self, model):
+        return self._route(model)[1]
+
+    def _local_route(self, model):
+        """_route for describe's ``ai.local``, with read-aloud: the words read aloud go to the owner's speech server, a
+        server the person runs (main's rule for ``ai.uses.own.where`` counts it too), so its model is never confirmed."""
+        if self.speech and model == self.speech["model"]:
+            return "server", self.speech["endpoint"]
+        return self._route(model)
+
+    def _proxied(self, url):
+        """Whether the transport that sends a prompt now would pass it through a proxy. The default local transport has
+        no proxy at all; any other (injected, or a pool's) is judged by urllib's own rule, and unknown counts as proxied."""
+        if isinstance(self.opener, _DefaultLocalOpener):
+            return False
+        return privacy._proxied(url)
 
     def _raw_busy(self):
         """(busy, reason) from the injected probe or the machine's own signals, cached for five seconds."""
@@ -1151,6 +1179,8 @@ class Ai(Plugin):
             out["ai"]["models"] = self.models + [m for m in (self.speech["model"],) if m not in self.models]
             out["ai"]["speech"] = True
             out["ai"]["voices"] = list(self.speech["voices"])
+        out["ai"]["local"] = privacy.local_view(out["ai"]["models"], self._local_route, self.review, VERSION,
+                                                served_models.LLAMA_BUILD, proxied=self._proxied)
         if self.serve_specs:
             out["ai"]["serving"] = self._serve_view()
         if self.cfg.get("pool_directory"):
