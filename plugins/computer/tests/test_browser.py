@@ -378,6 +378,12 @@ PUBLIC = {"example.org": ["93.184.215.14"], "router.lan": ["192.168.1.1"], "snea
 
 
 class BrowserKindTest(unittest.TestCase):
+    @staticmethod
+    def host_method(headless):
+        return {"rung": 3, "id": "exact_browser", "name": "Exact browser route",
+                "pointer": False, "focus": False, "clipboard": False,
+                "visible": not headless, "needs_screen": not headless}
+
     def boot(self, level, **config):
         self.made = []
 
@@ -403,7 +409,8 @@ class BrowserKindTest(unittest.TestCase):
     def test_described_with_its_level(self):
         caps = self.boot("ask")[0]["capabilities"]
         self.assertEqual(caps["browser"], {"level": "ask", "browser": "chromium", "headless": True, "egress": "public",
-                                           "headless_shell": False, "profile_folder": "platform"})
+                                           "headless_shell": False, "profile_folder": "platform",
+                                           "method": self.host_method(True)})
         caps = self.boot("ask", allow_browser=False)[0]["capabilities"]
         self.assertNotIn("browser", caps)
 
@@ -445,7 +452,13 @@ class BrowserKindTest(unittest.TestCase):
         self.assertEqual(self.made, [], "nothing happens before the owner approves")
         self.plugin.on_approval(cid, True)
         self.assertEqual(reply(self.out, cid)["data"], {"done": True, "selector": "#q", "chars": 5,
-                                                   "receipt": {"outcome": "input_sent"}})
+                                                   "receipt": {"outcome": "input_sent",
+                                                               "method": {"rung": 3, "id": "exact_browser", "name": "Exact browser route",
+                                                                          "pointer": False, "focus": False, "clipboard": False,
+                                                                          "visible": False, "needs_screen": False}},
+                                                   "method": {"rung": 3, "id": "exact_browser", "name": "Exact browser route",
+                                                              "pointer": False, "focus": False, "clipboard": False,
+                                                              "visible": False, "needs_screen": False}})
         cid = self.cmd({"action": "click", "text": "Sign in"})
         ev = self.out.wait_for(lambda m: m.get("op") == "event" and m.get("name") == "approval" and m.get("id") == cid)
         self.assertEqual(ev["summary"], "click the 'Sign in' button or link in the browser")
@@ -459,6 +472,41 @@ class BrowserKindTest(unittest.TestCase):
         self.assertNotIn(long_text, ev["summary"], "a long fill shows its length and digest, not a cut prefix")
         self.plugin.on_approval(cid, True)
         self.assertEqual(reply(self.out, cid)["data"]["chars"], len(long_text))
+
+    def test_host_browser_method_matches_caps_and_receipts_in_both_modes(self):
+        actions = (
+            ({"action": "click", "selector": "#go"}, ("click", "#go", None)),
+            ({"action": "fill", "selector": "#text", "text": "fixture"}, ("fill", "#text", "fixture")),
+            ({"action": "press", "key": "Enter"}, ("press", "Enter")),
+            ({"action": "back"}, ("back",)),
+        )
+        for headless in (True, False):
+            expected = self.host_method(headless)
+            with self.subTest(headless=headless, phase="advertise"):
+                caps = self.boot("trusted", browser_headless=headless)[0]["capabilities"]["browser"]
+                self.assertEqual(self.made, [], "describe does not start the browser")
+                self.assertIs(caps["headless"], headless)
+                self.assertEqual(caps.get("method"), expected)
+            for value, call in actions:
+                for requested in (False, True):
+                    with self.subTest(headless=headless, action=value["action"], receipt=requested):
+                        response = reply(self.out, self.cmd({**value, "receipt": requested}))
+                        self.assertEqual(response["op"], "ack", response)
+                        data = response["data"]
+                        if requested or value["action"] == "fill":
+                            self.assertEqual(data.get("method"), expected)
+                            self.assertEqual(data["receipt"]["method"], expected)
+                            if value["action"] == "fill":
+                                self.assertEqual(data["receipt"]["outcome"], "input_sent")
+                            else:
+                                self.assertIs(data["receipt"]["available"], False)
+                        else:
+                            self.assertNotIn("method", data)
+                            self.assertNotIn("receipt", data)
+                        self.assertIs(self.made[0].headless, headless)
+                        self.assertEqual(self.made[0].calls[-1], call)
+            self.assertEqual(len(self.made), 1)
+            self.assertEqual(len(self.made[0].calls), len(actions) * 2, "no extra browser work for metadata")
 
     def test_trusted_drives_it_and_the_profile_is_its_own(self):
         self.boot("trusted")

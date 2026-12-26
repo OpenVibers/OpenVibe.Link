@@ -141,6 +141,7 @@ from .curtain import (Curtain, EnvPrintDetector, Hotkey, PasswordFieldDetector, 
                       _active_window, install_sigusr1)
 from .desk import DESK_NAME, MAX_DESKS_CAP, BrowserDesk, Desks, PrivateDesk, default_max_desks
 from .sandbox_desk import SandboxDesktop
+from .method import method_for
 from .egress import EgressProxy, not_public
 from .stream import PageScreencast, capture_kinds, desktop_capture
 from .files import Files, Handles
@@ -290,8 +291,9 @@ SHARED_DESK_KINDS = frozenset({"screen", "input", "browser"})
 # checked further, asked about or run, never ignored: a misspelled "max_widht", an "offest" or a "copilot" on a kind
 # that has none would otherwise run with the default the caller meant to change. OpenVibe.Bot's bot.command@1 takes a
 # subset of each (browser's routine, inputs, resume and confirm too, plan item 310); the rest (find, target, receipt,
-# copilot, input's seq, page_check's, the profile and blind-fill fields, browser's tab) are this plugin's own, sent by
-# the core or a local caller. A routine's "from" is not one: it is refused here like any other unknown field.
+# copilot, input's seq, page_check's, the profile and blind-fill fields, browser's tab and receipt, which asks for the
+# method-labelled receipt item 17 adds) are this plugin's own, sent by the core or a local caller. A routine's "from"
+# is not one: it is refused here like any other unknown field.
 KNOWN_FIELDS = {
     "probe": frozenset({"target", "timeout_s"}),
     "fs": frozenset({"op", "path", "offset", "length", "content_b64", "mode"}),
@@ -300,7 +302,7 @@ KNOWN_FIELDS = {
                         "seq"}),
     "browser": frozenset({"action", "url", "origins", "selector", "text", "key", "max_width", "widths", "themes", "shots",
                           "profile", "site", "request_id", "origin", "username", "password", "code", "submit",
-                          "copilot", "desk", "tab", "routine", "inputs", "resume", "confirm"}),
+                          "copilot", "desk", "tab", "routine", "inputs", "resume", "confirm", "receipt"}),
 }
 
 
@@ -754,8 +756,12 @@ class Computer(Plugin):
                 return {}
             # Mouse and keyboard on a lent desk follow the owner's allow_input, as handle does (_lent_desktop_cmd).
             desk = {"level": self.level, "window_manager": None, "input": self.allow_input, "screen": True, "named": True,
-                    "max_desks": self.desks.max_desks, "kinds": kinds, "profiles": False,
+                    "max_desks": self.desks.max_desks, "kinds": kinds, "profiles": False, "agent_seat": False,
                     "isolation": "sandbox", "limits": dict(self.desk_limits), "egress": self.desk_egress}
+            methods = self._usable_desk_methods(kinds, shared=True)
+            desk["methods"] = methods
+            if methods:
+                desk["method"] = methods.get("desktop") or methods["browser"]
             if "desktop" in kinds:
                 desk["window_manager"] = self.sandbox_desktop_factory().window_manager()
                 desk["desktop_limits"] = dict(self.desktop_limits)
@@ -773,13 +779,15 @@ class Computer(Plugin):
             caps["probe"] = {"lan_only": True, "schemes": ["http", "https", "tcp"]}
         itool = self._input_tool() if self.allow_input else None
         if itool:
-            caps["input"] = {"level": self.level, "tool": itool, "scroll": itool == "xdotool"}
+            caps["input"] = {"level": self.level, "tool": itool, "scroll": itool == "xdotool", "agent_seat": False,
+                             "method": method_for(itool)}
         binary = self._browser_binary()
         if binary:
             shell = self._headless_binary(binary, True)
             caps["browser"] = {"level": self.level, "browser": os.path.basename(binary), "headless": self.browser_headless,
                                "egress": self.browser_egress, "headless_shell": shell != binary,
-                               "profile_folder": self.data_folder}
+                               "profile_folder": self.data_folder,
+                               "method": method_for("page", browser_headless=self.browser_headless)}
         kinds = self._desk_kinds()
         if self.allow_desk_stream and (kinds or tool):
             caps["desk.stream"] = {"capture": capture_kinds(self.platform), "browser": "browser" in kinds,
@@ -792,8 +800,12 @@ class Computer(Plugin):
             caps["desk"] = {"level": self.level, "window_manager": self.desks.window_manager() if whole else None,
                             "input": self.allow_input and (page or (whole and bool(self.which("xdotool")))),
                             "screen": page or (whole and bool(self._x11_tool())),
-                            "named": True, "max_desks": self.desks.max_desks, "kinds": kinds,
+                            "named": True, "max_desks": self.desks.max_desks, "kinds": kinds, "agent_seat": False,
                             "profiles": self._kept_profiles_supported()}
+            methods = self._usable_desk_methods(kinds)
+            caps["desk"]["methods"] = methods
+            if methods:
+                caps["desk"]["method"] = methods.get("desktop") or methods["browser"]
         caps["platform"] = self._platform_support(tool, kinds, caps.get("desk"))
         return caps
 
@@ -813,6 +825,23 @@ class Computer(Plugin):
 
     def _kept_profiles_supported(self):
         return self.platform.startswith("linux") or self.platform == "darwin"
+
+    def _usable_desk_methods(self, kinds, shared=False):
+        """The ladder rung each advertised desk kind can actually act through right now, the same rung its receipts
+        carry; kinds that cannot act are absent, never advertised. A browser desk acts through its page pipe (rung 3:
+        the browser command, which needs no native input, and input on its page). A private desktop acts through
+        native input on its own display (rung 1) when input is allowed and xdotool is here, else through the browser
+        command on its own browser (rung 3). A lent desktop takes native input only, never the browser command
+        (_lent_desktop_cmd): rung 1 when input is allowed (it brings its own xdotool inside the sandbox, so this
+        machine's PATH is not checked), else nothing."""
+        browser = bool(self._browser_binary())
+        methods = {}
+        for kind in kinds:
+            if kind == "desktop" and self.allow_input and (shared or self.which("xdotool")):
+                methods[kind] = method_for(own_display=True)
+            elif browser and (kind == "browser" or (kind == "desktop" and not shared)):
+                methods[kind] = method_for("page", own_display=True)
+        return methods
 
     def _desk_kinds(self):
         """The kinds of desk this machine runs: desktop (Linux with Xvfb) and browser (a Chromium-family browser). None
@@ -3264,6 +3293,17 @@ class Computer(Plugin):
                         current = out.get("url")
                         if origins is not None and isinstance(current, str) and current not in ("", "about:blank") and not origins_allow(current, origins):
                             raise Fault("not_allowed", "the browser left the task's origins")
+                        # Browser actions carry their receipt with them (browser.py); label it (and a requested
+                        # fallback, without taking any extra capture) rung 3 here too — the browser command kind
+                        # on a browser desk, a whole desk and the machine browser all return through this one run.
+                        if v.get("receipt") is True or "receipt" in out:
+                            method = method_for("page", own_display=bool(env),
+                                                browser_headless=getattr(b, "headless", self.browser_headless))
+                            if isinstance(out.get("receipt"), dict):
+                                out["receipt"] = {**out["receipt"], "method": method}
+                            elif "receipt" not in out:
+                                out["receipt"] = {"available": False, "method": method}
+                            out["method"] = method
                     return out
             except BrowserError as e:
                 raise Fault(e.code, e.message)
@@ -3364,6 +3404,7 @@ class Computer(Plugin):
                 raise Fault("unsupported", "target works on this machine's screen and its desks")
             target = self._find_query(v.get("target"))
         receipt = v.get("receipt") is True
+        method = method_for(tool, own_display=env is not None, lent=lent is not None)
         if target is not None:
             pass
         elif action in POINT_ACTIONS or (action == "scroll" and v.get("x") is not None):
@@ -3416,7 +3457,16 @@ class Computer(Plugin):
             if seq is not None:
                 self._aimed(desk, seq, *point[2:])   # still the desk's picture now (after any wait for approval)?
             if tool == "page":
-                return self._on_page(desk, lambda b: self._page_input(b, action, point, v), env=env)
+                out = self._on_page(desk, lambda b: self._page_input(b, action, point, v), env=env)
+                # The browser's own actions carry a receipt with them (browser.py), asked for or not; label every
+                # receipt that exists, and a requested one that does not, leaving plain acknowledgements untouched.
+                if isinstance(out, dict) and (receipt or "receipt" in out):
+                    if isinstance(out.get("receipt"), dict):
+                        out["receipt"] = {**out["receipt"], "method": method}
+                    elif "receipt" not in out:
+                        out["receipt"] = {"available": False, "method": method}
+                    out["method"] = method
+                return out
             if lent is None and (target is not None or receipt):
                 shot_tool = self._x11_tool() if env else self._screen_tool()
                 if target is not None:
@@ -3433,7 +3483,16 @@ class Computer(Plugin):
                     out["target"] = {"text": best["text"], "box": [best["x"], best["y"], best["w"], best["h"]],
                                      "width": found["width"], "height": found["height"]}
                 if receipt:
-                    out["receipt"] = self._receipt(shot_tool, before, env) if before is not None else {"available": False}
+                    got = self._receipt(shot_tool, before, env) if before is not None else {"available": False}
+                    got["method"] = method
+                    out["receipt"] = got
+                    out["method"] = method
+                return out
+            if lent is not None:
+                out = run_point()
+                if receipt:
+                    out["receipt"] = {"available": False, "method": method}
+                    out["method"] = method
                 return out
             return run_point()
 

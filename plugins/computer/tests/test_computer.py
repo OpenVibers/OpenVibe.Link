@@ -816,7 +816,10 @@ class ComputerTest(unittest.TestCase):
         self.assertIsNone(Computer(which=xdo, env={}, platform="linux")._input_tool(), "no session")
         self.assertEqual(Computer(which=lambda n: "/opt/homebrew/bin/cliclick" if n == "cliclick" else None, env={}, platform="darwin")._input_tool(), "cliclick")
         caps = self.boot_input("trusted")[0]["capabilities"]
-        self.assertEqual(caps["input"], {"level": "trusted", "tool": "xdotool", "scroll": True})
+        self.assertEqual(caps["input"], {"level": "trusted", "tool": "xdotool", "scroll": True, "agent_seat": False,
+                                         "method": {"rung": 6, "id": "foreground", "name": "Foreground with consent",
+                                                    "pointer": True, "focus": True, "clipboard": False,
+                                                    "visible": True, "needs_screen": True}})
 
     def test_input_is_an_acting_command(self):
         self.boot_input("observe")
@@ -884,6 +887,8 @@ class ComputerTest(unittest.TestCase):
         # refused: it resumes only by the Link's token.
         Computer._known_fields("input", {"action": "click", "x": 1, "y": 1, "width": 2, "height": 2, "seq": 7, "desk": "d"})
         Computer._known_fields("browser", {"action": "routine", "routine": {}, "inputs": {}, "resume": "t", "confirm": []})
+        # A browser command may ask for its method-labelled receipt (item 17), as an input does.
+        Computer._known_fields("browser", {"action": "click", "selector": "#go", "receipt": True})
         with self.assertRaises(Fault) as refused_from:
             Computer._known_fields("browser", {"action": "routine", "routine": {}, "from": 1})
         self.assertEqual(refused_from.exception.code, "bad_value")
@@ -922,6 +927,173 @@ class ComputerTest(unittest.TestCase):
             r = reply(self.out, self.cmd("input", value))
             self.assertEqual((r["op"], r["fault_code"]), ("nack", code), value)
         self.assertEqual(len(self.argvs), before)
+
+    def test_method_ladder_names_every_rung(self):
+        from openvibe_computer.method import ANSWERS, RUNGS, method_for, rung_dict
+        self.assertEqual([r for r, _i, _n, _a in RUNGS], [1, 2, 3, 4, 5, 6])
+        for rung in (1, 2, 3, 4, 5, 6):
+            m = rung_dict(rung)
+            self.assertEqual(m["rung"], rung)
+            self.assertEqual([k for k in m if k in ANSWERS], list(ANSWERS))
+        six = method_for("xdotool")
+        self.assertEqual((six["id"], six["pointer"], six["focus"], six["clipboard"], six["visible"], six["needs_screen"]),
+                         ("foreground", True, True, False, True, True))
+        self.assertEqual(method_for("cliclick")["rung"], 6)
+        self.assertEqual(method_for("page")["rung"], 3)
+        self.assertEqual(method_for("xdotool", own_display=True)["rung"], 1)
+        self.assertEqual(method_for("xdotool", lent=True)["rung"], 1)
+        self.assertFalse(any(rung_dict(1)[a] for a in ANSWERS), "own space never touches the person's desktop")
+        six["rung"] = 99
+        self.assertEqual(method_for("xdotool")["rung"], 6, "a returned method is a copy, not the table")
+
+    def test_input_receipt_names_the_foreground_method(self):
+        self.boot_input("trusted")
+        r = reply(self.out, self.cmd("input", {"action": "click", "x": 10, "y": 10, "receipt": True}))
+        self.assertEqual(r["op"], "ack", r)
+        method = r["data"]["method"]
+        self.assertEqual((method["rung"], method["id"], method["pointer"], method["focus"], method["visible"]),
+                         (6, "foreground", True, True, True))
+        self.assertEqual(r["data"]["receipt"]["method"], method, "the answers travel inside the receipt")
+
+    def test_input_on_its_own_display_receipt_names_rung_one(self):
+        argvs = []
+
+        class Proc:
+            returncode = 0
+            pid = 1
+
+            def communicate(self_, timeout=None):
+                return b"", b""
+
+        def popen(argv, **kw):
+            argvs.append(argv)
+            return Proc()
+
+        p = Computer(which=lambda n: "/usr/bin/xdotool" if n == "xdotool" else None, popen=popen, env={},
+                       platform="linux", screen_size=lambda t: (1280, 800))
+        run, _summary = p._input_op("xdotool", {"action": "click", "x": 10, "y": 10, "receipt": True},
+                                      env={"DISPLAY": ":99"}, desk="private")
+        out = run()
+        self.assertEqual(out["method"]["rung"], 1, out)
+        self.assertEqual(out["method"]["id"], "own_space")
+        self.assertFalse(any(out["method"][a] for a in ("pointer", "focus", "clipboard", "visible", "needs_screen")))
+        self.assertEqual(out["receipt"]["method"], out["method"])
+        self.assertEqual(argvs[-1][:2], ["xdotool", "mousemove"])
+
+    def test_method_labels_browser_and_lent_receipts(self):
+        # Real browser.py shapes: click/double_click/right_click/key carry a receipt (implicit, asked or not);
+        # move/wheel/type are plain {"done": True} acknowledgements. Every receipt that exists is labelled rung 3,
+        # a requested receipt with no capture behind it falls back to available:False + method (no extra capture),
+        # and plain acknowledgements stay byte-identical. A lent desktop labels a requested receipt rung 1.
+        class FakeBrowser:
+            def viewport(self):
+                return (1280, 800)
+
+            def mouse(self, action, x, y):
+                if action == "move":
+                    return {"done": True}
+                return {"done": True, "receipt": {"url_changed": False, "appeared": [], "gone": 0}}
+
+            def wheel(self, x, y, dy):
+                return {"done": True}
+
+            def insert(self, text):
+                return {"done": True}
+
+            def keys(self, keys):
+                return {"done": True, "receipt": {"url_changed": False, "appeared": [], "gone": 0}}
+
+        p = Computer(which=lambda n: None, env={}, platform="linux", screen_size=lambda t: (1280, 800))
+        p._on_page = lambda desk, act, env=None: act(FakeBrowser())
+        for value in ({"action": "click", "x": 10, "y": 10}, {"action": "double_click", "x": 10, "y": 10},
+                      {"action": "right_click", "x": 10, "y": 10}, {"action": "key", "keys": "Return"}):
+            run, _s = p._input_op("page", value, desk="browser-desk")
+            out = run()
+            self.assertEqual(out["method"]["rung"], 3, out)
+            self.assertEqual(out["receipt"]["method"], out["method"])
+        run, _s = p._input_op("page", {"action": "key", "keys": "Return", "receipt": True}, desk="browser-desk")
+        self.assertEqual(run()["receipt"]["method"]["rung"], 3)
+        run, _s = p._input_op("page", {"action": "move", "x": 10, "y": 10}, desk="browser-desk")
+        self.assertEqual(run(), {"done": True, "action": "move", "x": 10, "y": 10}, "a plain move acknowledgement is unchanged")
+        run, _s = p._input_op("page", {"action": "scroll", "dy": -2}, desk="browser-desk")
+        self.assertEqual(run(), {"done": True, "action": "scroll"}, "a plain wheel acknowledgement is unchanged")
+        run, _s = p._input_op("page", {"action": "type", "text": "hi"}, desk="browser-desk")
+        self.assertEqual(run(), {"done": True, "action": "type"}, "a plain type acknowledgement is unchanged")
+        run, _s = p._input_op("page", {"action": "type", "text": "hi", "receipt": True}, desk="browser-desk")
+        out = run()
+        self.assertEqual(out["receipt"], {"available": False, "method": out["method"]},
+                         "a requested receipt with no capture behind it falls back without taking one")
+        self.assertEqual(out["method"]["rung"], 3)
+
+        class FakeLent:
+            def xdotool(self, argv):
+                return {"ok": True, "err": ""}
+
+        run, _s = Computer(which=lambda n: None, env={}, platform="linux")._input_op(
+            "xdotool", {"action": "click", "x": 10, "y": 10, "receipt": True}, lent=FakeLent())
+        out = run()
+        self.assertEqual(out["method"]["rung"], 1, out)
+        self.assertEqual(out["receipt"]["method"], out["method"])
+        run, _s = Computer(which=lambda n: None, env={}, platform="linux")._input_op(
+            "xdotool", {"action": "click", "x": 10, "y": 10}, lent=FakeLent())
+        self.assertNotIn("method", run(), "a plain lent acknowledgement is unchanged")
+
+    def test_method_labels_machine_browser_receipts(self):
+        # The browser command kind (machine browser, env=None) labels its acting receipts rung 3 too: fill's
+        # input_sent, press/back/click receipts, and a requested receipt falls back without extra capture.
+        class FakeMachineBrowser:
+            allow_downloads = False
+            allowed_origins = ()
+
+            def alive(self):
+                return True
+
+            def click(self, selector=None, text=None):
+                return {"url": "https://example.org/", "receipt": {"url_changed": False, "appeared": [], "gone": 0}}
+
+            def fill(self, selector, text):
+                return {"done": True, "selector": selector, "chars": len(text), "receipt": {"outcome": "input_sent"}}
+
+            def press(self, key):
+                return {"url": "https://example.org/", "receipt": {"url_changed": False, "appeared": [], "gone": 0}}
+
+            def back(self):
+                return {"url": "https://example.org/", "receipt": {"url_changed": True, "appeared": [], "gone": 0}}
+
+            def read(self):
+                return {"url": "https://example.org/", "text": "page"}
+
+        machine = FakeMachineBrowser()
+        p = Computer(which=lambda n: "/usr/bin/" + n, env={}, platform="linux",
+                       browser_factory=lambda b, pr, h, env=None: machine)
+        p._set_task_origins = lambda b, o: None
+        p._set_downloads = lambda b: None
+        for value in ({"action": "click", "selector": "#go"}, {"action": "fill", "selector": "#f", "text": "hi"},
+                      {"action": "press", "key": "Enter"}, {"action": "back"}):
+            run, _summary, _acting = p._browser_op(value, "trusted")
+            out = run()
+            self.assertEqual(out["method"]["rung"], 3, value)
+            self.assertEqual(out["receipt"]["method"], out["method"], value)
+        run, _summary, _acting = p._browser_op({"action": "read", "receipt": True}, "trusted")
+        out = run()
+        self.assertEqual(out["receipt"], {"available": False, "method": out["method"]},
+                         "a requested browser receipt with none behind it falls back without extra capture")
+        run, _summary, _acting = p._browser_op({"action": "read"}, "trusted")
+        out = run()
+        self.assertNotIn("method", out, "a plain read carries no method label")
+        self.assertNotIn("receipt", out, "a plain read gets no receipt it did not ask for")
+        # Exactly the page and main's Now-card name for it (watching, #252): nothing else added.
+        self.assertEqual(out, {"url": "https://example.org/", "text": "page",
+                               "watching": {"surface": "page", "label": "example.org", "detail": "example.org"}},
+                         "a plain read acknowledgement is unchanged")
+
+    def test_observe_input_with_receipt_is_refused_without_a_method(self):
+        self.boot_input("observe")
+        before = len(self.argvs)
+        r = reply(self.out, self.cmd("input", {"action": "click", "x": 10, "y": 10, "receipt": True}))
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_allowed"), r)
+        self.assertNotIn("method", r.get("data") or {})
+        self.assertEqual(len(self.argvs), before, "nothing was sent")
 
     def test_input_keys_on_x11_are_key_names_never_text(self):
         # xdotool skips a name it does not know ("Hello", "enter") and reads "12" as a raw keycode, after the approval.
