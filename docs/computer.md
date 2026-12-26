@@ -99,6 +99,12 @@ acting actions until `openvibe-link resume`. `halt` kills what runs. An stop on 
 resume: the owner's remote clear (`estop` `latched:false`, or a config without `estop_latched`) releases the robot's remote
 latch, never this computer.
 
+**When the controller changes:** a `halt` (the turn ended: a release, a handoff, a timeout, an unbind) or the link to Bot
+dropping or restarting also kills what runs and denies what waits. A request it caught waiting for approval, or approved
+but not yet started, is answered `nack expired` ("its controller changed before it ran (halt): it never ran"). It never
+runs for the next controller, and it is not reported as a stop on the machine. When a stop on the machine came after the
+request was authorized, the answer stays `nack local_stop`.
+
 ## What it does
 
 | kind     | value                                                                                         | answer (`ack.data`) |
@@ -208,6 +214,7 @@ it rather than type the agent's text.
 | edits      | the edited step's normal answer, plus `"edited": true` |
 | does not answer | as any approval: `nack not_allowed` "nobody answered on the machine in time", after `approval_timeout_s` (or the command's own deadline) |
 | stops (kill switch, remote stop) | `nack local_stop` |
+| the turn ends or the link drops (halt, link lost) | `nack expired`: it never ran |
 
 Each of the first three also carries `"outline": "not drawn: …"` when the place could not be outlined.
 
@@ -467,6 +474,11 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   the bus is unavailable it doesn't look for another. The Linux headless browser desk does not start a bus.
   This keeps ordinary child programs from discovering the signed-in desktop by default. It is not a filesystem
   or same-user process sandbox, and it does not enable a Wayland or AT-SPI desk.
+- **What stop removes.** Stopping a desk removes its runtime and temp folders. If an app there mounted something in
+  them (gvfs puts a FUSE mount at `gvfs` in the runtime folder), stop unmounts it with `fusermount3 -u -z` (or
+  `fusermount`). It never deletes through a mount or a symlink, the folder's own name included (a link put in its place
+  goes, not what it points to). A read-only folder there goes too. A mount that won't come off stays, and the stop
+  answer names it in `left` (at most 20 paths; the folder stands for the rest). Stop itself doesn't fail because of it.
 - **Ready means ready for windows.** `start` answers once the window manager takes windows: a 1×1 window mapped on
   the desk gets `WM_STATE` from it. openbox claims the screen before it reads map requests, and a window opened in
   between stayed unmapped for good (about one fresh desk in six lost its first app's window, 12-26). The wait is at
