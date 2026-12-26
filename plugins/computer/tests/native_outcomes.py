@@ -8,7 +8,8 @@ another.
 * refusal: the owner skips it, and no click reaches the window.
 * deadline: nobody answers before the command's deadline; the plugin answers it, and an accept after that runs nothing.
 * offline: the core goes quiet while the click waits; the stop answers it, ends the desk's windows, and an accept after
-  the link is back runs nothing.
+  the link is back runs nothing. The stop has ended the window by then, so a click can no longer show on it: only the
+  machine's answers can, and a click answered more than once ran after its first answer.
 * owner_focus: a window standing for the owner's work holds the desk's keyboard focus; the record says whether the
   agent's click took it. Only ever a desk: the owner's own screen is never used.
 * accessibility: what the desk says about the window in 2D, its name and its box, whether that box is where the window
@@ -17,8 +18,8 @@ another.
 
 machine is what the agent drives: command(kind, value) (the answer's data, raising on a nack); send(kind, value,
 deadline_ms) (the request's id, without waiting); reply(id) (None while it waits, else {"ok": True, "data": ...} or
-{"ok": False, "code": ...}); owner(id, approved) (the owner's answer on the machine); offline() (the core goes quiet,
-then comes back).
+{"ok": False, "code": ...}); answers(id) (how many answers the machine sent for that request: a request is answered
+once); owner(id, approved) (the owner's answer on the machine); offline() (the core goes quiet, then comes back).
 """
 import os
 import time
@@ -188,8 +189,14 @@ def _held(record, run, fixture, hold_s):
     if outcome in ("deadline", "offline") and reply is not None:
         m.owner(rid, True)   # an accept that comes too late
     record["landed_on"] = run.wait(lambda: run.hit(since), seconds=2.0 if outcome == "pending" else hold_s)
+    # Counted after the late accept was watched: after the stop no window is left to log a click that ran, but the
+    # machine still answers it a second time.
+    answers = record["answers"] = m.answers(rid)
     if reply is None:
         return _end(record, "unknown", "nothing answered the click")
+    if answers > 1:
+        return _end(record, "failed", "the machine answered the click %d times: something ran after its first answer"
+                    % answers)
     if outcome == "pending":
         if record["landed_on"] != "fixture":
             return _end(record, "unknown", "the accepted click was not confirmed on the window")

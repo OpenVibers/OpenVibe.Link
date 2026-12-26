@@ -82,6 +82,8 @@ EOF
 done
 
 # ---- .rpm: the same contents, built with rpmbuild; CI installs rpm, a local run skips it with a warning ----
+# __os_install_post off: rpm's brp-strip-comment-note rewrites the already stripped x86_64 program, and the .rpm must
+# carry the very program SHA256SUMS and the signatures name (scripts/check-release-assets.sh compares them).
 if command -v rpmbuild >/dev/null 2>&1; then
 	for pair in amd64:x86_64 arm64:aarch64; do
 		arch="${pair%%:*}"
@@ -114,6 +116,7 @@ Source2:        install.md
 AutoReqProv:    no
 %global debug_package %{nil}
 %global _build_id_links none
+%global __os_install_post %{nil}
 
 %description
 OpenVibe Link runs on your computer or server and connects out to OpenVibe: your agents
