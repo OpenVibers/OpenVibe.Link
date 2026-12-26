@@ -11,6 +11,10 @@ import sys
 import threading
 import time
 import unittest
+import unittest.mock
+import urllib.error
+import urllib.parse
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -148,9 +152,9 @@ class AiPluginTest(unittest.TestCase):
         FakeServer.hold.set()
         self.srv.shutdown()
 
-    def boot(self, now=None, busy_probe=None, **config):
+    def boot(self, now=None, busy_probe=None, opener=None, **config):
         self.out = Out()
-        self.p = Ai(now=now, busy_probe=busy_probe)
+        self.p = Ai(opener=opener, now=now, busy_probe=busy_probe)
         self.p.log = lambda *a: None
         self.rt = Runtime(self.p, infile=io.StringIO(""), outfile=self.out)
         self.rt.feed_line(json.dumps({"op": "hello", "config": {"endpoint": self.endpoint, **config}}))
@@ -171,6 +175,18 @@ class AiPluginTest(unittest.TestCase):
         self.rt.feed_line(json.dumps({"op": "command", "id": cid, "kind": "ai",
                                       "value": {"model": "llama3.1:8b", "messages": [{"role": "user", "content": content}]}, "deadline_ms": 30000}))
         self.assertTrue(FakeServer.held.wait(5), "the model server got the held answer")
+
+    def states(self):
+        """What own use and sharing are doing now, as the telemetry says it: (ai_own, ai_sharing)."""
+        sensors = self.p.poll()["sensors"]
+        return sensors["ai_own"], sensors["ai_sharing"]
+
+    def speed_poll(self):
+        """The telemetry without what own use and sharing are doing (ai_own, ai_sharing): what the speed tests watch."""
+        out = self.p.poll()
+        for k in ("ai_own", "ai_sharing"):
+            out["sensors"].pop(k)
+        return out
 
     def ask(self, value):
         self.n += 1
@@ -294,14 +310,14 @@ class AiPluginTest(unittest.TestCase):
 
     def test_it_says_how_fast_each_model_answers_here(self):
         self.boot()
-        self.assertEqual(self.p.poll(), {"sensors": {"ai_busy": 0}}, "nothing measured before the first answer")
+        self.assertEqual(self.speed_poll(), {"sensors": {"ai_busy": 0}}, "nothing measured before the first answer")
         clock = self.p.clock = StepClock(10.0, 10.5)   # the first answer takes 0.5 s, the second 1 s
         self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "hi"}]})
-        self.assertEqual(self.p.poll()["sensors"], {"ai_busy": 0, "ai_model": "llama3.1:8b", "ai_tokens_per_s": 8.0},
+        self.assertEqual(self.speed_poll()["sensors"], {"ai_busy": 0, "ai_model": "llama3.1:8b", "ai_tokens_per_s": 8.0},
                          "4 reply tokens in half a second")
         clock.ticks = [20.0, 21.0]
         self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "again"}]})
-        self.assertEqual(self.p.poll()["sensors"]["ai_tokens_per_s"], round(8.0 * 0.7 + 4.0 * 0.3, 1), "the latest counts most")
+        self.assertEqual(self.speed_poll()["sensors"]["ai_tokens_per_s"], round(8.0 * 0.7 + 4.0 * 0.3, 1), "the latest counts most")
 
     def test_remote_model_endpoints_are_refused_before_contact(self):
         contacted = []
@@ -486,29 +502,29 @@ class AiPluginTest(unittest.TestCase):
         clock = self.p.clock = StepClock(10.0, 10.5)
         self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "hi"}]})
         clock.t = 10.5 + SPEED_FRESH_S - 1
-        self.assertEqual(self.p.poll()["sensors"].get("ai_tokens_per_s"), 8.0, "still current inside the window")
+        self.assertEqual(self.speed_poll()["sensors"].get("ai_tokens_per_s"), 8.0, "still current inside the window")
         clock.t = 10.5 + SPEED_FRESH_S + 1
-        self.assertEqual(self.p.poll(), {"sensors": {"ai_busy": 0}}, "an old measurement is not this machine's speed now")
+        self.assertEqual(self.speed_poll(), {"sensors": {"ai_busy": 0}}, "an old measurement is not this machine's speed now")
         self.assertEqual(self.p.describe({"endpoint": self.endpoint})["ai"]["speed"], {}, "nor on the machine card")
         clock.ticks = [5000.0, 5001.0]
         self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "again"}]})
-        self.assertEqual(self.p.poll()["sensors"]["ai_tokens_per_s"], 4.0, "a new answer is not averaged with the old one")
+        self.assertEqual(self.speed_poll()["sensors"]["ai_tokens_per_s"], 4.0, "a new answer is not averaged with the old one")
 
     def test_a_speed_goes_when_its_model_is_no_longer_offered_or_answering(self):
         self.boot()
         self.p.clock = StepClock(10.0, 10.5)
         self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "hi"}]})
         caps = self.p.describe({"endpoint": self.endpoint, "models": ["qwen2.5:7b"]})["ai"]
-        self.assertEqual((caps["speed"], self.p.poll()), ({}, {"sensors": {"ai_busy": 0}}), "the owner stopped offering it")
+        self.assertEqual((caps["speed"], self.speed_poll()), ({}, {"sensors": {"ai_busy": 0}}), "the owner stopped offering it")
         self.p.describe({"endpoint": self.endpoint})
         self.p.clock = StepClock(20.0, 20.5)
         self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "hi"}]})
-        self.assertIn("ai_tokens_per_s", self.p.poll()["sensors"])
+        self.assertIn("ai_tokens_per_s", self.speed_poll()["sensors"])
         self.srv.shutdown()
         self.srv.server_close()
         r = self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "x"}]})
         self.assertEqual((r["op"], r["fault_code"]), ("nack", "hardware"), "the local server is down: it says so, nothing else answers")
-        self.assertEqual(self.p.poll(), {"sensors": {"ai_busy": 0}}, "a failed answer leaves no speed behind")
+        self.assertEqual(self.speed_poll(), {"sensors": {"ai_busy": 0}}, "a failed answer leaves no speed behind")
         caps = self.p.describe({"endpoint": self.endpoint})["ai"]
         self.assertEqual((caps["ready"], caps["speed"]), (False, {}))
 
@@ -517,13 +533,13 @@ class AiPluginTest(unittest.TestCase):
         self.rt.feed_line(json.dumps({"op": "command", "id": "late", "kind": "ai",
                                       "value": {"model": "slow", "messages": [{"role": "user", "content": "x"}]}, "deadline_ms": 30000}))
         self.assertTrue(FakeServer.held.wait(5), "the model server got it")
-        self.assertEqual(self.p.poll()["sensors"]["ai_busy"], 1, "busy while the model answers")
+        self.assertEqual(self.speed_poll()["sensors"]["ai_busy"], 1, "busy while the model answers")
         self.p.describe({"endpoint": "http://127.0.0.1:9"})   # the server went away meanwhile ...
         self.p.describe({"endpoint": self.endpoint})           # ... and came back
         FakeServer.hold.set()
         r = self.out.wait_for(lambda m: m.get("id") == "late" and m.get("op") in ("ack", "nack"))
         self.assertEqual(r["op"], "ack", "the person still gets the answer")
-        self.assertEqual(self.p.poll(), {"sensors": {"ai_busy": 0}}, "but its timing is from before the change, not current")
+        self.assertEqual(self.speed_poll(), {"sensors": {"ai_busy": 0}}, "but its timing is from before the change, not current")
         self.assertEqual(self.p.describe({"endpoint": self.endpoint})["ai"]["speed"], {})
 
     def test_a_speed_belongs_to_the_server_that_measured_it(self):
@@ -531,14 +547,14 @@ class AiPluginTest(unittest.TestCase):
         self.boot()
         self.p.clock = StepClock(10.0, 10.5)
         self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "hi"}]})
-        self.assertEqual(self.p.poll()["sensors"]["ai_tokens_per_s"], 8.0)
+        self.assertEqual(self.speed_poll()["sensors"]["ai_tokens_per_s"], 8.0)
         other = self.serve()
         caps = self.p.describe({"endpoint": other})["ai"]
         self.assertEqual((caps["ready"], caps["speed"]), (True, {}), "the new server has not answered yet")
-        self.assertEqual(self.p.poll(), {"sensors": {"ai_busy": 0}}, "nor is the old server's speed shown as this one's")
+        self.assertEqual(self.speed_poll(), {"sensors": {"ai_busy": 0}}, "nor is the old server's speed shown as this one's")
         self.p.clock = StepClock(20.0, 21.0)
         self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "again"}]})
-        self.assertEqual(self.p.poll()["sensors"]["ai_tokens_per_s"], 4.0, "its first answer is its own speed, not mixed with the old server's")
+        self.assertEqual(self.speed_poll()["sensors"]["ai_tokens_per_s"], 4.0, "its first answer is its own speed, not mixed with the old server's")
 
     def test_a_speed_goes_when_a_second_server_is_replaced(self):
         # source-switch on extra_endpoints: the main server and the offered models stay the same.
@@ -546,13 +562,13 @@ class AiPluginTest(unittest.TestCase):
         self.boot(extra_endpoints=[first])
         self.p.clock = StepClock(10.0, 10.5)
         self.ask({"model": "mistral:7b", "messages": [{"role": "user", "content": "hi"}]})
-        self.assertEqual(self.p.poll()["sensors"], {"ai_busy": 0, "ai_model": "mistral:7b", "ai_tokens_per_s": 8.0})
+        self.assertEqual(self.speed_poll()["sensors"], {"ai_busy": 0, "ai_model": "mistral:7b", "ai_tokens_per_s": 8.0})
         caps = self.p.describe({"endpoint": self.endpoint, "extra_endpoints": [second]})["ai"]
         self.assertIn("mistral:7b", caps["models"])
-        self.assertEqual((caps["speed"], self.p.poll()), ({}, {"sensors": {"ai_busy": 0}}), "mistral is answered by another server now")
+        self.assertEqual((caps["speed"], self.speed_poll()), ({}, {"sensors": {"ai_busy": 0}}), "mistral is answered by another server now")
         self.p.clock = StepClock(20.0, 21.0)
         self.ask({"model": "mistral:7b", "messages": [{"role": "user", "content": "again"}]})
-        self.assertEqual(self.p.poll()["sensors"]["ai_tokens_per_s"], 4.0, "a fresh speed, the replaced server's not averaged in")
+        self.assertEqual(self.speed_poll()["sensors"]["ai_tokens_per_s"], 4.0, "a fresh speed, the replaced server's not averaged in")
 
     def boot_two_at_once(self):
         """Two answers may run at once (the owner's offer, concurrency 2), and the clock is the test's."""
@@ -566,12 +582,12 @@ class AiPluginTest(unittest.TestCase):
         self.start_held("late", "hold")                       # began at 0.0
         clock.ticks = [10.0, 11.0]
         self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "now"}]})   # 4 tokens in 1 s
-        self.assertEqual(self.p.poll()["sensors"]["ai_tokens_per_s"], 4.0)
+        self.assertEqual(self.speed_poll()["sensors"]["ai_tokens_per_s"], 4.0)
         clock.ticks = [30.0]
         FakeServer.hold.set()
         r = self.out.wait_for(lambda m: m.get("id") == "late" and m.get("op") in ("ack", "nack"))
         self.assertEqual(r["op"], "ack", "the person still gets the late answer")
-        self.assertEqual(self.p.poll()["sensors"]["ai_tokens_per_s"], 4.0, "its 30 s are older than the 1 s measured since")
+        self.assertEqual(self.speed_poll()["sensors"]["ai_tokens_per_s"], 4.0, "its 30 s are older than the 1 s measured since")
         self.assertEqual(self.p.describe({"endpoint": self.endpoint, "offer": {"enabled": True, "concurrency": 2, "idle_only": False}})["ai"]["speed"],
                          {"llama3.1:8b": 4.0})
 
@@ -584,7 +600,7 @@ class AiPluginTest(unittest.TestCase):
         FakeServer.hold.set()
         r = self.out.wait_for(lambda m: m.get("id") == "late" and m.get("op") in ("ack", "nack"))
         self.assertEqual((r["op"], r["fault_code"]), ("nack", "hardware"), "the blank reply is still a failure for its asker")
-        self.assertEqual(self.p.poll()["sensors"], {"ai_busy": 0, "ai_model": "llama3.1:8b", "ai_tokens_per_s": 4.0},
+        self.assertEqual(self.speed_poll()["sensors"], {"ai_busy": 0, "ai_model": "llama3.1:8b", "ai_tokens_per_s": 4.0},
                          "the answer that began after it and succeeded is the current measurement")
 
     def test_a_late_answer_does_not_bring_back_a_speed_a_newer_failure_removed(self):
@@ -592,16 +608,16 @@ class AiPluginTest(unittest.TestCase):
         clock = self.boot_two_at_once()
         clock.ticks = [0.0, 1.0]
         self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "first"}]})
-        self.assertEqual(self.p.poll()["sensors"]["ai_tokens_per_s"], 4.0)
+        self.assertEqual(self.speed_poll()["sensors"]["ai_tokens_per_s"], 4.0)
         clock.ticks = [2.0]
         self.start_held("late", "hold")
         r = self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "blank"}]})
         self.assertEqual((r["op"], r["fault_code"]), ("nack", "hardware"))
-        self.assertEqual(self.p.poll(), {"sensors": {"ai_busy": 1}}, "the newest answer failed: no speed")
+        self.assertEqual(self.speed_poll(), {"sensors": {"ai_busy": 1}}, "the newest answer failed: no speed")
         clock.ticks = [3.0]
         FakeServer.hold.set()
         self.assertEqual(self.out.wait_for(lambda m: m.get("id") == "late" and m.get("op") in ("ack", "nack"))["op"], "ack")
-        self.assertEqual(self.p.poll(), {"sensors": {"ai_busy": 0}}, "the late answer began before the failure: still no speed")
+        self.assertEqual(self.speed_poll(), {"sensors": {"ai_busy": 0}}, "the late answer began before the failure: still no speed")
 
     def test_a_config_can_offer_fewer_models_and_cap_the_reply(self):
         caps = self.boot(models=["qwen2.5:7b"], max_tokens=100)[0]["capabilities"]["ai"]
@@ -709,6 +725,179 @@ class AiPluginTest(unittest.TestCase):
         caps = self.p.describe({"endpoint": self.endpoint})["ai"]
         self.assertIn("llama3.1:8b", caps["speed"])
         self.assertGreater(caps["speed"]["llama3.1:8b"], 0)
+
+    def test_own_use_sharing_and_desktop_are_separate(self):
+        """AW-03: own model use, sharing with the network and the desktop/browser each have their own status and words;
+        turning one on never turns on or implies another. A sentinel transport refuses anything not on this machine
+        without contacting it, so a local answer is never confused with an outside one."""
+        tried = []
+
+        def sentinel(req, timeout=None):
+            url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+            tried.append(url)
+            if urllib.parse.urlsplit(url).hostname != "127.0.0.1":
+                raise urllib.error.URLError("sentinel: never contacted")
+            return urllib.request.urlopen(req, timeout=timeout)
+
+        noon = lambda: datetime.datetime(2026, 11, 6, 12, 0, tzinfo=datetime.timezone.utc)
+        busy = [(False, None)]
+        uses = self.boot(now=noon, busy_probe=lambda: busy[0], opener=sentinel)[0]["capabilities"]["ai"]["uses"]
+        base = {"endpoint": self.endpoint}
+        sharing = {**base, "offer": {"enabled": True, "models": ["llama3.1:8b"], "quiet_minutes": 0}}
+
+        # Own model configured: own use is ready and local; sharing and the desktop stay off.
+        own = uses["own"]
+        self.assertEqual((own["on"], own["where"], self.states()), (True, "this machine", ("ready", "off")))
+        self.assertIn("qwen2.5:7b", own["models"])
+        self.assertEqual((uses["sharing"]["on"], uses["sharing"]["models"]), (False, []))
+        self.assertEqual((uses["desktop"]["on"], uses["desktop"]["state"]), (False, "separate"))
+        self.assertIn("never come here", uses["sharing"]["says"])
+
+        # Asking for the desktop or browser in this plugin's config grants nothing and turns nothing on.
+        asked = self.p.describe({**base, "desktop": True, "computer": "full", "browser": True})["ai"]["uses"]
+        self.assertEqual(asked, uses)
+
+        # Sharing on: only the offered model is shared; own use and the desktop are exactly as before.
+        shared = self.p.describe(sharing)["ai"]["uses"]
+        self.assertEqual((shared["sharing"]["on"], shared["sharing"]["models"], self.states()), (True, ["llama3.1:8b"], ("ready", "ready")))
+        self.assertEqual(shared["own"], own, "sharing changes nothing about the owner's own use")
+        self.assertEqual(shared["desktop"], uses["desktop"], "sharing never implies the desktop")
+        self.assertIn("sees those prompts", shared["sharing"]["says"])
+
+        # The machine in use pauses sharing only; the owner's own use stays ready.
+        busy[0] = (True, "keyboard")
+        self.p._busy_cache = (0.0, False, None)
+        self.assertEqual(self.p.describe(sharing)["ai"]["uses"]["own"], own)
+        self.assertEqual(self.states(), ("ready", "paused"))
+
+        # Sharing revoked: off again, nothing shared, community work refused, own use untouched.
+        busy[0] = (False, None)
+        self.p._busy_cache = (0.0, False, None)
+        revoked = self.p.describe(base)["ai"]["uses"]
+        self.assertEqual((revoked, self.states()), (uses, ("ready", "off")))
+        r = self.ask({"model": "community/llama3.1:8b", "messages": [{"role": "user", "content": "x"}]})
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_allowed"))
+
+        # The owner's model answering now: own use is busy (observed), sharing stays off.
+        self.start_held("held1", "hold this")
+        held = self.p.describe(base)["ai"]["uses"]
+        self.assertEqual((self.states(), held["desktop"]["on"]), (("busy", "off"), False))
+        FakeServer.hold.set()
+        self.assertEqual(self.out.wait_for(lambda m: m.get("id") == "held1" and m.get("op") in ("ack", "nack"))["op"], "ack")
+
+        # A model server on the owner's network or elsewhere is never called "this machine".
+        self.assertEqual(self.p.describe({"endpoint": "http://192.168.1.20:11434"})["ai"]["uses"]["own"]["where"], "your network")
+        # A public endpoint is refused before contact (main's local-only rule), so describe never shows it at all.
+        self.assertEqual(self.p.describe({"endpoint": "http://203.0.113.10:11434"}), {})
+
+        # The local server offline: visible as offline, for own use and sharing alike, with no fallback anywhere.
+        self.srv.shutdown()
+        self.srv.server_close()
+        tried.clear()
+        down = self.p.describe(sharing)["ai"]["uses"]
+        self.assertEqual((self.states(), down["own"]["where"], down["desktop"]["on"]), (("offline", "offline"), "this machine", False))
+        self.assertIn("nowhere else", down["own"]["states"]["offline"])
+        self.p.cfg = base
+        r = self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "x"}]})
+        self.assertEqual(r["fault_code"], "not_ready")
+        self.assertTrue(tried and all(u.startswith(self.endpoint + "/") for u in tried), tried)
+
+    def test_own_use_where_is_not_moved_by_a_proxy_setting(self):
+        """AW-03 with the local-only transport: the plugin inherits the Link's environment, but model-server requests
+        never go through http_proxy (no proxy, no redirects), so a proxy elsewhere neither carries the prompt nor changes
+        where own use says it goes: the request still reaches this machine's server directly."""
+        quiet = {k: "" for k in ("no_proxy", "NO_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "HTTP_PROXY")}
+        with unittest.mock.patch.dict(os.environ, {**quiet, "http_proxy": "http://203.0.113.9:3128"}):
+            own = self.boot()[0]["capabilities"]["ai"]["uses"]["own"]
+            self.assertEqual((self.states()[0], own["where"], own["says"]),
+                             ("ready", "this machine", "Your own requests use the models on this machine."))
+            r = self.ask({"model": "llama3.1:8b", "messages": [{"role": "user", "content": "x"}]})
+            self.assertEqual(r["op"], "ack", r)
+
+    def test_own_use_is_ready_while_an_extra_server_answers(self):
+        """AW-03: with the main server down, an embedding for an extra server's model still goes to its own server, so
+        own use is not "offline, refused"; it lists only the models that answer. With no server at all it is offline."""
+        closed = socketserver.TCPServer(("127.0.0.1", 0), FakeServer)
+        down = "http://127.0.0.1:%d" % closed.server_address[1]
+        closed.server_close()
+        extra = self.serve()
+        caps = self.boot(endpoint=down, extra_endpoints=[extra])[0]["capabilities"]["ai"]
+        own = caps["uses"]["own"]
+        self.assertEqual((self.states()[0], own["where"]), ("ready", "this machine"))
+        self.assertEqual(own["models"], ["llama3.1:8b", "qwen2.5:7b", "broken", "slow"])
+        r = self.ask({"model": "llama3.1:8b", "input": ["hello"]})
+        self.assertEqual(r["op"], "ack", r)
+        self.p.describe({"endpoint": down})
+        self.assertEqual(self.states()[0], "offline")
+
+    def test_use_states_reach_the_core_after_it_read_describe(self):
+        """AW-03: the core reads describe once, when the plugin starts (hello), and reports that copy in every status.
+        Started at night with daytime hours, sharing must not stay "closed" all day while community prompts are served,
+        and a reply running now must show own use as busy: what each is doing now goes out in the telemetry."""
+        clock = [datetime.datetime(2026, 11, 6, 22, 0, tzinfo=datetime.timezone.utc)]
+        busy = [(False, None)]
+        uses = self.boot(now=lambda: clock[0], busy_probe=lambda: busy[0],
+                         offer={"enabled": True, "models": ["llama3.1:8b"], "hours": {"start": "09:00", "end": "17:00", "tz": "UTC"},
+                                "quiet_minutes": 0})[0]["capabilities"]["ai"]["uses"]
+
+        def telemetry():
+            self.rt.feed_line(json.dumps({"op": "heartbeat"}))
+            self.rt.next_poll = 0
+            self.rt.tick()
+            sensors = [m for m in self.out.msgs() if m.get("op") == "telemetry"][-1]["sensors"]
+            return sensors["ai_own"], sensors["ai_sharing"]
+
+        self.assertEqual(telemetry(), ("ready", "closed"))
+        clock[0] = datetime.datetime(2026, 11, 7, 10, 0, tzinfo=datetime.timezone.utc)
+        self.assertEqual(telemetry(), ("ready", "ready"))
+        busy[0] = (True, "keyboard")
+        self.p._busy_cache = (0.0, False, None)
+        self.assertEqual(telemetry(), ("ready", "paused"))
+        busy[0] = (False, None)
+        self.p._busy_cache = (0.0, False, None)
+        self.start_held("held1", "hold this")
+        self.assertEqual(telemetry(), ("busy", "ready"))
+        FakeServer.hold.set()
+        self.assertEqual(self.out.wait_for(lambda m: m.get("id") == "held1" and m.get("op") in ("ack", "nack"))["op"], "ack")
+        self.assertEqual(telemetry(), ("ready", "ready"))
+        # The one describe the core holds carries no state that would now be stale; its words name each state.
+        self.assertEqual(len([m for m in self.out.msgs() if m.get("op") == "describe"]), 1)
+        self.assertNotIn("state", uses["own"])
+        self.assertNotIn("state", uses["sharing"])
+        self.assertEqual(sorted(uses["sharing"]["states"]), ["closed", "off", "offline", "paused", "ready", "waiting"])
+        self.assertEqual(sorted(uses["own"]["states"]), ["busy", "offline", "ready"])
+
+    def test_own_use_where_counts_an_extra_server_that_answers_later(self):
+        """AW-03: an extra server on the owner's network that did not answer when describe was read still gets prompts
+        later (a model not known yet reads the servers again), so own use is never called "this machine" while it is
+        configured. (A public extra server is refused before contact.)"""
+        far, up, sent = "http://192.168.77.5:7997", [False], []
+
+        class Reply(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def opener(req, timeout=None):
+            url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+            if not url.startswith(far + "/"):
+                return urllib.request.urlopen(req, timeout=timeout)
+            sent.append(url)
+            if not up[0]:
+                raise urllib.error.URLError("sentinel: down")
+            doc = {"data": [{"id": "clip"}]} if url.endswith("/v1/models") else {"model": "clip", "data": [{"index": 0, "embedding": [1.0]}]}
+            return Reply(json.dumps(doc).encode())
+
+        own = self.boot(opener=opener, extra_endpoints=[far])[0]["capabilities"]["ai"]["uses"]["own"]
+        self.assertEqual((own["where"], "clip" in own["models"]), ("your network", False))
+        self.assertEqual(own["says"], "Your own requests use a model server on your own network.")
+        up[0] = True
+        sent.clear()
+        r = self.ask({"model": "clip", "input": ["my private text"]})
+        self.assertEqual(r["op"], "ack", r)
+        self.assertIn(far + "/v1/embeddings", sent, "the prompt went to the extra server")
 
     def test_no_server_answers(self):
         self.srv.shutdown()

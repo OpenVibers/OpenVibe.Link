@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -13,6 +15,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/config"
 	"github.com/OpenVibers/OpenVibe.Link/internal/deskready"
@@ -21,7 +24,8 @@ import (
 )
 
 const deskUsage = `usage: openvibe-link desk check [--json] [--home DIR]
-    which desk routes this computer can offer an agent, and what each still needs (read-only: changes nothing)
+    which desk routes this computer can offer an agent, and what each still needs, whether the GPU (VA-API) can encode
+    the live screen here, and which encoder screen.encoder asks for (changes nothing)
 `
 
 // deskEnv is what `desk check` reads; tests replace it.
@@ -38,8 +42,78 @@ var deskServiceUnits = []string{"/etc/systemd/system/" + service.Name + ".servic
 // deskServicePath is the PATH systemd gives a system service whose unit sets none, as the Link's does.
 var deskServicePath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-// cmdDesk is `openvibe-link desk check`: a read-only report of the private workspace, the person's own screen and the
-// login screen. It runs nothing, installs nothing and writes nothing.
+// vaapiDevice is the render node ov-desk opens for -encoder vaapi (its -vaapi-device default); tests replace it.
+var vaapiDevice = "/dev/dri/renderD128"
+
+// vaapiProbeTimeout bounds the test encode: a driver that hangs is "not available", never a check that waits forever.
+var vaapiProbeTimeout = 15 * time.Second
+
+// deskVAAPI is the GPU check `desk check` runs; the route tests replace it, so they never start a real ffmpeg.
+var deskVAAPI = vaapiH264
+
+// vaapiH264 encodes one small frame the way ov-desk's VA-API path does (ffmpeg's h264_vaapi on the render node,
+// Constrained Baseline, no B frames), and answers nil only when that frame was encoded. Any failure is the reason.
+func vaapiH264(ctx context.Context) error {
+	if runtime.GOOS != "linux" {
+		return errors.New("VA-API is for Linux")
+	}
+	f, err := os.OpenFile(vaapiDevice, os.O_RDWR, 0)
+	if err != nil {
+		return fmt.Errorf("no GPU render device: %w", err)
+	}
+	f.Close()
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		return errors.New("ffmpeg is not installed; ov-desk needs it for the GPU")
+	}
+	ctx, cancel := context.WithTimeout(ctx, vaapiProbeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error",
+		"-vaapi_device", vaapiDevice, "-f", "lavfi", "-i", "color=c=black:s=64x64:r=15:d=0.2",
+		"-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-profile:v", "constrained_baseline", "-bf", "0",
+		"-frames:v", "1", "-f", "null", "-")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	cmd.WaitDelay = time.Second // a child of ffmpeg holding stderr open does not hold the check
+	err = cmd.Run()
+	if ctx.Err() != nil {
+		return fmt.Errorf("ffmpeg did not encode a test frame within %s", vaapiProbeTimeout)
+	}
+	if err != nil {
+		why := strings.TrimSpace(stderr.String())
+		if i := strings.LastIndexByte(why, '\n'); i >= 0 {
+			why = why[i+1:]
+		}
+		if len(why) > 200 {
+			why = why[:200]
+		}
+		if why == "" {
+			why = err.Error()
+		}
+		return fmt.Errorf("ffmpeg could not encode a test frame: %s", why)
+	}
+	return nil
+}
+
+// deskVAAPIReport is the GPU part of `desk check --json`.
+type deskVAAPIReport struct {
+	Available bool   `json:"available"`
+	Device    string `json:"device"`
+	Reason    string `json:"reason,omitempty"` // why it is not available
+}
+
+// deskCheckReport is `desk check --json`: the desk routes (their fields at the top, as before) and the live screen's
+// encoder: whether VA-API encoded a test frame, and what screen.encoder asks ov-desk for.
+type deskCheckReport struct {
+	deskready.Report
+	VAAPI   deskVAAPIReport `json:"vaapi"`
+	Encoder string          `json:"encoder"` // openh264 (the default) or vaapi
+}
+
+// cmdDesk is `openvibe-link desk check`: a report of the private workspace, the person's own screen and the login
+// screen, then whether the GPU can encode the live screen here and which encoder this machine's screen.encoder setting
+// asks ov-desk for. It installs nothing and writes nothing; the only program it starts is ffmpeg, for one test frame
+// sent nowhere. A config that cannot be read is an error, not the default.
 func cmdDesk(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("desk", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -63,8 +137,18 @@ func cmdDesk(args []string, stdout, stderr io.Writer) int {
 	}
 	e := deskEnv()
 	paths := config.DefaultPaths(*home)
+	vaapi := deskVAAPIReport{Device: vaapiDevice}
+	if err := deskVAAPI(context.Background()); err != nil {
+		vaapi.Reason = err.Error()
+	} else {
+		vaapi.Available = true
+	}
 	cfg, err := config.Load(paths.ConfigFile())
 	if err != nil {
+		if !*asJSON {
+			printDeskVAAPI(stdout, vaapi)
+			fmt.Fprintln(stdout, "Encoder:      unknown, the config could not be read")
+		}
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
@@ -107,14 +191,33 @@ func cmdDesk(args []string, stdout, stderr io.Writer) int {
 		e.Policy.Stopped = st.Stopped() || st.Computer
 	}
 	r := deskready.Check(e)
+	encoder := "openh264"
+	if cfg.Screen.Encoder == "vaapi" {
+		encoder = "vaapi"
+	}
 	if *asJSON {
-		if err := json.NewEncoder(stdout).Encode(r); err != nil {
+		if err := json.NewEncoder(stdout).Encode(deskCheckReport{Report: r, VAAPI: vaapi, Encoder: encoder}); err != nil {
 			return 1
 		}
 		return 0
 	}
 	printDeskReport(stdout, r)
+	fmt.Fprintln(stdout)
+	printDeskVAAPI(stdout, vaapi)
+	if encoder == "vaapi" {
+		fmt.Fprintf(stdout, "Encoder:      vaapi (screen.encoder in %s); ov-desk uses OpenH264 where VA-API cannot run\n", paths.ConfigFile())
+	} else {
+		fmt.Fprintf(stdout, "Encoder:      openh264 (the default); to use the GPU, set \"screen\": {\"encoder\": \"vaapi\"} in %s and restart the Link\n", paths.ConfigFile())
+	}
 	return 0
+}
+
+func printDeskVAAPI(w io.Writer, v deskVAAPIReport) {
+	if v.Available {
+		fmt.Fprintf(w, "VA-API H.264: available on %s\n", v.Device)
+	} else {
+		fmt.Fprintf(w, "VA-API H.264: not available (%s)\n", v.Reason)
+	}
 }
 
 // linkServiceRuns says whether a Link installed as a system service runs with the config the check reads: its unit is

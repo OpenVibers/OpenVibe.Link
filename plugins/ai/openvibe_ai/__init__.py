@@ -17,6 +17,11 @@ enforces enabled, the local-time ``hours``, the ``models`` offered and ``concurr
 ``audience`` (everyone, followers, or one group) because only it can resolve a requester's followers. The prompt is
 visible to this machine, so only requests that opt in ever come here, and every answer says so.
 
+Three separate things (AW-03): ``describe`` reports the owner's own use, sharing (the offer) and the desktop/browser
+apart, as ``ai.uses.own``, ``ai.uses.sharing`` and ``ai.uses.desktop``, each with its own words; what own use and
+sharing are doing now is in every telemetry (``ai_own``, ``ai_sharing``), since describe is read once, at start. One
+never turns on or implies another, and this plugin never grants the screen, keyboard, files or browser.
+
 Config (the plugin's block in config.json):
 
 * ``endpoint``: the model server's OpenAI-compatible base, without ``/v1``. By default the first one that answers of
@@ -44,6 +49,12 @@ The plugin never runs one: it hands back the calls the model asked for, and the 
 them and sends the next command with the assistant's message (its ``tool_calls``) and one ``tool`` message per call.
 ``describe`` says ``tools: true`` so a caller knows this machine can.
 
+Read-aloud (plugin 0.7.0, bot.command@1 1.2.0, plan 141): with ``speech`` set (``{endpoint, voices, model?, format?,
+timeout_s?}``, the machine's own OpenAI-compatible ``/v1/audio/speech`` server such as Kokoro), ``ai``
+``{"model", "input": text, "voice", "speed"?}`` from the owner reads one finished answer aloud and answers
+``{model, voice, mime_type, audio: base64}``; ``describe`` then says ``speech: true`` and lists ``voices``. Without
+``speech`` nothing of the kind is offered or tried. The words and the sound are passed on, never kept or logged.
+
 Machine pools (plugin 0.4.0, Linux; the pooled machines design, 2026-11-06): with ``pool_directory`` set, this machine
 serves one model together with other machines of the same owner on the same local network, through llama.cpp RPC
 (``rpc-server`` on the members, ``llama-server --rpc`` on the head). The pool is proposed on openvibe.link/machines
@@ -54,7 +65,9 @@ reachable only through the pool's private, mutually authenticated link and only 
 switch on any machine pause the whole pool; leaving the pool drops the link and the key (docs/ai.md, "Machine pools").
 """
 
+import base64
 import datetime
+import http.client
 import ipaddress
 import json
 import os
@@ -72,9 +85,12 @@ from openvibe_plugin import Deferred, Fault, Plugin
 
 from openvibe_ai import serve as served_models
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 _LOCAL_NETWORKS = tuple(ipaddress.ip_network(n) for n in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10"))
 DEFAULT_ENDPOINTS = ("http://127.0.0.1:11434", "http://127.0.0.1:1234", "http://127.0.0.1:8080")
+# A private or link-local address: a model server on the owner's own network, not this machine and not elsewhere.
+_OWN_NETWORKS = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7", "fe80::/10"))
+_WHERE_ORDER = ("this machine", "your network", "elsewhere")
 MAX_REPLY_CHARS = 200 * 1024     # well inside the core's answer limit (512 KB)
 MAX_MESSAGES = 200
 # A speed is current for 15 minutes after the answer that measured it; older, it is no longer shown (AW-03).
@@ -96,6 +112,46 @@ def _embed_item_ok(t):
         raw = t["image"].split(",", 1)[1] if t["image"].startswith("data:") else t["image"]
         return bool(raw) and _B64.match(t["image"]) is not None and len(raw) * 3 // 4 <= MAX_EMBED_IMAGE_BYTES
     return False
+# Read-aloud in the owner's own voice (bot.command@1 1.2.0, plan 141): one finished answer's words, read by the
+# machine's own speech server. The audio goes back as base64 inside the core's 512 KB answer, so it is held to 360 KB.
+MAX_SPEECH_CHARS = 1000
+MAX_SPEECH_AUDIO = 360 * 1024
+MAX_VOICES = 64
+SPEECH_KEYS = frozenset(("model", "input", "voice", "speed"))
+VOICE = re.compile(r"^[A-Za-z0-9_.:-]{1,100}$")
+SPEECH_FORMATS = {"mp3": "audio/mpeg", "wav": "audio/wav", "opus": "audio/ogg"}
+SPEECH_MIMES = {"audio/mpeg": "audio/mpeg", "audio/mp3": "audio/mpeg", "audio/wav": "audio/wav", "audio/x-wav": "audio/wav",
+                "audio/wave": "audio/wav", "audio/ogg": "audio/ogg", "audio/opus": "audio/ogg"}
+
+
+def _speech_config(raw):
+    """The owner's own speech server (``speech`` in config), or None: read-aloud is off until the owner names one.
+
+    ``endpoint`` is an OpenAI-compatible base on this machine's own network (Kokoro-FastAPI, or Piper behind one);
+    ``voices`` the voice ids the owner offers (none are guessed from the server); ``model`` the model name it is asked
+    for (``kokoro``); ``format`` mp3, wav or opus; ``timeout_s`` how long one reading may take (60, at most 300)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise Fault("bad_value", "speech is {endpoint, voices, model?, format?, timeout_s?}")
+    unknown = sorted(set(raw) - {"endpoint", "voices", "model", "format", "timeout_s"})
+    if unknown:
+        raise Fault("bad_value", "speech has no setting %s" % unknown[0])
+    endpoint = _local_base(raw.get("endpoint"), "speech.endpoint")
+    voices = raw.get("voices")
+    if (not isinstance(voices, list) or not 0 < len(voices) <= MAX_VOICES
+            or not all(isinstance(x, str) and VOICE.match(x) for x in voices)):
+        raise Fault("bad_value", "speech.voices is a list of 1 to %d voice ids this machine's speech server has, such as af_heart" % MAX_VOICES)
+    model = raw.get("model", "kokoro")
+    if not isinstance(model, str) or not 0 < len(model) <= 200:
+        raise Fault("bad_value", "speech.model is the model the speech server is asked for, such as kokoro")
+    fmt = raw.get("format", "mp3")
+    if fmt not in SPEECH_FORMATS:
+        raise Fault("bad_value", "speech.format is mp3, wav or opus")
+    return {"endpoint": endpoint, "voices": list(dict.fromkeys(voices)), "model": model, "format": fmt,
+            "timeout_s": _int(raw.get("timeout_s"), "speech.timeout_s", 5, 300, 60)}
+
+
 MAX_EMBED_REPLY = 450 * 1024    # the vectors as JSON, inside the core's answer limit (512 KB)
 MAX_CONTENT = 64 * 1024
 ROLES = ("system", "user", "assistant", "tool")
@@ -178,6 +234,28 @@ def _int(v, name, lo, hi, default):
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         raise Fault("bad_value", "%s must be a number" % name)
     return int(max(lo, min(hi, v)))
+
+
+def _where(url):
+    """Where a model server's base is, from its address alone (no lookup): "this machine" (loopback or localhost),
+    "your network" (a private or link-local address) or "elsewhere" (anything else, a host name included)."""
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    except (ValueError, AttributeError):
+        return "elsewhere"
+    if host == "localhost":
+        return "this machine"
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return "elsewhere"
+    if getattr(ip, "ipv4_mapped", None):
+        ip = ip.ipv4_mapped
+    if ip.is_loopback:
+        return "this machine"
+    if any(ip.version == net.version and ip in net for net in _OWN_NETWORKS):
+        return "your network"
+    return "elsewhere"
 
 
 def _local_base(value, name):
@@ -449,6 +527,8 @@ class Ai(Plugin):
         self.models = []
         self.max_tokens = 2048
         self.timeout_s = 180
+        # The owner's own speech server for read-aloud (_speech_config), None while it is not set up.
+        self.speech = None
         # The community offer: how many replies may run at once and how many are running now. The owner's own
         # requests and the network's share the same slots; nothing is queued.
         self.offer = _offer_config({}, [])
@@ -491,11 +571,17 @@ class Ai(Plugin):
         self.serve_lock = threading.Lock()
         # How room is measured (the disk, the memory free now, a server's resident memory); tests set their own.
         self.disk_free, self.memory_free, self.resident = served_models.disk_free, served_models.memory_free, served_models.resident
+        self.nice_scope = served_models.nice_scope   # where a served model's nice counts (AW-03)
 
     # ---- the model server -----------------------------------------------------------------------------------------
     def _open(self, req, timeout):
         _local_request_url(req)
         return self.opener(req, timeout=timeout)
+
+    def _open_local(self, req, timeout):
+        """The speech server is the owner's own, never the pool's tunnel: always the local-only transport."""
+        _local_request_url(req)
+        return self.local_opener(req, timeout=timeout)
 
     def _get(self, url, timeout):
         req = urllib.request.Request(url, headers={"Accept": "application/json"})
@@ -514,7 +600,16 @@ class Ai(Plugin):
         return [str(m.get("id")) for m in data if isinstance(m, dict) and m.get("id")][:100]
 
     def _configure(self, config, start=None, force_serve=False):
+        # The speech block is checked first and kept only when the whole config is taken.
+        speech = _speech_config(config.get("speech")) if isinstance(config, dict) else None
         self._configure_mode(config, start=start, force_serve=force_serve)
+        if speech is not None and speech == self.speech:
+            # The same setup applied again while read-aloud stayed on (the config checked again, describe): it is the
+            # same setup object, so a reading under way goes on. Any other setup is a new object, compared by identity
+            # in _speak_reply: a reading begun before read-aloud was turned off never comes back, even when it is
+            # turned on again with the very same settings before that reading is done.
+            speech = self.speech
+        self.speech = speech
         self._settle_speed()
 
     def _settle_speed(self):
@@ -718,7 +813,14 @@ class Ai(Plugin):
                 state = self.serve_state.get(s["alias"]) or {"state": "waiting"}
             measured, fits = self.serve_fit.get(s["alias"], (None, False))
             fit = served_models.fit_view(measured, fits, running, rss=self.resident)
-            out.append({"model": s["alias"], "embedding": s["embedding"], **state, **({"fit": fit} if fit else {})})
+            # How far below the person's programs its server runs, read from the system while it runs (AW-03), and where
+            # that nice counts: in a CPU group of its own (the installed service) it does not rank it below the desktop.
+            proc = getattr(running, "proc", None)
+            live = running is not None and running.ready and proc is not None and proc.poll() is None
+            nice = served_models.priority(proc.pid) if live else None
+            scope = self.nice_scope(proc.pid) if nice is not None else None
+            out.append({"model": s["alias"], "embedding": s["embedding"], **state, **({"fit": fit} if fit else {}),
+                        **({"nice": nice} if nice is not None else {}), **({"nice_scope": scope} if scope else {})})
         return out
 
     def _endpoint_for(self, model):
@@ -815,6 +917,88 @@ class Ai(Plugin):
                 view["pool"] = {"machines": sorted(m["id"] for m in runtime.doc["machines"]), "head": runtime.doc["head"]}
             view["ready"] = bool(view["ready"] and self._pool_serving())
         return view
+
+    def _own_where(self):
+        """Where the owner's own prompts go, from every server configured to answer them: the farthest counts. An extra
+        server counts whether or not it answered when this was read: a request for a model not known yet reads the
+        servers again and goes to the extra one that lists it. No proxy is on the way: the model-server transport
+        ignores the proxy settings and refuses redirects (_DefaultLocalOpener), and a base off this machine's own
+        network is refused before contact (_local_base), so "elsewhere" is only the fallback for an address it cannot
+        read."""
+        if self.cfg.get("pool_directory"):
+            return "your network"   # the pool's head may be another of the owner's machines on the same network
+        if self.serve_specs:
+            bases = ["http://127.0.0.1"]   # the models this machine runs itself listen on loopback only (serve.py)
+        else:
+            bases = [self.endpoint] if self.endpoint else list(DEFAULT_ENDPOINTS)
+            bases += [e for e in (self.cfg.get("extra_endpoints") or []) if isinstance(e, str)]
+        if self.speech:
+            bases.append(self.speech["endpoint"])   # a finished answer read aloud goes to the owner's speech server
+        return max((_where(b) for b in bases), key=_WHERE_ORDER.index, default="this machine")
+
+    def _answering_extra(self):
+        """The extra servers' models that are among the models now (a mode without extra servers leaves none)."""
+        return {m: e for m, e in getattr(self, "extra", {}).items() if m in self.models}
+
+    def _use_states(self, offer):
+        """What the owner's own use and sharing are doing now, from what was last observed: (own, sharing). Reported in
+        every telemetry (ai_own, ai_sharing), because describe is read once, when the plugin starts. Own is offline when
+        no server answered the last check (a request checks again, and is never sent elsewhere), busy while every slot
+        is answering, else ready. Sharing follows the offer: off, offline, closed (outside its hours), paused (the
+        machine in use), ready, or waiting (a pool)."""
+        with self.lock:
+            capacity = self.offer["concurrency"] if self.offer["enabled"] else 1
+            answering = self.active >= capacity
+        # The models that answer: the main server's while it answers, else only the extra servers' (an embedding for
+        # one of their models goes to its own server even while the main one is down).
+        if not (self.models if self.reachable else self._answering_extra()):
+            own = "offline"
+        elif answering:
+            own = "busy"
+        else:
+            own = "ready"
+        if not offer["enabled"]:
+            sharing = "off"
+        elif not (self.reachable and offer["models"]):
+            sharing = "offline"
+        elif not offer["open_now"]:
+            sharing = "closed"
+        elif offer["paused"]:
+            sharing = "paused"
+        elif offer["ready"]:
+            sharing = "ready"
+        else:
+            sharing = "waiting"
+        return own, sharing
+
+    def _uses_view(self, offer):
+        """Three separate things, each with its own words (AW-03): the owner's own use of these models, sharing them
+        with the network (the offer), and the desktop/browser. Turning one on never turns on or implies another: own use
+        is this plugin being here, sharing is offer.enabled alone, and this plugin never grants the screen, keyboard,
+        files or browser (that is the computer plugin's own permission). Only what the configuration fixes is here:
+        describe is read once, when the plugin starts, so what each is doing now is in the telemetry (ai_own,
+        ai_sharing), and ``states`` holds the words for each of those states."""
+        where = self._own_where()
+        own_says = {"this machine": "Your own requests use the models on this machine.",
+                    "your network": "Your own requests use a model server on your own network.",
+                    }.get(where, "Your own requests go to a model server that is not on this machine or your network.")
+        return {
+            "own": {"on": True, "where": where, "models": list(self.models), "says": own_says,
+                    "states": {"ready": "A model answers your requests here.",
+                               "busy": "A model here is answering now. A new request is refused until it is done, not sent elsewhere.",
+                               "offline": "No model answers now. Your requests are refused until one does; they are sent nowhere else."}},
+            "sharing": {"on": offer["enabled"], "models": list(offer["models"]) if offer["enabled"] else [],
+                        "says": ("On. Opted-in requests from other people may use the offered models. This machine sees those prompts."
+                                 if offer["enabled"] else "Off. Other people's requests never come here."),
+                        "states": {"off": "Off. Other people's requests never come here.",
+                                   "offline": "On, but no offered model answers here now.",
+                                   "closed": "On, but outside its hours now.",
+                                   "paused": "On, but paused while this machine is in use.",
+                                   "ready": "On. Opted-in requests from other people may use the offered models. This machine sees those prompts.",
+                                   "waiting": "On, but waiting for this machine's pool."}},
+            "desktop": {"on": False, "state": "separate",
+                        "says": "Using or sharing these models gives no one the screen, keyboard, files or browser. That is the computer plugin's own permission."},
+        }
 
     # ---- a machine pool (pool.py, pool_runtime.py, pool_registry.py) ---------------------------------------------
     def _pool_candidate(self, cfg):
@@ -956,10 +1140,17 @@ class Ai(Plugin):
             self._configure(config, start=False)
         except Fault:
             return {}
+        offer = self._offer_view()
         out = {"ai": {"models": self.models, "ready": self.reachable and bool(self.models),
                       "max_tokens": self.max_tokens, "tools": True, "embed": True,
                       "speed": {m: round(r, 1) for m, r in self._speed_view().items()},
-                      "offer": self._offer_view()}}
+                      "offer": offer, "uses": self._uses_view(offer)}}
+        if self.speech:
+            # The speech model is listed with the others, as bot.command@1 1.2.0 asks, but it is never offered to the
+            # network and a chat or embedding for it is refused: it only reads aloud, for the owner.
+            out["ai"]["models"] = self.models + [m for m in (self.speech["model"],) if m not in self.models]
+            out["ai"]["speech"] = True
+            out["ai"]["voices"] = list(self.speech["voices"])
         if self.serve_specs:
             out["ai"]["serving"] = self._serve_view()
         if self.cfg.get("pool_directory"):
@@ -979,6 +1170,8 @@ class Ai(Plugin):
 
     # ---- one reply --------------------------------------------------------------------------------------------------
     def handle(self, cmd):
+        if cmd.kind == "ai" and isinstance(cmd.value, dict) and "voice" in cmd.value:
+            return self._speak(cmd, cmd.value)
         if self.cfg.get("pool_directory") and not self._pool_serving():
             raise Fault("not_ready", "this machine's pool is paused, waiting for every machine to approve, or served by its head")
         if cmd.kind != "ai":
@@ -1044,6 +1237,77 @@ class Ai(Plugin):
             self._release()
             raise
         raise Deferred()
+
+    def _speak(self, cmd, v):
+        """Read-aloud (bot.command@1 1.2.0, plan 141): {model, input, voice, speed?} → {model, voice, mime_type, audio}
+        from the owner's own speech server's /v1/audio/speech. Off until the owner names the server and its voices;
+        only for the machine's owner, never a community request; the words and the sound are passed on, never kept."""
+        speech = self.speech
+        if not speech:
+            raise Fault("unsupported", "this machine does not read aloud: its owner has not set up a speech server here")
+        role = (cmd.operator or {}).get("role")
+        model = v.get("model")
+        if v.get("community") is True or (isinstance(model, str) and model.startswith("community/")) or role != "owner":
+            raise Fault("not_allowed", "this machine reads aloud for its owner only")
+        unknown = sorted(set(v) - SPEECH_KEYS)
+        if unknown:
+            raise Fault("bad_value", "a reading is {model, input, voice, speed?}; %s is not taken (the volume stays in the browser)" % unknown[0])
+        text, voice, speed = v.get("input"), v.get("voice"), v.get("speed", 1)
+        if not isinstance(text, str) or not text.strip() or len(text) > MAX_SPEECH_CHARS:
+            raise Fault("bad_value", "input is the words to read, 1 to %d characters" % MAX_SPEECH_CHARS)
+        if isinstance(speed, bool) or not isinstance(speed, (int, float)) or not 0.5 <= speed <= 2:
+            raise Fault("bad_value", "speed is 0.5 to 2")
+        if model != speech["model"]:
+            raise Fault("bad_value", "this machine reads aloud with %s" % speech["model"])
+        if not isinstance(voice, str) or voice not in speech["voices"]:
+            raise Fault("bad_value", "this machine does not have that voice (it has: %s)" % ", ".join(speech["voices"][:20]))
+        capacity = self.offer["concurrency"] if self.offer["enabled"] else 1
+        with self.lock:
+            if self.active >= capacity:
+                raise Fault("not_ready", "this machine is answering another request: try again in a moment")
+            self.active += 1
+        body = {"model": model, "input": text, "voice": voice, "speed": speed, "response_format": speech["format"]}
+        try:
+            threading.Thread(target=self._speak_reply, args=(cmd.id, body, speech), name="ai-speech", daemon=True).start()
+        except Exception:
+            self._release()
+            raise
+        raise Deferred()
+
+    def _speak_reply(self, cid, body, speech):
+        try:
+            req = urllib.request.Request(speech["endpoint"] + "/v1/audio/speech", data=json.dumps(body).encode("utf-8"),
+                                         headers={"Content-Type": "application/json", "Accept": SPEECH_FORMATS[speech["format"]]})
+            with self._open_local(req, timeout=speech["timeout_s"]) as r:
+                kind = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                audio = r.read(MAX_SPEECH_AUDIO + 1)
+                # What the server said it would send but did not: a connection that closed early reads short, not as
+                # an error, and would otherwise go out as a whole reading.
+                missing = getattr(r, "length", None)
+            if kind and kind not in SPEECH_MIMES and kind != "application/octet-stream":
+                return self.fail(cid, "hardware", "the speech server gave no audio (%s)" % kind[:60])
+            if not audio:
+                return self.fail(cid, "hardware", "the speech server gave no audio")
+            if len(audio) <= MAX_SPEECH_AUDIO and isinstance(missing, int) and missing > 0:
+                return self.fail(cid, "hardware", "the speech server's sound was cut off")
+            if len(audio) > MAX_SPEECH_AUDIO:
+                return self.fail(cid, "bad_value", "the reading is too long for one answer: send fewer words")
+            if self.speech is not speech:
+                # The owner turned read-aloud off (even if on again since), or changed its server or voices, while
+                # this one was read.
+                return self.fail(cid, "not_allowed", "read-aloud changed on this machine while it was reading")
+            self.complete(cid, {"model": body["model"], "voice": body["voice"],
+                                "mime_type": SPEECH_MIMES.get(kind) or SPEECH_FORMATS[speech["format"]],
+                                "audio": base64.b64encode(audio).decode("ascii")})
+        except urllib.error.HTTPError as e:
+            self.fail(cid, "hardware", "the speech server answered %d" % e.code)
+        except http.client.HTTPException:
+            # A chunked reply that broke off (IncompleteRead) or a malformed one: fail now, never leave it unanswered.
+            self.fail(cid, "hardware", "the speech server's sound was cut off")
+        except (OSError, ValueError, urllib.error.URLError) as e:
+            self.fail(cid, "hardware", "the speech server did not answer: %s" % (getattr(e, "reason", None) or e))
+        finally:
+            self._release()
 
     def _embed(self, cmd, v, model, community):
         """An embedding request (contracts 0.448.0, Link v0.82.0): {model, input: [text, ...]} → {model, embeddings, usage?}
@@ -1156,14 +1420,17 @@ class Ai(Plugin):
             self.active = max(0, self.active - 1)
 
     def poll(self):
-        """Sensors: whether a model is answering now (ai_busy), the last model's speed here (ai_model,
-        ai_tokens_per_s) once one has answered, and what this machine served to the network (ai_community_*)."""
+        """Sensors: whether a model is answering now (ai_busy), what own use and sharing are doing now (ai_own,
+        ai_sharing: the states of describe's ai.uses), the last model's speed here (ai_model, ai_tokens_per_s) once one
+        has answered, and what this machine served to the network (ai_community_*)."""
         with self.lock:
             busy = 1 if self.active else 0
             served = dict(self.community)
             current = self._current_speed()
             last = self.last_model
         sensors = {"ai_busy": busy}
+        # What own use and sharing are doing now (AW-03): describe is read once, at start, so it cannot say this.
+        sensors["ai_own"], sensors["ai_sharing"] = self._use_states(self._offer_view())
         if last is not None and last in current:
             sensors["ai_model"] = last[:120]
             sensors["ai_tokens_per_s"] = round(current[last], 1)
