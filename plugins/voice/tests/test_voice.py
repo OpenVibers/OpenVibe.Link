@@ -91,6 +91,52 @@ class VoicePluginTest(unittest.TestCase):
         time.sleep(0.3)
         self.assertEqual(len(self.events("voice_ask")), 1, "off: the listener stopped")
 
+    def test_a_stop_closes_the_microphone_until_the_core_reopens_it(self):
+        self.send({"op": "voice", "on": True, "call_word": "hey vibe"})
+        self.send({"op": "estop", "cause": "local", "reason": "openvibe-link stop"})
+        self.assertIsNone(self.p.heard("hey vibe what time is it"), "stopped: nothing goes")
+        self.assertIsNone(self.p.listener, "stopped: the listener is gone")
+        self.assertEqual(self.events("voice_ask"), [])
+        self.send({"op": "resume", "cause": "cleared"})
+        self.assertIsNone(self.p.heard("hey vibe what time is it"), "a resume alone does not reopen it")
+        self.send({"op": "voice", "on": True, "call_word": "hey vibe"})
+        self.assertEqual(self.p.heard("hey vibe what time is it"), "what time is it", "the core's voice op does")
+
+    def test_a_voice_op_while_stopped_does_not_open_the_microphone(self):
+        # The core's voice op can cross the stop on the pipe, and a core older than this plugin sends the owner's switch
+        # with every config, stopped or not: neither may open the microphone before the resume.
+        self.send({"op": "voice", "on": True, "call_word": "hey vibe"})
+        self.send({"op": "estop", "cause": "local", "reason": "openvibe-link stop"})
+        self.send({"op": "voice", "on": True, "call_word": "hey vibe"})
+        self.assertIsNone(self.p.listener, "stopped: no listener")
+        self.assertIsNone(self.p.heard("hey vibe what time is it"), "stopped: nothing goes")
+        self.assertEqual(self.events("voice_ask"), [])
+        self.send({"op": "resume", "cause": "cleared"})
+        self.send({"op": "voice", "on": True, "call_word": "hey vibe"})
+        self.assertEqual(self.p.heard("hey vibe what time is it"), "what time is it", "after the resume the core reopens it")
+
+    def test_off_ends_a_waiting_call_word(self):
+        self.send({"op": "voice", "on": True, "call_word": "hey vibe"})
+        t = time.monotonic()
+        self.assertIsNone(self.p.heard("hey vibe", now=t))
+        self.send({"op": "voice", "on": False, "call_word": "hey vibe"})
+        self.send({"op": "voice", "on": True, "call_word": "hey vibe"})
+        self.assertIsNone(self.p.heard("my private words", now=t + 1), "on again: the call word is needed again")
+        self.assertEqual(self.events("voice_ask"), [])
+
+    def test_off_and_on_at_once_hears_each_thing_once(self):
+        self.send({"op": "voice", "on": True, "call_word": "hey vibe"})
+        time.sleep(0.05)
+        self.send({"op": "voice", "on": False, "call_word": "hey vibe"})
+        self.send({"op": "voice", "on": True, "call_word": "hey vibe"})
+        with open(self.heard, "a") as f:
+            f.write("hey vibe how far is the moon\n")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not self.events("voice_ask"):
+            time.sleep(0.05)
+        time.sleep(0.4)
+        self.assertEqual([a["text"] for a in self.events("voice_ask")], ["how far is the moon"], "one listener, one question")
+
     def test_the_answer_is_spoken_working_is_not(self):
         self.send({"op": "voice_answer", "id": "va-1", "state": "working", "text": "On it."})
         self.assertFalse(os.path.exists(self.said))
