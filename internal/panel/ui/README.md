@@ -41,6 +41,7 @@ Every key is optional. A section with nothing in it is left out; the window neve
   "machine": { "id": "dev_01M6Q1Z8V4T7R2N5K3B9C6D0EF", "name": "Workshop desktop", "os": "linux", "online": true, "paused": false, "needs_you": 1 },
   "running": [{ "id": "r_1", "kind": "agent", "title": "Vibe is comparing three hosting plans", "detail": "Browser", "started_at": "2026-11-07T10:02:00Z" }],
   "capabilities": [{ "id": "browser", "name": "A browser for your agents", "who": "Your agents, after you approve each task", "on": true }],
+  "roles": [{ "id": "codes.worker", "name": "Runs your coding jobs", "state": "on", "on": true, "note": "On here" }],
   "shares": [{ "port": 3000, "url": "https://dev--alex.openvibe.website", "expires_at": "2026-11-07T22:00:00Z" }],
   "devices": [{ "name": "Workshop desktop", "kind": "desktop", "online": true, "here": true }],
   "gpu": { "name": "RTX 3090", "vram_gb": 24, "models": [{ "name": "Qwen2.5 14B", "tps": 41, "loaded": true }] },
@@ -63,6 +64,12 @@ Every key is optional. A section with nothing in it is left out; the window neve
   (then `install` is the command that installs it, when Link knows one). The window shows the command to copy.
 - `codes.tasks[]` are the Codes jobs this worker ran today: `state` is `running`, `waiting`, `done`, `failed` or
   `stopped`; `folder` shows the home directory as `~`; `url` is only ever `https://openvibe.codes/tasks/<id>`.
+- `roles[]` are the roles the owner picked for this machine on OpenVibe.Network. `state` is one of `assigned` (nothing
+  for it is set up here), `configured` (set up, not verified ready now), `on` (set up and ready now), `off` (off in
+  this computer's settings, paused, or stopped from Bot) or `unknown` (a role this Link does not know, or `last_known:
+  true` when the link to the hub is down); `on` is `state == "on"`, and `note` says why in plain words. The window
+  writes the state in words, draws only the newest answer, and shows the last roles as unknown while Link is not
+  answering. It only shows them, with a link to change them on the hub.
 - `machine.needs_you` counts what waits for the person: it puts a dot on the ring.
 - `first_run: true` shows the "What's this computer for?" question at the top, until it is answered or skipped.
 - The ring shows:
