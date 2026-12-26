@@ -302,7 +302,16 @@ SIGNIN_JS = """((selector) => {
   const signin = (e) => e.localName === 'input' && (e.type === 'password'
     || /(^|\\s)(current-password|new-password|one-time-code)(\\s|$)/i.test(e.getAttribute('autocomplete') || '')
     || words.test(['name', 'id', 'placeholder', 'aria-label'].map((a) => e.getAttribute(a) || '').join(' ')));
-  if (selector !== null) { let el = null; try { el = document.querySelector(selector); } catch (_) {} return !el ? 'none' : signin(el) ? 'signin' : 'ok'; }
+  if (selector !== null) {
+    let el = null;
+    try {
+      if (Array.isArray(selector)) {   // a routine's candidate: the one element its selectors all fit
+        const els = [...document.querySelectorAll(selector[0])].filter((e) => selector.every((s) => e.matches(s)));
+        el = els.length === 1 ? els[0] : null;
+      } else el = document.querySelector(selector);
+    } catch (_) {}
+    return !el ? 'none' : signin(el) ? 'signin' : 'ok';
+  }
   let el = document.activeElement;
   for (let depth = 0; depth < 16; depth++) {
     if (!el) return 'ok';
@@ -362,6 +371,157 @@ PAGE_CHECK_JS = r"""(() => {
   out.images_without_alt = { count: noAlt.length, examples: noAlt.slice(0, 4).map((el) => name(el) + ' ' + String(el.getAttribute('src') || '').slice(0, 60)) };
   return JSON.stringify(out);
 })()"""
+
+
+# A routine step's element (plan item 310): each candidate is CSS selectors that must all match one element. LOCATE
+# counts each candidate's matches (-1: a selector the page cannot read); ACT finds the one element and acts on it in the
+# same script, so the element it checked is the element it touches, on the origin it checked. It refuses a disabled or
+# covered element and a link that leaves the routine's origin rather than following it. Anything that fails after the
+# script may have acted (the browser going away, typing, a key) raises: the routine counts that step as uncertain.
+ROUTINE_LOCATE_JS = """((cands) => cands.map((c) => {
+  try { return [...document.querySelectorAll(c[0])].filter((el) => c.every((s) => el.matches(s))).length; } catch (e) { return -1; }
+}))(%s)"""
+
+ROUTINE_ACT_JS = """((c, how, origin) => {
+  if (location.origin !== origin) return 'left_origin';
+  let els;
+  try { els = [...document.querySelectorAll(c[0])].filter((el) => c.every((s) => el.matches(s))); } catch (e) { return 'not_found'; }
+  if (els.length !== 1) return els.length ? 'ambiguous' : 'not_found';
+  const el = els[0];
+  if (el.disabled || el.closest('[inert]') || el.getAttribute('aria-disabled') === 'true') return 'disabled';
+  el.scrollIntoView({ block: 'center' });
+  const r = el.getBoundingClientRect();
+  const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+  if (!top || !(top === el || el.contains(top) || (top.control && top.control === el))) return 'covered';
+  if (how === 'click') {
+    const link = el.closest('a[href]');
+    if (link) { try { if (new URL(link.href).origin !== origin) return 'outside_origin'; } catch (e) { return 'outside_origin'; } }
+    el.click();
+    return 'ok';
+  }
+  el.focus();
+  if (how === 'fill') {
+    if ('value' in el) { el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); } else if (el.isContentEditable) el.textContent = '';
+  }
+  return 'ok';
+})(%s, %s, %s)"""
+
+ROUTINE_SEEN_JS = """((e) => e.url !== undefined ? location.href.startsWith(e.url)
+  : (document.body ? document.body.innerText : '').includes(e.text))(%s)"""
+ROUTINE_HOLDS = ("not_found", "ambiguous", "disabled", "covered", "outside_origin", "left_origin")
+
+
+class RoutineDriver:
+    """routine.replay's hands on one Browser: one tab only, never a new address.
+
+    The routine is bound to one tab of one browser process, as every browser command is (plan item 22, Browser._on): the
+    tab its command named, else the tab in front at its first look. Every read, check and effect is addressed to that
+    tab's session. context() says what is in front now; when that is another tab (a popup its click opened, a person's
+    tab, a restarted browser) the routine holds ("context") and nothing is sent to either page.
+
+    left() is how many seconds are left before the routine must answer (the command's deadline less a margin), or None.
+    Every wait here ends by then, the browser's own included: a page that loads slowly after a click, or a page script
+    that blocks (a confirm() dialog), would otherwise keep the answer past the deadline, where the core has stopped
+    waiting and the receipt and its resume token reach nobody. With nothing left it raises expired: before an effect
+    nothing was sent; after one the routine counts the step as uncertain."""
+
+    def __init__(self, browser, sleep=time.sleep, left=None):
+        self.b, self.sleep, self.left = browser, sleep, left
+        self.page = None   # the tab's session the routine is bound to (Browser._on), set by its first look
+
+    def _t(self, most):
+        if self.left is None:
+            return most
+        left = self.left()
+        if left <= 0:
+            raise BrowserError("expired", "no time is left before the command's deadline")
+        return min(most, left)
+
+    def _bound(self):
+        if self.page is None:
+            self.context()
+        return self.page
+
+    def origin(self):
+        return self.b._top_origin(self._bound(), self._t(self.b.timeout_s)).get("origin")
+
+    def context(self):
+        """(browser process, page session) of the page in front now. The first look binds the routine to that tab (the
+        tab its command named: a command for a tab not in front is refused there, not_ready, before anything is read);
+        a later look that differs is another page in front, and the routine holds."""
+        b = self.b
+        if self.page is None:
+            b._need()
+            self.page = b._on()
+            return (self.page.gen, str(self.page))
+        if b.retired or not b.alive():
+            raise BrowserError("not_ready", "the browser is not running")
+        b._follow()
+        with b.follow_mu:
+            generation, session = b.generation, b.session
+        if not session:
+            raise BrowserError("not_ready", "no page is open")
+        return (generation, str(session))
+
+    def locate(self, match):
+        counts = self.b._eval(ROUTINE_LOCATE_JS % json.dumps(match), session=self._bound(), timeout_s=self._t(self.b.timeout_s))
+        ok = isinstance(counts, list) and len(counts) == len(match) and all(isinstance(n, int) for n in counts)
+        return counts if ok else [-1] * len(match)
+
+    def act(self, step, pick, origin, value):
+        page = self._bound()
+        try:
+            acting = self.b._mark(timeout_s=self._t(self.b.timeout_s))
+        except BrowserError as e:
+            if e.code == "expired":
+                raise
+            return "context"   # _on refused: another tab is in front (or none); nothing was sent
+        if str(acting) != str(page) or getattr(acting, "gen", None) != page.gen:
+            return "context"   # the page in front is not the routine's tab: nothing is sent to either
+        keyed = KEY_CODES[step["key"]][1] if step["do"] == "press" else ""
+        typing = step["do"] == "fill" or (keyed != "" and keyed.isprintable())   # Space types words; Enter and Tab do not
+        if step["do"] == "fill" and pick is not None and not self._may_type(step["match"][pick], acting):
+            return "not_allowed"   # a sign-in field: checked before it is focused and cleared, so nothing was sent
+        if pick is not None:
+            got = self.b._eval(ROUTINE_ACT_JS % (json.dumps(step["match"][pick]), json.dumps(step["do"]), json.dumps(origin)),
+                               gesture=step["do"] == "click", session=acting, timeout_s=self._t(self.b.timeout_s))
+            if got != "ok":
+                return got if got in ROUTINE_HOLDS else "not_found"
+        if typing and not self._may_type(None, acting):
+            return "not_allowed"   # the focus is in a sign-in field (or where the check cannot see): nothing is typed
+        if step["do"] == "fill":
+            self.b.call("Input.insertText", {"text": value}, target_session=acting, timeout_s=self._t(self.b.timeout_s))
+        elif step["do"] == "press":
+            self.b._key(step["key"], acting, timeout_s=self._t(self.b.timeout_s))
+        # Browser._settle on the acted tab's own events, with every wait ending in time.
+        if self.b._wait_for(("Page.frameStartedLoading", "Page.frameNavigated"), self._t(2.0), acting):
+            self.b._wait_for(("Page.loadEventFired",), self._t(self.b.timeout_s), acting)
+        self.sleep(self._t(0.3))
+        return "ok"
+
+    def _may_type(self, candidate, acting):
+        """Browser._signin_guard for a routine (plan 315): the agent's browser never types into a sign-in field, an
+        approved routine's fill or typing key included. candidate: the element about to be focused, else the focus."""
+        try:
+            self.b._signin_guard(candidate, session=acting, timeout_s=self._t(self.b.timeout_s))
+        except BrowserError as e:
+            if e.code == "not_allowed":
+                return False
+            raise
+        return True
+
+    def seen(self, expect, tries=5):
+        for n in range(tries):   # a page may answer a moment after the action: about two seconds at most
+            if self.b._eval(ROUTINE_SEEN_JS % json.dumps(expect), session=self._bound(),
+                            timeout_s=self._t(self.b.timeout_s)) is True:
+                return True
+            if n < tries - 1:
+                self.sleep(self._t(0.4))
+        return False
+
+    def pause(self):   # between looks for an element, before any effect: the guard then says when time is up
+        left = None if self.left is None else self.left()
+        self.sleep(0.5 if left is None else max(0.0, min(0.5, left)))
 
 
 class BrowserError(Exception):
@@ -741,10 +901,11 @@ class Browser:
             raise BrowserError("bad_value", "%s: %s" % (method, slot[1]["error"].get("message", "refused")))
         return slot[1].get("result", {})
 
-    def _mark(self):
+    def _mark(self, timeout_s=None):
         """Just before an action: check the tab its command named, record the tab it acts on (and whether that tab's
-        window had the focus), and start counting what follows. The session it returns is the one to act on."""
-        session = self._act(focus=True, fresh=True)
+        window had the focus), and start counting what follows. The session it returns is the one to act on. timeout_s
+        bounds the focus reading (a routine's every wait ends before its deadline)."""
+        session = self._act(focus=True, fresh=True, timeout_s=timeout_s)
         with self.mu:
             self.events = []
         self.tab_change = None
@@ -807,7 +968,7 @@ class Browser:
         cmd.read = {"gen": generation, "target": target, "tab": dict(tab) if tab else None}
         return _Bound(session, generation)
 
-    def _act(self, focus=False, fresh=False):
+    def _act(self, focus=False, fresh=False, timeout_s=None):
         """The command acts now, on its tab (_on): record the tab it acts on and, with focus, whether that tab's window had
         the focus (fresh: each action does; else the tab an earlier step of the same command acted on stays, as
         page_check's measures the tab it opened). Returns that tab's session, bound to its browser process, which the
@@ -817,7 +978,7 @@ class Browser:
             session = self._on()
             read = cmd.read
             cmd.acted = {"gen": read["gen"], "target": read["target"], "session": session, "tab": read["tab"],
-                         "focus": focus, "before": self._has_focus(session) if focus else None}
+                         "focus": focus, "before": self._has_focus(session, timeout_s) if focus else None}
             cmd.read = None   # what the answer shows from here on is read after the action
         return cmd.acted["session"]
 
@@ -829,14 +990,15 @@ class Browser:
         with self.mu:
             return any(m == "Target.targetDestroyed" and p.get("targetId") == target for m, p in self.tab_events)
 
-    def _has_focus(self, session):
+    def _has_focus(self, session, timeout_s=None):
         """Whether that page has the document focus (its window is the active one), or None when it cannot say. Asked of
-        that session only: never of another page that came to the front."""
-        if not session:
+        that session only: never of another page that came to the front. timeout_s: at most this long (none left: it
+        cannot say)."""
+        if not session or (timeout_s is not None and timeout_s <= 0):
             return None
         try:
             r = self.call("Runtime.evaluate", {"expression": "document.hasFocus()", "returnByValue": True},
-                          target_session=session)
+                          target_session=session, **({} if timeout_s is None else {"timeout_s": timeout_s}))
         except BrowserError:
             return None
         if not isinstance(r, dict) or r.get("exceptionDetails"):
@@ -848,7 +1010,7 @@ class Browser:
     def _public(tab):
         return {k: v for k, v in tab.items() if k != "gen"} if tab else None
 
-    def tab_receipt(self):
+    def tab_receipt(self, timeout_s=None):
         """The tabs of the command that just ran, and the end of it: {"tab": the tab it acted on (or, for a read, the tab
         it read), "front": the tab whose page the answer shows (read after the action), else the tab in front when it
         answered}. They differ when its action opened a popup (now in front) or closed its own page. An action's tab
@@ -876,7 +1038,7 @@ class Browser:
         if not still:
             tab["closed"] = True
         if acted["focus"]:
-            before, after = acted["before"], self._has_focus(acted["session"]) if still else None
+            before, after = acted["before"], self._has_focus(acted["session"], timeout_s) if still else None
             tab["focus"] = ("unknown" if before is None or after is None else
                             "kept" if before == after else "taken" if after else "lost")
         return {"tab": tab, "front": shown}
@@ -891,7 +1053,7 @@ class Browser:
             time.sleep(0.05)
         return False
 
-    def _eval(self, expression, gesture=False, context_id=None, sanitize_errors=False, session=None):
+    def _eval(self, expression, gesture=False, context_id=None, sanitize_errors=False, session=None, timeout_s=None):
         # gesture: as a person's click (user activation), so a page may open its sign-in popup from the agent's click.
         # session: the page an action acts on (_act); it runs there or fails, never on another page.
         params = {"expression": expression, "returnByValue": True, "awaitPromise": True}
@@ -901,8 +1063,10 @@ class Browser:
             params["contextId"] = context_id
         bound = session is not None
         session = session if bound else self.session
+        timed = {} if timeout_s is None else {"timeout_s": timeout_s}   # a routine's wait ends before its deadline
         try:
-            r = self.call("Runtime.evaluate", params, target_session=session) if bound else self.call("Runtime.evaluate", params)
+            r = (self.call("Runtime.evaluate", params, target_session=session, **timed) if bound
+                 else self.call("Runtime.evaluate", params, **timed))
         except BrowserError as e:
             if sanitize_errors:
                 raise BrowserError("bad_value", "the browser refused the page script")
@@ -911,7 +1075,7 @@ class Browser:
             # nor before a command bound to its tab has acted (_on refuses): that would be another tab.
             if bound or "session" not in e.message.lower() or not self._front_changed(session):
                 raise
-            r = self.call("Runtime.evaluate", params, target_session=self._on())
+            r = self.call("Runtime.evaluate", params, target_session=self._on(), **timed)
         if r.get("exceptionDetails"):
             if sanitize_errors:
                 raise BrowserError("bad_value", "the browser refused the page script")
@@ -1084,13 +1248,14 @@ class Browser:
         self._need()
         return self.summary()
 
-    def active_origin(self):
+    def active_origin(self, timeout_s=None):
         """Return the active target's top-level frame origin, never child-frame URLs."""
         self._need()
-        return self._top_origin(self._on())   # the origin of the tab this command is bound to, named on the answer
+        return self._top_origin(self._on(), timeout_s)   # the origin of the tab this command is bound to, named on the answer
 
-    def _top_origin(self, session):
-        tree = self.call("Page.getFrameTree", target_session=session).get("frameTree", {}).get("frame", {})
+    def _top_origin(self, session, timeout_s=None):
+        timed = {} if timeout_s is None else {"timeout_s": timeout_s}
+        tree = self.call("Page.getFrameTree", target_session=session, **timed).get("frameTree", {}).get("frame", {})
         raw = tree.get("url", "")
         from urllib.parse import urlsplit
         u = urlsplit(raw)
@@ -1162,6 +1327,9 @@ class Browser:
             return {"outcome": "failed", "reason": result.get("reason", "refused") if isinstance(result, dict) else "refused"}
         return {"outcome": "ok"}
 
+    def routine_driver(self, left=None):
+        return RoutineDriver(self, left=left)
+
     def _before(self):
         shown = self._on()   # the tab the action will act on (_mark refuses if another comes in front meanwhile)
         try:
@@ -1200,19 +1368,21 @@ class Browser:
         self._settle(2.0, acting)
         return self._with_receipt(before)
 
-    def _signin_guard(self, selector=None, session=None):
+    def _signin_guard(self, selector=None, session=None, timeout_s=None):
         """Refuse (not_allowed) typing into a sign-in field, or where the check cannot see. A failed check, a missing
         world or an odd answer refuses too: never read as 'not a sign-in'. session: the page the words then go to; every
         question goes to that page, so a page that comes to the front meanwhile (a look at a desk follows a popup while
-        this runs) is never the one asked instead."""
+        this runs) is never the one asked instead. selector: a CSS selector, or a routine's candidate (selectors that
+        must all fit one element). timeout_s bounds each question (a routine's every wait ends before its deadline)."""
         sid = session or self.session
+        timed = {} if timeout_s is None else {"timeout_s": timeout_s}
         try:
-            frame_id = self.call("Page.getFrameTree", target_session=sid).get("frameTree", {}).get("frame", {}).get("id")
+            frame_id = self.call("Page.getFrameTree", target_session=sid, **timed).get("frameTree", {}).get("frame", {}).get("id")
             world = self.call("Page.createIsolatedWorld", {"frameId": frame_id, "grantUniveralAccess": False},
-                              target_session=sid) if frame_id else {}
+                              target_session=sid, **timed) if frame_id else {}
             r = self.call("Runtime.evaluate", {"expression": SIGNIN_JS % json.dumps(selector), "returnByValue": False,
                                                "contextId": world["executionContextId"], "objectGroup": "ov-signin"},
-                          target_session=sid)
+                          target_session=sid, **timed)
             result = r.get("result") or {}
             if r.get("exceptionDetails"):
                 answer = None
@@ -1221,7 +1391,7 @@ class Browser:
             elif result.get("subtype") == "node" and result.get("objectId"):
                 # A div, a span or the body has the focus: a closed shadow root in it is where the words would go.
                 node = self.call("DOM.describeNode", {"objectId": result["objectId"], "depth": 0, "pierce": True},
-                                 target_session=sid)["node"]
+                                 target_session=sid, **timed)["node"]
                 kinds = [root.get("shadowRootType") for root in node.get("shadowRoots") or []]
                 answer = "unknown" if any(kind != "user-agent" for kind in kinds) else "ok"
             else:
@@ -1229,7 +1399,7 @@ class Browser:
         except (BrowserError, KeyError, AttributeError, TypeError):
             answer = None
         try:
-            self.call("Runtime.releaseObjectGroup", {"objectGroup": "ov-signin"}, target_session=sid)
+            self.call("Runtime.releaseObjectGroup", {"objectGroup": "ov-signin"}, target_session=sid, **timed)
         except BrowserError:
             pass
         if answer in ("ok", "none"):
@@ -1259,16 +1429,23 @@ class Browser:
 
     def press(self, key):
         self._need()
-        code, text = KEY_CODES[key]
         before = self._before()
         acting = self._mark()   # the keys go to this tab, the page that is checked
+        text = KEY_CODES[key][1]
         if text and text.isprintable():
             self._signin_guard(session=acting)   # Space types words; Enter and Tab move or send
-        base = {"key": key, "code": key if key != "Space" else "Space", "windowsVirtualKeyCode": code, "nativeVirtualKeyCode": code}
-        self.call("Input.dispatchKeyEvent", dict(base, type="keyDown", **({"text": text} if text else {})), target_session=acting)
-        self.call("Input.dispatchKeyEvent", dict(base, type="keyUp"), target_session=acting)
+        self._key(key, session=acting)
         self._settle(2.0, acting)
         return self._with_receipt(before)
+
+    def _key(self, key, session, timeout_s=None):
+        """One key, down and up, addressed to that page's session (the one the action acts on)."""
+        code, text = KEY_CODES[key]
+        base = {"key": key, "code": key if key != "Space" else "Space", "windowsVirtualKeyCode": code, "nativeVirtualKeyCode": code}
+        timed = {} if timeout_s is None else {"timeout_s": timeout_s}
+        self.call("Input.dispatchKeyEvent", dict(base, type="keyDown", **({"text": text} if text else {})),
+                  target_session=session, **timed)
+        self.call("Input.dispatchKeyEvent", dict(base, type="keyUp"), target_session=session, **timed)
 
     def back(self):
         self._need()
