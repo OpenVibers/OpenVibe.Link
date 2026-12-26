@@ -1178,6 +1178,19 @@ def _pillow():
         return False
 
 
+@unittest.skipUnless(shutil.which("Xvfb") and sys.platform.startswith("linux") and PrivateDesk().window_manager(),
+                     "needs Xvfb and a window manager")
+class RealDeskWindowManagerTest(unittest.TestCase):
+    def test_the_window_manager_takes_windows_when_start_returns(self):
+        # Before 2026-12-24 start returned as the window manager was launched, and the first app mapped into its start
+        # could lose its window (openbox: 12 in 40). Once start returns, a window mapped at once is managed.
+        from openvibe_computer.desk import _wm_ready
+        desk = PrivateDesk()
+        self.addCleanup(desk.stop)
+        self.assertTrue(desk.start(800, 600)["window_manager"])
+        self.assertTrue(_wm_ready(int(desk.env()["DISPLAY"].lstrip(":"))), "a probe window mapped now gets WM_STATE")
+
+
 # The screen's size comes from Pillow (without it a capture is a bare PNG): the real-desk tests need it like CI has it.
 @unittest.skipUnless(all(shutil.which(t) for t in ("Xvfb", "import")) and sys.platform.startswith("linux") and _pillow(),
                      "needs Xvfb, ImageMagick and Pillow")
