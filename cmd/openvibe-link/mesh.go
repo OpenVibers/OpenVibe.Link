@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"strings"
 	"time"
@@ -35,6 +36,7 @@ func cmdMeshPreview(domain, name string, lan []string, list func() (mesh.Directo
 		p.Unlisted = err.Error()
 	} else {
 		p.Machines = mesh.Peers(dir, p.Domain, p.Host, time.Now())
+		p.GrantsIncomplete = dir.Capped()
 	}
 	if asJSON {
 		enc := json.NewEncoder(stdout)
@@ -69,11 +71,21 @@ func printMeshMachines(stdout io.Writer, p mesh.Preview) {
 		fmt.Fprintln(stdout, "Your other machines: not listed ("+p.Unlisted+").")
 		return
 	}
+	// Network lists only its newest grants, revoked ones too: past that cap an older grant may still be current, so
+	// the preview never says that none is.
+	capped := fmt.Sprintf("Network listed only its %d newest grants with this machine, so an older current grant may be missing", mesh.GrantListCap)
 	if len(p.Machines) == 0 {
+		if p.GrantsIncomplete {
+			fmt.Fprintln(stdout, "Your other machines: none listed besides this one, and no current grant among those listed ("+capped+").")
+			return
+		}
 		fmt.Fprintln(stdout, "Your other machines: none listed besides this one, and no current grant connects this machine to another.")
 		return
 	}
 	fmt.Fprintln(stdout, "Your other machines (unverified: nothing was tried; a grant is what would connect them):")
+	if p.GrantsIncomplete {
+		fmt.Fprintln(stdout, "  The grants below may be incomplete: "+capped+".")
+	}
 	for _, m := range p.Machines {
 		peer := m.Name
 		if m.NotListed {
@@ -96,7 +108,13 @@ func printMeshMachines(stdout io.Writer, p mesh.Preview) {
 			fmt.Fprintln(stdout, line)
 		}
 		if len(m.Grants) == 0 {
-			fmt.Fprintln(stdout, "    no current grant: it would not connect to this machine")
+			if m.GrantsIncomplete {
+				fmt.Fprintln(stdout, "    no current grant among those Network listed; an older one may still connect it")
+			} else {
+				fmt.Fprintln(stdout, "    no current grant: it would not connect to this machine")
+			}
+		} else if m.GrantsIncomplete {
+			fmt.Fprintln(stdout, "    (more current grants may exist: Network's list was cut off)")
 		}
 		for _, g := range m.Grants {
 			who := "this machine may: "
@@ -135,14 +153,18 @@ func meshLister(g *globals) func() (mesh.Directory, error) {
 
 func meshDirectory(g *globals) (mesh.Directory, error) {
 	var dir mesh.Directory
-	resp, err := localctl.Call(g.paths.SocketPath(), localctl.Request{Cmd: localctl.CmdAccess, ID: "machines"}, 20*time.Second)
+	resp, err := localctl.Call(g.paths.SocketPath(), localctl.Request{Cmd: localctl.CmdAccess, ID: "machines"}, localctl.AccessCallTimeout)
+	var dial *net.OpError
 	switch {
 	case resp.Error == "unknown access action":
 		return dir, errors.New("the running Link is older than this command; restart it")
 	case resp.Error != "":
 		return dir, err // the Link's own words: not paired through Network, or Network refused
-	case err != nil:
+	case err != nil && errors.As(err, &dial) && dial.Op == "dial":
 		return dir, errors.New("start OpenVibe Link on this machine, paired through OpenVibe.Network, to see them")
+	case err != nil:
+		// The Link took the request but gave no answer: it is running, and OpenVibe.Network was slow or unreachable.
+		return dir, errors.New("the running Link did not answer in time; OpenVibe.Network may be slow, try again")
 	}
 	if json.Unmarshal(resp.Data, &dir) != nil {
 		return dir, errors.New("the running Link returned an invalid machine list")

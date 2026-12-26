@@ -191,16 +191,24 @@
             li.append(el('small', '', m.not_listed ? m.id + ' · a grant connects it' : (m.online ? 'Online' : 'Offline') + ' when Network last saw it'));
             var grants = (Array.isArray(m.grants) ? m.grants : []).filter(function (g) { return g.expires_at == null || Date.parse(g.expires_at) > Date.now(); });
             var ul = el('ul');
-            ul.append.apply(ul, grants.length ? grants.map(function (g) {
+            var rows = grants.map(function (g) {
                 var what = (g.scopes || []).map(function (sc) { return NET_SCOPE[sc]; }).filter(Boolean).join(', ');
                 return el('li', '', (g.direction === 'in' ? 'It may use this computer: ' : 'This computer may use it: ') + what + ' · ' + netUntil(g.expires_at));
-            }) : [el('li', 'is-none', 'Not connected to this computer')]);
+            });
+            // Network lists only its newest grants, ended ones too: past that cap an older grant may still connect it,
+            // so a machine with none listed is never called not connected.
+            if (m.grants_incomplete) rows.push(el('li', 'is-none', grants.length ? 'More grants may exist: Network\'s list was cut off' : 'No current grant among those Network listed; an older one may still connect it'));
+            else if (!grants.length) rows.push(el('li', 'is-none', 'Not connected to this computer'));
+            ul.append.apply(ul, rows);
             li.append(ul);
             return li;
         }));
-        note.hidden = machines.length > 0;
+        var cut = !!(net.data && net.data.grants_incomplete);
+        note.hidden = machines.length > 0 && !cut;
         note.textContent = net.error ? 'Could not list your private network: ' + net.error
-            : !net.data ? 'Loading your machines…' : 'No other machine is on your list, and no grant connects this computer to another.';
+            : !net.data ? 'Loading your machines…'
+            : cut ? 'Network listed only this computer\'s newest 100 grants, so an older grant that still connects a machine may be missing.'
+            : 'No other machine is on your list, and no grant connects this computer to another.';
     }
     function loadNetwork() {
         if (net.busy) return;

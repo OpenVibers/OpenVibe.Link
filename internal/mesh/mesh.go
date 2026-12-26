@@ -24,16 +24,18 @@ const Unverified = "unverified"
 // trailing dot), the TXT name Network would check to see the owner holds it, this machine's proposed name on it, and
 // the addresses read from this machine's own networks. None of it is checked: Status marks every claim unverified.
 // Machines is the owner's other paired machines and the grants that would connect each to this one, when the running
-// Link could list them; Unlisted says why not otherwise. Changed is always false: a preview sets nothing up.
+// Link could list them; Unlisted says why not otherwise. GrantsIncomplete says Network's grant list was capped, so a
+// current grant may be missing from Machines. Changed is always false: a preview sets nothing up.
 type Preview struct {
-	Domain    string   `json:"domain"`
-	Proof     string   `json:"proof"`
-	Host      string   `json:"host"`
-	Addresses []string `json:"addresses"`
-	Machines  []Peer   `json:"machines"`
-	Unlisted  string   `json:"machines_unlisted,omitempty"`
-	Status    Status   `json:"status"`
-	Changed   bool     `json:"changed"`
+	Domain           string   `json:"domain"`
+	Proof            string   `json:"proof"`
+	Host             string   `json:"host"`
+	Addresses        []string `json:"addresses"`
+	Machines         []Peer   `json:"machines"`
+	Unlisted         string   `json:"machines_unlisted,omitempty"`
+	GrantsIncomplete bool     `json:"grants_incomplete"`
+	Status           Status   `json:"status"`
+	Changed          bool     `json:"changed"`
 }
 
 // Status says what a preview has checked: nothing. Ownership: no TXT record was looked up and Network was not asked.

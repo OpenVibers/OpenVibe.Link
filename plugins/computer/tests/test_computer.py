@@ -830,6 +830,71 @@ class ComputerTest(unittest.TestCase):
         self.plugin.on_approval(cid, True)
         self.assertEqual(reply(self.out, cid)["op"], "ack")
 
+    def test_unknown_fields_are_refused_for_probe_fs_input_screen_and_browser(self):
+        # Plan item 13: a field a kind does not read is refused with bad_value, before the owner is asked or anything
+        # runs, never ignored (a misspelled "offest" read the whole file; a "copilot" on fs was dropped silently).
+        self.boot_input("ask")
+        note = os.path.join(self.dir, "note.txt")
+        with open(note, "w") as f:
+            f.write("kept\n")
+        refused = [
+            ("probe", {"target": "tcp://127.0.0.1:9", "timeout": 1}, "timeout"),
+            ("fs", {"op": "read", "path": note, "offest": 2}, "offest"),
+            ("fs", {"op": "write", "path": note, "content_b64": "eA==", "overwrite": True}, "overwrite"),
+            ("fs", {"op": "list", "path": self.dir, "copilot": True}, "copilot"),
+            ("screen", {"max_widht": 640}, "max_widht"),
+            ("input", {"action": "click", "x": 1, "y": 1, "button": "right"}, "button"),
+            ("input", {"action": "type", "text": "hi", "delay_ms": 0}, "delay_ms"),
+            ("browser", {"action": "open", "url": "https://example.com/", "new_tab": True}, "new_tab"),
+            ("browser", {"action": "screenshot", "full_page": True, "password": "s3cret"}, "full_page"),
+        ]
+        for kind, value, field in refused:
+            r = reply(self.out, self.cmd(kind, value))
+            self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), (kind, value))
+            self.assertIn("%s does not take %s" % (kind, field), r["message"], (kind, value))
+        r = reply(self.out, self.cmd("input", {"action": "key", "keys": "Return", "a": 1, "b": 2, "c": 3, "\x1b[2Jd": 4}))
+        self.assertIn("input does not take \\x1b[2Jd, a, b …", r["message"], "named escaped, at most three")
+        self.assertNotIn("s3cret", "".join(m.get("message", "") for m in self.out.msgs()), "a value is never repeated")
+        self.assertEqual(self.argvs, [], "nothing ran and nobody was asked")
+        self.assertFalse([m for m in self.out.msgs() if m.get("op") == "event"], "no approval was asked")
+        with open(note) as f:
+            self.assertEqual(f.read(), "kept\n")
+
+        # Every field a kind reads still gets through: OpenVibe.Bot's bot.command@1 fields (pinned from
+        # OpenVibe.Contracts, contracts/bot/command.v1.json) and this plugin's own.
+        contract = {
+            "probe": {"target", "timeout_s"},
+            "fs": {"op", "path", "offset", "length", "content_b64", "mode"},
+            "screen": {"max_width", "desk"},
+            "input": {"action", "x", "y", "width", "height", "dy", "text", "keys", "desk"},
+            "browser": {"action", "url", "origins", "selector", "text", "key", "max_width", "desk",
+                        "routine", "inputs", "resume", "confirm"},   # bot.command@1 1.2.0: a browser routine (plan 310)
+        }
+        import openvibe_computer as oc
+        for kind, fields in contract.items():
+            self.assertLessEqual(fields, oc.KNOWN_FIELDS[kind], kind)
+            Computer._known_fields(kind, dict.fromkeys(oc.KNOWN_FIELDS[kind]))
+        Computer._known_fields("desk", {"action": "start", "anything": 1})   # kinds outside this slice are unchanged
+        # The tab a browser command is bound to (plan item 22), sent by a caller and by the core's blind fill after it
+        # claimed the single-use grant: refusing it would burn that grant.
+        Computer._known_fields("browser", {"action": "blind_fill", "request_id": "fr_" + "a" * 16, "origin": "https://a.example",
+                                           "username": "u", "password": "p", "submit": False, "tab": "tab-0000abcd-1"})
+        # The fields main's features read since: input's seq (the desk picture it was aimed at, plan item 170) and a
+        # browser routine's routine, inputs, resume and confirm (plan item 310). A routine's own index ("from") stays
+        # refused: it resumes only by the Link's token.
+        Computer._known_fields("input", {"action": "click", "x": 1, "y": 1, "width": 2, "height": 2, "seq": 7, "desk": "d"})
+        Computer._known_fields("browser", {"action": "routine", "routine": {}, "inputs": {}, "resume": "t", "confirm": []})
+        with self.assertRaises(Fault) as refused_from:
+            Computer._known_fields("browser", {"action": "routine", "routine": {}, "from": 1})
+        self.assertEqual(refused_from.exception.code, "bad_value")
+        r = reply(self.out, self.cmd("fs", {"op": "read", "path": note, "offset": 2, "length": 2}))
+        self.assertEqual((r["op"], base64.b64decode(r["data"]["content_b64"])), ("ack", b"pt"))
+        cid = self.cmd("input", {"action": "click", "x": 640, "y": 360, "width": 1280, "height": 720, "copilot": False,
+                                 "receipt": False, "desk": "main"})
+        self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
+        self.plugin.on_approval(cid, False)
+        self.assertEqual(reply(self.out, cid)["op"], "nack")
+
     def test_input_scales_the_picture_to_the_screen(self):
         self.boot_input("trusted")
         r = reply(self.out, self.cmd("input", {"action": "click", "x": 640, "y": 360, "width": 1280, "height": 720}))
@@ -857,6 +922,34 @@ class ComputerTest(unittest.TestCase):
             r = reply(self.out, self.cmd("input", value))
             self.assertEqual((r["op"], r["fault_code"]), ("nack", code), value)
         self.assertEqual(len(self.argvs), before)
+
+    def test_input_keys_on_x11_are_key_names_never_text(self):
+        # xdotool skips a name it does not know ("Hello", "enter") and reads "12" as a raw keycode, after the approval.
+        # Every such name is refused before the owner is asked; known names go to xdotool as X spells them.
+        self.boot_input("ask")
+        for keys in ("Hello", "enter_key", "12", "ctrl+Hello", "hyper+s", "ctrl++", "a+b", "ctrl+shift+alt+super+meta+s"):
+            r = reply(self.out, self.cmd("input", {"action": "key", "keys": keys}))
+            self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), keys)
+        self.assertFalse([m for m in self.out.msgs() if m.get("name") == "approval"], "refused before any approval")
+        self.assertEqual(self.argvs, [])
+        cid = self.cmd("input", {"action": "key", "keys": "cmd+enter"})
+        ev = self.out.wait_for(lambda m: m.get("op") == "event" and m.get("name") == "approval")
+        self.assertEqual(ev["summary"], "press cmd+enter (super+Return)", "the approval says what is pressed")
+        self.plugin.on_approval(cid, True)
+        self.assertEqual(reply(self.out, cid)["op"], "ack")
+        self.assertEqual(self.argvs[-1], ["xdotool", "key", "--", "super+Return"])
+        self.boot_input("trusted")
+        for keys, sent in [("Return", "Return"), ("page_up", "Page_Up"), ("ctrl+shift+T", "ctrl+shift+T"), ("ctrl+-", "ctrl+minus"),
+                           ("option+F12", "alt+F12"), ("BackSpace", "BackSpace"), ("shift", "shift"), ("XF86AudioMute", "XF86AudioMute")]:
+            r = reply(self.out, self.cmd("input", {"action": "key", "keys": keys}))
+            self.assertEqual(r["op"], "ack", keys)
+            self.assertEqual(self.argvs[-1], ["xdotool", "key", "--", sent], keys)
+
+    def test_input_on_macos_refuses_an_unknown_key_before_approval(self):
+        self.boot_input("ask", platform="darwin", tool="cliclick", size=(1440, 900))
+        r = reply(self.out, self.cmd("input", {"action": "key", "keys": "Hello"}))
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "unsupported"))
+        self.assertFalse([m for m in self.out.msgs() if m.get("name") == "approval"])
 
     def test_input_on_macos_uses_cliclick(self):
         self.boot_input("trusted", platform="darwin", tool="cliclick", size=(1440, 900))
@@ -1063,6 +1156,82 @@ class ComputerTest(unittest.TestCase):
         with self.assertRaises(Fault) as e:
             captured["run"]()
         self.assertEqual(e.exception.code, "local_stop")
+
+    def test_a_halt_expires_a_request_waiting_for_approval(self):
+        # Plan 13: the controlling turn ended while the request waited on the machine. It is answered expired (its
+        # controller is gone), never local_stop, and a late yes from the owner runs nothing for the next controller.
+        self.boot("ask")
+        target = os.path.join(self.dir, "after-halt")
+        cid = self.cmd("exec", {"argv": [sys.executable, "-c", "open(%r, 'w').write('x')" % target]})
+        self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
+        self.rt.dispatch({"op": "stop", "cause": "halt", "turn_epoch": 7})
+        r = reply(self.out, cid)
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "expired"), r)
+        self.assertIn("controller changed", r["message"])
+        self.assertIn("halt", r["message"])
+        self.plugin.on_approval(cid, True)
+        time.sleep(0.2)
+        self.assertFalse(os.path.exists(target), "the late approval ran nothing")
+        answers = [m for m in self.out.msgs() if m.get("id") == cid and m.get("op") in ("ack", "nack")]
+        self.assertEqual(len(answers), 1, "answered once")
+        r = reply(self.out, self.cmd("fs", {"op": "stat", "path": self.dir}))
+        self.assertEqual(r["op"], "ack", "the next controller's commands are taken: a halt latches nothing")
+
+    def test_work_authorized_before_the_controller_changed_is_expired(self):
+        # Plan 13: a halt command and the link dropping or restarting each fence work authorized before them; at
+        # delivery it is refused as expired, not as a stop on the machine, and it never starts.
+        for stop in ({"op": "command", "id": "h", "kind": "halt", "turn_epoch": 3},
+                     {"op": "stop", "cause": "link_lost"}, {"op": "stop", "cause": "link_restart"}):
+            with self.subTest(stop=stop):
+                self.boot("trusted")
+                captured = {}
+                self.plugin._thread = lambda cid, run: captured.setdefault("run", run)
+                target = os.path.join(self.dir, "late")
+                self.cmd("exec", {"argv": [sys.executable, "-c", "open(%r, 'w').write('x')" % target]})
+                self.rt.dispatch(stop)
+                with self.assertRaises(Fault) as e:
+                    captured["run"]()
+                self.assertEqual(e.exception.code, "expired", e.exception.message)
+                self.assertIn("never ran", e.exception.message)
+                self.assertFalse(os.path.exists(target))
+
+    def test_a_stop_on_the_machine_after_the_controller_changed_stays_local_stop(self):
+        # Plan 13: expired is only for work every later stop fenced as the controller's; a stop on the machine
+        # (the Link stopping, a timeout, an older core's plain stop, an emergency) after it is still local_stop.
+        for machine in ({"op": "stop", "cause": "shutdown"}, {"op": "stop", "cause": "timeout"}, {"op": "stop"},
+                        {"op": "estop", "cause": "local"}):
+            for order in ("halt first", "machine first"):
+                with self.subTest(machine=machine, order=order):
+                    self.boot("trusted")
+                    captured = {}
+                    self.plugin._thread = lambda cid, run: captured.setdefault("run", run)
+                    self.cmd("exec", {"argv": [sys.executable, "-c", "print('late')"]})
+                    stops = [{"op": "stop", "cause": "halt"}, machine]
+                    for s in (stops if order == "halt first" else stops[::-1]):
+                        self.rt.dispatch(s)
+                    with self.assertRaises(Fault) as e:
+                        captured["run"]()
+                    self.assertEqual(e.exception.code, "local_stop", e.exception.message)
+
+    def test_a_spawn_for_a_generation_a_stop_ended_is_answered_by_that_stop(self):
+        # Plan 13 with main's _spawn(generation=...) (the kept screenshot helper): a program started for a generation
+        # a halt or a lost link ended is refused as expired, one a stop on the machine ended as local_stop; neither
+        # starts.
+        for stops, code in (([{"op": "stop", "cause": "halt"}], "expired"),
+                            ([{"op": "stop", "cause": "link_lost"}], "expired"),
+                            ([{"op": "stop", "cause": "halt"}, {"op": "stop", "cause": "shutdown"}], "local_stop"),
+                            ([{"op": "estop", "cause": "local"}], "local_stop")):
+            with self.subTest(stops=stops):
+                self.boot("trusted")
+                started = []
+                self.plugin.popen = lambda argv, **kw: started.append(argv)
+                gen = self.plugin.generation
+                for s in stops:
+                    self.rt.dispatch(s)
+                with self.assertRaises(Fault) as e:
+                    self.plugin._spawn([sys.executable, "-c", "print('late')"], generation=gen)
+                self.assertEqual(e.exception.code, code, e.exception.message)
+                self.assertEqual(started, [], "nothing started")
 
     def test_stop_kills_an_input_driver(self):
         # F8: input subprocesses are tracked and killed by stop.

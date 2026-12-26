@@ -530,6 +530,34 @@ func TestNetworkListsTheMachinesAndCurrentGrantsReadOnly(t *testing.T) {
 	}
 }
 
+// Network lists only the newest mesh.GrantListCap grants with a machine, ended ones too, with no next page. At the cap
+// the window's read says so on the list and on every machine, so a machine whose current grant was cut off is never
+// shown as "Not connected to this computer"; below the cap it is not marked. The Link's own mark counts as well.
+func TestNetworkMarksACappedGrantList(t *testing.T) {
+	past := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	ended := make([]mesh.Grant, mesh.GrantListCap)
+	for i := range ended {
+		ended[i] = mesh.Grant{ID: "grt_old", From: "lnk_self", To: "lnk_nas", Scopes: []string{"send"}, RevokedAt: &past}
+	}
+	dir := mesh.Directory{Self: "lnk_self", Machines: []mesh.Machine{{ID: "lnk_nas", Name: "NAS"}}}
+	srv := testServer(t, Options{Network: func() (mesh.Directory, error) { return dir, nil }})
+	for _, c := range []struct {
+		grants []mesh.Grant
+		marked bool
+		want   bool
+	}{{ended, false, true}, {ended[:mesh.GrantListCap-1], false, false}, {nil, true, true}} {
+		dir.Grants, dir.GrantsIncomplete = c.grants, c.marked
+		w := do(t, srv, "GET", "/panel/api/network", testToken, "", "")
+		var got Network
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil {
+			t.Fatalf("%d grants: %d %s", len(c.grants), w.Code, w.Body)
+		}
+		if got.GrantsIncomplete != c.want || len(got.Machines) != 1 || len(got.Machines[0].Grants) != 0 || got.Machines[0].GrantsIncomplete != c.want {
+			t.Fatalf("%d grants (marked %v): want incomplete %v, got %s", len(c.grants), c.marked, c.want, w.Body)
+		}
+	}
+}
+
 // A role's note is small text: it must reach WCAG AA (4.5:1) on the role's own background, in the dark and the light
 // scheme alike (the light --muted on --surface-2 was 4.21:1).
 func TestRoleNoteContrast(t *testing.T) {
