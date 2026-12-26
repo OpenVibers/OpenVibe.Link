@@ -99,8 +99,9 @@ type screenNative struct {
 var displayName = regexp.MustCompile(`^[A-Za-z0-9.-]{0,64}:[0-9]{1,4}(\.[0-9]{1,2})?$`)
 
 // command is ov-desk's argv and environment for this stream, or an error when what the plugin named is not ov-desk
-// (an absolute path to an executable file of that name) or not an X display.
-func (s *screenNative) command(fps int) ([]string, []string, error) {
+// (an absolute path to an executable file of that name) or not an X display. skipStill is the local screen.skip_still
+// setting: only with it does ov-desk get -skip-still (plan 306).
+func (s *screenNative) command(fps int, skipStill bool) ([]string, []string, error) {
 	if s == nil {
 		return nil, nil, fmt.Errorf("no native capture")
 	}
@@ -121,6 +122,9 @@ func (s *screenNative) command(fps int) ([]string, []string, error) {
 		env = append(env, "XAUTHORITY="+s.XAuthority)
 	}
 	argv := []string{s.Exe, "stream", "-display", s.Display, "-fps", strconv.Itoa(fps), "-max-width", "1600", "-kbps", "2500"}
+	if skipStill {
+		argv = append(argv, "-skip-still")
+	}
 	return argv, env, nil
 }
 
@@ -217,7 +221,7 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 			_ = json.Unmarshal(r.Data, &got)
 			var src video.Source
 			var native *video.NativePublisher
-			if argv, env, err := got.Native.command(ScreenNativeFPS); err == nil {
+			if argv, env, err := got.Native.command(ScreenNativeFPS, n.opt.Config.Screen.SkipStill); err == nil {
 				src = &video.CommandSource{Argv: argv, Env: env, KeyframeSignal: screenKeyframeSignal(), Log: n.log}
 				// v0.77: ov-desk publishes the stream itself (Rust end to end); the pipe + Go publisher is the fallback.
 				if pa := publishArgv(argv, v.WHIPURL); pa != nil && os.Getenv("OPENVIBE_SCREEN_PUBLISH") != "0" {
