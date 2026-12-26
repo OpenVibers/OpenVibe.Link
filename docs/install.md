@@ -143,7 +143,9 @@ sudo openvibe-link install
 ```
 
 The tarballs (`openvibe-link_<version>_linux_amd64.tar.gz` and `..._linux_arm64.tar.gz`) carry the program, the
-plugin bundle and `install.sh`; unpack one and run `sudo ./install.sh --local .`.
+plugin bundle, `install.sh` and their `SHA256SUMS`; unpack one and run `sudo ./install.sh --local .`. With no network
+the installer still checks each file against that `SHA256SUMS` first: a folder without it, or with a file that is
+missing from it or does not match, is refused and the Link already installed stays as it was.
 
 ### Android (the existing APK)
 
@@ -273,8 +275,8 @@ bundle and checks them against `SHA256SUMS`, creates a Python virtual environmen
 `config.json`, disables the Adeept kit's stock server if it finds it, creates the `openvibe-link` service account
 (Linux; with the `gpio`, `i2c`, `spi`, `video`, `audio` groups), installs and starts the service, and pairs. Running it
 again upgrades and keeps the credential. Options: `--no-service`, `--version vX.Y.Z`, `--local DIR` (install from a
-directory holding the release files). `OPENVIBE_LINK_BASE` overrides the download location, `OPENVIBE_SERVER` the
-server.
+directory holding the release files and their `SHA256SUMS`, checked the same way). `OPENVIBE_LINK_BASE` overrides
+the download location, `OPENVIBE_SERVER` the server.
 
 The installer downloads the binary, the plugin bundle and `SHA256SUMS` from `releases/latest/download`, which GitHub
 resolves only to the latest full release, so a host whose release is still a pre-release needs `OPENVIBE_LINK_BASE` or

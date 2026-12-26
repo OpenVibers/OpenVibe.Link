@@ -45,6 +45,8 @@ for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
 	cp dist/openvibe-link-plugins.tar.gz "$root/"
 	cp install/install.sh "$root/install.sh"
 	docs "$root"
+	# install.sh --local refuses a folder without SHA256SUMS, or with a file that does not match it.
+	( cd "$root" && if command -v sha256sum >/dev/null 2>&1; then sha256sum -- * >SHA256SUMS; else shasum -a 256 -- * >SHA256SUMS; fi )
 	tar -czf "dist/openvibe-link_${pkgver}_${os}_${arch}.tar.gz" -C "$work" "openvibe-link-$pkgver-$os-$arch"
 	echo "built dist/openvibe-link_${pkgver}_${os}_${arch}.tar.gz"
 done

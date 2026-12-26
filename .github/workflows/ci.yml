@@ -147,6 +147,8 @@ jobs:
       - run: OV_DESK_REQUIRED=1 scripts/dist.sh ci
       # OpenVibe.Bot's /install route and BOT_INSTALLER_SOURCE_URL are documented to serve this exact release asset.
       - run: test -s dist/install.sh && cmp -s install/install.sh dist/install.sh
+      # Each tarball installs offline as unpacked (install.sh --local checks it against its own SHA256SUMS).
+      - run: sh scripts/test-install-local.sh dist
       - name: every OS, architecture and package the release promises is in dist
         run: |
           for f in \
@@ -321,9 +323,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: shellcheck -s sh install/install.sh scripts/dist.sh scripts/test-install-stock-server.sh scripts/test-install-pair-args.sh scripts/test-install-worker-config.sh scripts/test-install-computer-config.sh scripts/test-install-plan-logins.sh scripts/test-install-claim.sh scripts/test-install-plugins-installed.sh scripts/test-install-update.sh scripts/test-install-keeps-roles.sh scripts/check-release-assets.sh scripts/test-release-assets.sh
+      - run: shellcheck -s sh install/install.sh scripts/dist.sh scripts/test-install-stock-server.sh scripts/test-install-pair-args.sh scripts/test-install-worker-config.sh scripts/test-install-computer-config.sh scripts/test-install-plan-logins.sh scripts/test-install-claim.sh scripts/test-install-plugins-installed.sh scripts/test-install-update.sh scripts/test-install-keeps-roles.sh scripts/test-install-local.sh scripts/package.sh scripts/check-release-assets.sh scripts/test-release-assets.sh
       - run: sh scripts/test-install-stock-server.sh
       - run: sh scripts/test-install-update.sh
+      - run: sh scripts/test-install-local.sh
       - run: sh scripts/test-install-keeps-roles.sh
       - run: sh scripts/test-install-pair-args.sh
       - run: sh scripts/test-install-worker-config.sh
