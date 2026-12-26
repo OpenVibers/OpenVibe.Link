@@ -144,7 +144,13 @@ so a Link updated on disk but not yet restarted never relays it unasked. A start
 refused by the `mcp` process, by the asking Link and by the target before anything is asked or sent: decoders disagree
 on which one counts, and an older target would stream the person's own screen. The target publishes a desk's stream only
 when the computer plugin's answer names that desk: an older plugin installed on its own drops the desk and captures
-the person's own screen, so its start is refused with `unsupported` and the plugin told to stop. The `desk` action, relayed, still has the `level` that machine_use_details@4
+the person's own screen, so its start is refused with `unsupported` and the plugin told to stop. Only the newest
+`screen_stream` start or stop handed to the plugin counts: a start whose answer is read after a newer start or stop
+was handed on (starts that overlap, a private desk and then the person's own screen) is refused with `expired`
+(with `local_stop` or `estopped` when a stop latched while its answer was awaited),
+nothing of it is published, and the plugin is told to stop that capture by its `sid`, never the newer one. Each frame
+names the capture it belongs to (`sid`) and feeds only the stream whose start's answer named it; a frame with no `sid`
+(a plugin from before this) feeds only the person's own screen. The `desk` action, relayed, still has the `level` that machine_use_details@4
 offered taken out; `desk.stream` never took one, and a `level` in it is refused relayed as it is sent directly. Like every computer command, a `screen_stream` or `desk.stream` that
 arrives after its `deadline_ms` is refused with `expired` before the plugin or OpenVibe.Live sees it; only a stop and a
 `desk.stream` curtain raised (`up: true`), which end or hide a stream, still run late.

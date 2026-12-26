@@ -306,10 +306,10 @@ KNOWN_FIELDS = {
                           "copilot", "desk", "tab", "routine", "inputs", "resume", "confirm"}),
     # A "widht" would start a 1280 px desk and a "secconds" stream for the default ten minutes. desk is bot.command@1's
     # list; screen_stream and desk.stream come from the core, which checks the caller's fields first (internal/agent
-    # fields.go), passes a screen_stream start's desk on and adds the sid of the stream it registered to every
-    # desk.stream start, stop and curtain, and the visibility and title it created on Live to a start (the plugin does
-    # not use those two).
-    "screen_stream": frozenset({"action", "seconds", "fps", "desk"}),
+    # fields.go), passes a screen_stream start's desk on (and to a stop the sid of the capture it ends: a start whose
+    # answer came after a newer start or stop), adds the sid of the stream it registered to every desk.stream start,
+    # stop and curtain, and the visibility and title it created on Live to a start (the plugin does not use those two).
+    "screen_stream": frozenset({"action", "seconds", "fps", "desk", "sid"}),
     "desk": frozenset({"action", "desk", "kind", "width", "height", "profile"}),
     "desk.stream": frozenset({"action", "desk", "allow_sites", "visibility", "title", "sid", "up", "reason"}),
 }
@@ -4295,7 +4295,11 @@ class Computer(Plugin):
     def _screen_stream(self, v, env=None, desk=None, page=False):
         action = v.get("action")
         if action == "stop":
-            return {"streaming": False, "stopped": self._end_stream("stopped by its owner")}
+            # With a sid, the core ends only that capture: one whose start it did not publish, never a newer one.
+            sid = v.get("sid")
+            if sid is not None and (not isinstance(sid, str) or not sid):
+                raise Fault("bad_value", "sid is the id of a screen stream")
+            return {"streaming": False, "stopped": self._end_stream("stopped by its owner", sid=sid)}
         if action != "start":
             raise Fault("bad_value", "action is start or stop")
         if not self.allow_screen_stream:
@@ -4369,11 +4373,12 @@ class Computer(Plugin):
                     self.stream = None
             self.emit_event("screen_stream_ended", sid=stream["sid"], reason=stream.get("reason") or reason, frames=0)
 
-    def _end_stream(self, reason, desk=None, join=True):
-        """End the matching live screen, if one runs; do not join a page capture while holding its lifecycle lock."""
+    def _end_stream(self, reason, desk=None, join=True, sid=None):
+        """End the matching live screen (by desk or by its sid), if one runs; do not join a page capture while holding
+        its lifecycle lock."""
         with self.stream_mu:
             stream = self.stream
-            if stream is None or (desk is not None and stream["desk"] != desk):
+            if stream is None or (desk is not None and stream["desk"] != desk) or (sid is not None and stream["sid"] != sid):
                 return False
             self.stream = None
             stream["reason"] = reason
@@ -4401,7 +4406,8 @@ class Computer(Plugin):
                         break
                     n += 1
                     failures = 0
-                    self.emit_video(path, stream="screen")
+                    # The core publishes a frame only for the capture whose sid its start's answer named.
+                    self.emit_video(path, stream="screen", sid=stream["sid"])
                 except Fault as f:
                     failures += 1
                     if failures >= STREAM_MAX_FAILURES:

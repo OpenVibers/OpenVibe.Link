@@ -737,6 +737,26 @@ class ComputerTest(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.dirname(frame["path"])), "the frames' folder is removed")
         self.assertEqual(self.plugin.poll()["sensors"]["computer_screen_stream"], "off")
 
+    def test_screen_stream_frames_name_their_capture_and_a_stop_by_sid_ends_only_that_one(self):
+        # The core publishes a frame only for the capture its start's answer named, and ends a start it did not publish
+        # (a newer start or stop came first) by its sid, never the capture that replaced it.
+        self.boot_stream()
+        a = reply(self.out, self.cmd("screen_stream", {"action": "start", "seconds": 60}))["data"]
+        frame = self.out.wait_for(lambda m: m.get("op") == "video" and m.get("stream") == "screen")
+        self.assertEqual(frame.get("sid"), a["sid"])
+        b = reply(self.out, self.cmd("screen_stream", {"action": "start", "seconds": 60}))["data"]
+        self.out.wait_for(lambda m: m.get("op") == "event" and m.get("name") == "screen_stream_ended" and m.get("sid") == a["sid"])
+        later = self.out.wait_for(lambda m: m.get("op") == "video" and m.get("sid") == b["sid"])
+        self.assertEqual(later["stream"], "screen")
+        old = reply(self.out, self.cmd("screen_stream", {"action": "stop", "sid": a["sid"]}))
+        self.assertEqual(old["data"], {"streaming": False, "stopped": False})
+        self.assertEqual(self.plugin.poll()["sensors"]["computer_screen_stream"], "live")
+        bad = reply(self.out, self.cmd("screen_stream", {"action": "stop", "sid": 7}))
+        self.assertEqual((bad["op"], bad["fault_code"]), ("nack", "bad_value"))
+        stop = reply(self.out, self.cmd("screen_stream", {"action": "stop", "sid": b["sid"]}))
+        self.assertEqual(stop["data"], {"streaming": False, "stopped": True})
+        self.assertEqual(self.plugin.poll()["sensors"]["computer_screen_stream"], "off")
+
     def test_screen_stream_ends_on_the_kill_switch_and_is_refused_while_latched(self):
         self.boot_stream("trusted")
         first = reply(self.out, self.cmd("screen_stream", {"action": "start", "seconds": 60}))["data"]

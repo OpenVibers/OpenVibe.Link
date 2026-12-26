@@ -3,6 +3,8 @@
 package agent
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
 	"image"
 	"image/color"
@@ -13,12 +15,14 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/config"
 	"github.com/OpenVibers/OpenVibe.Link/internal/localctl"
 	"github.com/OpenVibers/OpenVibe.Link/internal/mcp"
+	"github.com/OpenVibers/OpenVibe.Link/internal/plugins"
 	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
 	"github.com/OpenVibers/OpenVibe.Link/internal/video"
 )
@@ -285,6 +289,229 @@ func TestScreenStreamPublishesADeskOnlyWhenThePluginNamesIt(t *testing.T) {
 		t.Fatalf("main: %+v", d)
 	}
 	dataOf(t, e.computerCmd("older-stop", protocol.KindScreenStream, map[string]any{"action": "stop"}, 10*time.Second))
+}
+
+// racingScreenPlugin answers the first private desk start only when the test writes a line to $RACE_RELEASE (a FIFO),
+// so its answer is read after a later start or stop was handed on, as when each answer's goroutine runs in the other
+// order. Every other start is answered at once. To $RACE_STOPS (a FIFO) it writes {"held": id} once it holds that
+// start, and each stop's value that carries a sid. No capture runs: what matters is which start the core publishes.
+const racingScreenPlugin = `import json, os, sys, threading
+from openvibe_computer.link_egress import LinkComputer
+from openvibe_plugin import run, Deferred
+def tell(v):
+    fd = os.open(os.environ["RACE_STOPS"], os.O_WRONLY | os.O_NONBLOCK)
+    os.write(fd, (json.dumps(v, sort_keys=True) + "\n").encode())
+    os.close(fd)
+class Racing(LinkComputer):
+    held = False
+    def handle(self, cmd):
+        v = cmd.value or {}
+        if cmd.kind == "screen_stream" and v.get("action") == "start":
+            desk = v.get("desk") or "main"
+            out = {"streaming": True, "sid": desk + "-" + cmd.id, "seconds": v.get("seconds"), "fps": v.get("fps"),
+                   "tool": "grim", "desk": desk}
+            if desk != "private" or self.held:
+                return out
+            self.held = True
+            def answer():
+                with open(os.environ["RACE_RELEASE"]) as f:
+                    f.readline()
+                self.complete(cmd.id, out)
+            threading.Thread(target=answer, daemon=True).start()
+            tell({"held": cmd.id})
+            raise Deferred()
+        if cmd.kind == "screen_stream" and v.get("action") == "stop":
+            if v.get("sid"):
+                tell(v)
+            return {"streaming": False, "stopped": False}
+        return super().handle(cmd)
+sys.exit(run(Racing()))
+`
+
+// racingScreenNode runs racingScreenPlugin → the node, the release FIFO's write end and the stops FIFO's lines.
+func racingScreenNode(t *testing.T) (*env, *os.File, *bufio.Reader, *os.File) {
+	t.Helper()
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	dir := t.TempDir()
+	release, stops := filepath.Join(dir, "release"), filepath.Join(dir, "stops")
+	for _, f := range []string{release, stops} {
+		if err := syscall.Mkfifo(f, 0o600); err != nil {
+			t.Skip("no FIFOs here: ", err)
+		}
+	}
+	// Read-write ends never block on open and keep the FIFO open on this side for the whole test.
+	rel, err := os.OpenFile(release, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.OpenFile(stops, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { rel.Close(); st.Close() })
+	e := startScreenNode(t, "observe", func(pc *config.PluginConfig) {
+		pc.Command = []string{py, "-c", racingScreenPlugin}
+		pc.Env["RACE_RELEASE"], pc.Env["RACE_STOPS"] = release, stops
+	})
+	return e, rel, bufio.NewReader(st), st
+}
+
+// nextTold is the next line the racing plugin wrote (a start it holds, a stop with a sid), or a failure after 20 s.
+func nextTold(t *testing.T, r *bufio.Reader, f *os.File) string {
+	t.Helper()
+	_ = f.SetReadDeadline(time.Now().Add(20 * time.Second))
+	line, err := r.ReadString('\n')
+	if err != nil {
+		t.Fatalf("the racing plugin did not say what it was told: %v", err)
+	}
+	return strings.TrimSpace(line)
+}
+
+// Two starts overlap (a private desk, then the person's own screen): the private desk's answer is read last. It was
+// published then, on the private desk's endpoint, while the plugin captured the person's own screen. A start that a
+// newer start or stop reached the plugin before is refused, nothing of it is published, and the plugin is told to end
+// that capture by its id, never the newer one (plan item 13, review of 59742dee).
+func TestScreenStreamPublishesOnlyTheNewestStartWhenStartsOverlap(t *testing.T) {
+	e, release, stops, stopsFile := racingScreenNode(t)
+	privWHIP, privURL := screenWHIP(t)
+	_, mainURL := screenWHIP(t)
+	private, _ := json.Marshal(map[string]any{"action": "start", "desk": "private", "whip_url": privURL, "publish_key": "ork_screen_test_key", "seconds": 60})
+	if err := e.conn.Command(protocol.Command{ID: "p1", Kind: protocol.KindScreenStream, Value: private}, 20000); err != nil {
+		t.Fatal(err)
+	}
+	if got := nextTold(t, stops, stopsFile); got != `{"held": "p1"}` {
+		t.Fatalf("the plugin did not hold the start: %s", got)
+	}
+	if d := dataOf(t, e.computerCmd("m1", protocol.KindScreenStream, map[string]any{"action": "start", "whip_url": mainURL, "publish_key": "ork_screen_test_key", "seconds": 60}, 20*time.Second)); d["streaming"] != true {
+		t.Fatalf("main: %+v", d)
+	}
+	if _, err := release.WriteString("go\n"); err != nil {
+		t.Fatal(err)
+	}
+	r, err := e.conn.Reply("p1", 20*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := nackOf(t, r); n.FaultCode != protocol.FaultExpired || !strings.Contains(n.Message, "nothing was published") {
+		t.Fatalf("a private desk start answered after the main one: %+v", n)
+	}
+	if got := nextTold(t, stops, stopsFile); got != `{"action": "stop", "sid": "private-p1"}` {
+		t.Fatalf("the superseded capture's stop: %s", got)
+	}
+	e.node.screen.mu.Lock()
+	cur := e.node.screen.cur
+	e.node.screen.mu.Unlock()
+	if cur == nil || cur.sid != "main-m1" || cur.desk != "" {
+		t.Fatalf("the running stream is not the newest start: %+v", cur)
+	}
+	if privWHIP.Packets.Load() != 0 {
+		t.Fatalf("the private desk's endpoint got %d packets", privWHIP.Packets.Load())
+	}
+	dataOf(t, e.computerCmd("m1-stop", protocol.KindScreenStream, map[string]any{"action": "stop"}, 10*time.Second))
+}
+
+// A stop handed on before a start's answer is read: the late answer used to revive the stream after the stop.
+func TestScreenStreamStartAnsweredAfterAStopIsNotPublished(t *testing.T) {
+	e, release, stops, stopsFile := racingScreenNode(t)
+	whip, url := screenWHIP(t)
+	private, _ := json.Marshal(map[string]any{"action": "start", "desk": "private", "whip_url": url, "publish_key": "ork_screen_test_key", "seconds": 60})
+	if err := e.conn.Command(protocol.Command{ID: "p2", Kind: protocol.KindScreenStream, Value: private}, 20000); err != nil {
+		t.Fatal(err)
+	}
+	if got := nextTold(t, stops, stopsFile); got != `{"held": "p2"}` {
+		t.Fatalf("the plugin did not hold the start: %s", got)
+	}
+	dataOf(t, e.computerCmd("s2", protocol.KindScreenStream, map[string]any{"action": "stop"}, 10*time.Second))
+	if _, err := release.WriteString("go\n"); err != nil {
+		t.Fatal(err)
+	}
+	r, err := e.conn.Reply("p2", 20*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := nackOf(t, r); n.FaultCode != protocol.FaultExpired {
+		t.Fatalf("a start answered after a stop: %+v", n)
+	}
+	if got := nextTold(t, stops, stopsFile); got != `{"action": "stop", "sid": "private-p2"}` {
+		t.Fatalf("the late capture's stop: %s", got)
+	}
+	if st := e.node.Status().Screen.State; st != video.StateOff || whip.Packets.Load() != 0 {
+		t.Fatalf("a stopped stream went live: %q, %d packets", st, whip.Packets.Load())
+	}
+}
+
+// The kill switch latched while the plugin's answer to a start was awaited: the late answer used to install the
+// publisher anyway (the stream then ended at the next quarter-second check, after it had begun to publish).
+func TestScreenStreamStartAnsweredAfterTheKillSwitchIsNotPublished(t *testing.T) {
+	e, release, stops, stopsFile := racingScreenNode(t)
+	whip, url := screenWHIP(t)
+	private, _ := json.Marshal(map[string]any{"action": "start", "desk": "private", "whip_url": url, "publish_key": "ork_screen_test_key", "seconds": 60})
+	if err := e.conn.Command(protocol.Command{ID: "p3", Kind: protocol.KindScreenStream, Value: private}, 20000); err != nil {
+		t.Fatal(err)
+	}
+	if got := nextTold(t, stops, stopsFile); got != `{"held": "p3"}` {
+		t.Fatalf("the plugin did not hold the start: %s", got)
+	}
+	if _, err := localctl.Call(e.paths.SocketPath(), localctl.Request{Cmd: localctl.CmdStop}, 2*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := release.WriteString("go\n"); err != nil {
+		t.Fatal(err)
+	}
+	r, err := e.conn.Reply("p3", 20*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := nackOf(t, r); n.FaultCode != protocol.FaultLocalStop || !strings.Contains(n.Message, "nothing was published") {
+		t.Fatalf("a start answered after the kill switch: %+v", n)
+	}
+	if got := nextTold(t, stops, stopsFile); got != `{"action": "stop", "sid": "private-p3"}` {
+		t.Fatalf("the late capture's stop: %s", got)
+	}
+	if st := e.node.Status().Screen.State; st != video.StateOff || whip.Packets.Load() != 0 {
+		t.Fatalf("a stream went live after the kill switch: %q, %d packets", st, whip.Packets.Load())
+	}
+}
+
+type pushedFrames struct{ paths []string }
+
+func (p *pushedFrames) Name() string                                        { return "test" }
+func (p *pushedFrames) Run(ctx context.Context, _ func(video.Sample)) error { <-ctx.Done(); return nil }
+func (p *pushedFrames) RequestKeyframe()                                    {}
+func (p *pushedFrames) Push(path string)                                    { p.paths = append(p.paths, path) }
+
+// A frame reaches the running stream only when it names the capture the start's answer named. The computer plugin's
+// frames carried no id, so a frame of the person's own screen fed a private desk's stream. A frame without one (a
+// plugin from before plan item 13) is taken for the person's own screen only.
+func TestScreenFramesFeedOnlyTheCaptureTheirStartNamed(t *testing.T) {
+	cases := []struct {
+		desk  string
+		frame map[string]any
+		want  bool
+	}{
+		{"private", map[string]any{"path": "f", "sid": "A"}, true},
+		{"private", map[string]any{"path": "f", "sid": "B"}, false},
+		{"private", map[string]any{"path": "f"}, false},
+		{"private", map[string]any{"path": "f", "sid": 7}, false},
+		{"desk-a", map[string]any{"path": "f"}, false},
+		{"", map[string]any{"path": "f", "sid": "A"}, true},
+		{"", map[string]any{"path": "f", "sid": "B"}, false},
+		{"", map[string]any{"path": "f", "sid": ""}, false},
+		{"", map[string]any{"path": "f"}, true},
+	}
+	for _, c := range cases {
+		src := &pushedFrames{}
+		n := &Agent{}
+		n.screen.cur = &screenStream{src: src, from: "computer", sid: "A", desk: c.desk}
+		n.screenFrame(plugins.Output{Plugin: "computer", Kind: plugins.OutVideo, Data: c.frame})
+		n.screenFrame(plugins.Output{Plugin: "other", Kind: plugins.OutVideo, Data: map[string]any{"path": "g", "sid": "A"}})
+		if got := len(src.paths) == 1; got != c.want || (got && src.paths[0] != "f") {
+			t.Errorf("desk %q, frame %v: pushed %v, want %v", c.desk, c.frame, src.paths, c.want)
+		}
+	}
 }
 
 // A screen_stream or desk.stream start that arrives after its deadline is refused as expired before the plugin or

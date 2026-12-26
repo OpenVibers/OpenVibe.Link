@@ -55,7 +55,8 @@ type screenStream struct {
 	pub    screenPublisher
 	src    video.Source // ov-desk stream's H.264, or the plugin's JPEG frames (*video.JPEGSource)
 	from   string       // the plugin whose frames feed it
-	sid    string       // the plugin's id for it: its "ended" event names it
+	sid    string       // the plugin's id for it: its "ended" event and (computer plugin of plan item 13) its frames name it
+	desk   string       // the desk it shows: "" for the person's own screen
 	until  time.Time
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -64,6 +65,12 @@ type screenStream struct {
 type screenState struct {
 	mu  sync.Mutex
 	cur *screenStream
+	// startMu orders the plugin's screen_stream commands with what their answers install: gen counts every start and
+	// stop handed to the plugin, in the order the plugin reads them, and a start is published only while no newer one
+	// was handed on. Each answer is read on its own goroutine, so without it a private desk's start answered first
+	// could install its publisher last, after the plugin had already moved on to the person's own screen.
+	startMu sync.Mutex
+	gen     uint64
 }
 
 // ScreenStatus is the screen stream in `openvibe-link status`.
@@ -166,12 +173,16 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 	p := n.mgr.Route(protocol.KindScreenStream, c.Target, "")
 	switch v.Action {
 	case "stop":
+		// A start whose answer has not come yet is superseded: it is not published when it does come.
+		n.screen.startMu.Lock()
+		n.screen.gen++
 		stopped := n.stopScreen("stopped")
 		if p != nil {
 			// Best effort: the plugin stops capturing (its answer does not change the core's).
 			wait := p.Begin(n.ctx, c.ID+":stop", protocol.KindScreenStream, json.RawMessage(`{"action":"stop"}`), 5000)
 			go wait()
 		}
+		n.screen.startMu.Unlock()
 		data, _ := json.Marshal(map[string]any{"streaming": false, "stopped": stopped})
 		r := protocol.AckData{ID: c.ID, LatencyMS: mono.Since(received).Milliseconds(), Data: data}
 		n.dedup.Complete(entry, r)
@@ -226,7 +237,11 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 		start["desk"] = v.Desk
 	}
 	toPlugin, _ := json.Marshal(start)
+	n.screen.startMu.Lock()
+	n.screen.gen++
+	gen := n.screen.gen
 	wait := p.Begin(n.ctx, c.ID, protocol.KindScreenStream, toPlugin, 15000)
+	n.screen.startMu.Unlock()
 	key := credentials.NewSecret(v.PublishKey)
 	go func() {
 		r := wait()
@@ -239,7 +254,29 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 		if r.OK {
 			_ = json.Unmarshal(r.Data, &got)
 		}
-		if desk, ok := start["desk"].(string); r.OK && ok && got.Desk != desk {
+		// What is checked here and what is installed below happen before any newer start or stop reaches the plugin.
+		n.screen.startMu.Lock()
+		desk, named := start["desk"].(string)
+		st := n.latch.State()
+		if r.OK && (n.screen.gen != gen || st.Local || st.Computer || st.Remote) {
+			// A newer start or stop was handed to the plugin before this answer was read, or a stop latched while it
+			// was awaited: the plugin has replaced or ended this capture (or refused the newer start and still runs
+			// this one, which the stop below ends by its id, never the newer one's). Nothing is published for it; its
+			// frames are not this stream's.
+			if got.SID != "" {
+				stop, _ := json.Marshal(map[string]string{"action": "stop", "sid": got.SID})
+				end := p.Begin(n.ctx, c.ID+":stop", protocol.KindScreenStream, stop, 5000)
+				go end()
+			}
+			switch {
+			case st.Local || st.Computer:
+				r = plugins.Reply{FaultCode: protocol.FaultLocalStop, Message: "stopped on the machine while the screen stream started; nothing was published"}
+			case st.Remote:
+				r = plugins.Reply{FaultCode: protocol.FaultEstopped, Message: st.RemoteReason}
+			default:
+				r = plugins.Reply{FaultCode: protocol.FaultExpired, Message: "a newer screen_stream start or stop reached the plugin first; nothing was published"}
+			}
+		} else if r.OK && named && (got.Desk != desk || got.SID == "") {
 			// A computer plugin from before plan item 13 (installed on its own) drops the desk and captures the
 			// person's own screen: it is published only when the plugin says it captures the desk asked for. The
 			// plugin is told to stop the capture it began; nothing reached OpenVibe.Live.
@@ -261,12 +298,13 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 			} else if got.Native != nil {
 				n.log.Warn("screen stream: the plugin's native capture was refused; its frames are used", "err", err)
 			}
-			until := n.startScreen(v.WHIPURL, key, seconds, fps, p.Name(), got.SID, src, native)
+			until := n.startScreen(v.WHIPURL, key, seconds, fps, p.Name(), got.SID, desk, src, native)
 			data, _ := json.Marshal(map[string]any{"streaming": true, "seconds": seconds, "fps": fps, "until_ms": until.UnixMilli(), "native": src != nil})
 			msg = protocol.AckData{ID: c.ID, LatencyMS: mono.Since(received).Milliseconds(), Data: data}
 		} else {
 			msg = protocol.Nack{ID: c.ID, FaultCode: r.FaultCode, Message: r.Message}
 		}
+		n.screen.startMu.Unlock()
 		n.dedup.Complete(entry, msg)
 		n.send(msg)
 	}()
@@ -291,7 +329,7 @@ func (n *Agent) checkScreenURL(raw string) error {
 
 // startScreen publishes the screen until the time is up (replacing a stream that runs) → the end: native's H.264 when
 // it is given (ov-desk stream), else the plugin's JPEG frames.
-func (n *Agent) startScreen(whip string, key credentials.Secret, seconds, fps int, from, sid string, native video.Source, publisher *video.NativePublisher) time.Time {
+func (n *Agent) startScreen(whip string, key credentials.Secret, seconds, fps int, from, sid, desk string, native video.Source, publisher *video.NativePublisher) time.Time {
 	n.stopScreen("replaced")
 	ctx, cancel := context.WithCancel(n.ctx)
 	until := time.Now().Add(time.Duration(seconds) * time.Second)
@@ -302,7 +340,7 @@ func (n *Agent) startScreen(whip string, key credentials.Secret, seconds, fps in
 	goPub := func() *video.Publisher {
 		return video.NewPublisher(video.Options{WHIPURL: whip, PublishKey: key, ICEServers: n.screenICE(), Log: n.log, IncludeLoopback: n.opt.VideoLoopback})
 	}
-	s := &screenStream{src: src, from: from, sid: sid, until: until, cancel: cancel, done: make(chan struct{})}
+	s := &screenStream{src: src, from: from, sid: sid, desk: desk, until: until, cancel: cancel, done: make(chan struct{})}
 	if publisher != nil {
 		s.pub = publisher
 	} else {
@@ -396,7 +434,13 @@ func (n *Agent) screenEnded(plugin, sid string) {
 	}
 }
 
-// screenFrame passes a plugin's screen frame to the running stream (frames from any other plugin are dropped).
+// framePusher is a source fed the plugin's frame files (*video.JPEGSource).
+type framePusher interface{ Push(path string) }
+
+// screenFrame passes a plugin's screen frame to the running stream: only the capture its start's answer named (sid).
+// Frames from any other plugin or capture are dropped. A frame with no sid comes only from a computer plugin from
+// before plan item 13, which never streams a desk (its desk start is refused), so it is taken for the person's own
+// screen only.
 func (n *Agent) screenFrame(o plugins.Output) {
 	n.screen.mu.Lock()
 	s := n.screen.cur
@@ -404,7 +448,14 @@ func (n *Agent) screenFrame(o plugins.Output) {
 	if s == nil || s.from != o.Plugin {
 		return
 	}
-	if j, ok := s.src.(*video.JPEGSource); ok {
+	if sid, has := o.Data["sid"]; has {
+		if id, _ := sid.(string); id == "" || id != s.sid {
+			return
+		}
+	} else if s.desk != "" {
+		return
+	}
+	if j, ok := s.src.(framePusher); ok {
 		if p, ok := o.Data["path"].(string); ok {
 			j.Push(p)
 		}
