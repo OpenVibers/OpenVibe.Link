@@ -292,8 +292,17 @@ jobs:
           set -o pipefail   # a failed test fails the step: "1 failed, 15 passed" still matched the grep below
           sudo apt-get update -qq && sudo apt-get install -y -qq xvfb xdotool imagemagick openbox
           OPENVIBE_EXPECT_X11=1 python -m pytest -q -rs -s plugins/computer/tests/test_native_fixture.py | tee /tmp/native.log
-          grep -qE '[0-9]+ passed' /tmp/native.log && ! grep -q skipped /tmp/native.log
+          grep -qE '[0-9]+ passed' /tmp/native.log && ! grep -qE '^SKIPPED|[0-9]+ skipped' /tmp/native.log
           grep -q '"state": "minimized", "status": "measured"' /tmp/native.log
+      # The fixture's other outcomes (DESK-02): no change, pending, refusal, deadline, offline, owner focus and 2D
+      # accessibility, each its own record on a fresh desk. The refusal's record says "skipped" (the plugin's answer),
+      # so only pytest's own skip lines count as a skip; pipefail keeps a failing pytest from hiding behind tee.
+      - name: computer plugin native desk fixture outcomes (Xvfb)
+        if: matrix.python == '3.11'
+        run: |
+          set -o pipefail
+          OPENVIBE_EXPECT_X11=1 python -m pytest -q -rs -s plugins/computer/tests/test_native_outcomes.py | tee /tmp/outcomes.log
+          grep -qE '[0-9]+ passed' /tmp/outcomes.log && ! grep -qE '^SKIPPED|[0-9]+ skipped' /tmp/outcomes.log
       - run: python -m pytest -q plugins/voice/tests
       # The machine-pool tests run llama.cpp RPC's stand-ins in their own user and network namespaces.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true

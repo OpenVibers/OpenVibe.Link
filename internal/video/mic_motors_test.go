@@ -167,8 +167,11 @@ func TestTheDenoiserComesInWithTheMotorsAndGoesAfterThem(t *testing.T) {
 	f := newFakeAzmq(t)
 	m := NewMicSource("", "", nil)
 	stop, done := make(chan struct{}), make(chan struct{})
-	go func() { m.followMotors(stop, newZmqReq(f.l.Addr().String())); close(done) }()
-	// followMotors reads MotorTail until it returns: wait for it before the deferred restore above writes it back.
+	go func() {
+		defer close(done)
+		m.followMotors(stop, newZmqReq(f.l.Addr().String()))
+	}()
+	// The controller has returned before MotorTail goes back (the deferred restore above runs after this one).
 	defer func() { close(stop); <-done }()
 	time.Sleep(80 * time.Millisecond)
 	if c := f.commands(); len(c) != 0 {
