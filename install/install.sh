@@ -105,6 +105,9 @@ PAIRING=""
 SERVICE=1
 # Link v0.78: the machine keeps itself current (a timer runs the next release's installer with these same flags).
 AUTO_UPDATE="${OPENVIBE_LINK_AUTO_UPDATE:-1}"
+UPDATE_POLICY="${OPENVIBE_LINK_AUTO_UPDATE:-keep}"
+MANAGED="${OPENVIBE_LINK_MANAGED_UPDATE:-0}"
+# LINK_MANAGED_RELEASE_V1
 LOCAL=""
 TAG="latest"
 WORKER=0
@@ -203,7 +206,7 @@ done
 
 while [ $# -gt 0 ]; do
 	case "$1" in
-	--no-auto-update) AUTO_UPDATE=0; shift ;;
+	--no-auto-update) AUTO_UPDATE=0; UPDATE_POLICY=0; shift ;;
 	--robot) robot_arg "${2:-}"; shift 2 ;;
 	--robot=*) robot_arg "${1#*=}"; shift ;;
 	--driver) DRIVER="${2:-}"; DRIVER_GIVEN=1; shift 2 ;;
@@ -849,6 +852,666 @@ if [ "$(id -u)" -ne 0 ]; then
 	SUDO="sudo"
 fi
 
+# Use the same recovery driver for a manual installer and a timer.
+write_update_driver() {
+	cat <<'LINK_UPDATE_PY'
+#!/usr/bin/env python3
+"""Update an idle systemd Link, or finish a recorded recovery before looking for releases."""
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+
+OWNER = os.geteuid()
+REPO = os.environ.get("OPENVIBE_LINK_REPO", "https://github.com/OpenVibers/OpenVibe.Link")
+UPDATE = Path(os.environ.get("OPENVIBE_LINK_UPDATE_DIR", "/var/lib/openvibe-link-update"))
+ARGS = Path(os.environ.get("OPENVIBE_LINK_INSTALL_ARGS", str(UPDATE / "install-args")))
+OFF = Path(os.environ.get("OPENVIBE_LINK_NO_AUTO_UPDATE", str(UPDATE / "no-auto-update")))
+STATE = Path(os.environ.get("OPENVIBE_LINK_STATE", "/var/lib/openvibe-link"))
+CONF = Path(os.environ.get("OPENVIBE_LINK_CONF", "/etc/openvibe-link"))
+UNIT_DIR = Path(os.environ.get("OPENVIBE_LINK_UNITS", "/etc/systemd/system"))
+HELPERS = Path(os.environ.get("OPENVIBE_LINK_HELPERS", "/usr/local/lib/openvibe-link"))
+BIN = Path(os.environ.get("OPENVIBE_LINK_BINARY", "/usr/local/bin/openvibe-link"))
+CTL = "openvibe-link.service"
+UNITS = (CTL, "openvibe-link-update.service", "openvibe-link-update.timer",
+         "openvibe-link-headless-shell.service", "openvibe-link-headless-shell.timer")
+ACTIVATION_WAIT = float(os.environ.get("OPENVIBE_LINK_ACTIVATION_WAIT", "30"))
+WAIT = float(os.environ.get("OPENVIBE_LINK_UPDATE_WAIT", "5400"))
+STEP = max(0.05, float(os.environ.get("OPENVIBE_LINK_UPDATE_STEP", "20")))
+SEMVER = r"(\d+)\.(\d+)\.(\d+)"
+NOFOLLOW = os.O_NOFOLLOW | os.O_CLOEXEC
+DIRECTORY = NOFOLLOW | os.O_DIRECTORY
+
+
+def run(argv, timeout=30, **kwargs):
+    if not kwargs.get("start_new_session"):
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, **kwargs)
+    # A timed-out installer must not keep changing the pair while rollback is restoring it.
+    with subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs) as child:
+        try:
+            code = child.wait(timeout=timeout)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait()
+            raise
+    return subprocess.CompletedProcess(argv, code)
+
+
+def check(st, owners, kind, label):
+    if (st.st_uid not in owners or not kind(st.st_mode) or st.st_mode & 0o022 or
+            (stat.S_ISREG(st.st_mode) and (st.st_nlink != 1 or st.st_mode & 0o6000))):
+        raise ValueError("unsafe updater input: " + str(label))
+    return st
+
+
+def parents(path):
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError("updater paths must be absolute and canonical")
+    for p in reversed(path.parents):
+        st = p.lstat()
+        # A sticky shared ancestor may hold a private, verified leaf (including a temporary test root).
+        if st.st_uid not in (0, OWNER) or not stat.S_ISDIR(st.st_mode) or (
+                st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX):
+            raise ValueError("unsafe updater directory: " + str(p))
+
+
+def open_regular(path, owners):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | NOFOLLOW)
+    try:
+        check(os.fstat(fd), owners, stat.S_ISREG, path)
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def trusted_read(path):
+    parents(path)
+    with open_regular(path, {OWNER}) as f:
+        return f.read()
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_json(path, value):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            json.dump(value, f)
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(tmp, path)
+            sync_dir(path.parent)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def version(text):
+    m = re.fullmatch(SEMVER, str(text).strip())
+    return list(map(int, m.groups())) if m else None
+
+
+def tag_of(v):
+    if not isinstance(v, list) or len(v) != 3 or any(type(n) is not int or n < 0 for n in v):
+        raise ValueError("invalid recovery version")
+    return "v%d.%d.%d" % tuple(v)
+
+
+def installed():
+    try:
+        parents(BIN)
+        with open_regular(BIN, {OWNER}):
+            pass
+        r = run([BIN, "--version"])
+        return version(re.sub(r"^openvibe-link ", "", r.stdout.strip())) if r.returncode == 0 else None
+    except FileNotFoundError:
+        return None
+    except subprocess.SubprocessError:
+        return None
+
+
+def status():
+    try:
+        r = run([BIN, "status", "--json"], timeout=10)
+        s = json.loads(r.stdout) if r.returncode == 0 else None
+        return s if isinstance(s, dict) and version(s.get("version")) else {}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+
+
+def latest():
+    req = urllib.request.Request(REPO + "/releases/latest", headers={"User-Agent": "openvibe-link-update"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        m = re.search(r"/tag/v" + SEMVER + "$", r.geturl())
+    return list(map(int, m.groups())) if m else None
+
+
+def busy():
+    s = status()
+    if (not isinstance(s.get("screen"), dict) or "state" not in s["screen"] or "jobs" not in s
+            or s["jobs"] is not None and not isinstance(s["jobs"], list)):
+        return "idle status is unavailable"
+    if s.get("jobs"):
+        return "%d job(s) running" % len(s["jobs"])
+    if s["screen"]["state"] != "off":
+        return "the screen is live"
+    if s.get("desk_stream"):
+        return "a desk is streaming"
+    return None
+
+
+def get(url, path):
+    req = urllib.request.Request(url, headers={"User-Agent": "openvibe-link-update"})
+    with urllib.request.urlopen(req, timeout=120) as r, path.open("xb") as f:
+        shutil.copyfileobj(r, f)
+
+
+def unit_value(key):
+    r = run(["systemctl", "show", "-p", key, "--value", CTL])
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def quiesce():
+    # A managed Link refuses CmdQuit. Do not set or clear the owner's Stop latch to service it.
+    # A successful stop job must also leave neither the main process nor a control process alive.
+    r = run(["systemctl", "stop", CTL], timeout=60)
+    return (r.returncode == 0 and unit_value("ActiveState") in ("inactive", "failed")
+            and unit_value("MainPID") == "0" and unit_value("ControlPID") == "0"
+            and unit_value("TasksCurrent") in ("0", "[not set]", "18446744073709551615"))
+
+
+def activated(v, wait_s=None):
+    end = time.monotonic() + (ACTIVATION_WAIT if wait_s is None else wait_s)
+    while True:
+        if installed() == v and unit_value("ActiveState") == "active" and version(status().get("version")) == v:
+            return True
+        left = end - time.monotonic()
+        if left <= 0:
+            return False
+        time.sleep(min(STEP, left))
+
+
+def service_start(v, reload_units=False):
+    if reload_units and run(["systemctl", "daemon-reload"], timeout=60).returncode:
+        return False
+    return not run(["systemctl", "start", CTL], timeout=60).returncode and activated(v)
+
+
+def db_names(user_uid):
+    fd = live_parent(STATE / "_", {OWNER, user_uid})
+    try:
+        endings = tuple(ext + tail for ext in (".db", ".sqlite", ".sqlite3")
+                        for tail in ("", "-wal", "-shm", "-journal"))
+        names = [n for n in os.listdir(fd) if n.endswith(endings)]
+        for name in names:
+            check(os.stat(name, dir_fd=fd, follow_symlinks=False), {OWNER, user_uid}, stat.S_ISREG, name)
+        return sorted(names)
+    finally:
+        os.close(fd)
+
+
+def roots(db):
+    paths = {"binary": BIN, "desk-binary": BIN.with_name("ov-desk"),
+             "conf": CONF, "plugins": STATE / "plugins", "venv": STATE / "venv",
+             "first-run": STATE / "firstrun.json"}
+    paths.update({"db." + n: STATE / n for n in db})
+    paths.update({"unit." + n + suffix: UNIT_DIR / (n + suffix) for n in UNITS for suffix in ("", ".d")})
+    paths.update({"helper." + n: HELPERS / n for n in ("update-link", "update-headless-shell")})
+    return paths
+
+
+def capture(fd, name, dest, owners, allow_links, nested=False):
+    st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    mode = stat.S_IMODE(st.st_mode)
+    if allow_links and nested and stat.S_ISLNK(st.st_mode) and st.st_uid in owners:
+        # A venv's interpreter/lib links are opaque data. Never dereference them or put links in the backup.
+        return [st.st_uid, st.st_gid, mode, "link", os.readlink(name, dir_fd=fd)]
+    is_dir = stat.S_ISDIR(st.st_mode)
+    src = os.open(name, os.O_RDONLY | os.O_NONBLOCK | (DIRECTORY if is_dir else NOFOLLOW), dir_fd=fd)
+    try:
+        got = check(os.fstat(src), owners, stat.S_ISDIR if is_dir else stat.S_ISREG, name)
+        if (got.st_dev, got.st_ino) != (st.st_dev, st.st_ino):
+            raise ValueError("updater input changed during capture")
+        if is_dir:
+            dest.mkdir(mode=0o700)
+            records = {n: capture(src, n, dest / n, owners, allow_links, nested=True) for n in sorted(os.listdir(src))}
+            sync_dir(dest)
+            return [st.st_uid, st.st_gid, mode, "dir", records]
+        with os.fdopen(os.dup(src), "rb") as source, dest.open("xb") as saved:
+            shutil.copyfileobj(source, saved)
+            saved.flush()
+            os.fsync(saved.fileno())
+        return [st.st_uid, st.st_gid, mode, "file", None]
+    finally:
+        os.close(src)
+
+
+def live_parent(path, owners):
+    root = path.parent
+    parents(root)
+    fd = os.open(root, os.O_RDONLY | DIRECTORY)
+    try:
+        check(os.fstat(fd), owners, stat.S_ISDIR, root)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def backup(user_uid):
+    db = db_names(user_uid)
+    folder = Path(tempfile.mkdtemp(prefix="snapshot-", dir=UPDATE))
+    try:
+        files = {}
+        for key, path in roots(db).items():
+            owners = {OWNER, user_uid} if key in ("conf", "plugins", "venv", "first-run") or key.startswith("db.") else {OWNER}
+            try:
+                fd = live_parent(path, owners)
+                try:
+                    files[key] = capture(fd, path.name, folder / key, owners, allow_links=(key == "venv"))
+                finally:
+                    os.close(fd)
+            except FileNotFoundError:
+                # An absent top-level item is different from losing a child during a copy.
+                if path.exists() or path.is_symlink():
+                    raise
+                files[key] = None
+        if not files["binary"] or files["binary"][3] != "file":
+            raise ValueError("no installed binary to restore")
+        write_json(folder / "manifest.json", {"db": db, "files": files})
+        folder.rename(UPDATE / "backup")
+        sync_dir(UPDATE)
+    finally:
+        if folder.exists():
+            shutil.rmtree(folder)
+
+
+def materialize(src, dest, spec):
+    uid, gid, mode, kind, detail = spec
+    if kind == "dir":
+        check(src.lstat(), {OWNER}, stat.S_ISDIR, src)
+        dest.mkdir(mode=0o700)
+        for name, child in detail.items():
+            if name in ("", ".", "..") or "/" in name:
+                raise ValueError("invalid recovery entry")
+            materialize(src / name, dest / name, child)
+        os.chown(dest, uid, gid)
+        dest.chmod(mode)
+        sync_dir(dest)
+    elif kind == "file":
+        with open_regular(src, {OWNER}) as saved, dest.open("xb") as f:
+            shutil.copyfileobj(saved, f)
+            f.flush()
+            os.fchown(f.fileno(), uid, gid)
+            os.fchmod(f.fileno(), mode)
+            os.fsync(f.fileno())
+    elif kind == "link":
+        dest.symlink_to(detail)
+        os.chown(dest, uid, gid, follow_symlinks=False)
+        return
+    else:
+        raise ValueError("invalid recovery file type")
+
+
+def remove(path):
+    try:
+        s = path.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(s.st_mode):
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def restore(user_uid):
+    saved = UPDATE / "backup"
+    check(saved.lstat(), {OWNER}, stat.S_ISDIR, saved)
+    doc = json.loads(trusted_read(saved / "manifest.json"))
+    db = doc["db"]
+    if any(not isinstance(n, str) or n in ("", ".", "..") or "/" in n for n in db):
+        raise ValueError("invalid recovery database path")
+    files = doc["files"]
+    paths = roots(db)
+    # Older recovery records did not include the optional desk helper. Finish those
+    # records without treating an unrecorded path as absent.
+    if "desk-binary" not in files:
+        paths.pop("desk-binary")
+    if set(files) != set(paths) or not files.get("binary") or files["binary"][3] != "file":
+        raise ValueError("incomplete recovery manifest")
+    for key, path in paths.items():
+        if not path.parent.exists() and files[key] is None:
+            continue
+        owners = {OWNER, user_uid} if path.parent == STATE else {OWNER}
+        fd = live_parent(path, owners)
+        os.close(fd)
+        if files[key] is None:
+            remove(path)   # absent in the snapshot: remove newly introduced state, not unrelated files
+        else:
+            with tempfile.TemporaryDirectory(prefix=".link-restore-", dir=path.parent) as d:
+                copy = Path(d) / "original"
+                materialize(saved / key, copy, files[key])
+                if copy.is_dir() or (path.is_dir() and not path.is_symlink()):
+                    remove(path)
+                os.replace(copy, path)
+        sync_dir(path.parent)
+    for n in set(db_names(user_uid)) - set(db):
+        remove(STATE / n)
+    sync_dir(STATE)
+
+
+def read_phase():
+    try:
+        ph = json.loads(trusted_read(UPDATE / "phase.json"))
+    except FileNotFoundError:
+        return None
+    if (ph["phase"] not in ("quiescing", "staged", "swap", "verifying", "rollback", "done", "rolled-back")
+            or tag_of(ph["version"]) != ph["tag"] or not tag_of(ph["from"])
+            or type(ph["user_uid"]) is not int or ph["user_uid"] < 0):
+        raise ValueError("invalid update recovery record")
+    return ph
+
+
+def mark(ph, phase):
+    ph["phase"] = phase
+    write_json(UPDATE / "phase.json", ph)
+
+
+def clear_stage(ph):
+    remove(UPDATE / ("stage-" + ph["tag"]))
+    remove(UPDATE / "backup")
+    sync_dir(UPDATE)
+
+
+def recover(ph, wait_s=None):
+    phase, tag = ph["phase"], ph["tag"]
+    if phase in ("done", "rolled-back"):
+        clear_stage(ph)  # also clears leftovers if interrupted after a terminal record
+        return None
+    if phase == "verifying" and activated(ph["version"], wait_s=wait_s):
+        mark(ph, "done")
+        clear_stage(ph)
+        print("recovered: %s finished installing; activation confirmed" % tag)
+        return 0
+    if phase in ("quiescing", "staged"):
+        # Installer never entered: don't copy over new owner changes just to restart the untouched version.
+        if not service_start(ph["from"]):
+            raise ValueError("original service has not recovered; keeping the recovery record")
+    else:
+        mark(ph, "rollback")
+        if not quiesce():
+            raise ValueError("service did not quiesce; keeping backup and recovery record")
+        restore(ph["user_uid"])
+        if not service_start(ph["from"], reload_units=True):
+            raise ValueError("old service did not recover; keeping backup and recovery record")
+    mark(ph, "rolled-back")
+    clear_stage(ph)
+    print("rolled back %s; the previous version is answering" % tag)
+    return 1
+
+
+def pending_recovery():
+    saved = read_phase()
+    return recover(saved, wait_s=min(5, ACTIVATION_WAIT)) if saved else None
+
+
+def opted_out():
+    try:
+        trusted_read(OFF)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def asset_names():
+    machine = os.uname().machine
+    aliases = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
+    arch = aliases.get(machine) or ("armv7" if machine.startswith("armv7") else None)
+    if not arch:
+        raise ValueError("this machine has no staged Link release")
+    return ("openvibe-link-linux-" + arch, "openvibe-link-plugins.tar.gz",
+            "ov-desk-linux-" + arch if arch in ("amd64", "arm64") else None)
+
+
+def stage_release(stage, tag):
+    binary, plugins, desk = asset_names()
+    prefix = "%s/releases/download/%s/" % (REPO, tag)
+    sums = stage / "SHA256SUMS"
+    get(prefix + sums.name, sums)
+    listed = {}
+    for line in trusted_read(sums).decode().splitlines():
+        found = re.fullmatch(r"([0-9a-fA-F]{64})\s+[ *]?(\S+)", line)
+        if not found:
+            continue
+        digest, name = found.groups()
+        listed.setdefault(name, []).append(digest.lower())
+    names = ("install.sh", binary, plugins) + ((desk,) if desk and desk in listed else ())
+    for name in names:
+        if len(listed.get(name, ())) != 1:
+            raise ValueError("release has no unique checksum for " + name)
+        item = stage / name
+        get(prefix + name, item)
+        with open_regular(item, {OWNER}) as f:
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                digest.update(chunk)
+            if digest.hexdigest() != listed[name][0]:
+                raise ValueError(name + " does not match its SHA256SUMS")
+    script = stage / "install.sh"
+    if b"# LINK_MANAGED_RELEASE_V1" not in trusted_read(script).splitlines():
+        raise ValueError("release cannot be applied as a rollback-covered update")
+    with tarfile.open(stage / plugins, "r:gz") as archive:
+        members = archive.getmembers()
+        if not members or any(not (m.isdir() or m.isfile()) or m.name.startswith("/")
+                              or ".." in Path(m.name).parts for m in members):
+            raise ValueError("release plugin archive is not a regular payload")
+    return script
+
+
+def set_policy(policy):
+    if policy == "0":
+        write_json(OFF, {})
+    elif policy == "1":
+        OFF.unlink(missing_ok=True)
+        sync_dir(UPDATE)
+    elif policy != "keep":
+        raise ValueError("invalid update policy")
+
+
+def update(lock_fd, manual=None, policy="keep"):
+    result = pending_recovery()
+    if result is not None:
+        return result
+    if manual is not None:
+        set_policy(policy)
+    if manual is None and opted_out():
+        print("automatic updates are off")
+        return 0
+
+    have = installed()
+    want = latest() if manual in (None, "latest") else version(manual[1:] if manual.startswith("v") else manual)
+    if manual not in (None, "latest") and (not want or tag_of(want) != manual):
+        raise ValueError("manual version must name an exact release")
+    if not have or not want:
+        print("could not tell the versions apart (have %s, latest %s)" % (have, want))
+        return 0
+    if want <= have:
+        print("current v%d.%d.%d" % tuple(have))
+        return 0
+    end = time.monotonic() + WAIT
+    why = busy()
+    while why and time.monotonic() < end:
+        time.sleep(STEP)
+        why = busy()
+    if why:
+        print("%s is out; waiting: %s" % (tag_of(want), why))
+        return 0
+    tag = tag_of(want)
+    stage = UPDATE / ("stage-" + tag)
+    remove(stage)
+    stage.mkdir(mode=0o700)
+    try:
+        script = stage_release(stage, tag)
+        # Machines predating the private argument file still keep their running role/config.
+        try:
+            shlex.split(trusted_read(ARGS).decode())
+        except FileNotFoundError:
+            if manual is None:
+                raise
+        if manual is None and opted_out():
+            print("automatic updates are off")
+            remove(stage)
+            return 0
+        if why := busy():
+            print("%s is out; waiting: %s" % (tag, why))
+            remove(stage)
+            return 0
+    except (OSError, ValueError, tarfile.TarError):
+        remove(stage)
+        raise
+    account = run(["systemctl", "show", "-p", "User", "--value", CTL])
+    if account.returncode or unit_value("LoadState") != "loaded":
+        remove(stage)
+        raise ValueError("could not confirm the installed service account")
+    user = account.stdout.strip()
+    uid = pwd.getpwnam(user).pw_uid if user else OWNER
+    ph = {"tag": tag, "version": want, "from": have, "user_uid": uid}
+    # Persist before taking the service down. A crash during quiescence or snapshot can restart the untouched pair.
+    mark(ph, "quiescing")
+    try:
+        if not quiesce():
+            raise ValueError("service did not quiesce; no snapshot or swap performed")
+        backup(uid)
+        mark(ph, "staged")
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print("update not applied: %s" % exc, file=sys.stderr)
+        return recover({**ph, "phase": "quiescing"})
+    print("updating %s to %s" % (tag_of(have), tag))
+    mark(ph, "swap")
+    try:
+        env = dict(os.environ, OPENVIBE_LINK_MANAGED_UPDATE="1",
+                   OPENVIBE_LINK_UPDATE_LOCK_FD=str(lock_fd), OPENVIBE_LINK_UPDATE_USER=user,
+                   PIP_NO_CACHE_DIR="1", PIP_DISABLE_PIP_VERSION_CHECK="1")
+        if user and uid != 0:
+            env["SUDO_USER"] = user  # retain the managed account on personal computer installs
+        # The installer also holds the lock if its parent gets interrupted; another wake won't restore underneath it.
+        rc = run(["sh", script, "--version", tag, "--local", stage],
+                 timeout=3600, env=env, pass_fds=(lock_fd,), start_new_session=True).returncode
+        if rc == 0:
+            # This program, not the payload installer, restarts the unchanged service unit.
+            rc = run(["systemctl", "start", CTL], timeout=60).returncode
+    except (subprocess.SubprocessError, OSError):
+        rc = 1
+    if rc == 0:
+        mark(ph, "verifying")   # a matching process during a failed installer is not a completed installation
+    return recover(ph)
+
+
+def prepare_update():
+    parents(UPDATE)
+    UPDATE.mkdir(mode=0o700, exist_ok=True)
+    state = check(UPDATE.lstat(), {OWNER}, stat.S_ISDIR, UPDATE)
+    if state.st_mode & 0o077:
+        raise ValueError("updater directory must be private")
+    parents(HELPERS)
+    HELPERS.mkdir(mode=0o755, exist_ok=True)
+    check(HELPERS.lstat(), {OWNER}, stat.S_ISDIR, HELPERS)
+
+
+def check_child(local):
+    # The verified stage and lock are both from this transaction.
+    prepare_update()
+    fd = int(os.environ["OPENVIBE_LINK_UPDATE_LOCK_FD"])
+    opened = check(os.fstat(fd), {OWNER}, stat.S_ISREG, "update lock")
+    named = check((UPDATE / "lock").lstat(), {OWNER}, stat.S_ISREG, "update lock")
+    phase = read_phase()
+    if ((opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
+            or not phase or phase["phase"] != "swap" or Path(local) != UPDATE / ("stage-" + phase["tag"])):
+        raise ValueError("expected the live update transaction")
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def main(argv=()):
+    os.umask(0o077)
+    try:
+        if len(argv) == 2 and argv[0] == "--check-child":
+            check_child(argv[1])
+            return 0
+        prepare_update()
+        # Opting out remains effective while the timer is still staging. This policy
+        # write never starts an install; the later release attempt needs the lock.
+        if len(argv) == 3 and argv[0] == "--manual" and argv[2] == "0":
+            set_policy("0")
+        fd = os.open(UPDATE / "lock", os.O_WRONLY | os.O_CREAT | NOFOLLOW, 0o600)
+        try:
+            check(os.fstat(fd), {OWNER}, stat.S_ISREG, "update lock")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print("another update or recovery is running", file=sys.stderr)
+                return 1 if argv else 0
+            if not argv:
+                return update(fd)
+            if len(argv) == 3 and argv[0] == "--manual":
+                return update(fd, manual=argv[1], policy=argv[2])
+            if argv == ["--hold-manual"]:
+                with contextlib.redirect_stdout(sys.stderr):
+                    pending_recovery()
+                print("READY", flush=True)
+                receipt = sys.stdin.readline(65537)
+                if receipt:
+                    saved = json.loads(receipt)
+                    if (not isinstance(saved.get("args"), str) or len(saved["args"]) > 60000
+                            or saved.get("policy") not in ("0", "1", "keep")):
+                        raise ValueError("invalid installer preference record")
+                    # Plain text retains compatibility with prior private install-args.
+                    temp = tempfile.NamedTemporaryFile(dir=UPDATE, delete=False)
+                    with temp:
+                        temp.write((saved["args"] + "\n").encode())
+                        temp.flush()
+                        os.fsync(temp.fileno())
+                    os.replace(temp.name, ARGS)
+                    sync_dir(UPDATE)
+                    set_policy(saved["policy"])
+                    sys.stdin.read(1)  # do not release before provisioning is finished
+                return 0
+            raise ValueError("unknown update operation")
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, tarfile.TarError) as exc:
+        print("update refused or recovery pending: %s" % exc, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
+
+LINK_UPDATE_PY
+}
+
 # ---- platform ----
 OS="$(uname -s)"
 case "$OS" in
@@ -970,15 +1633,42 @@ if [ "${OPENVIBE_INSTALL_DETECT_ONLY:-0}" = 1 ]; then
 	printf 'KIT=%s\nDRIVER=%s\nFOUND=%s\nCAMERA=%s\n' "$KIT" "$DRIVER" "$FOUND" "$CAMERA"
 	exit 0
 fi
-if [ "$CLAIM" = 1 ] || [ "$DRIVER" = adeept ] || [ "$DRIVER" = adeept-mecanum ]; then pi_prepare; fi
-[ "$CLAIM" = 0 ] || detect_kit
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+build_update_driver() { [ -s "$TMP/link-updater.py" ] || write_update_driver > "$TMP/link-updater.py"; }
+if [ "$OS" = linux ] && command -v systemctl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+	build_update_driver
+	if [ "$MANAGED" = 1 ]; then
+		python3 -I "$TMP/link-updater.py" --check-child "$LOCAL" || die "missing verified update transaction"
+		CLAIM=0
+	elif [ "$SERVICE" = 1 ] && [ -f /etc/systemd/system/openvibe-link.service ] &&
+	     [ -z "$CODE$SETUP$LOCAL" ] && { [ -z "$SAVED_ARGS" ] || [ "$SAVED_ARGS" = " '--no-claim'" ]; }; then
+		# Manual release upgrades use the same transaction as automatic ones.
+		$SUDO python3 -I "$TMP/link-updater.py" --manual "$TAG" "$UPDATE_POLICY"
+		exit $?
+	else
+		# Explicit provisioning or reconfiguration also waits for recovery and holds the
+		# transaction lock. Shell redirects are opened as the caller, not by sudo.
+		mkfifo "$TMP/manual-hold" "$TMP/manual-ready"
+		$SUDO python3 -I "$TMP/link-updater.py" --hold-manual < "$TMP/manual-hold" > "$TMP/manual-ready" &
+		guard=$!
+		exec 9> "$TMP/manual-hold"
+		if ! IFS= read -r ready < "$TMP/manual-ready" || [ "$ready" != READY ]; then
+			die "could not enter the serialized Link installer"
+		fi
+	fi
+elif [ "$MANAGED" = 1 ]; then
+	die "managed updates require the Linux service and Python"
+fi
+if [ "$MANAGED" != 1 ]; then
+	if [ "$CLAIM" = 1 ] || [ "$DRIVER" = adeept ] || [ "$DRIVER" = adeept-mecanum ]; then pi_prepare; fi
+	[ "$CLAIM" = 0 ] || detect_kit
+fi
 
 # ---- download ----
 # Downloaded or from --local DIR (offline: an unpacked tarball, or the release files copied over), every file is checked
 # against the release's SHA256SUMS before anything here changes. A file with no line there counts as unchecked, not good
 # (12-23, plan 313: --local installed whatever it found, and a SHA256SUMS without the plugin bundle's line passed).
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
 BIN_NAME="openvibe-link-$OS-$ARCH"
 # sums_ok FILE...: each FILE in $TMP has its own line in $TMP/SHA256SUMS and matches it.
 sums_ok() {
@@ -1045,7 +1735,10 @@ fi
 SVC_USER=""
 if [ "$WORKER" = 1 ] && [ "$OS" != linux ]; then die "--worker is for Linux"; fi
 COMPUTER_HOME=""
-if [ "$DESK_HOST" = shared ]; then
+if [ "$MANAGED" = 1 ]; then
+	SVC_USER="${OPENVIBE_LINK_UPDATE_USER:-}"
+	[ "$SVC_USER" != root ] || SVC_USER=""
+elif [ "$DESK_HOST" = shared ]; then
 	# A desk host for other people: the service runs as root, which the desk sandbox needs (namespaces, a cgroup per
 	# desk, its network), and every desk's browser runs in it as the unprivileged openvibe-job, as a worker's jobs do.
 	[ "$OS" = linux ] || die "--desk-host --shared is for Linux (namespaces and cgroup v2)"
@@ -1081,6 +1774,7 @@ elif [ -n "$COMPUTER" ]; then
 fi
 case "$COMPUTER" in ""|observe|ask|trusted|full) ;; *) die "--computer is observe, ask, trusted or full" ;; esac
 KEEP_USER=""
+if [ "$MANAGED" != 1 ]; then
 if [ "$OS" = linux ] && [ "$SERVICE" = 1 ] && [ "$WORKER" = 0 ] && [ -z "$COMPUTER" ] && [ "$DESK_HOST" != shared ]; then
 	KEEP_USER=$(installed_service_user)
 fi
@@ -1101,16 +1795,18 @@ elif [ "$OS" = linux ] && [ "$SERVICE" = 1 ] && [ "$WORKER" = 0 ] && [ -z "$COMP
 fi
 $SUDO mkdir -p "$CONF" "$STATE"
 $SUDO chmod 700 "$CONF" "$STATE"
+fi
 
 # ---- plugins and their Python environment ----
 command -v python3 >/dev/null 2>&1 || die "python3 is needed for the plugins (sudo apt install python3 python3-venv)"
 $SUDO rm -rf "$STATE/plugins"
 $SUDO mkdir -p "$STATE/plugins"
 $SUDO tar -xzf "$TMP/openvibe-link-plugins.tar.gz" -C "$STATE/plugins"
+NEW_VENV=0
 if [ ! -x "$STATE/venv/bin/python" ]; then
 	# A fresh Ubuntu or Debian server (a rented VPS) has python3 without venv: add it rather than stop (12-05, a TierHive
 	# Ubuntu 24.04 VPS stopped here).
-	if ! python3 -c 'import ensurepip' >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+	if [ "$MANAGED" != 1 ] && ! python3 -c 'import ensurepip' >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
 		say "installing python3-venv (the plugins' environment needs it)"
 		$SUDO apt-get update -qq >/dev/null 2>&1 || true
 		$SUDO apt-get install -y -qq python3-venv >/dev/null 2>&1 || say "warning: apt-get could not install python3-venv"
@@ -1118,15 +1814,39 @@ if [ ! -x "$STATE/venv/bin/python" ]; then
 	say "creating the plugin environment in $STATE/venv"
 	# --system-site-packages lets the Pi use the OS's picamera2/lgpio builds.
 	$SUDO python3 -m venv --system-site-packages "$STATE/venv" || die "python3 -m venv failed (sudo apt install python3-venv)"
+	NEW_VENV=1
 fi
+if [ "$OS" = linux ] && [ -n "$SVC_USER" ]; then
+	[ "$MANAGED" = 1 ] || $SUDO chown "$SVC_USER": "$STATE"
+	$SUDO chown -hR "$SVC_USER": "$STATE/plugins"
+	if [ "$NEW_VENV" = 1 ]; then $SUDO chown -hR "$SVC_USER": "$STATE/venv"; fi
+fi
+# An installed plugin environment is writable by its service user. The root updater must never execute it as root.
+plugin_as_user() {
+	if [ "$OS" = linux ] && [ -n "$SVC_USER" ]; then
+		if [ -n "$SUDO" ]; then
+			$SUDO -H -u "$SVC_USER" -- "$@"
+		else
+			runuser -u "$SVC_USER" -- "$@"
+		fi
+	else
+		$SUDO "$@"
+	fi
+}
 PIP="$STATE/venv/bin/pip"
-$SUDO "$PIP" install --quiet --upgrade pip >/dev/null 2>&1 || true
-$SUDO "$PIP" install --quiet "$STATE/plugins/sdk" "$STATE/plugins/dryrun" "$STATE/plugins/relay"
+if [ "$MANAGED" != 1 ]; then
+	plugin_as_user "$PIP" install --quiet --upgrade pip >/dev/null 2>&1 || true
+fi
+plugin_as_user "$PIP" install --quiet "$STATE/plugins/sdk" "$STATE/plugins/dryrun" "$STATE/plugins/relay"
 # An update keeps the plugins this machine already runs current, flags or not (the options below install them too).
 for p in $(configured_plugins "$CONF/config.json"); do
 	case "$p" in
-	computer) [ -n "$COMPUTER" ] || [ "$DESK_HOST" != 0 ] || { $SUDO "$PIP" install --quiet "$STATE/plugins/computer[screen]" 2>/dev/null || $SUDO "$PIP" install --quiet "$STATE/plugins/computer"; } ;;
-	ai) [ "$AI" = 1 ] || $SUDO "$PIP" install --quiet "$STATE/plugins/ai" || say "warning: the ai plugin did not update" ;;
+	computer) [ -n "$COMPUTER" ] || [ "$DESK_HOST" != 0 ] || { plugin_as_user "$PIP" install --quiet "$STATE/plugins/computer[screen]" 2>/dev/null || plugin_as_user "$PIP" install --quiet "$STATE/plugins/computer"; } ;;
+	ai) [ "$AI" = 1 ] || plugin_as_user "$PIP" install --quiet "$STATE/plugins/ai" ||
+			{ [ "$MANAGED" != 1 ] || die "the configured ai plugin did not update"; say "warning: the ai plugin did not update"; } ;;
+	adeept_adr036) [ "$MANAGED" != 1 ] || plugin_as_user "$PIP" install --quiet "$STATE/plugins/adeept_adr036[pi]" ;;
+	cozmo) [ "$MANAGED" != 1 ] || plugin_as_user "$PIP" install --quiet "$STATE/plugins/cozmo[robot]" ;;
+	ros2) [ "$MANAGED" != 1 ] || plugin_as_user "$PIP" install --quiet "$STATE/plugins/ros2" ;;
 	esac
 done
 # driver_setup: the plugin of $DRIVER into the venv, and its PLUGINS, KIND and VIDEO for the config. Run again when the
@@ -1242,12 +1962,12 @@ VIDEO='"source": "auto"'
 case "$DRIVER" in
 adeept|adeept-mecanum)
 	[ $IS_PI = 1 ] || say "warning: this is not a Raspberry Pi; the Adeept plugin will report a hardware fault"
-	$SUDO "$PIP" install --quiet "$STATE/plugins/adeept_adr036[pi]"
+	plugin_as_user "$PIP" install --quiet "$STATE/plugins/adeept_adr036[pi]"
 	WHEELS=ordinary; [ "$DRIVER" = adeept-mecanum ] && WHEELS=mecanum
 	PLUGINS="[{\"name\": \"adeept_adr036\", \"config\": {\"backend\": \"real\", \"wheels\": \"$WHEELS\"}}]"
 	;;
 cozmo)
-	$SUDO "$PIP" install --quiet "$STATE/plugins/cozmo[robot]"
+	plugin_as_user "$PIP" install --quiet "$STATE/plugins/cozmo[robot]"
 	PLUGINS='[{"name": "cozmo"}]'
 	KIND=bridge
 	command -v espeak-ng >/dev/null 2>&1 || say "tip: install espeak-ng so Cozmo can speak (sudo apt install espeak-ng)"
@@ -1255,7 +1975,7 @@ cozmo)
 ros2|ros2-holonomic)
 	# A ROS 2 robot through rosbridge (plugins/ros2/README.md): no ROS 2 libraries are needed here, and the service
 	# needs no sourced ROS environment. Topics, speeds and the rosbridge address are plugin config in config.json.
-	$SUDO "$PIP" install --quiet "$STATE/plugins/ros2"
+	plugin_as_user "$PIP" install --quiet "$STATE/plugins/ros2"
 	HOLO=false; [ "$DRIVER" = ros2-holonomic ] && HOLO=true
 	PLUGINS="[{\"name\": \"ros2\", \"config\": {\"transport\": \"rosbridge\", \"rosbridge_url\": \"ws://127.0.0.1:9090\", \"holonomic\": $HOLO}}]"
 	say "tip: on the robot, run a rosbridge server (ros2 launch rosbridge_server rosbridge_websocket_launch.xml) and set"
@@ -1266,17 +1986,24 @@ looi)
 	PLUGINS='[{"name": "looi"}]'
 	KIND=bridge
 	VIDEO='"source": "off"'
-	if ! "$STATE/venv/bin/python" -c 'import openvibe_looi' >/dev/null 2>&1; then
+	if ! plugin_as_user "$STATE/venv/bin/python" -c 'import openvibe_looi' >/dev/null 2>&1; then
 		say "the Generic LOOI driver is not in $STATE/venv yet: install it with \"$SUDO $PIP install <the driver>\", then"
 		say "restart the Link's service. Until then the panel shows the plugin's fault and LOOI never moves."
 	fi
 	;;
 esac
 }
+if [ "$MANAGED" = 1 ]; then
+	# Role, credentials and service configuration remain as installed. No pairing,
+	# user, host package, driver bootstrap, or other out-of-transaction changes.
+	build_update_driver
+	$SUDO install -m 0755 "$TMP/link-updater.py" /usr/local/lib/openvibe-link/update-link || die "could not install the verified updater"
+	exit 0
+fi
 driver_setup
 if [ -n "$COMPUTER" ]; then
 	# The computer plugin, and Pillow for compact screen captures when pip can get it.
-	$SUDO "$PIP" install --quiet "$STATE/plugins/computer[screen]" 2>/dev/null || $SUDO "$PIP" install --quiet "$STATE/plugins/computer"
+	plugin_as_user "$PIP" install --quiet "$STATE/plugins/computer[screen]" 2>/dev/null || plugin_as_user "$PIP" install --quiet "$STATE/plugins/computer"
 	[ "$DRIVER" = none ] && VIDEO='"source": "off"'
 fi
 if [ "$DESK_HOST" = shared ]; then
@@ -1403,7 +2130,7 @@ fi
 # ---- your own models (--ai): the ai plugin, and which model server answers now ----
 if [ "$AI" = 1 ]; then
 	# The plugin's own package (it was configured but never installed: "No module named openvibe_ai", 2026-11-12).
-	$SUDO "$PIP" install --quiet "$STATE/plugins/ai" || die "the ai plugin did not install into $STATE/venv"
+	plugin_as_user "$PIP" install --quiet "$STATE/plugins/ai" || die "the ai plugin did not install into $STATE/venv"
 	write_ai_config "$CONF/config.json" ${AI_ENDPOINT:+"$AI_ENDPOINT"}
 	found="$(ai_found ${AI_ENDPOINT:+"$AI_ENDPOINT"})"
 	if [ -n "$found" ]; then
@@ -1552,110 +2279,14 @@ fi
 # ---- keeping itself current (Link v0.78) ----
 # The owner, 11-17: Link does it, nobody logs in to a machine. Every six hours (and an hour after boot) a timer looks at
 # the latest release; when it is newer and nothing is running here (no job, no live screen, no desk stream), it checks
-# that release's install.sh against its SHA256SUMS and runs it with the flags saved above, which keeps the pairing.
-# --no-auto-update (or OPENVIBE_LINK_AUTO_UPDATE=0) turns it off; /etc/openvibe-link/no-auto-update says so.
+# its release payload against SHA256SUMS before a transactional update that keeps the existing pairing and role.
+# --no-auto-update (or OPENVIBE_LINK_AUTO_UPDATE=0) stops new updates; the private timer still recovers interrupted ones.
 if [ "$SERVICE" = 1 ] && [ -z "$LOCAL" ] && [ "$(uname -s)" = Linux ] && command -v systemctl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-	$SUDO mkdir -p /etc/openvibe-link /usr/local/lib/openvibe-link
-	if [ "$AUTO_UPDATE" = 0 ]; then
-		$SUDO touch /etc/openvibe-link/no-auto-update
-		$SUDO systemctl disable --now openvibe-link-update.timer >/dev/null 2>&1 || true
-		say "automatic updates are off (--no-auto-update): run this installer again to update"
-	else
-		$SUDO rm -f /etc/openvibe-link/no-auto-update
-		printf '%s\n' "$SAVED_ARGS" | $SUDO sh -c 'umask 077; cat > /etc/openvibe-link/install-args'
-		$SUDO sh -c "cat > /usr/local/lib/openvibe-link/update-link && chmod 0755 /usr/local/lib/openvibe-link/update-link" <<'PY'
-#!/usr/bin/env python3
-"""OpenVibe Link, kept current (Link v0.78). When the latest release is newer than this machine's Link and nothing is
-running here, that release's install.sh is checked against its SHA256SUMS and run with the flags the machine was
-installed with (/etc/openvibe-link/install-args), which keeps its pairing. Prints one line saying what it did."""
-import hashlib, json, os, re, shlex, subprocess, sys, tempfile, time, urllib.request
-
-REPO = os.environ.get("OPENVIBE_LINK_REPO", "https://github.com/OpenVibers/OpenVibe.Link")
-ARGS = os.environ.get("OPENVIBE_LINK_INSTALL_ARGS", "/etc/openvibe-link/install-args")
-OFF = os.environ.get("OPENVIBE_LINK_NO_AUTO_UPDATE", "/etc/openvibe-link/no-auto-update")
-# A busy machine is watched for an idle moment instead of skipped (12-10: ov-node-01 runs ~400 CI jobs an hour, so it
-# was never idle at the one look every six hours and stayed on an old Link). Every STEP seconds for up to WAIT.
-WAIT = float(os.environ.get("OPENVIBE_LINK_UPDATE_WAIT", "5400"))
-STEP = max(0.05, float(os.environ.get("OPENVIBE_LINK_UPDATE_STEP", "20")))
-SEMVER = re.compile(r"(\d+)\.(\d+)\.(\d+)")
-
-
-def run(argv, timeout=30):
-    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
-
-
-def installed():
-    m = SEMVER.search(run(["openvibe-link", "--version"]).stdout or "")
-    return tuple(map(int, m.groups())) if m else None
-
-
-def latest():
-    # The latest release's page redirects to its tag: no API call, so no rate limit.
-    req = urllib.request.Request(REPO + "/releases/latest", headers={"User-Agent": "openvibe-link-update"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        m = re.search(r"/tag/v(\d+)\.(\d+)\.(\d+)$", r.geturl())
-    return tuple(map(int, m.groups())) if m else None
-
-
-def busy():
-    try:
-        st = json.loads(run(["openvibe-link", "status", "--json"]).stdout or "{}")
-    except (ValueError, subprocess.SubprocessError, OSError):
-        return None   # no answer: the service is down, and an update is what it needs
-    if st.get("jobs"):
-        return "%d job(s) running" % len(st["jobs"])
-    if (st.get("screen") or {}).get("state") not in (None, "off"):
-        return "the screen is live"
-    if st.get("desk_stream"):
-        return "a desk is streaming"
-    return None
-
-
-def get(url, path):
-    req = urllib.request.Request(url, headers={"User-Agent": "openvibe-link-update"})
-    with urllib.request.urlopen(req, timeout=120) as r, open(path, "wb") as f:
-        f.write(r.read())
-
-
-def main():
-    if os.path.exists(OFF):
-        print("automatic updates are off")
-        return 0
-    have, want = installed(), latest()
-    if not have or not want:
-        print("could not tell the versions apart (have %s, latest %s)" % (have, want))
-        return 0
-    if want <= have:
-        print("current (v%d.%d.%d)" % have)
-        return 0
-    why = busy()
-    end = time.time() + WAIT
-    while why and time.time() < end:
-        time.sleep(min(STEP, max(0.0, end - time.time())))
-        why = busy()
-    if why:
-        print("v%d.%d.%d is out; waiting: %s" % (want + (why,)))
-        return 0
-    tag = "v%d.%d.%d" % want
-    with tempfile.TemporaryDirectory() as d:
-        script, sums = os.path.join(d, "install.sh"), os.path.join(d, "SHA256SUMS")
-        get("%s/releases/download/%s/install.sh" % (REPO, tag), script)
-        get("%s/releases/download/%s/SHA256SUMS" % (REPO, tag), sums)
-        digest = hashlib.sha256(open(script, "rb").read()).hexdigest()
-        listed = [line.split()[0] for line in open(sums) if line.strip().endswith(" install.sh") or line.strip().endswith("*install.sh")]
-        if listed != [digest]:
-            print("refused %s: its install.sh does not match its SHA256SUMS" % tag)
-            return 1
-        args = shlex.split(open(ARGS).read()) if os.path.exists(ARGS) else []
-        print("updating v%d.%d.%d to %s" % (have + (tag,)))
-        r = subprocess.run(["sh", script, "--version", tag] + args, timeout=3600)
-        return r.returncode
-
-
-if __name__ == "__main__":
-    sys.exit(main())
-PY
-		$SUDO sh -c "cat > /etc/systemd/system/openvibe-link-update.service" <<'EOF'
+	build_update_driver
+	$SUDO install -m 0755 "$TMP/link-updater.py" /usr/local/lib/openvibe-link/update-link || die "could not install the verified updater"
+	# Save inputs and update policy through the lock holder, not through a second writer.
+	python3 -I -c 'import json,sys; print(json.dumps({"args":sys.argv[1],"policy":sys.argv[2]}))' "$SAVED_ARGS" "$UPDATE_POLICY" >&9
+	cat > "$TMP/link-update.service" <<'EOF'
 [Unit]
 Description=Keep OpenVibe Link current
 After=network-online.target
@@ -1665,7 +2296,7 @@ Wants=network-online.target
 Type=oneshot
 ExecStart=/usr/local/lib/openvibe-link/update-link
 EOF
-		$SUDO sh -c "cat > /etc/systemd/system/openvibe-link-update.timer" <<'EOF'
+	cat > "$TMP/link-update.timer" <<'EOF'
 [Unit]
 Description=Keep OpenVibe Link current, every six hours
 
@@ -1678,13 +2309,21 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 EOF
-		$SUDO systemctl daemon-reload >/dev/null 2>&1
-		if $SUDO systemctl enable --now openvibe-link-update.timer >/dev/null 2>&1; then
-			say "keeps itself current: a timer installs each new release when nothing is running (--no-auto-update turns it off)"
+	$SUDO install -m 0644 "$TMP/link-update.service" /etc/systemd/system/openvibe-link-update.service || die "could not install the updater service"
+	$SUDO install -m 0644 "$TMP/link-update.timer" /etc/systemd/system/openvibe-link-update.timer || die "could not install the updater timer"
+	$SUDO systemctl daemon-reload >/dev/null 2>&1
+	# Keep recovery runnable even with ordinary automatic updates off.
+	if $SUDO systemctl enable --now openvibe-link-update.timer >/dev/null 2>&1; then
+		if [ "$AUTO_UPDATE" = 0 ]; then
+			say "automatic updates are off (--no-auto-update); the timer only checks unfinished recovery"
 		else
-			say "warning: the update timer could not be turned on; run this installer again to update"
+			say "the timer handles recovery and respects your saved automatic update setting"
 		fi
+	else
+		say "warning: the recovery and update timer could not be turned on"
 	fi
+	exec 9>&-
+	wait "$guard" || die "could not save update preferences"
 fi
 
 # ---- the one command: is it driving and streaming? ----

@@ -21,8 +21,12 @@ trap 'rm -rf "$T"' EXIT
 	printf '%s\n' 'set -eu' 'SUDO=""' \
 		"say() { printf '%s\\n' \"openvibe-link: \$*\"; }" \
 		"die() { printf '%s\\n' \"openvibe-link: error: \$*\" >&2; exit 1; }"
+	# install.sh makes its temp folder before the download steps (the release updater runs from it first): take
+	# those two lines too.
+	awk '/^TMP="\$\(mktemp -d\)"$/{print; getline; print; exit}' "$installer"
 	awk '/^# ---- download ----$/{f=1} /^# ---- service account/{exit} f' "$installer"
 } > "$T/steps.sh"
+grep -q '^TMP=' "$T/steps.sh" || fail "install.sh's temp folder was not found"
 grep -q '^BIN_NAME=' "$T/steps.sh" || fail "install.sh's download steps were not found"
 
 sums() { ( cd "$1" && sha256sum -- * > SHA256SUMS ); }
