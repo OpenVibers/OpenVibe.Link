@@ -649,6 +649,36 @@ class DeskPluginTest(unittest.TestCase):
         self.plugin.stop()
         self.assertFalse(made[1].alive())
 
+    def test_a_browser_desk_refuses_an_unknown_key_before_approval(self):
+        # A page presses only the keys it has. A name it has not ("Hello", "12", F20, hyper+s) is refused before the
+        # owner is asked, as on X11 and macOS, never approved and then refused; a key it has still asks first.
+        self.boot("ask", max_desks=1)
+        made = []
+
+        def factory(binary, profile, headless, env=None):
+            b = FakePageBrowser(binary, profile, headless, env)
+            made.append(b)
+            return b
+        self.plugin.browser_factory = factory
+        approvals = lambda: [m for m in self.out.msgs() if m.get("op") == "event" and m.get("name") == "approval"]
+        cid = self.cmd("desk", {"action": "start", "desk": "desk-a", "kind": "browser", "width": 1000, "height": 500})
+        if approvals():
+            self.plugin.on_approval(cid, True)
+        self.assertEqual(reply(self.out, cid)["op"], "ack")
+        asked = len(approvals())
+        for keys, code in [("Hello", "unsupported"), ("12", "unsupported"), ("F20", "unsupported"), ("hyper+s", "bad_value"),
+                           ("alt+alt+w", "bad_value"), ("cmd+meta+a", "bad_value")]:
+            r = reply(self.out, self.cmd("input", {"action": "key", "keys": keys, "desk": "desk-a"}))
+            self.assertEqual((r["op"], r["fault_code"]), ("nack", code), keys)
+        self.assertEqual(len(approvals()), asked, "refused before any approval")
+        self.assertEqual([c for b in made for c in b.calls if c[0] == "keys"], [], "nothing pressed")
+        cid = self.cmd("input", {"action": "key", "keys": "ctrl+Return", "desk": "desk-a"})
+        ev = self.out.wait_for(lambda m: m.get("op") == "event" and m.get("name") == "approval" and m.get("id") == cid)
+        self.assertIn("press ctrl+Return", ev["summary"])
+        self.plugin.on_approval(cid, True)
+        self.assertEqual(reply(self.out, cid)["op"], "ack")
+        self.assertEqual([c for b in made for c in b.calls if c[0] == "keys"], [("keys", "ctrl+Return")])
+
     def test_a_named_desk_scales_points_to_its_own_size(self):
         # A click on desk-a scales to desk-a's size, not to the private desk's (which may not even run).
         self.boot("trusted", max_desks=2)

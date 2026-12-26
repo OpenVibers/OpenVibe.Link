@@ -134,7 +134,8 @@ import urllib.parse
 from openvibe_plugin import Deferred, Fault, Plugin
 
 from . import support, watching
-from .browser import EXACT_HTTPS_ORIGIN, PROFILE_MAX_BYTES, KEY_CODES, TAB_HANDLE, Browser, BrowserError, find_binary, find_headless_shell, profile_bytes
+from .browser import (EXACT_HTTPS_ORIGIN, PROFILE_MAX_BYTES, KEY_CODES, TAB_HANDLE, Browser, BrowserError, find_binary,
+                      find_headless_shell, page_chord, profile_bytes)
 from .origins import OriginError, allowed as origins_allow, parse_origins
 from .curtain import (Curtain, EnvPrintDetector, Hotkey, PasswordFieldDetector, SecretFileDetector, SiteDetector,
                       _active_window, install_sigusr1)
@@ -255,6 +256,25 @@ CLICLICK_KEYS = {"return": "return", "enter": "enter", "escape": "esc", "esc": "
                  "delete": "fwd-delete", "space": "space", "up": "arrow-up", "down": "arrow-down", "left": "arrow-left",
                  "right": "arrow-right", "home": "home", "end": "end", "page_up": "page-up", "prior": "page-up",
                  "page_down": "page-down", "next": "page-down"}
+# The key names an X11 chord may use (lower case → the X keysym name xdotool is given). xdotool presses any keysym name
+# it knows, silently skips a name it does not ("Hello", "enter") and takes a number of two digits or more as a raw
+# keycode, so a word meant as text could press nothing or some other key after the owner approved it. Only these
+# names, single letters and digits, F1 to F24 and the modifiers pass, checked before any approval (as on macOS);
+# anything else is text, for action type.
+X11_KEYS = {"return": "Return", "enter": "Return", "kp_enter": "KP_Enter", "tab": "Tab", "backspace": "BackSpace",
+            "escape": "Escape", "esc": "Escape", "delete": "Delete", "insert": "Insert", "home": "Home", "end": "End",
+            "left": "Left", "up": "Up", "right": "Right", "down": "Down", "page_up": "Page_Up", "prior": "Prior",
+            "page_down": "Page_Down", "next": "Next", "space": "space", "menu": "Menu", "print": "Print",
+            "pause": "Pause", "caps_lock": "Caps_Lock", "num_lock": "Num_Lock", "scroll_lock": "Scroll_Lock",
+            "minus": "minus", "-": "minus", "underscore": "underscore", "_": "underscore", "equal": "equal",
+            "plus": "plus", "comma": "comma", "period": "period", "slash": "slash", "backslash": "backslash",
+            "semicolon": "semicolon", "apostrophe": "apostrophe", "grave": "grave", "bracketleft": "bracketleft",
+            "bracketright": "bracketright", "xf86audiomute": "XF86AudioMute", "xf86audioraisevolume": "XF86AudioRaiseVolume",
+            "xf86audiolowervolume": "XF86AudioLowerVolume", "xf86audioplay": "XF86AudioPlay",
+            "xf86audionext": "XF86AudioNext", "xf86audioprev": "XF86AudioPrev"}
+X11_KEYS.update({"f%d" % i: "F%d" % i for i in range(1, 25)})
+# MODIFIERS' names → xdotool's own (it knows ctrl, alt, shift, super and meta; cmd, option and win it would skip).
+X11_MODIFIERS = {"ctrl": "ctrl", "alt": "alt", "shift": "shift", "cmd": "super", "super": "super"}
 # A desk host serving other people (desk_isolation sandbox, Desks plan D5): each desk's browser runs under
 # `openvibe-link desk-sandbox`, which replaces Chrome's own sandbox (it cannot nest inside ours) and has no /dev/shm;
 # its profile and downloads live in the sandbox's /tmp, gone with the desk; its environment is only this.
@@ -266,7 +286,43 @@ SANDBOX_ENV = ("HOME=/tmp/desk", "TMPDIR=/tmp/desk", "PATH=/usr/bin:/bin", "LANG
 # No screen_stream: the live view goes to the machine owner's one stream, which is the host's operator's, not the
 # person's whose desk it is (a desk is seen there through screen, a picture answered to the command).
 SHARED_DESK_KINDS = frozenset({"screen", "input", "browser"})
+# The fields each of these kinds reads (plan item 13). Any other field is refused with bad_value before the command is
+# checked further, asked about or run, never ignored: a misspelled "max_widht", an "offest" or a "copilot" on a kind
+# that has none would otherwise run with the default the caller meant to change. OpenVibe.Bot's bot.command@1 takes a
+# subset of each (browser's routine, inputs, resume and confirm too, plan item 310); the rest (find, target, receipt,
+# copilot, input's seq, page_check's, the profile and blind-fill fields, browser's tab) are this plugin's own, sent by
+# the core or a local caller. A routine's "from" is not one: it is refused here like any other unknown field.
+KNOWN_FIELDS = {
+    "probe": frozenset({"target", "timeout_s"}),
+    "fs": frozenset({"op", "path", "offset", "length", "content_b64", "mode"}),
+    "screen": frozenset({"max_width", "find", "desk"}),
+    "input": frozenset({"action", "x", "y", "width", "height", "dy", "text", "keys", "target", "receipt", "copilot", "desk",
+                        "seq"}),
+    "browser": frozenset({"action", "url", "origins", "selector", "text", "key", "max_width", "widths", "themes", "shots",
+                          "profile", "site", "request_id", "origin", "username", "password", "code", "submit",
+                          "copilot", "desk", "tab", "routine", "inputs", "resume", "confirm"}),
+}
 
+
+
+def _x11_chord(keys):
+    """The chord xdotool is given for keys ("enter" → "Return", "cmd+s" → "super+s"), or a bad_value Fault when any
+    part names no key here: a word is text to type, never a key name xdotool would skip or read as a keycode."""
+    parts = keys.split("+")
+    if not 1 <= len(parts) <= 5 or "" in parts:
+        raise Fault("bad_value", "keys is one key or chord of up to five parts, for example Return or ctrl+s (plus is \"plus\")")
+    mods = [X11_MODIFIERS.get(MODIFIERS.get(p.lower(), "")) for p in parts[:-1]]
+    if None in mods:
+        raise Fault("bad_value", "unknown modifier in %s" % keys)
+    key = parts[-1]
+    if len(key) == 1 and key.isalnum():
+        named = key
+    else:
+        low = key.lower()
+        named = X11_KEYS.get(low) or X11_MODIFIERS.get(MODIFIERS.get(low, ""))
+        if named is None:
+            raise Fault("bad_value", "no key is named %s; to write text, use action type" % key)
+    return "+".join(mods + [named])
 
 
 def _parse_notify_send(out):
@@ -1169,6 +1225,7 @@ class Computer(Plugin):
         v = cmd.value
         if not isinstance(v, dict):
             raise Fault("bad_value", "value must be an object")
+        self._known_fields(cmd.kind, v)   # before the desk is looked up, the owner is asked or anything runs
         level = self.effective_level()
         if self._shared():
             self._shared_check(cmd.kind, v)
@@ -1264,6 +1321,19 @@ class Computer(Plugin):
             run, summary = self._exec_op(cmd, v, level)
             return self._act(cmd, level, run, summary, threaded=True)
         raise Fault("unsupported", "kind %s not supported" % cmd.kind)
+
+    @staticmethod
+    def _known_fields(kind, v):
+        """Refuse a probe, fs, input, screen or browser command that carries a field its kind does not read, naming
+        the field (escaped, at most three). The field's name is checked only, never its value, so a refused secret
+        (a blind fill's password sent to the wrong kind) is not repeated in the answer."""
+        known = KNOWN_FIELDS.get(kind)
+        if known is None:
+            return
+        unknown = sorted(str(k) for k in v if k not in known)
+        if unknown:
+            named = ", ".join(_plain(k)[:40] for k in unknown[:3]) + (" …" if len(unknown) > 3 else "")
+            raise Fault("bad_value", "%s does not take %s: it takes %s" % (kind, named, ", ".join(sorted(known))))
 
     def _shared_check(self, kind, v):
         """On a desk host for other people: browser desks (started without a kept profile) and the commands that act on
@@ -3282,6 +3352,15 @@ class Computer(Plugin):
             keys = v.get("keys")
             if not isinstance(keys, str) or not keys or len(keys) > 64 or not set(keys) <= KEYS_OK or keys.startswith("-"):
                 raise Fault("bad_value", "keys is one key or chord, for example Return or ctrl+s")
+            if tool == "xdotool":
+                _x11_chord(keys)   # an unknown name is refused here, before any approval, not skipped by xdotool
+            elif tool == "cliclick":
+                self._input_argv(tool, action, None, v)   # the same for macOS: refused before the approval
+            elif tool == "page":
+                try:
+                    page_chord(keys)   # and for a browser desk's page, which presses only the keys it has
+                except BrowserError as e:
+                    raise Fault(e.code, e.message)
 
         def run():
             nonlocal point
@@ -3362,7 +3441,8 @@ class Computer(Plugin):
                 # A person may be typing a sign-in on this desk. Keep neither text nor a password digest in history.
                 summary = "type %d characters%s" % (len(text), where)
         elif action == "key":
-            summary = "press %s%s" % (_plain(v["keys"]), where)
+            pressed = _x11_chord(v["keys"]) if tool == "xdotool" else v["keys"]
+            summary = "press %s%s%s" % (_plain(v["keys"]), " (%s)" % pressed if pressed != v["keys"] else "", where)
         elif action == "scroll":
             summary = "scroll %s %d%s" % ("up" if v["dy"] < 0 else "down", abs(v["dy"]), where)
         elif target is not None:
@@ -3459,7 +3539,7 @@ class Computer(Plugin):
                 return ["xdotool"] + move + ["click", "--repeat", str(abs(v["dy"])), "4" if v["dy"] < 0 else "5"]
             if action == "type":
                 return ["xdotool", "type", "--delay", "12", "--", v["text"]]
-            return ["xdotool", "key", "--", v["keys"]]
+            return ["xdotool", "key", "--", _x11_chord(v["keys"])]
         # cliclick (macOS): c: click, dc: double, rc: right, m: move, t: type, kd/ku: modifier down/up, kp: a named key.
         if action in POINT_ACTIONS:
             verb = {"move": "m", "click": "c", "double_click": "dc", "right_click": "rc"}[action]

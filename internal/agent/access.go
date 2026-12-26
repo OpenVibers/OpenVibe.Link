@@ -414,9 +414,10 @@ func (n *Agent) machineUse(raw json.RawMessage) localctl.Response {
 	if len(args.Data) == 0 {
 		args.Data = json.RawMessage(`{}`)
 	}
+	level := ""
 	if args.Scope == "computer" {
-		var object map[string]any
-		if json.Unmarshal(args.Data, &object) != nil || object == nil {
+		var ok bool
+		if level, args.Data, ok = computerRelayData(args.Data); !ok {
 			return localctl.Response{Error: "a computer action must be a JSON object"}
 		}
 	}
@@ -477,7 +478,6 @@ func (n *Agent) machineUse(raw json.RawMessage) localctl.Response {
 	}
 	body := map[string]any{"id": bodyID, "action": args.Action, "data": args.Data}
 	if args.Scope == "computer" {
-		level := requestedComputerLevel(args.Data)
 		body["level"] = level
 	}
 	bodyJSON, err := json.Marshal(body)
@@ -566,6 +566,19 @@ func requestedComputerLevel(raw json.RawMessage) string {
 		return object.Level
 	}
 	return "ask"
+}
+
+// computerRelayData splits the level a caller asks for out of a computer action's data. The level travels beside the
+// data in the relay body, where the target checks it against its own; the data goes to the computer plugin, which
+// refuses any field its kind does not read (plan item 13), so "level" must not stay in it. The level is read as
+// requestedComputerLevel reads it and taken out as withoutRelayLevel does (any letter case, as encoding/json matches
+// it), so the sender and the target agree on what the level was. ok is false when the data is not a JSON object.
+func computerRelayData(raw json.RawMessage) (level string, data json.RawMessage, ok bool) {
+	var object map[string]json.RawMessage
+	if json.Unmarshal(raw, &object) != nil || object == nil {
+		return "", raw, false
+	}
+	return requestedComputerLevel(raw), withoutRelayLevel(raw), true
 }
 
 // withoutRelayLevel is a relayed computer action's data without the level the sender put in it (requestedComputerLevel
@@ -805,6 +818,7 @@ func (n *Agent) dispatchRelay(session *machineRelay, scope string, request relay
 		}
 		value := request.Data
 		if scope == "computer" {
+			// A Link from before plan item 13 also leaves the level in the data; the plugin would refuse it there.
 			value = withoutRelayLevel(value)
 		}
 		n.mu.Lock()
