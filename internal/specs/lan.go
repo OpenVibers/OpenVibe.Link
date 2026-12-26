@@ -117,3 +117,6 @@ func lanAddresses() []string {
 	}
 	return lanFrom(list)
 }
+
+// LAN is this machine's addresses on its own networks now: the list Read reports, without the rest of the machine.
+func LAN() []string { return lanAddresses() }
