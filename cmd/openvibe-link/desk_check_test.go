@@ -324,7 +324,9 @@ func TestDeskCheckUnderTheLinkService(t *testing.T) {
 	unit := filepath.Join(t.TempDir(), "openvibe-link.service")
 	serviceFor := func(home string) {
 		t.Helper()
-		body := "[Service]\nExecStart=/usr/local/bin/openvibe-link \"run\" \"--home\" \"" + home + "\"\nUser=you\n"
+		// systemd reads a backslash inside quotes as an escape, so a unit names a Windows temp folder with each one doubled.
+		quoted := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(home)
+		body := "[Service]\nExecStart=/usr/local/bin/openvibe-link \"run\" \"--home\" \"" + quoted + "\"\nUser=you\n"
 		if err := os.WriteFile(unit, []byte(body), 0o644); err != nil {
 			t.Fatal(err)
 		}

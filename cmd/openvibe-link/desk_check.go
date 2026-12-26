@@ -369,13 +369,15 @@ func pluginWord(v any, fallback string) (string, bool) {
 }
 
 // onPath is shutil.which(name) != None on a PATH of the plugin's own (its env entries replace the Link's PATH): an
-// executable file, not a folder, in one of its folders.
+// executable file, not a folder, in one of its folders. Windows keeps no execute bits (Go reports none), so there any
+// regular file counts.
 func onPath(name, path string) bool {
 	for _, dir := range filepath.SplitList(path) {
 		if dir == "" {
 			continue
 		}
-		if fi, err := os.Stat(filepath.Join(dir, name)); err == nil && fi.Mode().IsRegular() && fi.Mode()&0o111 != 0 {
+		fi, err := os.Stat(filepath.Join(dir, name))
+		if err == nil && fi.Mode().IsRegular() && (runtime.GOOS == "windows" || fi.Mode()&0o111 != 0) {
 			return true
 		}
 	}
