@@ -86,12 +86,46 @@ type Service struct {
 	clipKnown  string
 	// holds are the manual clipboard transfers running in the window, by id.
 	holds map[string]clipboardHold
+	// writeSeq counts the clipboard writes Link announced (the daemon's own and each window Accept's), and
+	// daemonWriting the daemon's that are still between their count and their check. A change count moved by any write,
+	// so a write that overlapped another one cannot tell whose change it saw, and is never a yes.
+	writeSeq      uint64
+	daemonWriting int
 }
 
 // clipboardHold is one manual transfer's pause: until is when its lease ends, limit when it ends however it is renewed.
 type clipboardHold struct {
 	until, limit time.Time
+	// marked says the window is about to write clipboard text in this hold; before and countErr are the change count
+	// read just then (countErr set when the clipboard keeps none or it could not be read).
+	marked   bool
+	before   uint64
+	countErr error
+	// seq is writeSeq when the write was announced; shared says another write was already on its way then, and open
+	// that this one has not been checked yet (so a write announced meanwhile overlaps it).
+	seq    uint64
+	shared bool
+	open   bool
 }
+
+// ErrHoldEnded is returned when a clipboard hold already ended, so a late check cannot finish anything.
+var ErrHoldEnded = errors.New("this clipboard transfer already ended")
+
+// errNotMarked is returned when the window checks a write it never announced.
+var errNotMarked = errors.New("the clipboard was not read before this write")
+
+// ErrClipboardUnchecked is returned when Link has no way to look at this clipboard (no change count, and the text cannot
+// be read back, as on a Linux desktop without wl-clipboard, xclip or xsel). It is not a yes: the window saves the text
+// as a file instead, rather than asking the person to try again forever.
+// The window's panel knows it by its Unchecked method, so it needs no import of this package.
+var ErrClipboardUnchecked error = uncheckedError{}
+
+type uncheckedError struct{}
+
+func (uncheckedError) Error() string {
+	return "Link cannot read this computer's clipboard to check the write"
+}
+func (uncheckedError) Unchecked() bool { return true }
 
 func NewService(opt ServiceOptions) *Service {
 	if opt.Log == nil {
@@ -255,10 +289,12 @@ func (s *Service) handle(ctx context.Context, settings Settings, item waiting) {
 			s.fail(item, "Copied text from another machine was too large to put on this clipboard.")
 			return
 		}
-		if s.clipboardHeld() {
+		seq, shared, ok := s.beginDaemonWrite()
+		if !ok {
 			// Left unmarked: the next poll after the manual transfer puts it on the clipboard.
 			return
 		}
+		defer s.endDaemonWrite()
 		text := string(packed.Data)
 		before, countErr := ReadChangeCount(ctx, s.opt.Clipboard)
 		if s.clipboardHeld() {
@@ -275,8 +311,8 @@ func (s *Service) handle(ctx context.Context, settings Settings, item waiting) {
 		s.mu.Lock()
 		s.clipKnown = text
 		s.mu.Unlock()
-		if !s.landed(ctx, text, before, countErr) {
-			// The sender keeps waiting and the item stays in the window, rather than being reported as delivered.
+		if !s.landed(ctx, text, before, countErr) || s.writeShared(seq, shared) {
+			// A window Accept that wrote at the same time may have made the change seen here. Either way the sender keeps waiting and the item stays in the window, rather than being reported as delivered.
 			s.opt.Log.Warn("copied text did not reach the clipboard", "id", item.id)
 			s.inspect(item, settings)
 			return
@@ -350,13 +386,61 @@ func (s *Service) fail(item waiting, text string) {
 // landed says whether a write reached the clipboard: its change count advanced past the one read before the write.
 // A clipboard without a change count (X11 and Wayland tools) has to read the text back instead.
 func (s *Service) landed(ctx context.Context, text string, before uint64, countErr error) bool {
+	landed, _ := s.check(ctx, text, before, countErr)
+	return landed
+}
+
+// check is landed, and also says whether Link could look at all: false when the clipboard keeps no count and its text
+// cannot be read back.
+func (s *Service) check(ctx context.Context, text string, before uint64, countErr error) (landed, checked bool) {
 	if countErr == nil {
 		after, err := ReadChangeCount(ctx, s.opt.Clipboard)
 		// A count that wrapped around still differs, so "advanced" is any change.
-		return err == nil && after != before
+		return err == nil && after != before, true
 	}
 	got, err := s.opt.Clipboard.Read(ctx)
-	return err == nil && got == text
+	if err != nil {
+		return false, false
+	}
+	return got == text, true
+}
+
+// beginDaemonWrite announces the daemon's own clipboard write, unless a hold is running (ok false then).
+func (s *Service) beginDaemonWrite() (seq uint64, shared, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneHoldsLocked()
+	if len(s.holds) > 0 {
+		return 0, false, false
+	}
+	s.writeSeq++
+	shared = s.openWritesLocked("") > 0
+	s.daemonWriting++
+	return s.writeSeq, shared, true
+}
+
+func (s *Service) endDaemonWrite() {
+	s.mu.Lock()
+	s.daemonWriting--
+	s.mu.Unlock()
+}
+
+// writeShared says whether another write was on its way when this one was announced, or was announced since.
+func (s *Service) writeShared(seq uint64, shared bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return shared || s.writeSeq != seq
+}
+
+// openWritesLocked counts the announced writes not checked yet, but for the one in hold except.
+func (s *Service) openWritesLocked(except string) int {
+	n := s.daemonWriting
+	for id, hold := range s.holds {
+		if id != except && hold.open {
+			n++
+		}
+	}
+	return n
 }
 
 // HoldClipboard pauses automatic clipboard sync while the window moves clipboard text by hand, so the daemon neither
@@ -396,6 +480,75 @@ func (s *Service) RenewClipboard(id string) bool {
 	}
 	s.holds[id] = hold
 	return true
+}
+
+// MarkClipboard is called by the window inside its hold, just before it writes received text to the clipboard itself:
+// it reads the change count then, so ClipboardLanded can tell whether that write reached the clipboard.
+func (s *Service) MarkClipboard(ctx context.Context, id string) error {
+	s.mu.Lock()
+	s.pruneHoldsLocked()
+	hold, ok := s.holds[id]
+	if !ok {
+		s.mu.Unlock()
+		return ErrHoldEnded
+	}
+	// Announced before the count is read, so a write that starts while it is read overlaps this one.
+	s.writeSeq++
+	hold.marked, hold.seq, hold.shared, hold.open = false, s.writeSeq, s.openWritesLocked(id) > 0, true
+	s.holds[id] = hold
+	s.mu.Unlock()
+	before, countErr := ReadChangeCount(ctx, s.opt.Clipboard)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneHoldsLocked()
+	hold, ok = s.holds[id]
+	if !ok {
+		return ErrHoldEnded
+	}
+	hold.marked, hold.before, hold.countErr = true, before, countErr
+	s.holds[id] = hold
+	return nil
+}
+
+// ClipboardLanded says whether the window's own write of text reached the clipboard, by the same rule the daemon uses
+// for its own writes (landed). It is fenced by the hold: once the hold ended, the daemon may have written the clipboard
+// itself, so a check that ends after that is ErrHoldEnded and never a yes.
+func (s *Service) ClipboardLanded(ctx context.Context, id, text string) (bool, error) {
+	s.mu.Lock()
+	s.pruneHoldsLocked()
+	hold, ok := s.holds[id]
+	s.mu.Unlock()
+	if !ok {
+		return false, ErrHoldEnded
+	}
+	if !hold.marked {
+		return false, errNotMarked
+	}
+	if s.opt.Clipboard == nil {
+		return false, nil
+	}
+	landed, checked := s.check(ctx, text, hold.before, hold.countErr)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneHoldsLocked()
+	current, ok := s.holds[id]
+	if !ok {
+		return false, ErrHoldEnded
+	}
+	current.open = false
+	s.holds[id] = current
+	if hold.shared || s.writeSeq != hold.seq {
+		// Another write was on its way while this one was: the change seen may be that one's.
+		return false, nil
+	}
+	if !checked {
+		return false, ErrClipboardUnchecked
+	}
+	if landed {
+		// Received text, not a copy made here: the sync after the hold must not send it back out.
+		s.clipKnown, s.clipLast = text, text
+	}
+	return landed, nil
 }
 
 // ReleaseClipboard ends one hold. It is fenced by id: a late release of a hold that already ran out, or of another

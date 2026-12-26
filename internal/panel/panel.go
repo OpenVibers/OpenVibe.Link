@@ -238,6 +238,13 @@ type Options struct {
 	SendClipboardHold    func() (string, error)
 	SendClipboardRenew   func(id string) bool
 	SendClipboardRelease func(id string) bool
+	// SendClipboardBefore reads the clipboard's change count inside that hold just before the window writes received
+	// text, and SendClipboardLanded says whether that write reached the clipboard; both fail with send.ErrHoldEnded
+	// once the hold ended. The window finishes a received clipboard item only on a yes. An error with an Unchecked
+	// method that says true (send.ErrClipboardUnchecked) means Link cannot look at this clipboard at all: the answer
+	// is then "checked": false, and the window saves the text as a file instead of asking for another try.
+	SendClipboardBefore func(id string) error
+	SendClipboardLanded func(id, text string) (bool, error)
 	// OnPageView, when set, is told after the panel page itself (GET /panel/) has been served. Static assets,
 	// HEAD requests and API calls do not count as a page view; a failure here never affects the response.
 	OnPageView func(method, path string, status int, bytes int64, duration time.Duration)
@@ -596,6 +603,42 @@ func (s *Server) api() http.Handler {
 				return
 			}
 			writeJSON(w, http.StatusCreated, map[string]string{"hold": id})
+		case strings.HasPrefix(path, "send/clipboard-hold/") && strings.HasSuffix(path, "/before") && r.Method == http.MethodPost:
+			id := strings.TrimSuffix(strings.TrimPrefix(path, "send/clipboard-hold/"), "/before")
+			if id == "" || strings.Contains(id, "/") || s.opt.SendClipboardBefore == nil {
+				writeJSON(w, http.StatusNotFound, errBody("this clipboard transfer already ended"))
+				return
+			}
+			if err := s.opt.SendClipboardBefore(id); err != nil {
+				writeJSON(w, http.StatusNotFound, errBody(err.Error()))
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case strings.HasPrefix(path, "send/clipboard-hold/") && strings.HasSuffix(path, "/landed") && r.Method == http.MethodPost:
+			id := strings.TrimSuffix(strings.TrimPrefix(path, "send/clipboard-hold/"), "/landed")
+			var body struct {
+				Text *string `json:"text"`
+			}
+			if !decode(w, r, &body) || body.Text == nil {
+				writeJSON(w, http.StatusBadRequest, errBody("text is the clipboard text the window wrote"))
+				return
+			}
+			if id == "" || strings.Contains(id, "/") || s.opt.SendClipboardLanded == nil {
+				writeJSON(w, http.StatusNotFound, errBody("this clipboard transfer already ended"))
+				return
+			}
+			landed, err := s.opt.SendClipboardLanded(id, *body.Text)
+			var unchecked interface{ Unchecked() bool }
+			if errors.As(err, &unchecked) && unchecked.Unchecked() {
+				writeJSON(w, http.StatusOK, map[string]bool{"landed": false, "checked": false})
+				return
+			}
+			if err != nil {
+				// An ended hold or a write never announced is never a yes: the item stays waiting.
+				writeJSON(w, http.StatusConflict, errBody(err.Error()))
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]bool{"landed": landed})
 		case strings.HasPrefix(path, "send/clipboard-hold/") && r.Method == http.MethodPost:
 			id := strings.TrimPrefix(path, "send/clipboard-hold/")
 			if id == "" || strings.Contains(id, "/") || s.opt.SendClipboardRenew == nil || !s.opt.SendClipboardRenew(id) {

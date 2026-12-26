@@ -89,15 +89,26 @@ type fakeClipboard struct {
 	lose   bool
 	// onRead runs while the clipboard is read, as the window acting in the middle of that read.
 	onRead func()
+	// onWrite runs while a write is still on its way, as the window acting in the middle of it.
+	onWrite func()
+	// readErr makes every read fail, as a Linux desktop without wl-clipboard, xclip or xsel.
+	readErr error
 }
 
 func (f *fakeClipboard) Read(context.Context) (string, error) {
 	if f.onRead != nil {
 		f.onRead()
 	}
+	if f.readErr != nil {
+		return "", f.readErr
+	}
 	return f.text, nil
 }
 func (f *fakeClipboard) Write(_ context.Context, text string) error {
+	if hook := f.onWrite; hook != nil {
+		f.onWrite = nil
+		hook()
+	}
 	f.writes = append(f.writes, text)
 	if !f.lose {
 		f.text = text
@@ -659,5 +670,236 @@ func TestHoldTakenBeforeAWriteStopsIt(t *testing.T) {
 	service.poll(ctx)
 	if len(clip.writes) != 1 || len(relay.completed) != 1 {
 		t.Fatalf("after the hold: wrote %v completed %v", clip.writes, relay.completed)
+	}
+}
+
+// The window's own Accept writes received text with the browser and finishes the item only on the daemon's yes. A
+// write the browser called done but that never reached the clipboard is a no, even when the clipboard already showed
+// that text; a check of a write never announced, or announced in another hold, is never a yes.
+func TestWindowAcceptFinishesOnlyWhenTheClipboardChanged(t *testing.T) {
+	ctx := context.Background()
+	clip := &countingClipboard{fakeClipboard: fakeClipboard{text: "hello"}, count: 7}
+	service := NewService(ServiceOptions{Clipboard: clip})
+	hold, err := service.HoldClipboard()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _ := service.HoldClipboard()
+	if ok, err := service.ClipboardLanded(ctx, hold, "hello"); ok || !errors.Is(err, errNotMarked) {
+		t.Fatalf("a write never announced: %v, %v", ok, err)
+	}
+	if err := service.MarkClipboard(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := service.ClipboardLanded(ctx, hold, "hello"); ok || !errors.Is(err, errNotMarked) {
+		t.Fatalf("a write announced in another hold: %v, %v", ok, err)
+	}
+	// That other write was never checked; until its hold ends it may still land, and would overlap the ones below.
+	service.ReleaseClipboard(other)
+	if err := service.MarkClipboard(ctx, hold); err != nil {
+		t.Fatal(err)
+	}
+	clip.lose = true
+	_ = clip.Write(ctx, "hello") // the browser's write, lost
+	if ok, err := service.ClipboardLanded(ctx, hold, "hello"); ok || err != nil {
+		t.Fatalf("a lost write with the same text on the clipboard: %v, %v", ok, err)
+	}
+	if err := service.MarkClipboard(ctx, hold); err != nil {
+		t.Fatal(err)
+	}
+	clip.lose = false
+	_ = clip.Write(ctx, "hello")
+	if ok, err := service.ClipboardLanded(ctx, hold, "hello"); !ok || err != nil {
+		t.Fatalf("a write that advanced the count: %v, %v", ok, err)
+	}
+
+	// A count that cannot be read after the write is a no, not a yes.
+	failing := &countingClipboard{fakeClipboard: fakeClipboard{text: "old"}, countErr: errors.New("osascript timed out")}
+	service = NewService(ServiceOptions{Clipboard: failing})
+	hold, _ = service.HoldClipboard()
+	if err := service.MarkClipboard(ctx, hold); err != nil {
+		t.Fatal(err)
+	}
+	_ = failing.Write(ctx, "new")
+	if ok, err := service.ClipboardLanded(ctx, hold, "new"); ok || err != nil {
+		t.Fatalf("an unreadable count after the write: %v, %v", ok, err)
+	}
+
+	// Without a count (X11, Wayland) the text has to read back the same.
+	plain := &fakeClipboard{text: "old", lose: true}
+	service = NewService(ServiceOptions{Clipboard: plain})
+	hold, _ = service.HoldClipboard()
+	if err := service.MarkClipboard(ctx, hold); err != nil {
+		t.Fatal(err)
+	}
+	_ = plain.Write(ctx, "new")
+	if ok, _ := service.ClipboardLanded(ctx, hold, "new"); ok {
+		t.Fatal("a lost write read back as landed")
+	}
+	plain.lose = false
+	_ = plain.Write(ctx, "new")
+	if ok, err := service.ClipboardLanded(ctx, hold, "new"); !ok || err != nil {
+		t.Fatalf("a write that reads back: %v, %v", ok, err)
+	}
+}
+
+// Once the window's hold ended, the daemon's own sync may write the clipboard and advance the count: a check that
+// arrives late, or that was still reading when the hold ended, is ErrHoldEnded and never finishes the item.
+func TestWindowAcceptCheckIsFencedByItsHold(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1_800_000_000, 0)
+	clip := &countingClipboard{fakeClipboard: fakeClipboard{text: "old"}, count: 1}
+	service := NewService(ServiceOptions{Clipboard: clip, Now: func() time.Time { return now }})
+
+	hold, _ := service.HoldClipboard()
+	if err := service.MarkClipboard(ctx, hold); err != nil {
+		t.Fatal(err)
+	}
+	_ = clip.Write(ctx, "new")
+	now = now.Add(clipboardHoldLease)
+	if ok, err := service.ClipboardLanded(ctx, hold, "new"); ok || !errors.Is(err, ErrHoldEnded) {
+		t.Fatalf("a check after the hold ended: %v, %v", ok, err)
+	}
+	if err := service.MarkClipboard(ctx, hold); !errors.Is(err, ErrHoldEnded) {
+		t.Fatalf("announcing a write in an ended hold: %v", err)
+	}
+
+	hold, _ = service.HoldClipboard()
+	if err := service.MarkClipboard(ctx, hold); err != nil {
+		t.Fatal(err)
+	}
+	_ = clip.Write(ctx, "newer")
+	clip.onCount = func() { now = now.Add(clipboardHoldLease) } // the hold runs out while the count is read
+	if ok, err := service.ClipboardLanded(ctx, hold, "newer"); ok || !errors.Is(err, ErrHoldEnded) {
+		t.Fatalf("a check whose hold ended while it read: %v, %v", ok, err)
+	}
+
+	clip.onCount = nil
+	hold, _ = service.HoldClipboard()
+	clip.onCount = func() { service.ReleaseClipboard(hold) } // released while the count before the write is read
+	if err := service.MarkClipboard(ctx, hold); !errors.Is(err, ErrHoldEnded) {
+		t.Fatalf("a write announced while its hold was released: %v", err)
+	}
+}
+
+// Two Accepts in the window at once each announce a write and each ask. When only the first write lands, the count
+// moved for both: the second must not take the first one's change as its own and tell its sender the text arrived.
+// Neither check can tell the two writes apart, so neither is a yes; the same Accept alone afterwards is.
+func TestTwoWindowAcceptsAtOnceDoNotTakeEachOthersChange(t *testing.T) {
+	ctx := context.Background()
+	clip := &countingClipboard{fakeClipboard: fakeClipboard{text: "old"}, count: 5}
+	service := NewService(ServiceOptions{Clipboard: clip})
+	first, _ := service.HoldClipboard()
+	second, _ := service.HoldClipboard()
+	if err := service.MarkClipboard(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.MarkClipboard(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	_ = clip.Write(ctx, "one") // the first Accept's write lands
+	clip.lose = true
+	_ = clip.Write(ctx, "two") // the second Accept's write is lost
+	if ok, err := service.ClipboardLanded(ctx, second, "two"); ok || err != nil {
+		t.Fatalf("the second Accept took the first one's change: %v, %v", ok, err)
+	}
+	if ok, err := service.ClipboardLanded(ctx, first, "one"); ok || err != nil {
+		t.Fatalf("a write that overlapped another one was a yes: %v, %v", ok, err)
+	}
+	service.ReleaseClipboard(first)
+	service.ReleaseClipboard(second)
+
+	// Announced after the other one already asked: the two did not overlap, and each answer is its own.
+	clip.lose = false
+	first, _ = service.HoldClipboard()
+	_ = service.MarkClipboard(ctx, first)
+	_ = clip.Write(ctx, "one")
+	if ok, err := service.ClipboardLanded(ctx, first, "one"); !ok || err != nil {
+		t.Fatalf("a write alone: %v, %v", ok, err)
+	}
+	second, _ = service.HoldClipboard()
+	_ = service.MarkClipboard(ctx, second)
+	clip.lose = true
+	_ = clip.Write(ctx, "two")
+	if ok, err := service.ClipboardLanded(ctx, second, "two"); ok || err != nil {
+		t.Fatalf("a lost write after another one: %v, %v", ok, err)
+	}
+}
+
+// The daemon's own write and a window Accept can still cross: the daemon checked that no hold was running, and the
+// window took one and announced its write while the daemon's write was on its way. Each count change could be the
+// other's, so neither the window nor the daemon finishes its item on it.
+func TestDaemonAndWindowWritesAtOnceDoNotTakeEachOthersChange(t *testing.T) {
+	ctx := context.Background()
+	key := serviceKey(t)
+
+	// The daemon's write lands, the window's is lost: the window must not say its text arrived.
+	relay := clipboardItem(t, key, "from the desktop")
+	clip := &countingClipboard{fakeClipboard: fakeClipboard{text: "before"}, count: 7}
+	service, _ := serviceFor(t, key, relay, nil, Settings{Clipboard: true}, clip)
+	var hold string
+	clip.onWrite = func() {
+		hold, _ = service.HoldClipboard()
+		if err := service.MarkClipboard(ctx, hold); err != nil {
+			t.Error(err)
+		}
+	}
+	service.poll(ctx)
+	if hold == "" || len(clip.writes) != 1 {
+		t.Fatalf("hold %q writes %v", hold, clip.writes)
+	}
+	clip.lose = true
+	_ = clip.Write(ctx, "from the window") // the window's write, lost
+	if ok, err := service.ClipboardLanded(ctx, hold, "from the window"); ok || err != nil {
+		t.Fatalf("the window took the daemon's change as its own: %v, %v", ok, err)
+	}
+
+	// The window's write lands, the daemon's is lost: the daemon must not finish its item.
+	relay = clipboardItem(t, key, "from the desktop")
+	clip = &countingClipboard{fakeClipboard: fakeClipboard{text: "before"}, count: 7}
+	service, _ = serviceFor(t, key, relay, nil, Settings{Clipboard: true}, clip)
+	clip.onWrite = func() {
+		hold, _ := service.HoldClipboard()
+		_ = service.MarkClipboard(ctx, hold)
+		_ = clip.Write(ctx, "from the window") // lands
+		clip.lose = true                       // and the daemon's own write, still on its way, is lost
+	}
+	service.poll(ctx)
+	if len(relay.completed) != 0 {
+		t.Fatalf("the daemon finished its item on the window's change: completed %v, clipboard %q", relay.completed, clip.text)
+	}
+}
+
+// On a Linux desktop without wl-clipboard, xclip or xsel Link cannot look at the clipboard at all. The window's
+// Accept is then told the write was not checked (so it saves the text as a file, which finishes the item honestly),
+// not "try again", which would leave the item waiting however often the person clicks.
+func TestWindowAcceptWithAClipboardLinkCannotReadIsUnchecked(t *testing.T) {
+	ctx := context.Background()
+	clip := &fakeClipboard{readErr: errors.New("wl-clipboard or xclip is not available on this computer")}
+	service := NewService(ServiceOptions{Clipboard: clip})
+	hold, _ := service.HoldClipboard()
+	if err := service.MarkClipboard(ctx, hold); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := service.ClipboardLanded(ctx, hold, "hello"); ok || !errors.Is(err, ErrClipboardUnchecked) {
+		t.Fatalf("a clipboard Link cannot read: %v, %v", ok, err)
+	}
+	// The window's panel knows this answer by its Unchecked method, without importing this package.
+	var unchecked interface{ Unchecked() bool }
+	if !errors.As(ErrClipboardUnchecked, &unchecked) || !unchecked.Unchecked() {
+		t.Fatal("ErrClipboardUnchecked does not say Unchecked to the panel")
+	}
+	// Once the hold ended it is still never more than ErrHoldEnded.
+	service.ReleaseClipboard(hold)
+	if ok, err := service.ClipboardLanded(ctx, hold, "hello"); ok || !errors.Is(err, ErrHoldEnded) {
+		t.Fatalf("after the hold: %v, %v", ok, err)
+	}
+	// A clipboard with a count whose read after the write fails stays a plain no: that one is worth another try.
+	counting := &countingClipboard{fakeClipboard: fakeClipboard{text: "old"}, countErr: errors.New("osascript timed out")}
+	service = NewService(ServiceOptions{Clipboard: counting})
+	hold, _ = service.HoldClipboard()
+	_ = service.MarkClipboard(ctx, hold)
+	if ok, err := service.ClipboardLanded(ctx, hold, "new"); ok || err != nil {
+		t.Fatalf("an unreadable count after the write: %v, %v", ok, err)
 	}
 }
