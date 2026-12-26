@@ -201,6 +201,14 @@ type Agent struct {
 // ErrQuit is what Run returns after `openvibe-link quit`: every actuator stopped, nothing latched, the process may exit.
 var ErrQuit = errors.New("quit by its owner")
 
+// The command answer cache (dedup): every command's answer, its data included, is kept in memory so a resent id gets
+// the same answer and never runs twice. An answer older than commandAnswerTTL, or past the newest commandAnswersKept,
+// is dropped when the next command arrives.
+const (
+	commandAnswersKept = 4096
+	commandAnswerTTL   = 10 * time.Minute
+)
+
 // InputGuard is how long after an input command `approve` stays refused.
 const InputGuard = 2 * time.Second
 
@@ -277,7 +285,7 @@ func New(opt Options) (*Agent, error) {
 	}
 	panelOff, panelFirst := loadPanel(opt.Paths.StateDir, opt.Creds != nil)
 	panelClipboard, panelAutoAccept := loadPanelSettings(opt.Paths.StateDir)
-	n := &Agent{opt: opt, log: opt.Log, analytics: reporter, latch: latch, dedup: safety.NewDedup(4096, 10*time.Minute),
+	n := &Agent{opt: opt, log: opt.Log, analytics: reporter, latch: latch, dedup: safety.NewDedup(commandAnswersKept, commandAnswerTTL),
 		jobs: newJobs(nil), telemetry: map[string]map[string]any{}, telemMS: 500, approvals: map[string]Approval{}, inputs: map[string]bool{},
 		panelOff: panelOff, panelFirst: panelFirst, panelClipboard: panelClipboard, panelAutoAccept: panelAutoAccept, localAgents: loadLocalAgents(opt.Paths.StateDir), relayWaiting: map[string]chan relayReply{}, relayOpening: map[string]chan relayOpened{}, relaySessions: map[string]*machineRelay{}, relaySources: map[string]relaySource{}, agentResults: map[string]chan string{}, remoteJobs: map[string]string{}}
 	home, _ := os.UserHomeDir()
@@ -625,7 +633,10 @@ func (n *Agent) applyConfig(c protocol.Config) {
 		}
 	}
 	first := !n.configured
+	// The roles change with the flag that says they are this connection's: the window never shows the last
+	// connection's roles as current while the first status and the stop state go out.
 	n.configured = true
+	n.roles = append([]string(nil), c.Roles...)
 	n.mu.Unlock()
 	if first {
 		n.sendStatus()
@@ -645,7 +656,6 @@ func (n *Agent) applyConfig(c protocol.Config) {
 		"allowed", c.AllowedCommands, "estop_latched", c.EstopLatched)
 	n.mu.Lock()
 	n.voiceOn, n.callWord = c.Voice, c.CallWord
-	n.roles = append([]string(nil), c.Roles...)
 	n.mu.Unlock()
 	n.tellVoice(nil)
 	n.applyRoles(c.Roles)
