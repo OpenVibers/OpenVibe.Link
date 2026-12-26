@@ -83,6 +83,9 @@ type panelSend struct {
 	accept   func(string) (string, error)
 	decline  func(string) error
 	complete func(string) error
+	hold     func() (string, error)
+	renew    func(string) bool
+	release  func(string) bool
 }
 
 func (n *Agent) panelSendOptions(ctx context.Context) panelSend {
@@ -206,6 +209,9 @@ func (n *Agent) panelSendOptions(ctx context.Context) panelSend {
 			}
 			return client.Complete(ctx, id)
 		},
+		hold:    service.HoldClipboard,
+		renew:   service.RenewClipboard,
+		release: service.ReleaseClipboard,
 	}
 }
 
@@ -327,6 +333,10 @@ func (n *Agent) startPanel(ctx context.Context) {
 		SendComplete:  transfer.complete,
 		OnPageView:    n.notePanelView,
 		Log:           n.log,
+		// A Link that is not paired for Send has no service: the window then says sync is not available.
+		SendClipboardHold:    transfer.hold,
+		SendClipboardRenew:   transfer.renew,
+		SendClipboardRelease: transfer.release,
 	})
 	if err != nil {
 		n.log.Warn("Link's window off: cannot listen on 127.0.0.1", "err", err)

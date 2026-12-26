@@ -1,6 +1,9 @@
 package network.openvibe.link.ui
 
 import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -16,13 +19,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.Key
+import androidx.compose.material.icons.outlined.LocationOn
 import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.NotificationsOff
 import androidx.compose.material.icons.outlined.Payments
 import androidx.compose.material.icons.outlined.PersonAddAlt
+import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.TaskAlt
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -61,7 +67,9 @@ import network.openvibe.link.data.DeviceLocation
 import network.openvibe.link.data.LinkController
 import network.openvibe.link.data.LocationGrant
 import network.openvibe.link.data.NotifyReach
+import network.openvibe.link.data.PhoneStop
 import network.openvibe.link.data.Store
+import network.openvibe.link.data.TakeBack
 import network.openvibe.link.service.StayConnectedService
 
 /** Each category's tone and icon: money amber, deleting red, passwords violet, a new recipient blue. */
@@ -105,10 +113,12 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
             val (item, file) = pending
             if (saved) {
                 working = item.id
+                val at = ActionsRepo.shares.epoch()
                 scope.launch {
                     try {
                         val uri = FileProvider.getUriForFile(context, "${context.packageName}.devicephotos", file)
                         val mediaId = Api.uploadPhoto(item, context, uri)
+                        ActionsRepo.answering(item, at)
                         Api.answerDevice(item, Api.photoAnswer(mediaId))
                         ActionsRepo.refresh()
                         Messages.show("Your photo was shared once.")
@@ -139,7 +149,11 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
             ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
         val fine = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        if (!coarse || (precise && !fine)) {
+        if (Store.agentsStopped) {
+            // Stopped while Android's prompt was out: nothing is read, and the ticket goes back like any other refusal.
+            LocationGrant.finish(ticket)
+            Messages.show(listOfNotNull(PhoneStop.REFUSED, stillAllowed).joinToString(" "))
+        } else if (!coarse || (precise && !fine)) {
             LocationGrant.finish(ticket)
             Messages.show(listOfNotNull(
                 if (precise) "Precise location was not allowed. You can choose approximate sharing." else "Location was not allowed.",
@@ -147,10 +161,12 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
             ).joinToString(" "))
         } else {
             working = item.id
+            val at = ActionsRepo.shares.epoch()
             scope.launch {
                 try {
                     val point = DeviceLocation.once(context, precise, ticket)
                     if (!LocationGrant.allows(ticket)) throw ApiException(DeviceLocation.TURNED_OFF)
+                    ActionsRepo.answering(item, at)
                     Api.answerDevice(item, Api.locationAnswer(point, precise))
                     ActionsRepo.refresh()
                     Messages.show(listOfNotNull("Your location was shared once.", stillAllowed).joinToString(" "))
@@ -191,7 +207,7 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
         return
     }
 
-    val waiting = preview ?: ActionsRepo.approvals
+    val waiting = preview?.filter { it.isPending } ?: ActionsRepo.approvals
     val firstLoad = preview == null && ActionsRepo.loading && ActionsRepo.doc == null
 
     LinkPage(
@@ -218,7 +234,6 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
                     "When an agent wants to pay, delete, sign in or write to someone new, it asks here first.",
                 )
             }
-            return@LinkPage
         }
 
         items(waiting, key = { it.service + it.id }) { item ->
@@ -282,12 +297,16 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
                         Text(reach.line, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-                if (deviceKind != null && preview == null && !LinkController.connected) {
-                    Text("This phone is offline. Connect it before answering; you can use the approval page in a browser.",
+                val offline = deviceKind != null && preview == null && !LinkController.connected
+                if (deviceKind != null && Store.agentsStopped) {
+                    Text(PhoneStop.REFUSED, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                } else if (offline) {
+                    Text("This phone is offline. Connect it before answering, or answer in a browser.",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                 }
+                val canShare = working == null && !Store.agentsStopped && (preview != null || LinkController.connected)
                 if (deviceKind == "camera") {
-                    Button(enabled = working == null && (preview != null || LinkController.connected),
+                    Button(enabled = canShare,
                         onClick = {
                             val folder = File(context.cacheDir, LinkApplication.DEVICE_PHOTOS).apply { mkdirs() }
                             val file = File(folder, "${UUID.randomUUID()}.jpg")
@@ -298,12 +317,22 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
                 } else if (deviceKind == "location") {
                     Text("Shared once, about 1 km wide unless you choose precise.",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Button(enabled = working == null && (preview != null || LinkController.connected),
+                    Button(enabled = canShare,
                         onClick = { askLocation(item, false) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Share where I am once") }
                     if (item.preciseRequested) {
-                        OutlinedButton(enabled = working == null && (preview != null || LinkController.connected),
+                        OutlinedButton(enabled = canShare,
                             onClick = { askLocation(item, true) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Share precise location once") }
                     }
+                }
+                val page = PhoneStop.browserPage(item)
+                if (page != null && (Store.agentsStopped || offline)) {
+                    OutlinedButton(onClick = {
+                        try {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(page)))
+                        } catch (_: ActivityNotFoundException) {
+                            Messages.show("No browser answered. Install one and try again.")
+                        }
+                    }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Answer in a browser") }
                 }
                 if (deviceKind != null) {
                     OutlinedButton(enabled = working == null, onClick = {
@@ -327,6 +356,60 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
                         onClick = { decide(false) },
                         modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                     ) { Text("Decline") }
+                }
+            }
+        }
+
+        // What was shared once and can still be taken back (plan item 166). A card shows only after Actor said
+        // where it stands, so an Actor that cannot take things back shows no button that would fail.
+        val shared = preview?.filter { TakeBack.offered(it) }
+            ?: ActionsRepo.shared.filter { ActionsRepo.shares.status(it.id).let { s -> s != null && s != TakeBack.Status.NotOffered } }
+        if (shared.isNotEmpty()) {
+            item {
+                Text("What you shared", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onBackground, modifier = Modifier.padding(top = 12.dp))
+            }
+        }
+        items(shared, key = { "shared:" + it.service + it.id }) { item ->
+            val status = if (preview != null) TakeBack.Status.Shared else ActionsRepo.shares.status(item.id)
+            val photo = item.deviceKind == "camera"
+            LinkCard {
+                ToneChip(if (photo) "Shared photo" else "Shared location",
+                    if (status == TakeBack.Status.TakenBack) Tone.Neutral else Tone.Info,
+                    if (photo) Icons.Outlined.PhotoCamera else Icons.Outlined.LocationOn)
+                Text(item.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
+                item.deviceWhy?.takeIf { it.isNotBlank() }?.let {
+                    Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                val who = listOfNotNull(item.agent, (item.updatedAt ?: item.createdAt)?.let { shortTime(it) }).joinToString(" · ")
+                if (who.isNotEmpty()) {
+                    Text(who, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (status == TakeBack.Status.TakenBack) {
+                    Text(TakeBack.receipt(ActionsRepo.shares.told(item.id)),
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else {
+                    if (status == TakeBack.Status.Unknown) {
+                        Text("Could not check if it is still shared. You can still take it back.",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    OutlinedButton(enabled = working == null, onClick = onClick@{
+                        if (preview != null) return@onClick
+                        working = item.id
+                        scope.launch {
+                            try {
+                                when (val out = ActionsRepo.takeBack(item)) {
+                                    is TakeBack.Outcome.Done -> Messages.show(if (out.runTold) "Taken back. Your agent was told." else "Taken back.")
+                                    is TakeBack.Outcome.Failed -> Messages.show(out.message)
+                                    null -> Unit
+                                }
+                                ActionsRepo.refresh()
+                            } finally { working = null }
+                        }
+                    }, colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                        Text(if (working == item.id) "Taking it back…" else "Take it back")
+                    }
                 }
             }
         }

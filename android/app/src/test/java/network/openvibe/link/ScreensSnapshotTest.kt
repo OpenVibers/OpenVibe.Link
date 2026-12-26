@@ -65,6 +65,8 @@ class ScreensSnapshotTest {
     @Test fun cameraLight() = shot(false) { ApprovalsScreen(preview = PreviewActivity.SAMPLE_CAMERA) }
     @Test fun locationDark() = shot(true) { ApprovalsScreen(preview = PreviewActivity.SAMPLE_LOCATION) }
     @Test fun locationLight() = shot(false) { ApprovalsScreen(preview = PreviewActivity.SAMPLE_LOCATION) }
+    @Test fun sharedDark() = shot(true) { ApprovalsScreen(preview = PreviewActivity.SAMPLE_SHARED) }
+    @Test fun sharedLight() = shot(false) { ApprovalsScreen(preview = PreviewActivity.SAMPLE_SHARED) }
     @Test fun notifyDark() = shot(true) { ActivityScreen(preview = PreviewActivity.SAMPLE_NOTIFY) }
     @Test fun notifyLight() = shot(false) { ActivityScreen(preview = PreviewActivity.SAMPLE_NOTIFY) }
     @Test fun activityDark() = shot(true) { ActivityScreen(preview = PreviewActivity.SAMPLE_ACTIVITY) }
