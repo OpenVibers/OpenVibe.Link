@@ -38,6 +38,7 @@ class PreviewActivity : ComponentActivity() {
                         "camera" -> ApprovalsScreen(preview = SAMPLE_CAMERA)
                         "location" -> ApprovalsScreen(preview = SAMPLE_LOCATION)
                         "notifyask" -> ApprovalsScreen(preview = SAMPLE_NOTIFY_REQUEST)
+                        "shared" -> ApprovalsScreen(preview = SAMPLE_SHARED)
                         "phone" -> PhoneScreen(previewInfo = SAMPLE_DEVICE, preview = true)
                         "pair" -> PairScreen(initialCode = "ABCD-1234")
                         else -> ApprovalsScreen(preview = SAMPLE_APPROVALS)
@@ -86,6 +87,16 @@ class PreviewActivity : ComponentActivity() {
 
         val SAMPLE_NOTIFY_REQUEST = listOf(item("apr_notify", "Tell you when the weekly report is ready",
             "notifying your phone · Weekly report", agent = "Scout"))
+
+        /** Answered once and not taken back: Approvals offers "Take it back" under What you shared. */
+        val SAMPLE_SHARED = listOf(
+            item("apr_01J9Z8K4Q7X2M5N8P3R6T0VW1A", "Take one photo for your agent",
+                "device.camera · Read the damaged label so I can order the right part.", bucket = "done", agent = "Scout",
+                at = "2026-11-07T09:12:00Z").copy(state = "approved", actions = listOf("open")),
+            item("apr_01J9Z8K4Q7X2M5N8P3R6T0VW2B", "Share your location once with your agent",
+                "device.location · Find a nearby open pharmacy.", bucket = "done", agent = "Scout",
+                at = "2026-11-07T08:40:00Z").copy(state = "approved", actions = listOf("open")),
+        )
 
         val SAMPLE_NOTIFY = listOf(item("ntf_ready", "The report is ready",
             "notify · Your weekly report is ready to read.", bucket = "done", kind = "agent_task", agent = "Scout"))
