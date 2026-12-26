@@ -216,6 +216,20 @@ class LocalClaimTest(unittest.TestCase):
         local = self.local(cfg)
         self.assertEqual((local["confirmed"], local["not_confirmed"], local["says"]), (False, {"tiny": "own_server"}, privacy.SAYS_NOT_CONFIRMED))
 
+    def test_own_where_is_the_address_and_the_local_claim_stays_apart(self):
+        # Main's ai.uses.own.where reads the server's address alone; the claim that a prompt stays here is ai.local's.
+        # Both are in one describe, and a loopback server the person runs is "this machine" there yet never confirmed.
+        cfg = {"endpoint": self.url}
+        self.boot(cfg, served=False)
+        self.p.review = current_review()
+        ai = self.p.describe(cfg)["ai"]
+        self.assertEqual(ai["uses"]["own"]["where"], "this machine")
+        self.assertEqual((ai["local"]["confirmed"], ai["local"]["not_confirmed"]), (False, {"tiny": "own_server"}))
+        with open(os.path.join(os.path.dirname(os.path.dirname(ROOT)), "docs", "ai.md")) as f:
+            doc = f.read()
+        where = doc[doc.index("`own.where` is where the model server is"):]
+        self.assertIn("`ai.local` alone", where[:400], "the docs say own.where is not the claim")
+
     def test_an_unconfirmed_sentence_never_places_the_answer_on_this_machine(self):
         # A hosted API, another machine on the LAN and an Ollama cloud model on loopback are all "a server the person
         # runs": the page shows says, so it must not tell them the model answers on this machine.

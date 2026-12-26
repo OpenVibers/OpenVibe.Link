@@ -830,6 +830,71 @@ class ComputerTest(unittest.TestCase):
         self.plugin.on_approval(cid, True)
         self.assertEqual(reply(self.out, cid)["op"], "ack")
 
+    def test_unknown_fields_are_refused_for_probe_fs_input_screen_and_browser(self):
+        # Plan item 13: a field a kind does not read is refused with bad_value, before the owner is asked or anything
+        # runs, never ignored (a misspelled "offest" read the whole file; a "copilot" on fs was dropped silently).
+        self.boot_input("ask")
+        note = os.path.join(self.dir, "note.txt")
+        with open(note, "w") as f:
+            f.write("kept\n")
+        refused = [
+            ("probe", {"target": "tcp://127.0.0.1:9", "timeout": 1}, "timeout"),
+            ("fs", {"op": "read", "path": note, "offest": 2}, "offest"),
+            ("fs", {"op": "write", "path": note, "content_b64": "eA==", "overwrite": True}, "overwrite"),
+            ("fs", {"op": "list", "path": self.dir, "copilot": True}, "copilot"),
+            ("screen", {"max_widht": 640}, "max_widht"),
+            ("input", {"action": "click", "x": 1, "y": 1, "button": "right"}, "button"),
+            ("input", {"action": "type", "text": "hi", "delay_ms": 0}, "delay_ms"),
+            ("browser", {"action": "open", "url": "https://example.com/", "new_tab": True}, "new_tab"),
+            ("browser", {"action": "screenshot", "full_page": True, "password": "s3cret"}, "full_page"),
+        ]
+        for kind, value, field in refused:
+            r = reply(self.out, self.cmd(kind, value))
+            self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), (kind, value))
+            self.assertIn("%s does not take %s" % (kind, field), r["message"], (kind, value))
+        r = reply(self.out, self.cmd("input", {"action": "key", "keys": "Return", "a": 1, "b": 2, "c": 3, "\x1b[2Jd": 4}))
+        self.assertIn("input does not take \\x1b[2Jd, a, b …", r["message"], "named escaped, at most three")
+        self.assertNotIn("s3cret", "".join(m.get("message", "") for m in self.out.msgs()), "a value is never repeated")
+        self.assertEqual(self.argvs, [], "nothing ran and nobody was asked")
+        self.assertFalse([m for m in self.out.msgs() if m.get("op") == "event"], "no approval was asked")
+        with open(note) as f:
+            self.assertEqual(f.read(), "kept\n")
+
+        # Every field a kind reads still gets through: OpenVibe.Bot's bot.command@1 fields (pinned from
+        # OpenVibe.Contracts, contracts/bot/command.v1.json) and this plugin's own.
+        contract = {
+            "probe": {"target", "timeout_s"},
+            "fs": {"op", "path", "offset", "length", "content_b64", "mode"},
+            "screen": {"max_width", "desk"},
+            "input": {"action", "x", "y", "width", "height", "dy", "text", "keys", "desk"},
+            "browser": {"action", "url", "origins", "selector", "text", "key", "max_width", "desk",
+                        "routine", "inputs", "resume", "confirm"},   # bot.command@1 1.2.0: a browser routine (plan 310)
+        }
+        import openvibe_computer as oc
+        for kind, fields in contract.items():
+            self.assertLessEqual(fields, oc.KNOWN_FIELDS[kind], kind)
+            Computer._known_fields(kind, dict.fromkeys(oc.KNOWN_FIELDS[kind]))
+        Computer._known_fields("desk", {"action": "start", "anything": 1})   # kinds outside this slice are unchanged
+        # The tab a browser command is bound to (plan item 22), sent by a caller and by the core's blind fill after it
+        # claimed the single-use grant: refusing it would burn that grant.
+        Computer._known_fields("browser", {"action": "blind_fill", "request_id": "fr_" + "a" * 16, "origin": "https://a.example",
+                                           "username": "u", "password": "p", "submit": False, "tab": "tab-0000abcd-1"})
+        # The fields main's features read since: input's seq (the desk picture it was aimed at, plan item 170) and a
+        # browser routine's routine, inputs, resume and confirm (plan item 310). A routine's own index ("from") stays
+        # refused: it resumes only by the Link's token.
+        Computer._known_fields("input", {"action": "click", "x": 1, "y": 1, "width": 2, "height": 2, "seq": 7, "desk": "d"})
+        Computer._known_fields("browser", {"action": "routine", "routine": {}, "inputs": {}, "resume": "t", "confirm": []})
+        with self.assertRaises(Fault) as refused_from:
+            Computer._known_fields("browser", {"action": "routine", "routine": {}, "from": 1})
+        self.assertEqual(refused_from.exception.code, "bad_value")
+        r = reply(self.out, self.cmd("fs", {"op": "read", "path": note, "offset": 2, "length": 2}))
+        self.assertEqual((r["op"], base64.b64decode(r["data"]["content_b64"])), ("ack", b"pt"))
+        cid = self.cmd("input", {"action": "click", "x": 640, "y": 360, "width": 1280, "height": 720, "copilot": False,
+                                 "receipt": False, "desk": "main"})
+        self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
+        self.plugin.on_approval(cid, False)
+        self.assertEqual(reply(self.out, cid)["op"], "nack")
+
     def test_input_scales_the_picture_to_the_screen(self):
         self.boot_input("trusted")
         r = reply(self.out, self.cmd("input", {"action": "click", "x": 640, "y": 360, "width": 1280, "height": 720}))
