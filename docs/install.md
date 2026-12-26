@@ -11,6 +11,13 @@ Apple silicon and Intel, Linux x64 and ARM64 (.deb, .rpm, tarball and the `curl 
 Links for every file are on [openvibe.link](https://openvibe.link/#install); the release page has the same files and
 `SHA256SUMS`.
 
+Before a release is published, `scripts/check-release-assets.sh` checks the file the installer downloads on each
+system it supports (Raspberry Pi 32-bit too) and each Windows file. Each one must be in `SHA256SUMS` and built for its
+OS and CPU. Every .deb, .rpm and tarball must be in `SHA256SUMS` under the name openvibe.link links for the tag and
+carry that same program (each tarball with the `SHA256SUMS` that `install.sh --local` checks it against), and the
+copy built for the runner must run and show the tag's version. CI also installs the x64 .deb with apt on every pull
+request. Pairing after an install is not checked yet.
+
 ## Verify a release (checksums, Sigstore, SBOM and provenance)
 
 Every release artifact from the release workflow has its line in **`SHA256SUMS`** (the installer checks the binary
@@ -137,7 +144,9 @@ sudo openvibe-link install
 ```
 
 The tarballs (`openvibe-link_<version>_linux_amd64.tar.gz` and `..._linux_arm64.tar.gz`) carry the program, the
-plugin bundle and `install.sh`; unpack one and run `sudo ./install.sh --local .`.
+plugin bundle, `install.sh` and their `SHA256SUMS`; unpack one and run `sudo ./install.sh --local .`. With no network
+the installer still checks each file against that `SHA256SUMS` first: a folder without it, or with a file that is
+missing from it or does not match, is refused and the Link already installed stays as it was.
 
 ### Android (the existing APK)
 
@@ -267,8 +276,8 @@ bundle and checks them against `SHA256SUMS`, creates a Python virtual environmen
 `config.json`, disables the Adeept kit's stock server if it finds it, creates the `openvibe-link` service account
 (Linux; with the `gpio`, `i2c`, `spi`, `video`, `audio` groups), installs and starts the service, and pairs. Running it
 again upgrades and keeps the credential. Options: `--no-service`, `--version vX.Y.Z`, `--local DIR` (install from a
-directory holding the release files). `OPENVIBE_LINK_BASE` overrides the download location, `OPENVIBE_SERVER` the
-server.
+directory holding the release files and their `SHA256SUMS`, checked the same way). `OPENVIBE_LINK_BASE` overrides
+the download location, `OPENVIBE_SERVER` the server.
 
 The installer downloads the binary, the plugin bundle and `SHA256SUMS` from `releases/latest/download`, which GitHub
 resolves only to the latest full release, so a host whose release is still a pre-release needs `OPENVIBE_LINK_BASE` or

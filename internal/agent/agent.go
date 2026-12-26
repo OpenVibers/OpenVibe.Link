@@ -773,10 +773,27 @@ func (n *Agent) hasAIHost() bool {
 	return false
 }
 
-// tellVoice gives the voice plugins (or just p) the owner's voice setting: they listen for the call word only while on.
-func (n *Agent) tellVoice(only *plugins.Plugin) {
+// voiceAllowed is whether Vibe may hear this machine now: the owner's switch is on and no stop is latched (the local
+// `openvibe-link stop` or the owner's remote one). It is asked again right before a question leaves and before an
+// answer is spoken, so a switch turned off or a stop pressed while a question waited is never overtaken.
+func (n *Agent) voiceAllowed() bool {
 	n.mu.Lock()
-	on, word := n.voiceOn, n.callWord
+	on := n.voiceOn
+	n.mu.Unlock()
+	return on && !n.latch.State().Stopped()
+}
+
+// tellVoice gives the voice plugins (or just p) the owner's voice setting: they listen for the call word only while on
+// and while nothing is stopped; a stop closes the microphone and a resume opens it again only if the switch is still on.
+func (n *Agent) tellVoice(only *plugins.Plugin) {
+	on := n.voiceAllowed()
+	n.mu.Lock()
+	word := n.callWord
+	if !on {
+		// The questions still waiting were asked before the stop or the switch: their answers stay in the person's chat
+		// and are never spoken here, not even after a resume or the switch turned on again.
+		n.voiceAskedBy = nil
+	}
 	n.mu.Unlock()
 	for _, p := range n.mgr.Plugins() {
 		if (only == nil || p == only) && p.HasCapability("voice") {
@@ -797,7 +814,13 @@ func (n *Agent) voiceAsk(pluginName string, data map[string]any) {
 		n.log.Warn("voice_ask from a plugin without id or text, or too long: dropped", "plugin", pluginName)
 		return
 	}
+	// Decided and remembered under one lock, so a stop or a switch turned off at the same moment forgets it (tellVoice).
 	n.mu.Lock()
+	if !n.voiceOn || n.latch.State().Stopped() {
+		n.mu.Unlock()
+		n.log.Info("voice question dropped: voice is off or the machine is stopped", "plugin", pluginName, "id", id)
+		return
+	}
 	if n.voiceAskedBy == nil {
 		n.voiceAskedBy = map[string]string{}
 	}
@@ -821,6 +844,11 @@ func (n *Agent) voiceAnswer(a protocol.VoiceAnswer) {
 	p := n.mgr.Get(name)
 	if name == "" || p == nil {
 		n.log.Debug("voice_answer for no waiting question", "id", a.ID)
+		return
+	}
+	if !n.voiceAllowed() {
+		// Turned off or stopped since the question: the machine stays quiet (the answer is still in the person's chat).
+		n.log.Info("voice answer not spoken: voice is off or the machine is stopped", "id", a.ID)
 		return
 	}
 	if err := p.VoiceAnswer(a.ID, a.State, a.Text, a.URL); err != nil {
@@ -1338,6 +1366,7 @@ func (n *Agent) onLatch(st safety.LatchState) {
 	}
 	n.applyPluginLatch(st, true)
 	n.endFileSends(st)
+	n.tellVoice(nil) // a stop closes the voice plugins' microphone; a resume reopens it only while the owner's switch is on
 
 	n.sendEstopState()
 	n.sendStatus()
