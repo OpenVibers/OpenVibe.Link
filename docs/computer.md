@@ -209,6 +209,51 @@ outline down. The `approval` event carries `copilot: true` and `editable`, and `
   (`box`, in a 960-wide picture's pixels) and a JPEG `crop` of that part. Nothing changed usually means the input
   missed. Needs Pillow.
 
+### Approved routines, replayed without a model (`browser` `routine`, plan item 310)
+
+`{"kind": "browser", "action": "routine", "routine": {...}, "inputs": {"note": "..."}, "resume": "<token>", "confirm": []}`
+replays a routine someone already taught and approved (Actor keeps them) on one tab: the tab it names (`tab`, a handle
+from an earlier answer, as on every page action) or else the tab in front at its first look. Nothing in it opens an
+address: the page must already be on the routine's one exact `https` origin, inside the task's `origins` if it has any.
+
+- **The routine:** `name`, `version`, `origin`, `inputs` (the names it types) and up to 50 `steps`. A step is `id`,
+  `do` (`click`, `fill` or `press` with `key`), `match`, `expect`, and if it wants them `input` (fill), `retries` (0 to
+  2) and `confirm: true`. `match` is up to four candidates, each up to four CSS selectors that must all fit **one**
+  element; the first candidate that fits exactly one is used. Nothing is healed or guessed: no fit, two fits, a
+  disabled or covered element, or a link to another origin holds the routine where it is.
+- **An approved revision never changes:** a revision is the sha256 of the routine's canonical JSON. The first time a
+  revision runs on this machine the person at the machine approves it, at every level (the approval shows its
+  revision, steps and input lengths); after that it runs at the level, except with the owner's `copilot: true`, where
+  every run asks the person at the machine (a routine is many browser steps under one command). The same `name` and
+  `version` with any other step is refused: a change is a new version. Approved revisions are kept while the Link
+  runs; after a restart a routine asks again. What runs is the copy that was checked.
+- **Checked before every effect:** right before each click, fill or key the Link looks again at its stop, the level
+  (an approved run needs `ask`, one that ran at `trusted` or `full` needs that level still), the command's deadline,
+  the page in front (still the routine's tab, of the same browser process) and its origin; the page script checks the
+  origin again as it acts. Every look and every effect is addressed to that tab's own session, so a popup or a person's
+  tab that came to the front gets nothing: the routine holds (`context`). Any of them holds the routine before anything
+  is sent. An effect is not started with less than 5 s left of the deadline: the
+  core stops waiting at the deadline, so the hold (`expired`) is answered while its receipt and `resume` still arrive.
+  Every wait of a routine, the browser's own included (a page that loads slowly after a click, a page script a
+  `confirm()` dialog blocks), ends 1 s before the deadline: the step then holds `uncertain` and is answered in time.
+- **Confirmed, sent or uncertain:** `expect` is `{"text": ...}` the page shows or `{"url": ...}` it starts with, on the
+  routine's origin; every click and press and the last step need one. A step whose `expect` shows is `verified`; a
+  fill with no `expect` is `sent`. A step that acted but whose `expect` did not show, or whose browser failed while it
+  acted, is **uncertain**: the routine holds with `hold: "uncertain"` and `uncertain` naming it. An effect is sent at
+  most once: `retries` only look for the element again, and a resume at an uncertain step only looks for its
+  `expect` (it goes on if it shows, holds again if not) and never sends it again.
+- **Held, then resumed:** the answer is `state` `done` or `held` with `hold` (`confirm`, `uncertain`, `not_found`,
+  `ambiguous`, `disabled`, `covered`, `outside_origin`, `left_origin`, `context`, `stopped`, `level`, `expired`,
+  `lost`), the step `at`, the `checkpoint` (steps before it are verified or sent) and `resume`. The checkpoint is the
+  Link's: only `resume`, a token this Link issued for that revision, those inputs and that desk, resumes it, once,
+  within an hour (`from` is refused).
+- **Confirmation is the person's:** a command whose `confirm` names a step asks the person at the machine first, at
+  every level (`ask`, `trusted` and `full`); observe refuses routines.
+- **Masked receipt:** `steps` lists each done step's `id`, `do`, `tries`, `outcome` (`verified` or `sent`), the
+  candidate used and, for a fill, only `chars`. No input value or page text is in the answer, the approval or the log.
+  A stop does not swallow the receipt: whoever sent the routine learns which step may have happened. Like every page
+  answer it names `tab` (the tab it ran on, with its `focus`) and `front` (the tab in front when it answered).
+
 ### The live screen (`screen_stream`, Link v0.12.0)
 
 You can watch your machine's screen live on openvibe.bot (**Your machines** → **Show screen**), for 30 seconds to
