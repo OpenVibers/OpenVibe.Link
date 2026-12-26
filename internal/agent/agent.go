@@ -710,6 +710,10 @@ func (n *Agent) startWorker(why string) bool {
 	wcfg.LinkDirs = []string{n.opt.Paths.ConfigDir, n.opt.Paths.StateDir}
 	// The people's persistent sandboxes: beside the state directory, never in it (no job may see the Link's state).
 	wcfg.SandboxesDir = sandboxesDir(wcfg, n.opt.Paths.StateDir)
+	// What the worker keeps of each job from Bot until its job_exit is acked, so a restart still reports it.
+	if n.opt.Paths.StateDir != "" {
+		wcfg.JobsDir = filepath.Join(n.opt.Paths.StateDir, "worker-jobs")
+	}
 	w := worker.New(wcfg, n.sendJobFrame, n.log)
 	if err := w.Probe(); err != nil {
 		n.log.Error("worker off: jobs cannot run isolated here, every job is refused", "err", err)
@@ -717,12 +721,18 @@ func (n *Agent) startWorker(why string) bool {
 	}
 	n.mu.Lock()
 	n.worker = w
+	configured := n.configured
 	n.mu.Unlock()
 	w.SetStopped(stopFault(n.latch.State()))
 	n.jobs.admit = w.AdmitFrom
 	// Advertise a class only when an entry implements it, and only here, after the sandbox probe passed.
 	n.jobs.classes = w.Classes()
 	n.log.Info("worker on", "functions", len(wcfg.Functions), "why", why)
+	// Started after the link was configured (the role codes.worker): the job_exits kept from before a restart go out
+	// now, not only at the next reconnect.
+	if configured {
+		w.Resend()
+	}
 	return true
 }
 
