@@ -372,6 +372,57 @@ func TestIncomingItemsNeedAnExplicitAcceptOrDecline(t *testing.T) {
 	}
 }
 
+// The window pauses clipboard sync around a manual clipboard transfer and renews the pause while it works; renewing or
+// ending a pause that already ended is a 404, and a call without the token is refused like every other call.
+func TestClipboardHoldStartsAndEndsOnlyItsOwnPause(t *testing.T) {
+	holds, renewed := map[string]bool{}, 0
+	srv := testServer(t, Options{
+		SendClipboardHold: func() (string, error) { holds["clh_one"] = true; return "clh_one", nil },
+		SendClipboardRenew: func(id string) bool {
+			if holds[id] {
+				renewed++
+			}
+			return holds[id]
+		},
+		SendClipboardRelease: func(id string) bool {
+			ok := holds[id]
+			delete(holds, id)
+			return ok
+		},
+	})
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold", "", "", "{}"); w.Code != http.StatusForbidden || len(holds) != 0 {
+		t.Fatalf("a hold without the token: %d", w.Code)
+	}
+	w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold", testToken, "", "{}")
+	if w.Code != http.StatusCreated || !strings.Contains(w.Body.String(), `"hold":"clh_one"`) || !holds["clh_one"] {
+		t.Fatalf("hold: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, srv, http.MethodDelete, "/panel/api/send/clipboard-hold/clh_other", testToken, "", ""); w.Code != http.StatusNotFound || !holds["clh_one"] {
+		t.Fatalf("another id ended the pause: %d", w.Code)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one", "", "", "{}"); w.Code != http.StatusForbidden || renewed != 0 {
+		t.Fatalf("a renewal without the token: %d", w.Code)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one", testToken, "", "{}"); w.Code != http.StatusNoContent || renewed != 1 {
+		t.Fatalf("renew: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_other", testToken, "", "{}"); w.Code != http.StatusNotFound || holds["clh_other"] {
+		t.Fatalf("renewing another id: %d", w.Code)
+	}
+	if w := do(t, srv, http.MethodDelete, "/panel/api/send/clipboard-hold/clh_one", testToken, "", ""); w.Code != http.StatusNoContent || holds["clh_one"] {
+		t.Fatalf("release: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, srv, http.MethodDelete, "/panel/api/send/clipboard-hold/clh_one", testToken, "", ""); w.Code != http.StatusNotFound {
+		t.Fatalf("a late release: %d", w.Code)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one", testToken, "", "{}"); w.Code != http.StatusNotFound {
+		t.Fatalf("a renewal after the release: %d", w.Code)
+	}
+	if w := do(t, testServer(t, Options{}), http.MethodPost, "/panel/api/send/clipboard-hold", testToken, "", "{}"); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("a Link without Send: %d", w.Code)
+	}
+}
+
 func TestAPIUnknownPathIs404(t *testing.T) {
 	srv := testServer(t, Options{})
 	if w := do(t, srv, http.MethodGet, "/panel/api/nope", testToken, "", ""); w.Code != http.StatusNotFound {
