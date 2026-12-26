@@ -625,9 +625,9 @@ class ComputerTest(unittest.TestCase):
         self.boot_input("trusted")
         r = reply(self.out, self.cmd("input", {"action": "click", "x": 640, "y": 360, "width": 1280, "height": 720}))
         self.assertEqual(r["data"], {"done": True, "action": "click", "x": 1280, "y": 720})
-        self.assertEqual(self.argvs[-1], ["xdotool", "mousemove", "--sync", "1280", "720", "click", "1"])
+        self.assertEqual(self.argvs[-1], ["xdotool", "mousemove", "1280", "720", "click", "1"])
         reply(self.out, self.cmd("input", {"action": "double_click", "x": 5, "y": 5}))
-        self.assertEqual(self.argvs[-1], ["xdotool", "mousemove", "--sync", "5", "5", "click", "--repeat", "2", "1"], "no picture: screen pixels")
+        self.assertEqual(self.argvs[-1], ["xdotool", "mousemove", "5", "5", "click", "--repeat", "2", "1"], "no picture: screen pixels")
         reply(self.out, self.cmd("input", {"action": "scroll", "dy": -3}))
         self.assertEqual(self.argvs[-1], ["xdotool", "click", "--repeat", "3", "4"])
         reply(self.out, self.cmd("input", {"action": "type", "text": "-hello"}))
@@ -910,6 +910,26 @@ class ComputerTest(unittest.TestCase):
                     with self.assertRaises(Fault) as e:
                         captured["run"]()
                     self.assertEqual(e.exception.code, "local_stop", e.exception.message)
+
+    def test_a_spawn_for_a_generation_a_stop_ended_is_answered_by_that_stop(self):
+        # Plan 13 with main's _spawn(generation=...) (the kept screenshot helper): a program started for a generation
+        # a halt or a lost link ended is refused as expired, one a stop on the machine ended as local_stop; neither
+        # starts.
+        for stops, code in (([{"op": "stop", "cause": "halt"}], "expired"),
+                            ([{"op": "stop", "cause": "link_lost"}], "expired"),
+                            ([{"op": "stop", "cause": "halt"}, {"op": "stop", "cause": "shutdown"}], "local_stop"),
+                            ([{"op": "estop", "cause": "local"}], "local_stop")):
+            with self.subTest(stops=stops):
+                self.boot("trusted")
+                started = []
+                self.plugin.popen = lambda argv, **kw: started.append(argv)
+                gen = self.plugin.generation
+                for s in stops:
+                    self.rt.dispatch(s)
+                with self.assertRaises(Fault) as e:
+                    self.plugin._spawn([sys.executable, "-c", "print('late')"], generation=gen)
+                self.assertEqual(e.exception.code, code, e.exception.message)
+                self.assertEqual(started, [], "nothing started")
 
     def test_stop_kills_an_input_driver(self):
         # F8: input subprocesses are tracked and killed by stop.

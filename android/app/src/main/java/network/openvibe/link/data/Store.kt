@@ -91,6 +91,20 @@ object Store {
         prefs.edit().putBoolean("stay_connected", on).apply()
     }
 
+    /** The person's "Turn off location", kept until Android no longer allows location (written at once: it must hold). */
+    fun locationTurnedOff(): Boolean = prefs.getBoolean("location_turned_off", false)
+
+    fun keepLocationTurnedOff(on: Boolean) {
+        prefs.edit().putBoolean("location_turned_off", on).commit()
+    }
+
+    /** Location was handed back to Android (13+) and Android has not removed it yet. */
+    fun locationHandedBack(): Boolean = prefs.getBoolean("location_handed_back", false)
+
+    fun keepLocationHandedBack(on: Boolean) {
+        prefs.edit().putBoolean("location_handed_back", on).commit()
+    }
+
     /** Non-secret Action Center cursor: a local notification is raised at most once per item. */
     fun noticeCursor(): String = prefs.getString("notice_cursor", null)
         ?: java.time.Instant.now().minusSeconds(60).toString()

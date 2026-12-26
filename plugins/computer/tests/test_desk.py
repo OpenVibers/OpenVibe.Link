@@ -406,16 +406,29 @@ class DeskPluginTest(unittest.TestCase):
         r = reply(self.out, self.cmd("input", {"action": "click", "x": 50, "y": 50, "width": 100, "height": 100, "desk": "private"}))
         self.assertEqual(r["op"], "ack")
         argv, env = self.calls[-1]
-        self.assertEqual(argv, ["xdotool", "mousemove", "--sync", "500", "250", "click", "1"], "scaled to the desk's own 1000×500")
+        self.assertEqual(argv, ["xdotool", "mousemove", "500", "250", "click", "1"], "scaled to the desk's own 1000×500")
         self.assertEqual(env["DISPLAY"], ":91", "on the desk, never the owner's :0")
         r = reply(self.out, self.cmd("input", {"action": "click", "x": 50, "y": 50, "width": 100, "height": 100}))
         argv, env = self.calls[-1]
-        self.assertEqual(argv[3:5], ["1000", "500"], "desk main is the owner's 2000×1000 screen")
+        self.assertEqual(argv[2:4], ["1000", "500"], "desk main is the owner's 2000×1000 screen")
         self.assertIsNone(env)
         r = reply(self.out, self.cmd("screen", {"desk": "neighbour"}))
         self.assertEqual(r["fault_code"], "bad_value")
         r = reply(self.out, self.cmd("desk", {"action": "stop"}))
         self.assertEqual(r["data"], {"running": False, "stopped": True, "desk": "private"})
+
+    def test_a_running_desk_comes_back_only_at_its_own_size(self):
+        self.boot("trusted")
+        r = reply(self.out, self.cmd("desk", {"action": "start", "width": 1000, "height": 500}))
+        self.assertEqual((r["op"], r["data"]["width"]), ("ack", 1000))
+        r = reply(self.out, self.cmd("desk", {"action": "start", "width": 1000, "height": 500}))
+        self.assertEqual(r["op"], "ack", "the same size takes the running desk")
+        r = reply(self.out, self.cmd("desk", {"action": "start"}))
+        self.assertEqual((r["op"], r["data"]["height"]), ("ack", 500), "no size takes the desk as it runs")
+        r = reply(self.out, self.cmd("desk", {"action": "start", "height": 800}))
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_ready"))
+        self.assertIn("already runs at 1000x500", r["message"])
+        self.assertTrue(self.desk.on, "the running desk is left as it was")
 
     @unittest.skipIf(os.name == "nt", "Unix socket paths: desks run on Linux and macOS")
     def test_a_desk_temp_folder_fits_chromes_socket(self):
@@ -599,7 +612,7 @@ class DeskPluginTest(unittest.TestCase):
         self.boot("trusted", max_desks=2)
         reply(self.out, self.cmd("desk", {"action": "start", "desk": "desk-a", "width": 1000, "height": 500}))
         reply(self.out, self.cmd("input", {"action": "click", "x": 50, "y": 50, "width": 100, "height": 100, "desk": "desk-a"}))
-        self.assertEqual(self.calls[-1][0][3:5], ["500", "250"])
+        self.assertEqual(self.calls[-1][0][2:4], ["500", "250"])
 
     def test_a_mac_runs_browser_desks(self):
         out = Out()
