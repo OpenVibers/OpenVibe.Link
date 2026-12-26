@@ -2,6 +2,7 @@ package send
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -45,5 +46,18 @@ func TestClipboardWithoutAToolSaysSo(t *testing.T) {
 	}
 	if err := c.Write(context.Background(), "x"); err == nil {
 		t.Fatal("write without a tool succeeded")
+	}
+}
+
+func TestClipboardChangeCountIsReadWhereTheSystemKeepsOne(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the test uses a POSIX shell as the count command")
+	}
+	c := &commandClipboard{count: []string{"sh", "-c", "echo 42"}, tool: "the test clipboard"}
+	if n, err := ReadChangeCount(context.Background(), c); err != nil || n != 42 {
+		t.Fatalf("count = %d, %v", n, err)
+	}
+	if _, err := ReadChangeCount(context.Background(), &commandClipboard{tool: "xclip"}); !errors.Is(err, errNoChangeCount) {
+		t.Fatalf("a clipboard without a count: %v", err)
 	}
 }

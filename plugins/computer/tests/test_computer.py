@@ -176,6 +176,215 @@ class ComputerTest(unittest.TestCase):
         self.assertEqual((r["data"]["timed_out"], r["data"]["exit_code"] != 0), (True, True))
         self.assertLess(r["data"]["duration_ms"], 5000, "the owner's timeout_s caps the request's")
 
+    def spy_spawns(self):
+        spawned = []
+        real_popen = self.plugin.popen
+        self.plugin.popen = lambda argv, **kw: spawned.append(argv) or real_popen(argv, **kw)
+        return spawned
+
+    def test_exec_takes_exactly_bot_command_fields_as_bot_checks_them(self):
+        # Review of #260 (1): exec's fields are bot.command@1's (OpenVibe.Contracts), which OpenVibe.Bot checks with
+        # additionalProperties false. "timeout" is not one of them: Bot refuses it, so Link refuses it too rather than
+        # documenting an alias no caller through Bot could ever send.
+        self.boot("ask")
+        spawned = self.spy_spawns()
+        for value in ({"argv": ["echo", "hi"], "timeout": 2},
+                      {"argv": ["echo", "hi"], "timeout": 5, "timeout_s": 5},
+                      {"argv": ["echo", "hi"], "timout_s": 5},
+                      {"argv": ["echo", "hi"], "shell": True},
+                      {"argv": ["echo", "hi"], "env": {"PATH": "/tmp"}},
+                      {"argv": ["echo", ""]}):   # bot.command@1: every argument is a non-empty string
+            r = reply(self.out, self.cmd("exec", value))
+            self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), value)
+        r = reply(self.out, self.cmd("exec", {"argv": ["echo", "hi"], "\x1b[2Jcolumn": 1}))
+        self.assertIn("\\x1b[2Jcolumn", r["message"], "the unknown field is named, escaped")
+        self.assertEqual(spawned, [], "a refused command never asks the owner and never runs")
+        self.assertFalse([m for m in self.out.msgs() if m.get("op") == "event"], "no approval was asked")
+
+        # What OpenVibe.Actor's computer_run sends (and Bot passes) runs: argv alone; argv with cwd and timeout_s, the
+        # owner's timeout_s still the cap; a whole number written as 5.0 (JSON Schema's integer).
+        self.boot("trusted", timeout_s=30)
+        spawned = self.spy_spawns()
+        for value in ({"argv": ["echo", "ok"]},
+                      {"argv": ["echo", "ok"], "cwd": self.dir, "timeout_s": 600},
+                      {"argv": ["echo", "ok"], "timeout_s": 5.0, "stdin": "", "desk": "main", "detach": False}):
+            r = reply(self.out, self.cmd("exec", value))
+            self.assertEqual((r["op"], r["data"]["stdout"]), ("ack", "ok\n"), value)
+        self.assertEqual(len(spawned), 3)
+        started = time.monotonic()
+        r = reply(self.out, self.cmd("exec", {"argv": [sys.executable, "-c", "import time; time.sleep(30)"], "timeout_s": 1}))
+        self.assertEqual((r["op"], r["data"]["timed_out"]), ("ack", True), "the request's timeout_s is kept")
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_exec_checks_every_supplied_field_before_using_any(self):
+        # Review of #260 (2): each supplied field is checked on its own, as bot.command@1 does, before it is compared,
+        # clamped, defaulted or used: a timeout_s of 0 or 9999 is refused, not clamped; a null is refused, not taken as
+        # absent; nothing runs and nobody is asked.
+        self.boot("trusted", timeout_s=30)
+        spawned = self.spy_spawns()
+        bad = [("timeout_s", v) for v in (0, -1, 601, 10 ** 9, 2.5, float("inf"), True, "5", None, [5])] + \
+              [("cwd", v) for v in (None, "", 5, ["/"], "/tmp\x00x", "/" + "a" * 4096)] + \
+              [("stdin", v) for v in (None, 5, ["x"], "\ud800", "x" * (64 * 1024 + 1))] + \
+              [("desk", v) for v in (None, "", "Main", "private\n", "desk-", "desk-" + "a" * 25, 3)] + \
+              [("detach", v) for v in (None, "yes", 1, 0)]
+        for field, value in bad:
+            r = reply(self.out, self.cmd("exec", {"argv": ["echo", "hi"], field: value}))
+            self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), (field, value))
+            self.assertIn(field, r["message"], (field, value))
+        for argv in (None, [], "echo hi", ["echo", 5], ["echo", None], ["a"] * 65, ["echo", "x\x00"], ["echo", "a" * 4097]):
+            r = reply(self.out, self.cmd("exec", {"argv": argv}))
+            self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), argv)
+        # A wrong field is refused even when another field would have refused it later for another reason.
+        r = reply(self.out, self.cmd("exec", {"argv": ["echo", "hi"], "cwd": "/nowhere/at/all", "detach": "yes"}))
+        self.assertEqual((r["fault_code"], "detach" in r["message"]), ("bad_value", True))
+        self.assertEqual(spawned, [], "nothing ran")
+
+    # bot.command@1's exec value, pinned from OpenVibe.Contracts 0.488.0 (contracts/bot/command.v1.json, the exec branch;
+    # descriptions left out): the schema OpenVibe.Bot validates every exec against (server/realtime.js).
+    EXEC_CONTRACT = {
+        "type": "object", "required": ["argv"], "additionalProperties": False,
+        "properties": {
+            "argv": {"type": "array", "minItems": 1, "maxItems": 64,
+                     "items": {"type": "string", "minLength": 1, "maxLength": 4096}},
+            "cwd": {"type": "string", "minLength": 1, "maxLength": 4096},
+            "timeout_s": {"type": "integer", "minimum": 1, "maximum": 600},
+            "stdin": {"type": "string", "maxLength": 65536},
+            "desk": {"type": "string", "pattern": "^(main|private|desk-[a-z0-9][a-z0-9-]{0,23})$"},
+            "detach": {"type": "boolean"},
+        },
+    }
+
+    @classmethod
+    def contract_accepts(cls, value, schema=None):
+        """JSON Schema 2020-12 for the keywords the pinned schema uses: lengths count characters (as Ajv does), an
+        integer may be written 5.0, true is no number, and $ ends the string (JavaScript's, not Python's, $)."""
+        import math
+        import re
+        schema = cls.EXEC_CONTRACT if schema is None else schema
+        kind = schema.get("type")
+        if kind == "object":
+            if not isinstance(value, dict) or any(k not in value for k in schema["required"]):
+                return False
+            props = schema["properties"]
+            return all(k in props and cls.contract_accepts(x, props[k]) for k, x in value.items())
+        if kind == "array":
+            return isinstance(value, list) and schema["minItems"] <= len(value) <= schema["maxItems"] and \
+                all(cls.contract_accepts(x, schema["items"]) for x in value)
+        if kind == "string":
+            return isinstance(value, str) and schema.get("minLength", 0) <= len(value) <= schema.get("maxLength", math.inf) and \
+                ("pattern" not in schema or re.search(schema["pattern"][:-1] + r"\Z", value) is not None)
+        if kind == "integer":
+            whole = isinstance(value, int) or (isinstance(value, float) and math.isfinite(value) and value.is_integer())
+            return not isinstance(value, bool) and whole and schema["minimum"] <= value <= schema["maximum"]
+        if kind == "boolean":
+            return isinstance(value, bool)
+        raise AssertionError("the pinned contract uses a keyword this check does not know: %r" % schema)
+
+    def test_exec_fields_keep_parity_with_the_pinned_contract(self):
+        # Review of #260 on a8d1a6c5: every optional field's type, path and UTF-8 handling, compared with the pinned
+        # bot.command@1 case by case (omitted, null, each range edge, Unicode, each plugin platform). Link accepts what
+        # the contract accepts, except the few things no program can take, each named here and in docs/computer.md.
+        import openvibe_computer as oc
+        props = self.EXEC_CONTRACT["properties"]
+        self.assertEqual(oc.EXEC_FIELDS, tuple(props))
+        self.assertEqual((oc.MAX_ARGS, oc.MAX_ARG_LEN, oc.EXEC_TIMEOUT_MAX, oc.MAX_STDIN),
+                         (props["argv"]["maxItems"], props["argv"]["items"]["maxLength"], props["timeout_s"]["maximum"],
+                          props["stdin"]["maxLength"]))
+        root = os.path.abspath(os.sep)   # "/" or "D:\\": what this machine's own rules call absolute
+        longest = 4096 - len(root)        # the contract's maxLength counts the whole folder, its root too
+        argv = ["echo", "hi"]
+        extra = [   # the contract takes them; no program can (documented)
+            {"argv": ["echo", "x\x00"]}, {"argv": ["echo", "\ud800"]}, {"argv": ["\udc80"]},
+            {"argv": argv, "cwd": root + "tmp\x00"}, {"argv": argv, "cwd": root + "tmp\udfff"},
+            {"argv": argv, "cwd": "~"}, {"argv": argv, "cwd": "~/work"}, {"argv": argv, "cwd": "work"},
+            {"argv": argv, "cwd": "." + os.sep}, {"argv": argv, "stdin": "\ud800"},
+            {"argv": argv, "stdin": "é" * (32 * 1024 + 1)}, {"argv": argv, "stdin": "🙂" * (16 * 1024 + 1)},
+        ]
+        both = [
+            # omission: only argv is required
+            {"argv": argv}, {"argv": ["a"]}, {"argv": ["a"] * 64}, {"argv": ["a" * 4096]}, {"argv": ["é" * 4096]},
+            {"argv": ["🙂" * 4096]}, {"argv": ["echo", "héllo wörld 🙂 日本"]},
+            {"argv": argv, "cwd": root}, {"argv": argv, "cwd": root + "a" * longest}, {"argv": argv, "cwd": root + "日本"},
+            {"argv": argv, "timeout_s": 1}, {"argv": argv, "timeout_s": 600}, {"argv": argv, "timeout_s": 5.0},
+            {"argv": argv, "stdin": ""}, {"argv": argv, "stdin": "x" * 65536}, {"argv": argv, "stdin": "é" * 32768},
+            {"argv": argv, "stdin": "🙂" * 16384}, {"argv": argv, "desk": "main"}, {"argv": argv, "desk": "private"},
+            {"argv": argv, "desk": "desk-a"}, {"argv": argv, "desk": "desk-" + "a" * 24}, {"argv": argv, "detach": True},
+            {"argv": argv, "detach": False},
+        ]
+        refused = [
+            {}, {"argv": None}, {"argv": []}, {"argv": "echo hi"}, {"argv": [""]}, {"argv": ["a"] * 65},
+            {"argv": ["a" * 4097]}, {"argv": ["é" * 4097]}, {"argv": ["echo", 5]}, {"argv": ["echo", None]},
+            {"argv": argv, "timeout": 5}, {"argv": argv, "\ud800": 1}, {"argv": argv, "metadata": {}},
+        ]
+        for field, values in (
+                ("cwd", (None, "", 5, [root], root + "a" * (longest + 1))),
+                ("timeout_s", (None, 0, -1, 601, 10 ** 9, 2.5, float("inf"), float("nan"), True, False, "5", [5])),
+                ("stdin", (None, 5, ["x"], "x" * 65537, b"x")),
+                ("desk", (None, "", "Main", "main\n", "private\n", "desk-", "desk-A", "desk-é", "desk-" + "a" * 25, 3)),
+                ("detach", (None, "yes", "true", 1, 0))):
+            refused += [{"argv": argv, field: x} for x in values]
+        for value in extra:
+            self.assertTrue(self.contract_accepts(value), ascii(value)[:80])
+        for value in both:
+            self.assertTrue(self.contract_accepts(value), ascii(value)[:80])
+        for value in refused:
+            self.assertFalse(self.contract_accepts(value), ascii(value)[:80])
+
+        def link_accepts(value):
+            try:
+                Computer._exec_fields(value)
+            except Fault as e:
+                self.assertEqual(e.code, "bad_value", ascii(value)[:80])
+                return False
+            return True
+
+        for value in both:
+            self.assertTrue(link_accepts(value), ascii(value)[:80])
+        for value in extra + refused:
+            self.assertFalse(link_accepts(value), ascii(value)[:80])
+
+        # The folder's edges on each platform's rules, whichever machine runs this: a Windows root is three characters
+        # ("D:\\"), so its longest folder has three fewer after it than "/" has. Absolute as written there too.
+        import ntpath
+        import posixpath
+        import types
+        for flavour, roots, relative in ((posixpath, ("/",), ("~", "~/work", "work", "./", "C:\\work")),
+                                         (ntpath, ("D:\\", "C:\\Users\\", "\\\\server\\share\\"),
+                                          ("~", "~\\work", "work", ".\\", "D:work"))):
+            with mock.patch.object(oc, "os", types.SimpleNamespace(path=flavour)):
+                for base in roots:
+                    for value in ({"argv": argv, "cwd": base}, {"argv": argv, "cwd": base + "a" * (4096 - len(base))},
+                                  {"argv": argv, "cwd": base + "日本 🙂"}):
+                        self.assertTrue(self.contract_accepts(value), (flavour.__name__, ascii(value)[:80]))
+                        self.assertTrue(link_accepts(value), (flavour.__name__, ascii(value)[:80]))
+                    value = {"argv": argv, "cwd": base + "a" * (4097 - len(base))}
+                    self.assertFalse(self.contract_accepts(value), (flavour.__name__, ascii(value)[:80]))
+                    self.assertFalse(link_accepts(value), (flavour.__name__, ascii(value)[:80]))
+                for folder in relative:   # the contract takes them; Link does not (documented)
+                    value = {"argv": argv, "cwd": folder}
+                    self.assertTrue(self.contract_accepts(value), (flavour.__name__, folder))
+                    self.assertFalse(link_accepts(value), (flavour.__name__, folder))
+
+        # Through the plugin, on each platform it knows: the same answer, bad_value naming the field, before the
+        # program is looked up, a folder is opened or the owner is asked; never a hardware fault from an encoder.
+        for platform in ("linux", "darwin", "win32"):
+            self.boot("ask", plugin_platform=platform)
+            spawned = self.spy_spawns()
+            for value in extra:
+                field = next((k for k in ("cwd", "stdin") if k in value), "argv")
+                r = reply(self.out, self.cmd("exec", value))
+                self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), (platform, ascii(value)[:80]))
+                self.assertIn(field, r["message"], (platform, ascii(value)[:80]))
+            self.assertEqual(spawned, [], platform)
+            self.assertFalse([m for m in self.out.msgs() if m.get("op") == "event"], "no approval was asked")
+
+        # What both take runs, Unicode included: arguments and stdin reach the program as the UTF-8 that was sent.
+        self.boot("trusted")
+        echo = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(sys.argv[1].encode() + sys.stdin.buffer.read())"]
+        r = reply(self.out, self.cmd("exec", {"argv": echo + ["héllo 🙂|"], "cwd": self.dir, "stdin": "🙂" * 16384}))
+        self.assertEqual(r["op"], "ack", r)
+        self.assertEqual(r["data"]["stdout"][:9], "héllo 🙂|🙂")
+
     def test_ask_holds_until_the_owner_answers(self):
         self.boot("ask")
         r = reply(self.out, self.cmd("fs", {"op": "list", "path": self.dir}))
@@ -818,6 +1027,34 @@ class ComputerTest(unittest.TestCase):
         self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_allowed"), r)
         self.assertNotIn("method", r.get("data") or {})
         self.assertEqual(len(self.argvs), before, "nothing was sent")
+
+    def test_input_keys_on_x11_are_key_names_never_text(self):
+        # xdotool skips a name it does not know ("Hello", "enter") and reads "12" as a raw keycode, after the approval.
+        # Every such name is refused before the owner is asked; known names go to xdotool as X spells them.
+        self.boot_input("ask")
+        for keys in ("Hello", "enter_key", "12", "ctrl+Hello", "hyper+s", "ctrl++", "a+b", "ctrl+shift+alt+super+meta+s"):
+            r = reply(self.out, self.cmd("input", {"action": "key", "keys": keys}))
+            self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), keys)
+        self.assertFalse([m for m in self.out.msgs() if m.get("name") == "approval"], "refused before any approval")
+        self.assertEqual(self.argvs, [])
+        cid = self.cmd("input", {"action": "key", "keys": "cmd+enter"})
+        ev = self.out.wait_for(lambda m: m.get("op") == "event" and m.get("name") == "approval")
+        self.assertEqual(ev["summary"], "press cmd+enter (super+Return)", "the approval says what is pressed")
+        self.plugin.on_approval(cid, True)
+        self.assertEqual(reply(self.out, cid)["op"], "ack")
+        self.assertEqual(self.argvs[-1], ["xdotool", "key", "--", "super+Return"])
+        self.boot_input("trusted")
+        for keys, sent in [("Return", "Return"), ("page_up", "Page_Up"), ("ctrl+shift+T", "ctrl+shift+T"), ("ctrl+-", "ctrl+minus"),
+                           ("option+F12", "alt+F12"), ("BackSpace", "BackSpace"), ("shift", "shift"), ("XF86AudioMute", "XF86AudioMute")]:
+            r = reply(self.out, self.cmd("input", {"action": "key", "keys": keys}))
+            self.assertEqual(r["op"], "ack", keys)
+            self.assertEqual(self.argvs[-1], ["xdotool", "key", "--", sent], keys)
+
+    def test_input_on_macos_refuses_an_unknown_key_before_approval(self):
+        self.boot_input("ask", platform="darwin", tool="cliclick", size=(1440, 900))
+        r = reply(self.out, self.cmd("input", {"action": "key", "keys": "Hello"}))
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "unsupported"))
+        self.assertFalse([m for m in self.out.msgs() if m.get("name") == "approval"])
 
     def test_input_on_macos_uses_cliclick(self):
         self.boot_input("trusted", platform="darwin", tool="cliclick", size=(1440, 900))

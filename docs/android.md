@@ -40,7 +40,36 @@ a key the Android Keystore holds, and nothing on the phone is backed up.
   notifications and its **Your agents** channel; otherwise the notice shows in Activity only (`data/NotifyReach.kt`).
 - **Activity**: the Dock's timeline, read-only.
 - **This phone**: what the phone is paired as, **Stay connected** (a foreground service with a notification you can
-  always see and stop), sign-in, and **Unpair**.
+  always see and stop), **Stop agents on this phone**, **What agents can use**, sign-in, and **Unpair**.
+
+**Stop agents on this phone** is off until you turn it on. While it is on, the app sends no photo and no location to
+any agent: the buttons are greyed out, and the app refuses the answer itself before anything is sent. It asks
+the switch again right before each send, so a stop turned on while an answer waits for the sign-in to refresh still
+holds. **Decline** still works. The switch is saved as soon as you flip it, so closing the app, a crash or a reboot leaves it on until
+you turn it off; if the phone cannot save it, the switch stays as it was and says so. While it is on, the phone stops
+telling Actor it is online, so within a minute Actor refuses a camera or location request aimed at this phone instead
+of making the agent wait for it. The Stay connected notification says "Agents stopped" meanwhile. While it is on (or
+while the phone is offline), each photo or location request has **Answer in a browser**, which opens the same request
+on `https://openvibe.actor/me/approvals/<id>`. The app builds that address itself and never follows a link from the request.
+
+### What agents can use
+
+The **This phone** card says, for each, what it is for and whether Android allows it now:
+- **Camera**: never held. The app has no camera permission; a photo request opens your camera app for one picture.
+- **Location**: shared once, approximate (about 1 km) unless you choose precise. On Android 13 and later the app gives
+  the permission back (`revokeSelfPermissionsOnKill`) as soon as Android's prompt answers, whatever it answered
+  (allowed, precise refused but approximate allowed, a request the screen lost, a share that failed), so it ends when
+  the app closes even if the prompt said "While using the app". Before Android 13 the app cannot, and says so after the
+  prompt. While Android still allows it, **Turn off location** turns it off in the app at once (a reading under way is
+  not sent, and new requests are refused until Android has removed it), then gives it back; before Android 13 it opens
+  Android's settings page for the app instead. That Off and a pending hand-back are kept in the app's preferences, so
+  they still hold after the app restarts while Android lists the grant (on 13+ the app asks Android again); a reading's
+  consent is not kept: a prompt answer the screen can no longer match to a request reads nothing.
+- **Photos**: a photo taken for a request whose screen was lost before the camera came back is deleted, never shared.
+- **Notifications**: your agents' notices come only while **Stay connected** is on, you are signed in and the phone is
+  still paired (once OpenVibe.Bot refuses the pairing, Stay connected stops polling), and only if Android lets both the
+  app's notifications and its **Your agents** channel through; the line says which one is missing. It is read again on
+  every return to the screen and whenever Stay connected, the sign-in or the link's state changes.
 
 Approvals and Activity need your OpenVibe account as well as the pairing: tap **Sign in to OpenVibe**. That is a public
 OAuth client (`link`) with PKCE S256 and no secret in the APK. The sign-in returns to
@@ -123,7 +152,9 @@ A second, non-blocking job takes screenshots on an emulator.
 ## Tests
 
 - `android/app/src/test`: the approval categories that need biometrics (`ApprovalRulesTest`), the share-intent
-  parsing (`ShareIntentsTest`), the pairing links and PKCE (`PairLinksTest`).
+  parsing (`ShareIntentsTest`), the pairing links and PKCE (`PairLinksTest`), camera, location and notification
+  access and how location is taken back (`DeviceAccessTest`), the phone's Stop and the hand-over to the browser
+  (`PhoneStopTest`).
 - `go test ./mobile`: pairing against a fake Network and Bot.
 - The rest of the Go tests are unchanged.
 
