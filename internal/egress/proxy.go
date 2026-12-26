@@ -108,6 +108,19 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	var currentCap atomic.Int64
 	currentCap.Store(grant.Cap)
+	// The scope consulted by dial is the CURRENT grant: each successful re-open
+	// replaces it whole, so edits, removals and reassignments apply to new dials
+	// on this already-open session (Link#257 FIX 2).
+	var current atomic.Value
+	current.Store(grant)
+	// A grant opened as a per-site route session (main switch off in its first reply) stays one:
+	// a later reply can narrow its scope but never widen it to the main switch's, whatever the
+	// rules change to.
+	mainGrant := grant.Enabled
+	// The address this connection dialed, so a grant change that stops
+	// covering it closes the existing stream too (Network#1572), not only
+	// future dials.
+	var dialed atomic.Value
 	defer cancel()
 	// Revocation, a stop, opt-out and a newly reported battery state close existing streams too.
 	go func() {
@@ -119,6 +132,15 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			case <-ticker.C:
 				g, err := e.Client.Open(ctx, session, credential, e.Link)
+				if err == nil {
+					g.Enabled = g.Enabled && mainGrant
+					current.Store(g)
+					if addr, ok := dialed.Load().(string); ok && addr != "" && !exitAllowed(g, e.Link, addr) {
+						cancel()
+						_ = conn.Close()
+						return
+					}
+				}
 				currentCap.Store(g.Cap)
 				if err != nil || e.Pause() || e.Budget.Reserve(0, g.Cap) != nil {
 					cancel()
@@ -137,6 +159,20 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	dial := e.Dial
 	if dial == nil {
 		dial = PublicDial
+	}
+	// The exit enforces the current site scope itself, so a stale or bypassing desk cannot send an
+	// excluded site through this computer, and a per-site route session (main switch off) can only
+	// reach the sites its rule still covers. Network re-checks the same rules on every re-open.
+	baseDial := dial
+	dial = func(ctx context.Context, address string) (net.Conn, error) {
+		if !exitAllowed(current.Load().(Grant), e.Link, address) {
+			return nil, errors.New("site outside this session's scope")
+		}
+		c, err := baseDial(ctx, address)
+		if err == nil {
+			dialed.Store(address)
+		}
+		return c, err
 	}
 	var upstream net.Conn
 	if first[0] == 5 {
@@ -317,6 +353,69 @@ func (e *Endpoint) socks(ctx context.Context, c net.Conn, br *bufio.Reader, sess
 	return up, nil
 }
 
+func normalizeHost(host string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+}
+
+// hostMatches reports whether host is site itself or a subdomain of it.
+func hostMatches(host, site string) bool {
+	host, site = normalizeHost(host), normalizeHost(site)
+	return site != "" && (host == site || strings.HasSuffix(host, "."+site))
+}
+
+// winningSiteRoute returns the longest stored rule covering host, or nil.
+func winningSiteRoute(routes []SiteRoute, host string) *SiteRoute {
+	var best *SiteRoute
+	for i := range routes {
+		route := &routes[i]
+		if hostMatches(host, route.Site) && (best == nil || len(normalizeHost(route.Site)) > len(normalizeHost(best.Site))) {
+			best = route
+		}
+	}
+	return best
+}
+
+// exitAllowed is the exit's own scope check (Link#257 FIX 2): excluded sites never
+// exit here; otherwise the winning (most specific) site rule decides even when the
+// main switch is on — a direct/openvibe-routed or other-machine site is refused at
+// this exit — and with no winning rule the main switch alone decides.
+//
+// A rule exits here only when it names this device, the one Network approved the
+// grant for. Network resolves "home" to that device in the grant (Network#1572); an
+// unresolved "home" or "none" names no approved device and is refused, whichever
+// exit receives it. Network sets the main switch only on the desk's own (main)
+// session, never on a per-site route session.
+func exitAllowed(g Grant, link, address string) bool {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		host = address
+	}
+	for _, s := range g.Excluded {
+		if hostMatches(host, s) {
+			return false
+		}
+	}
+	if w := winningSiteRoute(g.SiteRoutes, host); w != nil {
+		return link != "" && w.Via == link && g.Device() == link
+	}
+	return g.Enabled
+}
+
+// matchRoute returns the longest route whose site covers host, or nil when no route applies.
+func matchRoute(routes []Route, host string) *Route {
+	var best *Route
+	for i := range routes {
+		route := &routes[i]
+		if route.Mode != "link" && route.Mode != "direct" && route.Mode != "wait" {
+			continue
+		}
+		if hostMatches(host, route.Site) && (best == nil || len(normalizeHost(route.Site)) > len(normalizeHost(best.Site))) {
+			best = route
+		}
+	}
+	return best
+}
+
 // Bridge is bound to one isolated desk. It speaks an ordinary HTTP proxy to Chrome and the authenticated
 // WebSocket byte pipe to Link. It never changes to a direct route after Link accepted a connection.
 func statusOf(resp *http.Response) int {
@@ -326,33 +425,215 @@ func statusOf(resp *http.Response) int {
 	return resp.StatusCode
 }
 
+// planHolder is the Bridge's current desk plan; a refresh swaps it whole so route edits and
+// removals reach a running desk instead of only the next launch.
+type planHolder struct {
+	mu   sync.Mutex
+	plan Plan
+	// closed is set while the desk refuses or cannot be reached: no direct path of any kind (an
+	// excluded site, a direct route or main mode, the "use OpenVibe's address" fallback) is used
+	// until a plan Desk accepts arrives again. Link routes stay: the exit re-checks each of them
+	// with Network every few seconds and closes them itself when Network refuses.
+	closed bool
+	// Every open connection, CONNECT tunnels and plain HTTP requests alike, with the way it was
+	// dialed, so a plan change reapplies to connections that are already open.
+	tunnels map[net.Conn]tunnel
+}
+
+type tunnelKind int
+
+const (
+	viaDirect   tunnelKind = iota // an excluded site, a direct route or a direct main mode
+	viaLink                       // through a computer, under one session and credential
+	viaFallback                   // the link route's computer was unreachable and the plan allows OpenVibe's address
+)
+
+type tunnel struct {
+	host       string
+	kind       tunnelKind
+	session    string
+	credential string
+}
+
+// decision is how a plan serves one host: "direct", "link" (with the session to use) or "wait".
+type decision struct {
+	mode                       string
+	session, credential, relay string
+}
+
+// decide: an excluded site goes direct; otherwise the longest matching route decides, even over
+// the main mode; with no route the main mode does. A main "wait" waits: it never dials an empty
+// relay into the offline fallback. While the holder is closed every direct answer becomes a wait.
+func decide(p Plan, closed bool, host string) decision {
+	d := decision{mode: "wait"}
+	excluded := false
+	for _, s := range p.Excluded {
+		if hostMatches(host, s) {
+			excluded = true
+		}
+	}
+	route := matchRoute(p.Routes, host)
+	switch {
+	case excluded:
+		d.mode = "direct"
+	case route != nil && route.Mode == "link":
+		d = decision{mode: "link", session: route.Session, credential: route.Credential, relay: route.Relay}
+	case route != nil:
+		d.mode = route.Mode
+	case p.Mode == "link":
+		d = decision{mode: "link", session: p.Session, credential: p.Credential, relay: p.Relay}
+	case p.Mode == "direct":
+		d.mode = "direct"
+	}
+	if closed && d.mode == "direct" {
+		d.mode = "wait"
+	}
+	return d
+}
+
+// stillServed reports whether a connection dialed as t may stay open under plan p: a direct one
+// while the host is still direct, a link one while the host is still routed over the exact same
+// session and credential, and a fallback one while that same route still allows OpenVibe's address.
+func stillServed(p Plan, closed bool, t tunnel) bool {
+	d := decide(p, closed, t.host)
+	switch t.kind {
+	case viaDirect:
+		return d.mode == "direct"
+	case viaLink:
+		return d.mode == "link" && d.session == t.session && d.credential == t.credential
+	case viaFallback:
+		return !closed && p.Offline == "openvibe" && d.mode == "link" && d.session == t.session && d.credential == t.credential
+	}
+	return false
+}
+
+func (h *planHolder) get() (Plan, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.plan, h.closed
+}
+
+// track registers an open connection, checked against the plan held now rather than the one it
+// was dialed under: a refresh that landed while it was dialing applies to it as well. It reports
+// false, and registers nothing, when the current plan no longer serves it this way.
+func (h *planHolder) track(c net.Conn, t tunnel) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !stillServed(h.plan, h.closed, t) {
+		return false
+	}
+	if h.tunnels == nil {
+		h.tunnels = map[net.Conn]tunnel{}
+	}
+	h.tunnels[c] = t
+	return true
+}
+
+func (h *planHolder) untrack(c net.Conn) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.tunnels, c)
+}
+
+// adopt swaps the held plan (and the closed state) whole and closes every open connection the new
+// plan no longer serves the way it was dialed.
+func (h *planHolder) adopt(p Plan, closed bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.plan, h.closed = p, closed
+	h.recheckLocked()
+}
+
+// failClosed keeps the held plan's link and wait answers but drops every direct path.
+func (h *planHolder) failClosed() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.closed = true
+	h.recheckLocked()
+}
+
+func (h *planHolder) recheckLocked() {
+	for c, t := range h.tunnels {
+		if !stillServed(h.plan, h.closed, t) {
+			_ = c.Close()
+			delete(h.tunnels, c)
+		}
+	}
+}
+
+// refreshOnce asks the desk for its plan. Only a plan Desk accepted is adopted, including a valid
+// plan that waits for the computer (ErrWaiting); a refusal, an invalid plan or an outage fails closed.
+func (h *planHolder) refreshOnce(refresh func() (Plan, error)) {
+	fresh, err := refresh()
+	if err == nil || errors.Is(err, ErrWaiting) {
+		h.adopt(fresh, false)
+		return
+	}
+	h.failClosed()
+}
+
+// refreshEvery refreshes on every tick, whether or not the desk is making requests, so idle and
+// busy connections alike follow a changed plan.
+func (h *planHolder) refreshEvery(ctx context.Context, refresh func() (Plan, error), ticks <-chan time.Time) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticks:
+			h.refreshOnce(refresh)
+		}
+	}
+}
+
 func Bridge(ctx context.Context, listener net.Listener, p Plan, testDial ...DialFunc) *http.Server {
+	return bridge(ctx, listener, &planHolder{plan: p}, testDial...)
+}
+
+// BridgeWithRefresh is Bridge with a live plan source (the desk client), asked every five seconds
+// on its own, so a removed, reassigned or excluded route also closes the connections already open.
+func BridgeWithRefresh(ctx context.Context, listener net.Listener, p Plan, refresh func() (Plan, error), testDial ...DialFunc) *http.Server {
+	ticker := time.NewTicker(5 * time.Second)
+	go func() { <-ctx.Done(); ticker.Stop() }()
+	return bridgeWithTicks(ctx, listener, p, refresh, ticker.C, testDial...)
+}
+
+func bridgeWithTicks(ctx context.Context, listener net.Listener, p Plan, refresh func() (Plan, error), ticks <-chan time.Time, testDial ...DialFunc) *http.Server {
+	holder := &planHolder{plan: p}
+	go holder.refreshEvery(ctx, refresh, ticks)
+	return bridge(ctx, listener, holder, testDial...)
+}
+
+func bridge(ctx context.Context, listener net.Listener, holder *planHolder, testDial ...DialFunc) *http.Server {
 	directDial := PublicDial
-	if len(testDial) > 0 {
+	if len(testDial) > 0 && testDial[0] != nil {
 		directDial = testDial[0]
 	}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p, closed := holder.get()
 		var remote net.Conn
 		host := r.URL.Hostname()
 		if r.Method == "CONNECT" {
 			host, _, _ = net.SplitHostPort(r.Host)
 		}
-		direct := p.Mode == "direct"
-		for _, s := range p.Excluded {
-			if strings.EqualFold(host, s) || strings.HasSuffix(strings.ToLower(host), "."+s) {
-				direct = true
-			}
+		d := decide(p, closed, host)
+		if d.mode == "wait" {
+			http.Error(w, "Your computer is unavailable.", 503)
+			return
 		}
+		session, credential := d.session, d.credential
+		direct := d.mode == "direct"
+		kind := viaDirect
 		if !direct {
-			ws, resp, err := (&websocket.Dialer{HandshakeTimeout: 10 * time.Second}).DialContext(r.Context(), p.Relay, http.Header{"X-OV-Session": {p.Session}, "X-OV-Egress": {p.Credential}})
+			kind = viaLink
+			ws, resp, err := (&websocket.Dialer{HandshakeTimeout: 10 * time.Second}).DialContext(r.Context(), d.relay, http.Header{"X-OV-Session": {session}, "X-OV-Egress": {credential}})
 			if err == nil {
 				remote = &wsConn{Conn: ws}
-			} else if p.Offline == "openvibe" && (resp == nil || resp.StatusCode == 503) {
-				slog.Info("browsing: your computer is not reachable, using OpenVibe's address", "session", p.Session, "host", host, "status", statusOf(resp))
-				direct = true
+			} else if p.Offline == "openvibe" && !closed && (resp == nil || resp.StatusCode == 503) {
+				slog.Info("browsing: your computer is not reachable, using OpenVibe's address", "session", session, "host", host, "status", statusOf(resp))
+				direct, kind = true, viaFallback
 			} else {
 				// 12-13: the reason a page failed with ERR_TUNNEL_CONNECTION_FAILED, on the desk's side.
-				slog.Warn("browsing: the relay to your computer refused", "session", p.Session, "host", host, "status", statusOf(resp), "err", err)
+				slog.Warn("browsing: the relay to your computer refused", "session", session, "host", host, "status", statusOf(resp), "err", err)
 				http.Error(w, "Your computer is unavailable.", 503)
 				return
 			}
@@ -369,9 +650,17 @@ func Bridge(ctx context.Context, listener net.Listener, p Plan, testDial ...Dial
 				return
 			}
 		}
+		// The plan may have changed while this dialed: it is registered under the plan held now,
+		// and refused if that plan no longer serves it this way.
+		if !holder.track(remote, tunnel{host: host, kind: kind, session: session, credential: credential}) {
+			_ = remote.Close()
+			http.Error(w, "Your computer is unavailable.", 503)
+			return
+		}
+		defer holder.untrack(remote)
 		defer remote.Close()
 		if !direct {
-			r.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(p.Session+":"+p.Credential)))
+			r.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(session+":"+credential)))
 			if err := r.WriteProxy(remote); err != nil {
 				return
 			}

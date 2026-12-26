@@ -92,7 +92,8 @@ func cmdDeskSandbox(args []string, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "computer sign-in unavailable")
 			return 125
 		}
-		plan, e := linkegress.NewClient(creds).Desk(ctx, *linkDesk)
+		client := linkegress.NewClient(creds)
+		plan, e := client.Desk(ctx, *linkDesk)
 		if e != nil {
 			fmt.Fprintln(stderr, "browsing connection unavailable")
 			return 125
@@ -103,7 +104,11 @@ func cmdDeskSandbox(args []string, stderr io.Writer) int {
 				return "", nil, e
 			}
 			proxyCtx, cancelProxy := context.WithCancel(ctx)
-			server := linkegress.Bridge(proxyCtx, listener, plan)
+			// Refresh the plan while the desk runs: a removed or reassigned route must stop
+			// applying here, not only at the next desk launch.
+			server := linkegress.BridgeWithRefresh(proxyCtx, listener, plan, func() (linkegress.Plan, error) {
+				return client.Desk(proxyCtx, *linkDesk)
+			})
 			return listener.Addr().String(), func() { cancelProxy(); _ = server.Close() }, nil
 		}
 	}
