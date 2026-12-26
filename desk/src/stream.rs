@@ -107,9 +107,10 @@ pub enum Delivery {
 trait Codec {
     /// The next frame encoded is an IDR.
     fn force_idr(&mut self);
-    /// The access unit for these planes (w×h I420) captured at `taken`, `at` since the start, into `au`, and the capture
-    /// time of the frame it is: `taken`, but for a picture VA-API gives back a call late. `au` is left empty when nothing
-    /// came out (OpenH264's rate control skipped the frame, or VA-API's picture is still on its way).
+    /// The access unit for these planes (w×h I420) at `at` since the start, into `au`; left empty when the codec
+    /// skipped the frame (its rate control).
+    /// Also left empty while VA-API's picture is still on its way. Returns the capture time of the frame the unit is:
+    /// `taken` (when these planes were captured), but for a picture VA-API gives back a call late.
     fn encode_planes(&mut self, planes: (&[u8], &[u8], &[u8]), w: usize, h: usize, taken: Instant, at: Duration, au: &mut Vec<u8>) -> Result<Instant, String>;
     /// A further access unit out of the same call, oldest first, into `au` (cleared first), with its frame's capture
     /// time: VA-API's ffmpeg can answer two frames at once. OpenH264 never has one.
@@ -209,30 +210,38 @@ impl Codec for Screen {
 }
 
 /// What the loop did, said on stderr when it ends: the evidence for `-skip-still` on a real display. Every frame taken
-/// is one of still_skipped, failed or encoded; every frame encoded is one of codec_skipped (nothing came out: rate
-/// control made nothing, or VA-API's picture comes on a later call) or one access unit, and late counts the further
-/// units a call gave back (VA-API answering two frames at once). Every access unit is one of emitted (the sink took
-/// it), dropped (the sink left it out) or unsent (the sink had stopped): encoded + late = codec_skipped + emitted +
-/// dropped + unsent. rows are the pixel rows actually converted (whole 2-row chroma pairs). frame_ms is from the
-/// capture to the encoded frame, for the frames emitted.
+/// is one of still_skipped, failed or encoded; every frame encoded is one of codec_skipped (rate control made nothing),
+/// emitted (the sink took it), dropped (the sink left it out) or unsent (the sink had stopped). rows are the pixel rows
+/// actually converted (whole 2-row chroma pairs). frame_ms is from the capture to the encoded frame, for the frames
+/// emitted.
+/// With VA-API, codec_skipped also counts a frame whose picture comes on a later call, and late counts the further
+/// units a call gave back (VA-API answering two frames at once), each of them emitted, dropped or unsent as well:
+/// encoded + late = codec_skipped + emitted + dropped + unsent. encoder names the one that made the last frame.
 #[derive(Default, Debug)]
 struct Tally {
-    frames: u64, still_skipped: u64, failed: u64, encoded: u64, codec_skipped: u64, late: u64, emitted: u64, dropped: u64,
-    unsent: u64, rows: u64, rows_all: u64, frame_ms: Vec<f64>,
+    frames: u64, still_skipped: u64, failed: u64, encoded: u64, codec_skipped: u64, emitted: u64, dropped: u64, unsent: u64,
+    rows: u64, rows_all: u64, frame_ms: Vec<f64>,
+    late: u64,
 }
 
 impl Tally {
     fn say(&self, what: &str, cpu0: f64, skip_still: bool, encoder: &str) {
+        eprintln!("ov-desk {what}: done {}", self.done(cpu0, skip_still, encoder));
+    }
+
+    /// The done line's fields, with this process's CPU since `cpu0` (ms) and its peak memory.
+    fn done(&self, cpu0: f64, skip_still: bool, encoder: &str) -> serde_json::Value {
         let (cpu1, rss) = crate::rusage();
         let n = self.frames.max(1) as f64;
-        eprintln!("ov-desk {what}: done {}", serde_json::json!({
-            "skip_still": skip_still, "encoder": encoder, "frames": self.frames, "still_skipped": self.still_skipped,
-            "failed": self.failed, "encoded": self.encoded, "codec_skipped": self.codec_skipped, "late": self.late,
-            "emitted": self.emitted, "dropped": self.dropped, "unsent": self.unsent,
+        serde_json::json!({
+            "skip_still": skip_still, "frames": self.frames, "still_skipped": self.still_skipped, "failed": self.failed,
+            "encoded": self.encoded, "codec_skipped": self.codec_skipped, "emitted": self.emitted, "dropped": self.dropped,
+            "unsent": self.unsent,
+            "encoder": encoder, "late": self.late,
             "rows_converted_pct": self.rows as f64 * 100.0 / self.rows_all.max(1) as f64,
             "frame_ms_p50": crate::pct(&self.frame_ms, 0.5), "frame_ms_p99": crate::pct(&self.frame_ms, 0.99),
             "cpu_ms_per_frame": (cpu1 - cpu0) / n, "max_rss_kb": rss,
-        }));
+        })
     }
 }
 
@@ -752,6 +761,34 @@ mod tests {
                 assert_eq!((t.emitted, t.unsent), (0, 2));
             }
         }
+    }
+
+    #[test]
+    fn the_done_line_keeps_mains_counts_and_adds_the_encoders() {
+        // main's -skip-still done line (#272) with every count it had, unsent among them, and this change's encoder
+        // and late beside them, from a run where a late unit was stopped unsent.
+        let tick = Duration::from_nanos(1_000_000_000 / 15);
+        let o = opts(15, true);
+        let mut f = Frames::new(&o);
+        let mut codec = Late { calls: 0, first: None, more: VecDeque::new() };
+        let base = Instant::now();
+        let mut src = screen();
+        let mut n = 0;
+        for i in 0..2u32 {
+            dirty(&mut src, i as usize);
+            let mut sink = |_: &[u8], _: Duration| { n += 1; if n == 1 { Delivery::Sent } else { Delivery::Stop } };
+            if !f.step(&src, W, H, base + tick * i, tick * i, false, &mut codec, &mut sink).unwrap() { break; }
+        }
+        let d = f.tally.done(crate::rusage().0, true, "vaapi");
+        let keys: Vec<&str> = d.as_object().unwrap().keys().map(String::as_str).collect();
+        for k in ["skip_still", "frames", "still_skipped", "failed", "encoded", "codec_skipped", "emitted", "dropped", "unsent",
+            "rows_converted_pct", "frame_ms_p50", "frame_ms_p99", "cpu_ms_per_frame", "max_rss_kb", "encoder", "late"] {
+            assert!(keys.contains(&k), "{k} missing from the done line: {d}");
+        }
+        assert_eq!((d["frames"].as_u64(), d["encoded"].as_u64(), d["codec_skipped"].as_u64()), (Some(2), Some(2), Some(1)), "{d}");
+        assert_eq!((d["emitted"].as_u64(), d["unsent"].as_u64(), d["late"].as_u64()), (Some(1), Some(1), Some(1)), "{d}");
+        assert_eq!((d["encoder"].as_str(), d["skip_still"].as_bool()), (Some("vaapi"), Some(true)), "{d}");
+        assert!(d["max_rss_kb"].as_i64().unwrap() > 0 && d["cpu_ms_per_frame"].as_f64().unwrap() >= 0.0, "{d}");
     }
 
     #[test]

@@ -40,7 +40,17 @@ a key the Android Keystore holds, and nothing on the phone is backed up.
   notifications and its **Your agents** channel; otherwise the notice shows in Activity only (`data/NotifyReach.kt`).
 - **Activity**: the Dock's timeline, read-only.
 - **This phone**: what the phone is paired as, **Stay connected** (a foreground service with a notification you can
-  always see and stop), **What agents can use**, sign-in, and **Unpair**.
+  always see and stop), **Stop agents on this phone**, **What agents can use**, sign-in, and **Unpair**.
+
+**Stop agents on this phone** is off until you turn it on. While it is on, the app sends no photo and no location to
+any agent: the buttons are greyed out, and the app refuses the answer itself before anything is sent. It asks
+the switch again right before each send, so a stop turned on while an answer waits for the sign-in to refresh still
+holds. **Decline** still works. The switch is saved as soon as you flip it, so closing the app, a crash or a reboot leaves it on until
+you turn it off; if the phone cannot save it, the switch stays as it was and says so. While it is on, the phone stops
+telling Actor it is online, so within a minute Actor refuses a camera or location request aimed at this phone instead
+of making the agent wait for it. The Stay connected notification says "Agents stopped" meanwhile. While it is on (or
+while the phone is offline), each photo or location request has **Answer in a browser**, which opens the same request
+on `https://openvibe.actor/me/approvals/<id>`. The app builds that address itself and never follows a link from the request.
 
 ### What agents can use
 
@@ -143,7 +153,8 @@ A second, non-blocking job takes screenshots on an emulator.
 
 - `android/app/src/test`: the approval categories that need biometrics (`ApprovalRulesTest`), the share-intent
   parsing (`ShareIntentsTest`), the pairing links and PKCE (`PairLinksTest`), camera, location and notification
-  access and how location is taken back (`DeviceAccessTest`).
+  access and how location is taken back (`DeviceAccessTest`), the phone's Stop and the hand-over to the browser
+  (`PhoneStopTest`).
 - `go test ./mobile`: pairing against a fake Network and Bot.
 - The rest of the Go tests are unchanged.
 
