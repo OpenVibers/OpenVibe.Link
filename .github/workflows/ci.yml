@@ -296,6 +296,13 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq xvfb x11-utils xdotool
           OPENVIBE_EXPECT_X11=1 python -m pytest -q -rs plugins/computer/tests/test_copilot_x11.py plugins/computer/tests/test_desk_input_x11.py | tee /tmp/x11.log
           grep -qE '[0-9]+ passed' /tmp/x11.log && ! grep -q skipped /tmp/x11.log
+      # A real gvfs FUSE mount in a real desk's runtime folder (DESK-02): stop unmounts it, or keeps it and says so.
+      - name: computer plugin desk stop with a gvfs mount (Xvfb, gvfsd-fuse)
+        if: matrix.python == '3.11'
+        run: |
+          sudo apt-get install -y -qq xvfb dbus gvfs-fuse
+          OPENVIBE_EXPECT_GVFS=1 python -m pytest -q -rs plugins/computer/tests/test_desk_mounts.py | tee /tmp/gvfs.log
+          grep -qE '[0-9]+ passed' /tmp/gvfs.log && ! grep -q skipped /tmp/gvfs.log
       # A native window on a real private desk (DESK-02): foreground, covered and minimized, each its own record with
       # first paint and the first click; openbox minimizes it, ImageMagick takes the frames.
       - name: computer plugin native desk fixture (Xvfb)
