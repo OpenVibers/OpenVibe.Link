@@ -3,6 +3,7 @@
 package agent
 
 import (
+	"encoding/json"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -124,35 +125,162 @@ func TestScreenStreamEndsOnTheKillSwitchAndIsRefusedWhileLatched(t *testing.T) {
 	}
 }
 
-// screen_stream takes no desk: the core passes the plugin only action, seconds and fps, so a start that names a desk
-// streams the target's main screen. machine_use_details says so and does not offer desk for it, as it does for screen,
-// where the plugin does act on the desk named.
-func TestScreenStreamAlwaysStreamsTheMainScreenAsTheDetailsSay(t *testing.T) {
+// screen_stream shows the desk it names, as OpenVibe.Bot's live screen asks (machine-screen.js sends desk for any desk
+// but main): the core passes the desk to the plugin, so a desk that does not run is refused as screen refuses it, and
+// never streams the person's own screen instead. machine_use_details offers desk for it and says so.
+func TestScreenStreamShowsTheDeskItNamesAsTheDetailsSay(t *testing.T) {
 	d, err := mcp.Describe("screen", "screen_stream")
 	if err != nil {
 		t.Fatal(err)
 	}
 	props, _ := d.Actions[0].Data["properties"].(map[string]any)
-	if _, ok := props["desk"]; ok {
-		t.Fatalf("the screen_stream details offer a desk the target does not take: %v", props["desk"])
+	desk, _ := props["desk"].(map[string]any)
+	if desk == nil || desk["pattern"] != screenDesk.String() || desk["default"] != "main" {
+		t.Fatalf("the screen_stream details do not offer the desk the target takes: %v", props["desk"])
 	}
-	if !strings.Contains(strings.Join(d.Actions[0].Policy, " "), "always streams the target's main screen") {
-		t.Fatalf("the screen_stream details do not say it streams the main screen: %v", d.Actions[0].Policy)
+	policy := strings.Join(d.Actions[0].Policy, " ")
+	if !strings.Contains(policy, "start streams the desk named") || !strings.Contains(policy, "not_ready") || strings.Contains(policy, "ignored") {
+		t.Fatalf("the screen_stream details do not say it streams the desk named: %v", d.Actions[0].Policy)
 	}
 
 	e := startScreenNode(t, "observe")
-	_, url := screenWHIP(t)
+	whip, url := screenWHIP(t)
 	// The private desk is not running: the plugin refuses a picture of it ...
 	if c := nackCode(e.computerCmd("d1", protocol.KindScreen, map[string]any{"desk": "private"}, 10*time.Second)); c != protocol.FaultNotReady {
 		t.Fatalf("screen of a private desk that is not running: %q", c)
 	}
-	// ... but a stream that names it starts, of the main screen.
-	got := dataOf(t, e.computerCmd("d2", protocol.KindScreenStream, map[string]any{"action": "start", "desk": "private",
+	// ... and a stream of it the same way, without showing the main screen instead.
+	if c := nackCode(e.computerCmd("d2", protocol.KindScreenStream, map[string]any{"action": "start", "desk": "private",
+		"whip_url": url, "publish_key": "ork_screen_test_key", "seconds": 60}, 20*time.Second)); c != protocol.FaultNotReady {
+		t.Fatalf("stream of a private desk that is not running: %q", c)
+	}
+	if st := e.node.Status().Screen.State; st != video.StateOff || whip.Packets.Load() != 0 {
+		t.Fatalf("the person's own screen went live instead of the desk: %q, %d packets", st, whip.Packets.Load())
+	}
+	// Left out, the desk is main: the target's own screen, at observe too.
+	got := dataOf(t, e.computerCmd("d3", protocol.KindScreenStream, map[string]any{"action": "start",
 		"whip_url": url, "publish_key": "ork_screen_test_key", "seconds": 60}, 20*time.Second))
 	if got["streaming"] != true {
 		t.Fatalf("%+v", got)
 	}
-	dataOf(t, e.computerCmd("d3", protocol.KindScreenStream, map[string]any{"action": "stop"}, 10*time.Second))
+	dataOf(t, e.computerCmd("d4", protocol.KindScreenStream, map[string]any{"action": "stop"}, 10*time.Second))
+}
+
+// An older target drops a screen_stream's desk and streams its owner's own screen (origin/main before plan item 13), so
+// the caller's Link sends a start that names a desk only after the target said it streams the desk named. This target
+// says so; an older one answers the question with "action is start or stop" and is never sent the start.
+func TestScreenStreamNamedDeskStartNeedsTheTargetsYes(t *testing.T) {
+	e := startScreenNode(t, "observe")
+	answered := e.computerCmd("f1", protocol.KindScreenStream, map[string]any{"action": "features"}, 10*time.Second)
+	if d := dataOf(t, answered); !strings.Contains(string(mustJSON(d["features"])), `"desk"`) {
+		t.Fatalf("this target does not say it streams the desk named: %+v", d)
+	}
+	// What the caller's machine_use gets back through the relay from this target (relayAnswerBody, then relayUse).
+	body, err := relayAnswerBody("mrl_probe", answered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reply relayReply
+	if err := json.Unmarshal(body, &reply); err != nil || !reply.OK {
+		t.Fatalf("relay reply: %s %v", body, err)
+	}
+	current := responseJSON(map[string]any{"id": "mrl_probe", "machine": "lnk_target", "scope": "screen", "result": publicJSON(reply.Data)})
+	older := localctl.Response{Error: "action is start or stop"} // origin/main's screenCommand for any action but start or stop
+
+	private := json.RawMessage(`{"action":"start","desk":"private","whip_url":"https://live.example/whip","publish_key":"k"}`)
+	for _, c := range []struct {
+		name   string
+		data   json.RawMessage
+		target localctl.Response
+		asked  bool
+		ok     bool
+	}{
+		{"a current target", private, current, true, true},
+		{"an older target", private, older, true, false},
+		{"a target that answers without saying so", private, responseJSON(map[string]any{"result": map[string]any{"data": map[string]any{}}}), true, false},
+		{"a desk in another letter case to an older target", json.RawMessage(`{"action":"start","Desk":"desk-a","whip_url":"https://live.example/whip","publish_key":"k"}`), older, true, false},
+		{"a desk that is no string", json.RawMessage(`{"action":"start","desk":7}`), older, true, false},
+		{"no desk", json.RawMessage(`{"action":"start","whip_url":"https://live.example/whip","publish_key":"k"}`), older, false, true},
+		{"desk main", json.RawMessage(`{"action":"start","desk":"main","whip_url":"https://live.example/whip","publish_key":"k"}`), older, false, true},
+		{"a stop", json.RawMessage(`{"action":"stop"}`), older, false, true},
+		// A stop that names a desk reaches an older target, which drops the desk and stops; held back for the
+		// question, the owner's live screen would keep streaming.
+		{"a stop that names a desk to an older target", json.RawMessage(`{"action":"stop","desk":"private"}`), older, false, true},
+		{"a stop in another letter case that names a desk", json.RawMessage(`{"Action":"stop","Desk":"desk-a"}`), older, false, true},
+		{"a start after a stop key", json.RawMessage(`{"action":"stop","ACTION":"start","desk":"private"}`), older, true, false},
+		{"a stop after a start key", json.RawMessage(`{"action":"start","Action":"stop","desk":"private"}`), older, false, true},
+		{"an action that is no string", json.RawMessage(`{"action":["stop"],"desk":"private"}`), older, true, false},
+	} {
+		var asked []string
+		err := screenDeskSupported(c.data, func(data json.RawMessage) localctl.Response {
+			asked = append(asked, string(data))
+			return c.target
+		})
+		if (err == nil) != c.ok {
+			t.Fatalf("%s: %v, want ok %v", c.name, err, c.ok)
+		}
+		if c.asked != (len(asked) == 1) || len(asked) > 1 || (c.asked && asked[0] != string(screenStreamProbe)) {
+			t.Fatalf("%s: asked %q; only the question may reach the target, never the start", c.name, asked)
+		}
+		if err != nil && !strings.Contains(err.Error(), "nothing was started") {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+	}
+	if st := e.node.Status().Screen.State; st != video.StateOff {
+		t.Fatalf("the question put the screen live: %q", st)
+	}
+}
+
+// A screen_stream or desk.stream start that arrives after its deadline is refused as expired before the plugin or
+// OpenVibe.Live sees it (plan item 13): it used to be handed on before the deadline was looked at, so a start Bot had
+// given up on still put the screen live. What only ends or hides a stream still runs late: a stop, a curtain raised.
+func TestScreenAndDeskStreamStartsRefusedAfterTheirDeadline(t *testing.T) {
+	e := startScreenNode(t, "trusted")
+	whip, url := screenWHIP(t)
+	late := func(id, kind string, value map[string]any) protocol.Message {
+		t.Helper()
+		b, _ := json.Marshal(value)
+		// Sent with a one-second deadline, five seconds ago.
+		if err := e.conn.CommandLate(protocol.Command{ID: id, Kind: kind, Value: b}, 1000, 5*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		r, err := e.conn.Reply(id, 20*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	for _, c := range []struct {
+		id, kind string
+		value    map[string]any
+	}{
+		{"late-screen", protocol.KindScreenStream, map[string]any{"action": "start", "whip_url": url, "publish_key": "ork_screen_test_key", "seconds": 60}},
+		{"late-desk", protocol.KindScreenStream, map[string]any{"action": "start", "desk": "private", "whip_url": url, "publish_key": "ork_screen_test_key"}},
+		{"late-live", protocol.KindDeskStream, map[string]any{"action": "start", "desk": "private"}},
+		{"late-lower", protocol.KindDeskStream, map[string]any{"action": "curtain", "up": false}},
+	} {
+		if code := nackCode(late(c.id, c.kind, c.value)); code != protocol.FaultExpired {
+			t.Fatalf("%s %v after its deadline: %q, want expired", c.kind, c.value, code)
+		}
+	}
+	if st := e.node.Status().Screen.State; st != video.StateOff || whip.Packets.Load() != 0 {
+		t.Fatalf("a start after its deadline put the screen live: %q, %d packets", st, whip.Packets.Load())
+	}
+	// Ending or hiding still runs late.
+	if d := dataOf(t, late("late-stop", protocol.KindScreenStream, map[string]any{"action": "stop"})); d["streaming"] != false {
+		t.Fatalf("a late screen_stream stop: %+v", d)
+	}
+	if d := dataOf(t, late("late-desk-stop", protocol.KindDeskStream, map[string]any{"action": "stop"})); d["stopping"] != false {
+		t.Fatalf("a late desk.stream stop: %+v", d)
+	}
+	if code := nackCode(late("late-raise", protocol.KindDeskStream, map[string]any{"action": "curtain", "up": true})); code != protocol.FaultNotReady {
+		t.Fatalf("a late curtain raise reaches the stream (none runs here): %q", code)
+	}
+	// In time, the same start streams.
+	if d := dataOf(t, e.computerCmd("timely", protocol.KindScreenStream, map[string]any{"action": "start", "whip_url": url, "publish_key": "ork_screen_test_key", "seconds": 60}, 20*time.Second)); d["streaming"] != true {
+		t.Fatalf("%+v", d)
+	}
+	dataOf(t, e.computerCmd("timely-stop", protocol.KindScreenStream, map[string]any{"action": "stop"}, 10*time.Second))
 }
 
 func TestScreenStreamRefusesBadTargets(t *testing.T) {
@@ -171,6 +299,65 @@ func TestScreenStreamRefusesBadTargets(t *testing.T) {
 	if st := e.node.Status().Screen.State; st != video.StateOff {
 		t.Fatalf("%q", st)
 	}
+}
+
+// Plan item 13: the core rebuilds screen_stream and desk.stream before the plugin sees them, so it refuses a field
+// those kinds do not read, naming it, before anything streams or Live is asked: a "secconds" streamed for the default
+// ten minutes and an "allow_site" streamed with the machine's own allow list. A desk's live screen is that desk's: the
+// desk reaches the plugin (a desk that does not run is refused), never the person's own screen instead.
+func TestScreenAndDeskStreamRefuseUnknownFieldsAndShowTheDeskTheyName(t *testing.T) {
+	e := startScreenNode(t, "trusted")
+	whip, url := screenWHIP(t)
+	start := func(extra map[string]any) map[string]any {
+		v := map[string]any{"action": "start", "whip_url": url, "publish_key": "ork_screen_test_key"}
+		for k, x := range extra {
+			v[k] = x
+		}
+		return v
+	}
+	for i, c := range []struct {
+		kind  string
+		value map[string]any
+		want  string
+	}{
+		{protocol.KindScreenStream, start(map[string]any{"secconds": 60}), "screen_stream does not take secconds: it takes action, desk, fps, publish_key, seconds, whip_url"},
+		{protocol.KindScreenStream, start(map[string]any{"Seconds": 60}), "screen_stream does not take Seconds:"},
+		{protocol.KindScreenStream, start(map[string]any{"a": 1, "b": 2, "c": 3, "\x1b[2Jd\u202e": 4}), "screen_stream does not take \\x1b[2Jd\\u202e, a, b …:"},
+		{protocol.KindScreenStream, map[string]any{"action": "stop", "sid": "s1"}, "screen_stream does not take sid:"},
+		{protocol.KindDeskStream, map[string]any{"action": "start", "desk": "desk-a", "allow_site": []string{"https://a.example"}}, "desk.stream does not take allow_site: it takes action, allow_sites, desk, reason, task, title, up, visibility"},
+		{protocol.KindDeskStream, map[string]any{"action": "stop", "force": true}, "desk.stream does not take force:"},
+		{protocol.KindDeskStream, map[string]any{"action": "curtain", "up": true, "password": "s3cret"}, "desk.stream does not take password:"},
+	} {
+		r := e.computerCmd("u"+string(rune('0'+i)), c.kind, c.value, 10*time.Second)
+		n, ok := r.(protocol.Nack)
+		if !ok || n.FaultCode != protocol.FaultBadValue || !strings.Contains(n.Message, c.want) {
+			t.Fatalf("%s %v: %#v, want bad_value %q", c.kind, c.value, r, c.want)
+		}
+		if strings.Contains(n.Message, "s3cret") || strings.Contains(n.Message, "a.example") || strings.Contains(n.Message, "\x1b") {
+			t.Fatalf("a value or a raw control character was repeated: %q", n.Message)
+		}
+	}
+	if st := e.node.Status().Screen.State; st != video.StateOff || whip.Packets.Load() != 0 {
+		t.Fatalf("a refused command streamed: %q, %d packets", st, whip.Packets.Load())
+	}
+
+	r := e.computerCmd("d1", protocol.KindScreenStream, start(map[string]any{"desk": "desk-gone"}), 20*time.Second)
+	if c := nackCode(r); c != protocol.FaultNotReady {
+		b, _ := json.Marshal(r)
+		t.Fatalf("a desk that does not run, want the plugin's not_ready: %s", b)
+	}
+	if st := e.node.Status().Screen.State; st != video.StateOff {
+		t.Fatalf("the person's own screen went live instead of the desk: %q", st)
+	}
+	if c := nackCode(e.computerCmd("d2", protocol.KindScreenStream, start(map[string]any{"desk": "Desk A"}), 10*time.Second)); c != protocol.FaultBadValue {
+		t.Fatalf("a desk name that is none: %q", c)
+	}
+	// Every field Bot sends still gets through: desk main is the person's own screen.
+	d := dataOf(t, e.computerCmd("ok", protocol.KindScreenStream, start(map[string]any{"seconds": 60, "fps": 2, "desk": "main"}), 20*time.Second))
+	if d["streaming"] != true {
+		t.Fatalf("%+v", d)
+	}
+	dataOf(t, e.computerCmd("ok-stop", protocol.KindScreenStream, map[string]any{"action": "stop"}, 10*time.Second))
 }
 
 // The live screen through ov-desk (Link v0.75): on an X11 session with ov-desk the plugin answers native and the core

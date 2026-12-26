@@ -20,6 +20,7 @@ import (
 	"github.com/OpenVibers/OpenVibe.Link/internal/localctl"
 	"github.com/OpenVibers/OpenVibe.Link/internal/plugins"
 	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
+	"github.com/OpenVibers/OpenVibe.Link/internal/video"
 )
 
 // A computer action used from another machine reaches the target's real computer plugin, which refuses any field its
@@ -53,6 +54,11 @@ func TestComputerRelayLevelNeverReachesThePlugin(t *testing.T) {
 		t.Fatal(err)
 	}
 	listWithLevel, _ := json.Marshal(map[string]string{"op": "list", "path": work, "level": "observe"})
+	// A browser the plugin finds (never started here), so it offers desks and the desk scope reaches it.
+	browser := filepath.Join(t.TempDir(), "chromium")
+	if err := os.WriteFile(browser, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	start := func(code string, computer bool) (*Agent, config.Paths, *fakebot.Conn) {
 		t.Helper()
 		creds, err := link.PairNetwork(context.Background(), nil, network.URL(), protocol.LinkPairingRequest{Code: code}, "test")
@@ -74,7 +80,7 @@ func TestComputerRelayLevelNeverReachesThePlugin(t *testing.T) {
 		cfg.Plugins = nil
 		cfg.Python = py
 		if computer {
-			cfg.Plugins = []config.PluginConfig{{Name: "computer", Config: map[string]any{"level": "observe", "roots": []string{work}, "timeout_s": 20},
+			cfg.Plugins = []config.PluginConfig{{Name: "computer", Config: map[string]any{"level": "observe", "roots": []string{work}, "timeout_s": 20, "browser_path": browser},
 				Env: map[string]string{"PYTHONPATH": filepath.Join(root, "plugins/sdk") + string(os.PathListSeparator) + filepath.Join(root, "plugins/computer")}}}
 		}
 		cfg.Video.Source = "off"
@@ -122,7 +128,7 @@ func TestComputerRelayLevelNeverReachesThePlugin(t *testing.T) {
 	}
 	_, ap, aconn := start("RELAYC11", false)
 	b, bp, bconn := start("RELAYC22", true)
-	request, err := call(ap, localctl.Request{Cmd: localctl.CmdAccess, ID: "request", Data: json.RawMessage(`{"machine":"` + target + `","scopes":["computer"],"duration_seconds":3600,"reason":"relay level"}`)})
+	request, err := call(ap, localctl.Request{Cmd: localctl.CmdAccess, ID: "request", Data: json.RawMessage(`{"machine":"` + target + `","scopes":["computer","screen"],"duration_seconds":3600,"reason":"relay level"}`)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,5 +192,66 @@ func TestComputerRelayLevelNeverReachesThePlugin(t *testing.T) {
 	var reply relayReply
 	if json.Unmarshal(frame.Msg.(protocol.RelayFrame).Body, &reply) != nil || reply.ID != old.ID || !reply.OK || !strings.Contains(string(reply.Data), "readme.txt") {
 		t.Fatalf("an older sender's relayed fs list at observe: %s", frame.Msg.(protocol.RelayFrame).Body)
+	}
+
+	// The desk scope: machine_use_details@4 offered desk a level that nothing checked, and the plugin now refuses
+	// any field desk does not read. The target drops it, so a desk command that followed those details still runs
+	// (here a status, which reads at every level) instead of failing with "desk does not take level".
+	deskSession := &machineRelay{ID: "rly_deskolder0001", Peer: fakenetwork.Principal, Claims: access.Claims{ID: "gra_deskolder"}}
+	deskStatus := relayRequest{ID: access.NewRelayID(), Action: protocol.KindDesk, Data: json.RawMessage(`{"action":"status","desk":"private","level":"ask"}`)}
+	if immediate, _, err := b.dispatchRelay(deskSession, "desk", deskStatus); immediate || err != nil {
+		t.Fatalf("desk dispatch: immediate %v err %v", immediate, err)
+	}
+	frame, err = bconn.Expect(protocol.TypeRelayFrame, 20*time.Second, func(m protocol.Message) bool {
+		return m.(protocol.RelayFrame).Relay == deskSession.ID
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply = relayReply{}
+	if json.Unmarshal(frame.Msg.(protocol.RelayFrame).Body, &reply) != nil || reply.ID != deskStatus.ID || !reply.OK || !strings.Contains(string(reply.Data), `"running":false`) {
+		t.Fatalf("a relayed desk status that carries the level the old details offered: %s", frame.Msg.(protocol.RelayFrame).Body)
+	}
+	// desk.stream was never offered a level: relayed, a level in it is refused as a direct desk.stream refuses it,
+	// not taken out so the same start reaches OpenVibe.Live.
+	streamSession := &machineRelay{ID: "rly_deskstream001", Peer: fakenetwork.Principal, Claims: access.Claims{ID: "gra_deskstream"}}
+	streamStatus := relayRequest{ID: access.NewRelayID(), Action: protocol.KindDeskStream, Data: json.RawMessage(`{"action":"status","level":"ask"}`)}
+	if immediate, _, err := b.dispatchRelay(streamSession, "desk", streamStatus); immediate || err != nil {
+		t.Fatalf("desk.stream dispatch: immediate %v err %v", immediate, err)
+	}
+	frame, err = bconn.Expect(protocol.TypeRelayFrame, 20*time.Second, func(m protocol.Message) bool {
+		return m.(protocol.RelayFrame).Relay == streamSession.ID
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply = relayReply{}
+	if json.Unmarshal(frame.Msg.(protocol.RelayFrame).Body, &reply) != nil || reply.ID != streamStatus.ID || reply.OK || !strings.Contains(reply.Error, "desk.stream does not take level") {
+		t.Fatalf("a relayed desk.stream that carries a level: %s", frame.Msg.(protocol.RelayFrame).Body)
+	}
+
+	// A screen_stream start that names a desk: an older target would drop the desk and stream its owner's own screen,
+	// so the caller's Link asks the target first and sends the start only on its yes. This target says yes (its
+	// private desk does not run, so it refuses the start itself); the question is the first screen frame A sent.
+	deskStart, _ := json.Marshal(map[string]any{"machine": target, "scope": "screen", "action": protocol.KindScreenStream,
+		"data": map[string]any{"action": "start", "desk": "private", "whip_url": "https://live.example/whip", "publish_key": "ork_relay_test_key", "seconds": 30}})
+	if result, err := call(ap, localctl.Request{Cmd: localctl.CmdMCP, ID: "machine_use", Data: deskStart}); err == nil {
+		t.Fatalf("a stream of a private desk that does not run: %s", result)
+	}
+	var screenSent []relayRequest
+	for _, f := range aconn.Frames() {
+		if frame, ok := f.Msg.(protocol.RelayFrame); ok && frame.Scope == "screen" {
+			var body relayRequest
+			if json.Unmarshal(frame.Body, &body) != nil {
+				t.Fatalf("relay body: %s", frame.Body)
+			}
+			screenSent = append(screenSent, body)
+		}
+	}
+	if len(screenSent) != 2 || string(screenSent[0].Data) != string(screenStreamProbe) || !strings.Contains(string(screenSent[1].Data), `"desk":"private"`) {
+		t.Fatalf("screen relay frames %+v, want the question and then the start", screenSent)
+	}
+	if st := b.Status().Screen.State; st != video.StateOff {
+		t.Fatalf("the target's own screen went live: %q", st)
 	}
 }

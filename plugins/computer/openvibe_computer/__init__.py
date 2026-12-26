@@ -304,6 +304,14 @@ KNOWN_FIELDS = {
     "browser": frozenset({"action", "url", "origins", "selector", "text", "key", "max_width", "widths", "themes", "shots",
                           "profile", "site", "request_id", "origin", "username", "password", "code", "submit",
                           "copilot", "desk", "tab", "routine", "inputs", "resume", "confirm"}),
+    # A "widht" would start a 1280 px desk and a "secconds" stream for the default ten minutes. desk is bot.command@1's
+    # list; screen_stream and desk.stream come from the core, which checks the caller's fields first (internal/agent
+    # fields.go), passes a screen_stream start's desk on and adds the sid of the stream it registered to every
+    # desk.stream start, stop and curtain, and the visibility and title it created on Live to a start (the plugin does
+    # not use those two).
+    "screen_stream": frozenset({"action", "seconds", "fps", "desk"}),
+    "desk": frozenset({"action", "desk", "kind", "width", "height", "profile"}),
+    "desk.stream": frozenset({"action", "desk", "allow_sites", "visibility", "title", "sid", "up", "reason"}),
 }
 
 
@@ -1411,9 +1419,9 @@ class Computer(Plugin):
 
     @staticmethod
     def _known_fields(kind, v):
-        """Refuse a probe, fs, input, screen or browser command that carries a field its kind does not read, naming
-        the field (escaped, at most three). The field's name is checked only, never its value, so a refused secret
-        (a blind fill's password sent to the wrong kind) is not repeated in the answer."""
+        """Refuse a probe, fs, input, screen, browser, screen_stream, desk or desk.stream command that carries a field
+        its kind does not read, naming the field (escaped, at most three). The field's name is checked only, never its
+        value, so a refused secret (a blind fill's password sent to the wrong kind) is not repeated in the answer."""
         known = KNOWN_FIELDS.get(kind)
         if known is None:
             return

@@ -459,6 +459,54 @@ class DeskPluginTest(unittest.TestCase):
         r = reply(self.out, self.cmd("desk", {"action": "stop"}))
         self.assertEqual(r["data"], {"running": False, "stopped": True, "desk": "private"})
 
+    def test_unknown_fields_are_refused_for_screen_stream_desk_and_desk_stream(self):
+        # Plan item 13: a field these kinds do not read is refused with bad_value, before the owner is asked or anything
+        # starts, never ignored (a "widht" started a 1280 px desk; a "secconds" streamed for the default ten minutes).
+        self.boot("ask")
+        self.plugin._screen_tool = lambda: ("scrot", lambda out: ["true"])
+        refused = [
+            ("desk", {"action": "start", "desk": "desk-a", "widht": 1000}, "widht"),
+            ("desk", {"action": "stop", "desk": "desk-a", "force": True}, "force"),
+            ("desk", {"action": "status", "programs": ["xterm"]}, "programs"),
+            ("screen_stream", {"action": "start", "secconds": 60}, "secconds"),
+            ("screen_stream", {"action": "stop", "sid": "s1"}, "sid"),
+            ("desk.stream", {"action": "start", "desk": "desk-a", "sid": "cast-a", "allow_site": ["https://a.example"]}, "allow_site"),
+            ("desk.stream", {"action": "curtain", "up": True, "sid": "cast-a", "password": "s3cret"}, "password"),
+        ]
+        for kind, value, field in refused:
+            r = reply(self.out, self.cmd(kind, value))
+            self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), (kind, value))
+            self.assertIn("%s does not take %s:" % (kind, field), r["message"], (kind, value))
+        r = reply(self.out, self.cmd("desk", {"action": "start", "a": 1, "b": 2, "c": 3, "\x1b[2Jd": 4}))
+        self.assertIn("desk does not take \\x1b[2Jd, a, b …", r["message"], "named escaped, at most three")
+        self.assertNotIn("s3cret", "".join(m.get("message", "") for m in self.out.msgs()), "a value is never repeated")
+        self.assertFalse([m for m in self.out.msgs() if m.get("op") == "event"], "nobody was asked")
+        self.assertEqual((self.made_desks, self.desk.on, self.calls), ([], False, []), "no desk started, nothing ran")
+        self.assertIsNone(self.plugin.stream, "no screen stream started")
+        self.assertIsNone(self.plugin.desk_stream, "no desk stream started")
+
+        # Every field they read still gets through: bot.command@1's desk (pinned from OpenVibe.Contracts,
+        # contracts/bot/command.v1.json) and exactly what the core sends for screen_stream and desk.stream, the sid
+        # of the stream it registered included (internal/agent/screen.go and stream.go).
+        sent = [
+            ("desk", {"action": None, "desk": None, "kind": None, "width": None, "height": None, "profile": None}),
+            ("screen_stream", {"action": "start", "seconds": 600, "fps": 2}),
+            ("screen_stream", {"action": "stop"}),
+            ("desk.stream", {"action": "start", "desk": "desk-a", "allow_sites": [], "visibility": "private",
+                             "title": "AI agent", "sid": "cast-a"}),
+            ("desk.stream", {"action": "stop", "sid": "cast-a"}),
+            ("desk.stream", {"action": "curtain", "up": True, "reason": "manual", "sid": "cast-a"}),
+            ("exec", {"anything": 1}),   # exec is checked by its own EXEC_FIELDS, not here
+        ]
+        for kind, value in sent:
+            Computer._known_fields(kind, value)
+        r = reply(self.out, self.cmd("desk", {"action": "status", "desk": "desk-a"}))
+        self.assertEqual(r["op"], "ack")
+        cid = self.cmd("desk", {"action": "start", "desk": "desk-a", "kind": "desktop", "width": 1000, "height": 500})
+        self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
+        self.plugin.on_approval(cid, False)
+        self.assertEqual(reply(self.out, cid)["op"], "nack")
+
     def test_a_running_desk_comes_back_only_at_its_own_size(self):
         self.boot("trusted")
         r = reply(self.out, self.cmd("desk", {"action": "start", "width": 1000, "height": 500}))

@@ -465,7 +465,10 @@ func TestDetailsSchemaStatusRetentionParity(t *testing.T) {
 		{"screen", "screen_stream", `{"action":"start"}`, false},                                        // checkScreenURL("")
 		{"screen", "screen_stream", `{"action":"start","whip_url":"https://live.example/whip"}`, false}, // publish_key is required
 		{"screen", "screen_stream", `{"action":"start","whip_url":"https://live.example/whip","publish_key":"k"}`, true},
-		{"desk", "desk", `{"action":"start","profile":"work"}`, false}, // desk is private when left out: "the private desk keeps its own profile"
+		{"screen", "screen_stream", `{"action":"start","whip_url":"https://live.example/whip","publish_key":"k","desk":"desk-a"}`, true},  // the core passes the desk on
+		{"screen", "screen_stream", `{"action":"start","whip_url":"https://live.example/whip","publish_key":"k","desk":"Desk A"}`, false}, // screenDesk
+		{"desk", "desk", `{"action":"status","level":"ask"}`, false},                                                                      // the plugin's KNOWN_FIELDS["desk"]: desk takes no level
+		{"desk", "desk", `{"action":"start","profile":"work"}`, false},                                                                    // desk is private when left out: "the private desk keeps its own profile"
 		{"desk", "desk", `{"action":"start","desk":"private","profile":"work"}`, false},
 		{"desk", "desk", `{"action":"start","desk":"desk-a","profile":"work"}`, true},
 		{"desk", "desk", `{"action":"start"}`, true},

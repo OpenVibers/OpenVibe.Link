@@ -16,7 +16,7 @@ const DetailsTool = "machine_use_details"
 
 // detailsRev is the revision of the answer's format, of each operation's contract and of its data schema. A change to a
 // field's meaning, or to the data an operation takes, gives them all a new one.
-const detailsRev = "4"
+const detailsRev = "5"
 
 // DetailsVersion names the format of a machine_use_details answer and of the data schemas in it.
 const DetailsVersion = "openvibe-link.machine_use_details@" + detailsRev
@@ -305,6 +305,8 @@ const jobIDPattern = `^job_[0-9A-HJKMNP-TV-Z]{26}$`
 var levelField = oneOfDefault("ask", "observe", "ask", "trusted", "full")
 var deskField = map[string]any{"type": "string", "pattern": deskNamePattern, "default": "main",
 	"description": "main is the target's own screen; private or desk-<name> is a desk of its own (the target's desks must be on)"}
+var screenStreamDeskField = map[string]any{"type": "string", "pattern": deskNamePattern, "default": "main",
+	"description": "start: main is the target's own screen; private or desk-<name> is that desk, which must be running (the target's desks must be on)"}
 var copilotField = flag(false, "propose the step for the person at the target to accept or edit, instead of running it")
 
 var pointActions = []string{"move", "click", "double_click", "right_click"}
@@ -431,6 +433,7 @@ var details = map[string]map[string]Detail{
 				"publish_key": byteText(1, 256, "start: the key for that endpoint"),
 				"seconds":     integer(30, 1800, 600, "start: how long it streams; out-of-range values are clamped"),
 				"fps":         integer(1, 5, 2, "start: frames a second; out-of-range values are clamped"),
+				"desk":        screenStreamDeskField,
 			}, "action"),
 				when(is("action", "start"), has("whip_url", "publish_key")),
 			),
@@ -438,7 +441,8 @@ var details = map[string]map[string]Detail{
 			Policy: []string{
 				"the target's screen switch must be on, for stop too",
 				"start: the target's live screen (allow_screen_stream) must be on and a capture tool present; " + stopPolicy,
-				"start always streams the target's main screen, its owner's own: the target takes no desk for it, and a desk in data is ignored, not refused",
+				"start streams the desk named: main (the default) is the target's own screen, its owner's; private or desk-<name> is that desk only, never the owner's screen, and needs the target's desks (allow_desk) and the desk running: a desk that does not run is refused (not_ready)",
+				"start that names a desk other than main: the caller's Link first asks the target whether it streams the desk named and sends the start only on its yes; a target that does not say so (an older Link drops the desk and would stream its owner's own screen) is refused before anything starts",
 				"start has no level check: it runs at every level, observe included, without asking the target's owner; the target shows a desktop notice that its screen is live when its notices are on",
 				"start publishes to whip_url, which must be https: the target does not check whose endpoint it is",
 				"one screen stream at a time: a start replaces the one running, the owner's own included",
@@ -466,7 +470,6 @@ var details = map[string]map[string]Detail{
 				"width":   integer(640, 3840, 1280, "start"),
 				"height":  integer(480, 2160, 800, "start"),
 				"profile": pattern(`^[a-z0-9][a-z0-9-]{0,23}$`, "start: a kept browser profile to start desk-<name> from"),
-				"level":   levelField,
 			}, "action"),
 				// desk is private when left out, so a start without desk refuses a profile too.
 				when(map[string]any{"properties": map[string]any{"action": map[string]any{"const": "start"}, "desk": map[string]any{"const": "private"}}, "required": []string{"action"}},

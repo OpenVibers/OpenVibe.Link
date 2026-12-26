@@ -874,7 +874,7 @@ class ComputerTest(unittest.TestCase):
         for kind, fields in contract.items():
             self.assertLessEqual(fields, oc.KNOWN_FIELDS[kind], kind)
             Computer._known_fields(kind, dict.fromkeys(oc.KNOWN_FIELDS[kind]))
-        Computer._known_fields("desk", {"action": "start", "anything": 1})   # kinds outside this slice are unchanged
+        Computer._known_fields("exec", {"anything": 1})   # exec is checked by its own EXEC_FIELDS, not here
         # The tab a browser command is bound to (plan item 22), sent by a caller and by the core's blind fill after it
         # claimed the single-use grant: refusing it would burn that grant.
         Computer._known_fields("browser", {"action": "blind_fill", "request_id": "fr_" + "a" * 16, "origin": "https://a.example",

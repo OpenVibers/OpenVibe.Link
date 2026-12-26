@@ -1132,6 +1132,17 @@ func (n *Agent) computer(c protocol.Command, entry *safety.Entry, sentMS int64, 
 		nack(protocol.FaultBadValue, "value must be a JSON object")
 		return
 	}
+	// The deadline first, for screen_stream and desk.stream too (plan item 13): a start that arrives late never reaches
+	// the plugin or OpenVibe.Live. Only what ends or hides a stream still runs late (streamEnds), as a halt does.
+	window := int64(protocol.DefaultComputerMS)
+	if c.DeadlineMS > 0 {
+		left, _, _ := n.timeLeft(c.DeadlineMS, sentMS, received)
+		if left < time.Millisecond && !streamEnds(c.Kind, c.Value) {
+			nack(protocol.FaultExpired, fmt.Sprintf("the deadline passed %d ms before the command arrived", max(0, ceilMS(-left))))
+			return
+		}
+		window = min(max(int64(left/time.Millisecond), 1), int64(protocol.MaxComputerMS))
+	}
 	if c.Kind == protocol.KindScreenStream {
 		n.screenCommand(c, entry, received, nack)
 		return
@@ -1154,15 +1165,6 @@ func (n *Agent) computer(c protocol.Command, entry *safety.Entry, sentMS int64, 
 			nack(protocol.FaultEstopped, st.RemoteReason)
 			return
 		}
-	}
-	window := int64(protocol.DefaultComputerMS)
-	if c.DeadlineMS > 0 {
-		left, _, _ := n.timeLeft(c.DeadlineMS, sentMS, received)
-		if left < time.Millisecond {
-			nack(protocol.FaultExpired, fmt.Sprintf("the deadline passed %d ms before the command arrived", max(0, ceilMS(-left))))
-			return
-		}
-		window = min(int64(left/time.Millisecond), int64(protocol.MaxComputerMS))
 	}
 	p := n.mgr.Route(c.Kind, c.Target, "")
 	if p == nil {
@@ -1211,6 +1213,25 @@ func (n *Agent) computer(c protocol.Command, entry *safety.Entry, sentMS int64, 
 		n.dedup.Complete(entry, msg)
 		n.send(msg)
 	}()
+}
+
+// streamEnds: the command only ends or hides a live stream (a screen_stream or desk.stream stop, a desk.stream
+// curtain raised), so it runs even after its deadline: refusing it would leave the screen showing longer.
+func streamEnds(kind string, raw json.RawMessage) bool {
+	var v struct {
+		Action string `json:"action"`
+		Up     *bool  `json:"up"`
+	}
+	if json.Unmarshal(raw, &v) != nil {
+		return false
+	}
+	switch kind {
+	case protocol.KindScreenStream:
+		return v.Action == "stop"
+	case protocol.KindDeskStream:
+		return v.Action == "stop" || (v.Action == "curtain" && v.Up != nil && *v.Up)
+	}
+	return false
 }
 
 // skippedStep: the answer to an input is a copilot proposal the person skipped, so nothing touched the mouse or keyboard
