@@ -30,6 +30,10 @@ Command kinds and their answers (the ack's ``data``):
   answers carry ``watching`` (``watching.py``): the file or folder, named for the Now card.
 * ``screen`` ``{"max_width"?}`` → ``{format, width, height, content_b64}`` (JPEG through Pillow when it is installed),
   without a window title: a display capture does not identify a window.
+* ``screen`` ``{"app", "max_width"?}`` (plan 129): a picture of one app the person has open and named in ``attach_apps``
+  (none by default), taken only while it is the front window with nothing over it, with ``app`` and ``watching``;
+  ``{"apps": true}`` lists those apps, each ``open`` and ``front`` or not, and no other app. ``input``,
+  ``screen_stream`` and ``browser`` with ``app`` are refused (``attach.py``).
 * ``screen_stream`` ``{"action": "start", "seconds"?, "fps"?}`` → ``{streaming, seconds, fps, tool}``, or ``{"action":
   "stop"}``: the screen shown live to the machine's owner. The plugin captures a JPEG frame ``fps`` times a second (at
   most 5) with the same tools as ``screen`` and hands each to the core as video (``stream: "screen"``), which publishes
@@ -134,6 +138,7 @@ import urllib.parse
 from openvibe_plugin import Deferred, Fault, Plugin
 
 from . import support, watching
+from . import attach as _attach
 from .browser import (EXACT_HTTPS_ORIGIN, PROFILE_MAX_BYTES, KEY_CODES, TAB_HANDLE, Browser, BrowserError, find_binary,
                       find_headless_shell, page_chord, profile_bytes)
 from .origins import OriginError, allowed as origins_allow, parse_origins
@@ -634,6 +639,9 @@ class Computer(Plugin):
         self.desk_idle_s = 900
         self.person_quiet_ms = 1500   # input on the person's own screen waits for this much stillness (0: off)
         self.person_wait_s = 8        # and gives up after this long
+        # Apps the person has said an agent may attach to (plan 129): none by default, so nothing can be attached.
+        self.attach_apps = ()
+        self.attach_run = subprocess.run
         self.browser_locks = {}    # "main" or a desk name -> one action at a time in that browser
         self.resolve = resolve or (lambda host: [ai[4][0] for ai in socket.getaddrinfo(host, None)])
 
@@ -690,6 +698,10 @@ class Computer(Plugin):
         self.desk_idle_s = _int(config.get("desk_idle_s"), "desk_idle_s", 60, 86400, 900)
         self.person_quiet_ms = _int(config.get("person_quiet_ms"), "person_quiet_ms", 0, 60000, 1500)
         self.person_wait_s = _int(config.get("person_wait_s"), "person_wait_s", 1, 120, 8)
+        try:
+            attach_apps = _attach.parse_apps(config.get("attach_apps"))
+        except ValueError as e:
+            raise Fault("bad_value", str(e))
         copilot = config.get("copilot", False)
         if copilot is not None and not isinstance(copilot, bool):
             raise Fault("bad_value", "copilot is true or false")
@@ -723,6 +735,9 @@ class Computer(Plugin):
                 raise Fault("bad_value", "a desk host for other people runs at level trusted (or observe): nobody is at the machine to approve")
             if self.copilot:
                 raise Fault("bad_value", "copilot needs a person at the machine to accept each step: a desk host for other people has none")
+        if isolation == "sandbox" and attach_apps:
+            raise Fault("bad_value", "a desk host for other people never lends the apps open on the machine itself (attach_apps)")
+        self.attach_apps = attach_apps
         self.desk_isolation = isolation
         self.desk_limits = {"memory_mb": _int(config.get("desk_memory_mb"), "desk_memory_mb", 256, 16384, 1024),
                             "cpu_millis": _int(config.get("desk_cpu_millis"), "desk_cpu_millis", 100, 16000, 1000),
@@ -784,6 +799,9 @@ class Computer(Plugin):
         if tool:
             caps["screen"] = {"level": self.level, "tool": tool[0],
                               "stream": bool(self.allow_screen_stream and self._stream_capable(tool))}
+        if self.attach_apps and self._attach_tool():
+            caps["attach"] = {"apps": list(self.attach_apps), "screen": True, "input": False, "stream": False,
+                              "front_only": True}
         if self.allow_probe:
             caps["probe"] = {"lan_only": True, "schemes": ["http", "https", "tcp"]}
         itool = self._input_tool() if self.allow_input else None
@@ -1320,6 +1338,11 @@ class Computer(Plugin):
                 raise Fault("not_allowed", "copilot needs a person at the machine to accept each step: a desk host for other people has none")
         if cmd.kind == "desk":
             return self._desk_op(cmd, v, level)
+        if cmd.kind == "screen" and ("app" in v or "apps" in v):
+            return self._attach_op(cmd, v)
+        if cmd.kind in ("input", "screen_stream", "browser") and "app" in v:
+            # Never the whole screen in place of one app: a click aimed inside an app must not land anywhere else.
+            raise Fault("unsupported", "%s for one app you have open is not here yet: only its picture (screen with app)" % cmd.kind)
         lent = self._lent_desktop(v) if cmd.kind in ("screen", "input", "browser") else None
         if lent is not None:
             return self._lent_desktop_cmd(cmd, v, level, lent)
@@ -3696,6 +3719,79 @@ class Computer(Plugin):
                 if self.which("gnome-screenshot"):
                     return ("gnome-screenshot", lambda out: ["gnome-screenshot", "-f", out])
         return None
+
+    # ---- an app the person has open (plan 129, attach) ----------------------------------------------------------------
+    def _attach_tool(self):
+        """The argv for a picture of one X11 window (wid, out), or None: attach needs X11, xdotool, xprop, xwininfo (what
+        lies over the window) and import."""
+        if not self.platform.startswith("linux") or not self.env.get("DISPLAY") or self.env.get("WAYLAND_DISPLAY"):
+            return None
+        if not all(self.which(t) for t in ("xdotool", "xprop", "xwininfo", "import")):
+            return None
+        return lambda wid, out: ["import", "-silent", "-window", wid, out]
+
+    def _attach_op(self, cmd, v):
+        if v.get("desk", "main") != "main" or v.get("find") is not None:
+            raise Fault("bad_value", "app is an app open on your own screen: it takes no desk and no find")
+        tool = self._attach_tool()
+        if not self.attach_apps or tool is None:
+            raise Fault("unsupported", "attaching to an app you have open is off on this machine (attach_apps, on X11)")
+        if v.get("apps") is True and "app" not in v:
+            return self._start(cmd, self._attach_list)
+        if "apps" in v:
+            raise Fault("bad_value", "apps is true to list the apps you allow, or leave it out and name one app")
+        app = v.get("app")
+        if not isinstance(app, str) or not _attach.APP_RE.match(app):
+            raise Fault("bad_value", "app is the name of an app (its WM_CLASS, like firefox)")
+        app = app.lower()
+        self._attach_allowed(app)
+        width = _int(v.get("max_width"), "max_width", 320, 3840, 1280)
+        return self._start(cmd, lambda: self._attach_shot(tool, app, width))
+
+    def _attach_allowed(self, app):
+        # Read again right before each look and after each picture: the person's list is the only yes there is.
+        if app not in self.attach_apps:
+            raise Fault("not_allowed", "you have not let agents attach to %s on this machine (attach_apps)" % app)
+
+    def _attach_list(self):
+        """The apps the person allows, each open or not and in front or not; no other app and no window title."""
+        env = self._tool_env()
+        try:
+            top = _attach.front(self.attach_run, env)
+            apps = []
+            for app in self.attach_apps:
+                ids = _attach.windows(self.attach_run, env, app)
+                apps.append({"app": app, "open": bool(ids), "front": bool(top) and top in ids})
+        except _attach.AttachError as e:
+            raise Fault("hardware", "could not tell which apps are open: %s" % e)
+        return {"apps": apps}
+
+    def _attach_shot(self, tool, app, width):
+        """A picture of app's window alone, taken only while it is the front window and still that app's after."""
+        env = self._tool_env()
+        self._attach_allowed(app)
+        try:
+            wid = _attach.front(self.attach_run, env)
+            if not wid or _attach.app_of(self.attach_run, env, wid) != app:
+                if not _attach.windows(self.attach_run, env, app):
+                    raise Fault("not_ready", "%s is not open on this computer" % app)
+                raise Fault("not_ready", "%s is open but not in front: bring it to the front so the agent sees only it" % app)
+            # In front is not enough: X11 puts whatever lies over the window (a window kept above, a panel, a popup) in
+            # its picture, so a window with anything over it gives none.
+            if _attach.covered(self.attach_run, env, wid):
+                raise Fault("not_ready", "another window lies over %s: move it away so the agent sees only %s" % (app, app))
+            shot = self._screen(("attach", lambda out: tool(wid, out)), width, env=env)
+            same = _attach.front(self.attach_run, env) == wid and _attach.app_of(self.attach_run, env, wid) == app
+            bare = same and not _attach.covered(self.attach_run, env, wid)
+        except _attach.AttachError as e:
+            raise Fault("hardware", "could not find %s's window: %s" % (app, e))
+        if not same:
+            raise Fault("not_ready", "%s left the front while its picture was taken: nothing was sent" % app)
+        if not bare:
+            raise Fault("not_ready", "another window came over %s while its picture was taken: nothing was sent" % app)
+        self._attach_allowed(app)
+        shot.update({"app": app, "watching": watching.app(app)})
+        return shot
 
     # ---- text on the screen and receipts (automations step 1) ----------------------------------------------------------
     @staticmethod
