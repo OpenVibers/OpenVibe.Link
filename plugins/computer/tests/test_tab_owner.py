@@ -43,6 +43,7 @@ class Chrome:
         self.focus = {}            # session -> True / False (missing: the page will not say)
         self.closed = set()        # sessions whose page closed
         self.on_click = {}         # session -> called when a click lands there
+        self.states = {}           # session -> what its page says of a click or fill target (missing: done)
         self.on_frame_tree = None
         self.after = {}            # method -> called once, after the browser answered it
 
@@ -78,6 +79,8 @@ class Chrome:
                 if expression == SUMMARY_JS:   # each page says which it is
                     return {"result": {"value": {"url": "https://example.org/" + sid, "title": sid, "text": "",
                                                  "links": [], "elements": []}}}
+                if "state: 'done'" in expression:   # CLICK_JS and FOCUS_JS answer with the state (plan item 23)
+                    return {"result": {"value": {"state": self.states.get(sid, "done")}}}
                 return {"result": {"value": {"ok": True} if "location.origin" in expression else True}}
             if method == "Page.getFrameTree":
                 if self.on_frame_tree:
@@ -434,6 +437,24 @@ class SettleTest(unittest.TestCase):
         b._settle = lambda *a: settled.append(a)
         click(b)
         self.assertEqual(settled, [(2.0, "S-T5")], "the click settles on the tab it clicked")
+
+    def test_a_refused_click_or_fill_is_checked_on_the_bound_tab_and_nothing_follows(self):
+        # Plan item 23 on plan item 22's binding: the target is checked in the acted-on tab's own page, and a refusal
+        # there neither settles nor types.
+        chrome = Chrome(self)
+        b = chrome.browser()
+        settled = []
+        b._settle = lambda *a: settled.append(a)
+        chrome.states["S-T5"] = "covered"
+        with self.assertRaises(BrowserError) as e:
+            click(b)
+        self.assertEqual((e.exception.code, str(e.exception).split(":")[0]), ("bad_value", "covered"))
+        self.assertEqual((chrome.clicks(), settled), (["S-T5"], []), "checked on its own tab; nothing settled")
+        chrome.states["S-T5"] = "not_focused"
+        with self.assertRaises(BrowserError) as e:
+            b.fill("#ov-click", "typed words")
+        self.assertTrue(str(e.exception).startswith("not_focused: #ov-click "), str(e.exception))
+        self.assertEqual(chrome.to("Input.insertText"), [], "nothing was typed")
 
 
 class ResultTest(unittest.TestCase):
