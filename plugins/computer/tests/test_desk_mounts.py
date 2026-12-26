@@ -6,6 +6,7 @@ The fixture tests read a mount list written here; the real one mounts gvfsd-fuse
 (OPENVIBE_EXPECT_GVFS=1 makes a missing tool a failure, not a skip)."""
 import io
 import os
+import select
 import shutil
 import signal
 import subprocess
@@ -245,19 +246,36 @@ class DeskFolderShapeTest(MountFixture):
 
 
 def _gvfs_tools():
-    tools = ["Xvfb", "dbus-daemon", "fusermount3"]
+    tools = ["Xvfb", "dbus-daemon", "dbus-send", "fusermount3"]
     return (sys.platform.startswith("linux") and os.path.exists("/dev/fuse") and os.path.exists("/usr/libexec/gvfsd-fuse")
             and all(shutil.which(t) for t in tools))
 
 
 @unittest.skipUnless(_gvfs_tools() or os.environ.get("OPENVIBE_EXPECT_GVFS") == "1",
-                     "needs Xvfb, dbus-daemon, fusermount3, /dev/fuse and gvfsd-fuse")
+                     "needs Xvfb, dbus-daemon, dbus-send, fusermount3, /dev/fuse and gvfsd-fuse")
 class RealGvfsMountTest(unittest.TestCase):
     """gvfsd-fuse on a real desk, outliving the desk's bus the way a daemon that left its process group does: its mount
     answers "Transport endpoint is not connected", which made the desk's stop raise OSError."""
 
+    @staticmethod
+    def mounted(point, seconds=10):
+        """True once point is a mount. /proc/self/mountinfo wakes poll() at each change to the mount table since it was
+        opened, so this waits without sleeping and misses none."""
+        deadline = time.monotonic() + seconds
+        with open("/proc/self/mountinfo", "rb") as table:
+            waiter = select.poll()
+            waiter.register(table, select.POLLPRI | select.POLLERR)
+            while point not in desk_module._mounts_under(os.path.dirname(point)):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return False
+                waiter.poll(left * 1000)
+        return True
+
     def start(self):
-        desk = PrivateDesk()
+        # No window manager: a start that waits for one to take windows gives it time to reach gvfs over the desk's bus
+        # (metacity does), and the desk's own gvfsd-fuse would take the place this test's mount needs.
+        desk = PrivateDesk(which=lambda name: None if name in desk_module.WINDOW_MANAGERS else shutil.which(name))
         desk.start(640, 480)
         self.addCleanup(desk.stop)
         env = desk.env()
@@ -266,15 +284,12 @@ class RealGvfsMountTest(unittest.TestCase):
         fuse = subprocess.Popen(["/usr/libexec/gvfsd-fuse", point, "-f"], env=env, start_new_session=True,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(self.end, fuse, point)
-        deadline = time.monotonic() + 10
-        while point not in desk_module._mounts_under(os.path.dirname(point)) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertIn(point, desk_module._mounts_under(os.path.dirname(point)), "gvfsd-fuse mounted")
+        self.assertTrue(self.mounted(point), "gvfsd-fuse mounted")
         return desk, point
 
     @staticmethod
     def end(fuse, point):
-        if fuse.poll() is None:
+        if fuse is not None and fuse.poll() is None:
             os.kill(fuse.pid, signal.SIGTERM)
             try:
                 fuse.wait(5)
@@ -298,6 +313,24 @@ class RealGvfsMountTest(unittest.TestCase):
             out = desk.stop()
         self.assertEqual(out, {"running": False, "stopped": True, "left": [point]})
         self.assertIn(point, desk_module._mounts_under(os.path.dirname(point)))
+
+    def test_stop_removes_the_desks_own_gvfs(self):
+        """The usual case since start waits for its window manager: an app on the desk's bus has started gvfs, and the
+        desk's own gvfsd-fuse is mounted in its runtime folder when stop comes. dbus-send stands in for the app."""
+        desk = PrivateDesk()
+        desk.start(640, 480)
+        self.addCleanup(desk.stop)
+        env = desk.env()
+        runtime = os.path.realpath(env["XDG_RUNTIME_DIR"])
+        point = os.path.join(runtime, "gvfs")
+        self.addCleanup(self.end, None, point)
+        subprocess.run(["dbus-send", "--session", "--print-reply", "--dest=org.gtk.vfs.Daemon", "/org/gtk/vfs/Daemon",
+                        "org.freedesktop.DBus.Peer.Ping"], env=env, check=True, timeout=10,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        self.assertTrue(self.mounted(point), "the desk's own gvfsd-fuse mounted")
+        self.assertEqual(desk.stop(), {"running": False, "stopped": True})
+        self.assertNotIn(point, desk_module._mounts_under(runtime))
+        self.assertFalse(os.path.exists(runtime))
 
 
 if __name__ == "__main__":
