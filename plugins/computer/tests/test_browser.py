@@ -946,9 +946,20 @@ class RealBrowserTest(unittest.TestCase):
     def test_the_agent_never_types_into_a_sign_in_field(self):
         # Plan 315: sign-ins are the person's or the Companion's blind fill. fill, typing and keys that type words are
         # refused on a sign-in field, and where the check cannot see; nothing is typed and a typed password stays.
-        srv = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        # A server thread per request: the page's frames load from two sites at once, and /loading never answers.
+        loading = threading.Event()
+
+        class Frames(Handler):
+            def do_GET(self):
+                if self.path == "/loading":
+                    loading.wait()
+                    return
+                Handler.do_GET(self)
+        srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Frames)
+        srv.daemon_threads = True
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.shutdown)
+        self.addCleanup(loading.set)
         profile = __import__("tempfile").mkdtemp(prefix="ov-browser-")
         self.addCleanup(lambda: shutil.rmtree(profile, ignore_errors=True))
         b = Browser(self.binary(), profile, extra_args=["--no-sandbox"] if os.environ.get("CI") else [])
@@ -973,7 +984,12 @@ class RealBrowserTest(unittest.TestCase):
         values = "[...document.querySelectorAll('input')].map(e => e.value).join('|')"
         self.assertEqual(b._eval(values), "|kept|||", "nothing typed, the password the person typed is kept")
         self.assertTrue(b.fill("#user", "me")["done"])
-        for focus, words in (("document.getElementById('host').shadowRoot.getElementById('inner')", "sign-in field"),
+        # A frame still loading the page it names (here from the other site, never answered): its empty first page is
+        # what script sees, the page it loads may be a sign-in, so it cannot be checked.
+        b._eval("document.body.insertAdjacentHTML('beforeend', '<iframe id=late src=\"http://localhost:' + location.port"
+                " + '/loading\"></iframe>')")
+        for focus, words in (("document.getElementById('late')", "cannot check"),
+                             ("document.getElementById('host').shadowRoot.getElementById('inner')", "sign-in field"),
                              ("document.getElementById('same').contentDocument.getElementById('p')", "sign-in field"),
                              ("document.getElementById('closed')", "cannot check"),
                              ("document.getElementById('dhost')", "cannot check"),

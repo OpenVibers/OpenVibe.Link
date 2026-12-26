@@ -292,9 +292,10 @@ FOCUS_JS = """((selector) => {
 # Sign-ins are the person's or the Companion's (blind_fill), never the agent's typing (plan 315). With a selector: is
 # that field a sign-in field ('signin', 'ok' or 'none'), asked before it is focused or cleared. With null: where typed
 # words would go now, followed into open shadow roots and same-origin frames; a frame from another site or a closed
-# component cannot be read, so it is 'unknown'. A built-in element that can hold a shadow root (a div, a span, the
-# body...) may hold a closed one that script cannot see: that element itself is the answer, and the browser is asked
-# whether it holds one (DOM.describeNode). Run in an isolated world, so the page's own script cannot answer.
+# component cannot be read, so it is 'unknown', as is a frame still loading the page it names (its empty first page
+# would answer, and the page it loads could be a sign-in). A built-in element that can hold a shadow root (a div, a
+# span, the body...) may hold a closed one that script cannot see: that element itself is the answer, and the browser
+# is asked whether it holds one (DOM.describeNode). Run in an isolated world, so the page's own script cannot answer.
 SIGNIN_JS = """((selector) => {
   const hosts = /^(article|aside|blockquote|body|div|footer|h[1-6]|header|main|nav|p|section|span)$/;
   const words = /passw(or)?d|passcode|one.?time.?(code|password)|\\botp\\b|verification.?code/i;
@@ -310,6 +311,7 @@ SIGNIN_JS = """((selector) => {
     if (el.localName === 'iframe' || el.localName === 'frame') {
       let doc = null; try { doc = el.contentDocument; } catch (_) {}
       if (!doc) return 'unknown';
+      if (doc.URL === 'about:blank' && el.src && el.src !== 'about:blank') return 'unknown';   // still loading what it names
       el = doc.activeElement; continue;
     }
     if (el.localName.includes('-') && !el.isContentEditable) return 'unknown';
