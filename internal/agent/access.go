@@ -1305,7 +1305,7 @@ func (n *Agent) accessControl(action string, raw json.RawMessage) localctl.Respo
 	if n.accessClient == nil {
 		return localctl.Response{Error: "pair this machine through OpenVibe.Network first"}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), localctl.AccessTimeout)
 	defer cancel()
 	var args struct {
 		Machine  string   `json:"machine"`
@@ -1351,7 +1351,9 @@ func (n *Agent) accessControl(action string, raw json.RawMessage) localctl.Respo
 			if json.Unmarshal(machines, &listed) != nil || json.Unmarshal(grants, &held) != nil || listed.Machines == nil || held.Grants == nil {
 				return localctl.Response{Error: "Network returned an invalid machine list"}
 			}
-			dir := mesh.Directory{Machines: *listed.Machines, Grants: *held.Grants}
+			// Network lists at most mesh.GrantListCap grants, the newest first and revoked ones too, with no next page:
+			// at the cap an older current grant may be left out, so the reply says the list may be incomplete.
+			dir := mesh.Directory{Machines: *listed.Machines, Grants: *held.Grants, GrantsIncomplete: len(*held.Grants) >= mesh.GrantListCap}
 			if n.opt.Creds != nil {
 				dir.Self = n.opt.Creds.Principal
 			}

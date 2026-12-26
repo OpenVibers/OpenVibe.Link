@@ -130,3 +130,34 @@ func TestPeersLeavesOutGrantsTheVerifierWouldRefuse(t *testing.T) {
 		t.Fatalf("want only grt_ok, got %+v", g)
 	}
 }
+
+// Network lists only the newest GrantListCap grants with this machine, revoked ones too. One permanent grant followed
+// by 100 revoked ones leaves Network's list with only the revoked: the peer then shows no grant, and the preview must
+// say its list may be missing one instead of reading the empty list as "none".
+func TestPeersMarksACappedGrantListIncomplete(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	revoked := make([]Grant, 0, GrantListCap)
+	for i := 0; i < GrantListCap; i++ {
+		revoked = append(revoked, Grant{ID: "grt_old", From: "lnk_self0001", To: "lnk_nas00001", Scopes: []string{"send"}, RevokedAt: at("2026-12-21T00:00:00Z")})
+	}
+	d := Directory{Self: "lnk_self0001", Machines: []Machine{{ID: "lnk_nas00001", Name: "NAS"}}, Grants: revoked}
+	if !d.Capped() {
+		t.Fatal("a list at Network's cap is not marked incomplete")
+	}
+	peers := Peers(d, "home.ada.net", "dell-laptop.home.ada.net", now)
+	if len(peers) != 1 || len(peers[0].Grants) != 0 || !peers[0].GrantsIncomplete {
+		t.Fatalf("a capped list read as complete: %+v", peers)
+	}
+	// The running Link's own mark counts even when the list it passed on is shorter.
+	if !(Directory{GrantsIncomplete: true}).Capped() {
+		t.Fatal("the Link's mark is ignored")
+	}
+	// Below the cap the list is all Network has, and an empty grant list means none.
+	d.Grants = revoked[:GrantListCap-1]
+	if d.Capped() {
+		t.Fatal("a list below the cap is marked incomplete")
+	}
+	if peers := Peers(d, "home.ada.net", "dell-laptop.home.ada.net", now); len(peers) != 1 || peers[0].GrantsIncomplete {
+		t.Fatalf("below the cap: %+v", peers)
+	}
+}

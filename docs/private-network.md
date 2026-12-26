@@ -34,7 +34,10 @@ today's access grants would connect it to this machine and in which direction ("
 "NAS may: watch its screen"), or that none would. Revoked and expired grants, grants with no scope or one Link does not
 know (the grant verifier refuses those), and grants between two other machines are left out; a name two machines would share is flagged. Network lists only machines with a Link Send key, so a
 current grant with a machine it left out (or another person's) is shown under that machine's id rather than dropped,
-and an answer from Network without the lists is reported as missing, never as "none". It reads the hostname and the machine's own network addresses,
+and an answer from Network without the lists is reported as missing, never as "none". Network lists only the 100
+newest grants with this machine, revoked ones included, so when its list is that long the preview says an older current
+grant may be missing (`grants_incomplete` in `--json`, on the preview and on each machine) instead of "no current
+grant". A Link that is running but does not answer in time (Network slow) is told apart from one that is not running. It reads the hostname and the machine's own network addresses,
 and asks the running Link (over its local socket) for the list, which the Link reads from Network: id, name and online
 for each machine and the grants without their tokens. It writes nothing, here or on Network. Without a running, paired
 Link the rest still prints and the list says why it is missing.

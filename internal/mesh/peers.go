@@ -9,11 +9,24 @@ import (
 
 // Directory is what Network says about the owner's machines, as the running Link passes it to a preview: this
 // machine's principal, the owner's other paired machines (id, name, online; never a key or an address) and the access
-// grants this machine holds or gave (no token). A preview only reads it.
+// grants this machine holds or gave (no token). A preview only reads it. GrantsIncomplete says Network's grant list
+// reached its cap (GrantListCap): older grants, current ones among them, may be missing from it.
 type Directory struct {
-	Self     string    `json:"self"`
-	Machines []Machine `json:"machines"`
-	Grants   []Grant   `json:"grants"`
+	Self             string    `json:"self"`
+	Machines         []Machine `json:"machines"`
+	Grants           []Grant   `json:"grants"`
+	GrantsIncomplete bool      `json:"grants_incomplete"`
+}
+
+// GrantListCap is how many grants Network lists for a machine at most: the newest, revoked and expired ones included
+// (OpenVibe.Network server/link/access.js, GET /api/v1/link/self/access-grants, LIMIT 100), with no next page. A list
+// that long may leave out an older grant that is still current, so a preview never reads its end as "no grant".
+const GrantListCap = 100
+
+// Capped says whether the grant list may be missing grants: the running Link marked it so, or it holds as many as
+// Network lists at most.
+func (d Directory) Capped() bool {
+	return d.GrantsIncomplete || len(d.Grants) >= GrantListCap
 }
 
 // Machine is one of the owner's paired machines. Online is Network's last report, not a check from here.
@@ -38,16 +51,18 @@ type Grant struct {
 // reverse. A peer with no grant would not be connected. NameClash marks a proposed name another machine would also get.
 // NotListed marks a machine Network did not list among the owner's (it has no Link Send key, or it is another person's)
 // that a current grant still connects to this one: it has only its id, no name, host or online state.
-// Reachability is always unverified: nothing is tried.
+// GrantsIncomplete marks Grants as possibly missing a current grant, because Network's list was capped (an empty
+// Grants then does not mean nothing connects it). Reachability is always unverified: nothing is tried.
 type Peer struct {
-	ID           string      `json:"id"`
-	Name         string      `json:"name"`
-	Host         string      `json:"host"`
-	NameClash    bool        `json:"name_clash,omitempty"`
-	NotListed    bool        `json:"not_listed,omitempty"`
-	Online       bool        `json:"online"`
-	Grants       []PeerGrant `json:"grants"`
-	Reachability string      `json:"reachability"`
+	ID               string      `json:"id"`
+	Name             string      `json:"name"`
+	Host             string      `json:"host"`
+	NameClash        bool        `json:"name_clash,omitempty"`
+	NotListed        bool        `json:"not_listed,omitempty"`
+	Online           bool        `json:"online"`
+	Grants           []PeerGrant `json:"grants"`
+	GrantsIncomplete bool        `json:"grants_incomplete"`
+	Reachability     string      `json:"reachability"`
 }
 
 // PeerGrant is one current grant between this machine and a peer.
@@ -89,7 +104,8 @@ func (g Grant) Usable() bool {
 // Peers lists the owner's other machines under domain (already checked by Domain) with the current grants between
 // each and this machine (host is this machine's proposed name, for clashes). A current grant with a machine Network did
 // not list is never dropped: that machine is added, marked NotListed, since the grant still connects it. Without Self
-// no grant can be placed, so none is shown. Machines come sorted by name.
+// no grant can be placed, so none is shown. When Network's grant list was capped, every peer is marked GrantsIncomplete.
+// Machines come sorted by name.
 func Peers(d Directory, domain, host string, now time.Time) []Peer {
 	peers := []Peer{}
 	seen := map[string]int{host: 1}
@@ -133,8 +149,10 @@ func Peers(d Directory, domain, host string, now time.Time) []Peer {
 		}
 		peers[i].Grants = append(peers[i].Grants, PeerGrant{ID: g.ID, Direction: dir, Scopes: append([]string{}, g.Scopes...), ExpiresAt: g.ExpiresAt})
 	}
+	capped := d.Capped()
 	for i := range peers {
 		peers[i].NameClash = peers[i].Host != "" && seen[peers[i].Host] > 1
+		peers[i].GrantsIncomplete = capped
 	}
 	sort.SliceStable(peers, func(i, j int) bool {
 		if peers[i].Name != peers[j].Name {

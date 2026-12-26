@@ -3,13 +3,17 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/OpenVibers/OpenVibe.Link/internal/config"
 	"github.com/OpenVibers/OpenVibe.Link/internal/localctl"
+	"github.com/OpenVibers/OpenVibe.Link/internal/mesh"
 )
 
 // `openvibe-link mesh preview` shows the name and addresses a private network on the owner's domain would give this
@@ -194,5 +198,113 @@ func TestMeshPreviewShowsAGrantWithAMachineNotListed(t *testing.T) {
 	if err := cmdMeshPreview("home.ada.net", "Dell Laptop", nil, meshLister(g), false, &out); err != nil ||
 		!strings.Contains(out.String(), "Your other machines: none listed besides this one, and no current grant connects this machine to another.") {
 		t.Fatalf("none: %v\n%s", err, out.String())
+	}
+}
+
+// Network lists only the newest mesh.GrantListCap grants with this machine, revoked ones too. One permanent Send grant
+// followed by 100 revoked ones leaves the permanent one out of its list: the preview must not then tell the owner that
+// no current grant connects the peer, in text or in JSON.
+func TestMeshPreviewSaysACappedGrantListMayBeIncomplete(t *testing.T) {
+	var revoked []string
+	for i := 0; i < mesh.GrantListCap; i++ {
+		revoked = append(revoked, `{"id":"grt_`+strconv.Itoa(i)+`","from_principal":"lnk_self0001","to_principal":"lnk_nas00001","scopes":["send"],"expires_at":null,"revoked_at":"2026-12-01T00:00:00Z"}`)
+	}
+	for _, marked := range []string{`,"grants_incomplete":true`, ``} {
+		// marked: as the running Link sends it; unmarked: an answer without the mark still holds Network's whole cap.
+		g := reviewSocket(t, func(localctl.Request) localctl.Response {
+			return localctl.Response{OK: true, Data: json.RawMessage(`{"self":"lnk_self0001","machines":[{"id":"lnk_nas00001","name":"NAS","online":true}],"grants":[` +
+				strings.Join(revoked, ",") + `]` + marked + `}`)}
+		})
+		var out bytes.Buffer
+		if err := cmdMeshPreview("home.ada.net", "Dell Laptop", nil, meshLister(g), false, &out); err != nil {
+			t.Fatal(err)
+		}
+		text := out.String()
+		for _, want := range []string{
+			"  The grants below may be incomplete: Network listed only its 100 newest grants with this machine, so an older current grant may be missing.\n",
+			"  nas.home.ada.net  NAS, online when Network last saw it\n    no current grant among those Network listed; an older one may still connect it\n",
+		} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("%q: the preview does not say %q:\n%s", marked, want, text)
+			}
+		}
+		if strings.Contains(text, "no current grant: it would not connect") {
+			t.Fatalf("%q: a capped list read as no grant:\n%s", marked, text)
+		}
+		out.Reset()
+		if err := cmdMeshPreview("home.ada.net", "Dell Laptop", nil, meshLister(g), true, &out); err != nil {
+			t.Fatal(err)
+		}
+		var p struct {
+			Incomplete *bool `json:"grants_incomplete"`
+			Machines   []struct {
+				Grants     []json.RawMessage `json:"grants"`
+				Incomplete *bool             `json:"grants_incomplete"`
+			} `json:"machines"`
+		}
+		if json.Unmarshal(out.Bytes(), &p) != nil || p.Incomplete == nil || !*p.Incomplete || len(p.Machines) != 1 ||
+			len(p.Machines[0].Grants) != 0 || p.Machines[0].Incomplete == nil || !*p.Machines[0].Incomplete {
+			t.Fatalf("%q: json: %s", marked, out.String())
+		}
+	}
+
+	// With no other machine listed either, it still does not say that nothing connects this machine.
+	g := reviewSocket(t, func(localctl.Request) localctl.Response {
+		return localctl.Response{OK: true, Data: json.RawMessage(`{"self":"lnk_self0001","machines":[],"grants":[` + strings.Join(revoked, ",") + `],"grants_incomplete":true}`)}
+	})
+	var out bytes.Buffer
+	if err := cmdMeshPreview("home.ada.net", "Dell Laptop", nil, meshLister(g), false, &out); err != nil ||
+		!strings.Contains(out.String(), "none listed besides this one, and no current grant among those listed (Network listed only its 100 newest") ||
+		strings.Contains(out.String(), "no current grant connects this machine to another") {
+		t.Fatalf("none listed, capped: %v\n%s", err, out.String())
+	}
+
+	// Below the cap the list is all Network has: the preview says so plainly, and JSON says complete.
+	g = reviewSocket(t, func(localctl.Request) localctl.Response {
+		return localctl.Response{OK: true, Data: json.RawMessage(`{"self":"lnk_self0001","machines":[{"id":"lnk_nas00001","name":"NAS"}],"grants":[` +
+			strings.Join(revoked[:mesh.GrantListCap-1], ",") + `],"grants_incomplete":false}`)}
+	})
+	out.Reset()
+	if err := cmdMeshPreview("home.ada.net", "Dell Laptop", nil, meshLister(g), false, &out); err != nil ||
+		!strings.Contains(out.String(), "    no current grant: it would not connect to this machine\n") || strings.Contains(out.String(), "incomplete") {
+		t.Fatalf("below the cap: %v\n%s", err, out.String())
+	}
+}
+
+// A running Link that takes the request and gives no answer in time (OpenVibe.Network slow) is not a Link that is not
+// running: the preview says to try again, not to start Link. With no Link at all it still says to start it.
+func TestMeshPreviewTellsASlowLinkFromNoLink(t *testing.T) {
+	g := &globals{paths: config.HomePaths(shortHome(t))}
+	if err := os.MkdirAll(filepath.Dir(g.paths.SocketPath()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := cmdMeshPreview("home.ada.net", "Dell Laptop", nil, meshLister(g), false, &out); err != nil ||
+		!strings.Contains(out.String(), "Your other machines: not listed (start OpenVibe Link on this machine") {
+		t.Fatalf("no Link: %v\n%s", err, out.String())
+	}
+
+	ln, err := net.Listen("unix", g.paths.SocketPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			// Read the request, then close without an answer: what a caller sees when the socket's deadline passes.
+			var req localctl.Request
+			_ = json.NewDecoder(c).Decode(&req)
+			c.Close()
+		}
+	}()
+	out.Reset()
+	if err := cmdMeshPreview("home.ada.net", "Dell Laptop", nil, meshLister(g), false, &out); err != nil ||
+		!strings.Contains(out.String(), "Your other machines: not listed (the running Link did not answer in time; OpenVibe.Network may be slow, try again).") ||
+		strings.Contains(out.String(), "start OpenVibe Link") || !strings.Contains(out.String(), "dell-laptop.home.ada.net") {
+		t.Fatalf("a Link that did not answer: %v\n%s", err, out.String())
 	}
 }

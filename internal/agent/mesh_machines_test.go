@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -84,6 +85,39 @@ func TestAccessMachinesRefusesAnAnswerWithoutTheList(t *testing.T) {
 			if resp.OK || !strings.Contains(resp.Error, "invalid machine list") {
 				t.Fatalf("%s answered %q: %+v %s", path, body, resp, resp.Data)
 			}
+		}
+	}
+}
+
+// Network lists only the newest mesh.GrantListCap grants with this machine, revoked ones too, and has no next page.
+// One permanent grant followed by 100 revoked ones leaves only the revoked in its list, so the socket reply (read by
+// `mesh preview` and by any direct `access machines` caller) says the list may be incomplete; a shorter one does not.
+func TestAccessMachinesMarksACappedGrantList(t *testing.T) {
+	for _, count := range []int{mesh.GrantListCap, mesh.GrantListCap - 1} {
+		var grants []string
+		for i := 0; i < count; i++ {
+			grants = append(grants, `{"id":"grt_`+strconv.Itoa(i)+`","from_principal":"lnk_self0001","to_principal":"lnk_nas00001","scopes":["send"],"expires_at":null,"revoked_at":"2026-12-01T00:00:00Z"}`)
+		}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v1/link/self/send/targets":
+				_, _ = w.Write([]byte(`{"machines":[{"id":"lnk_nas00001","name":"NAS","online":true}]}`))
+			case "/api/v1/link/self/access-grants":
+				_, _ = w.Write([]byte(`{"grants":[` + strings.Join(grants, ",") + `]}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		n := &Agent{accessClient: &access.Client{Origin: server.URL, Tokens: meshTokens{}}, opt: Options{Creds: &credentials.Credentials{Principal: "lnk_self0001"}}}
+		resp := n.accessControl("machines", nil)
+		server.Close()
+		var reply struct {
+			Grants     []mesh.Grant `json:"grants"`
+			Incomplete *bool        `json:"grants_incomplete"`
+		}
+		if !resp.OK || json.Unmarshal(resp.Data, &reply) != nil || len(reply.Grants) != count || reply.Incomplete == nil ||
+			*reply.Incomplete != (count >= mesh.GrantListCap) {
+			t.Fatalf("%d grants: %+v %s", count, resp, resp.Data)
 		}
 	}
 }
