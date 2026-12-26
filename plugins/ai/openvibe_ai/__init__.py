@@ -603,6 +603,12 @@ class Ai(Plugin):
         # The speech block is checked first and kept only when the whole config is taken.
         speech = _speech_config(config.get("speech")) if isinstance(config, dict) else None
         self._configure_mode(config, start=start, force_serve=force_serve)
+        if speech is not None and speech == self.speech:
+            # The same setup applied again while read-aloud stayed on (the config checked again, describe): it is the
+            # same setup object, so a reading under way goes on. Any other setup is a new object, compared by identity
+            # in _speak_reply: a reading begun before read-aloud was turned off never comes back, even when it is
+            # turned on again with the very same settings before that reading is done.
+            speech = self.speech
         self.speech = speech
         self._settle_speed()
 
@@ -1286,8 +1292,9 @@ class Ai(Plugin):
                 return self.fail(cid, "hardware", "the speech server's sound was cut off")
             if len(audio) > MAX_SPEECH_AUDIO:
                 return self.fail(cid, "bad_value", "the reading is too long for one answer: send fewer words")
-            if self.speech != speech:
-                # The owner turned read-aloud off, or changed its server or voices, while this one was read.
+            if self.speech is not speech:
+                # The owner turned read-aloud off (even if on again since), or changed its server or voices, while
+                # this one was read.
                 return self.fail(cid, "not_allowed", "read-aloud changed on this machine while it was reading")
             self.complete(cid, {"model": body["model"], "voice": body["voice"],
                                 "mime_type": SPEECH_MIMES.get(kind) or SPEECH_FORMATS[speech["format"]],

@@ -224,6 +224,33 @@ class SpeechTest(unittest.TestCase):
         r = self.ask(self.read())
         self.assertEqual((r["op"], r["fault_code"]), ("nack", "unsupported"), "and it stays off")
 
+    def test_off_then_on_discards_old_reading(self):
+        self.boot(self.config())
+        first = self.send(self.read("hold this one"))
+        self.assertTrue(SpeechServer.held.wait(5))
+        # The owner turns read-aloud off and on again with the very same settings while the first is read: the
+        # reading from before Off stays cancelled, its sound is never sent.
+        self.p._configure({"endpoint": self.chat})
+        self.p._configure(self.config())
+        SpeechServer.hold.set()
+        r = self.out.wait_for(lambda m: m.get("id") == first and m.get("op") in ("ack", "nack"))
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_allowed"), r)
+        self.assertNotIn("audio", json.dumps(r))
+        # A reading asked for after it is on again is read.
+        self.assertEqual(self.ask(self.read())["op"], "ack")
+
+    def test_the_same_setup_applied_again_keeps_a_reading(self):
+        self.boot(self.config())
+        first = self.send(self.read("hold this one"))
+        self.assertTrue(SpeechServer.held.wait(5))
+        # The config checked again unchanged (as the plugin does on its own), read-aloud never off: the reading goes on.
+        self.p._configure(self.config())
+        self.p._configure_again()
+        SpeechServer.hold.set()
+        r = self.out.wait_for(lambda m: m.get("id") == first and m.get("op") in ("ack", "nack"))
+        self.assertEqual(r["op"], "ack", r)
+        self.assertEqual(base64.b64decode(r["data"]["audio"]), SOUND)
+
     def test_a_server_that_fails_is_said_never_an_empty_reading(self):
         self.boot(self.config())
         for text, code in (("broken", "hardware"), ("json", "hardware"), ("silent", "hardware"), ("huge", "bad_value")):
