@@ -12,9 +12,12 @@
 mod display;
 mod annexb;
 mod damage;
+#[cfg(target_os = "linux")] // its pipe is Linux's pipe2
 mod browser;
 mod keys;
 mod publish;
+#[cfg(any(test, target_os = "macos"))]
+mod quartz;
 mod serve;
 mod shots;
 mod stream;
@@ -44,12 +47,18 @@ fn pct(v: &[f64], p: f64) -> f64 {
 
 fn rusage() -> (f64, i64) { rusage_of(libc::RUSAGE_SELF) }
 
-/// CPU milliseconds and peak memory (kB) of this process, or of its waited-for children (ffmpeg, for VA-API).
+/// CPU milliseconds and peak memory (KB) of this process, or of its waited-for children (ffmpeg, for VA-API). Linux gives
+/// ru_maxrss in KB, macOS in bytes (getrusage(2)), so max_rss_kb and ffmpeg_max_rss_kb mean the same on both.
 fn rusage_of(who: libc::c_int) -> (f64, i64) {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(who, &mut ru) };
-    ((ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) as f64 * 1000.0 + (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) as f64 / 1000.0, ru.ru_maxrss)
+    ((ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) as f64 * 1000.0 + (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) as f64 / 1000.0,
+     maxrss_kb(ru.ru_maxrss as i64, MAXRSS_IN_BYTES))
 }
+
+const MAXRSS_IN_BYTES: bool = cfg!(any(target_os = "macos", target_os = "ios"));
+
+fn maxrss_kb(raw: i64, in_bytes: bool) -> i64 { if in_bytes { raw / 1024 } else { raw } }
 
 /// One picture of an X display, as the computer plugin's `screen` sends it (Link v0.78): JPEG at most max_width wide and
 /// max_bytes long (quality, then width, step down as the plugin's own encoder does), as one JSON line on stdout:
@@ -158,10 +167,29 @@ fn main() {
         Some("shot") => shot(&args[2..]),
         Some("shots") => shots::run(&args[2..]),
         Some("stream") => match stream::run(&stream::Options::parse(&args[2..])) { Ok(()) => 0, Err(e) => { eprintln!("ov-desk stream: {e}"); 1 } },
+        #[cfg(target_os = "linux")]
         Some("browser") => browser::run(&args[2..]),
         Some("publish") => match publish::Options::parse(&args[2..]).and_then(publish::run) { Ok(c) => c, Err(e) => { eprintln!("ov-desk publish: {e}"); 1 } },
         Some("--version") | Some("version") => { println!("ov-desk {}", env!("CARGO_PKG_VERSION")); 0 }
         _ => { eprint!("{USAGE}"); 2 }
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peak_memory_is_in_kb_on_macos_as_on_linux() {
+        // 50 MB peak: Linux's getrusage says 51200 (KB), macOS's 52428800 (bytes); both are 51200 KB.
+        assert_eq!(maxrss_kb(51200, false), 51200);
+        assert_eq!(maxrss_kb(52_428_800, true), 51200);
+        assert_eq!(MAXRSS_IN_BYTES, cfg!(target_os = "macos"));
+        let (_, kb) = rusage();
+        assert!(kb > 0 && kb < 64 * 1024 * 1024, "peak memory {kb} KB is not in KB");
+        // bench-h264's ffmpeg_max_rss_kb goes through the same conversion (0 before any child was waited for).
+        let (_, kids) = rusage_of(libc::RUSAGE_CHILDREN);
+        assert!((0..64 * 1024 * 1024).contains(&kids), "children's peak memory {kids} KB is not in KB");
+    }
 }

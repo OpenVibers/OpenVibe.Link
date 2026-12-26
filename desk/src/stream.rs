@@ -23,6 +23,7 @@
 //! `-encoder vaapi` (plan 306, off by default) encodes on the GPU through VA-API (vaapi.rs, `-vaapi-device`). Where
 //! VA-API cannot start or stops, OpenH264 carries on from that frame, with a keyframe (Screen). With `-skip-still` too,
 //! the rules above hold for it as well: a keyframe due or asked for starts ffmpeg again, and its first picture is the IDR.
+#[cfg(not(target_os = "macos"))]
 use crate::display::Display;
 use crate::vaapi::Vaapi;
 use std::collections::VecDeque;
@@ -371,6 +372,10 @@ fn encoder(o: &Options) -> Result<Encoder, String> {
 /// (the capture's); the loop ends when `sink` says Stop, after -seconds, or on a capture or encoder error. `stream` and
 /// `publish` share it.
 pub fn produce(o: &Options, keyframe: &AtomicBool, what: &str, mut sink: impl FnMut(&[u8], Duration) -> Delivery) -> Result<Stats, String> {
+    // macOS: the window server's own stream, which says what changed (quartz.rs); elsewhere X11.
+    #[cfg(target_os = "macos")]
+    let mut d = crate::quartz::Quartz::open(&o.display, o.fps)?;
+    #[cfg(not(target_os = "macos"))]
     let mut d = Display::open(&o.display)?;
     let (capture, _) = d.paths();
     let mut enc = Screen::new(o, what)?;
