@@ -26,6 +26,56 @@ pub fn copy_rows(dst: &mut [u8], src: &[u8], w: usize, pitch: usize, (first, end
     }
 }
 
+/// The picture a native capture keeps between ticks (DXGI on Windows, plan 306): tightly packed BGRX at the screen's
+/// size, with only the rows that changed written into it again. It holds no picture until the screen has handed over a
+/// whole one (the first, and again after the size changed): its zeroed buffer is never offered as the screen, so a
+/// timeout, a lost duplication or a pointer-only update before that gives no picture rather than a black one.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub struct Kept {
+    pub width: usize,
+    pub height: usize,
+    frame: Vec<u8>,
+    /// Every row of `frame` came from the screen.
+    shown: bool,
+    scaled: Vec<u8>,
+    scaled_w: usize,
+    scaled_h: usize,
+}
+
+#[cfg(any(windows, test))]
+impl Kept {
+    /// Sets the screen's size; true when it changed, and the kept picture is then gone until a whole one is copied.
+    pub fn resize(&mut self, w: usize, h: usize) -> bool {
+        if (w, h) == (self.width, self.height) { return false; }
+        (self.width, self.height) = (w, h);
+        self.frame = vec![0; w * h * 4];
+        self.shown = false;
+        self.scaled_w = 0;
+        true
+    }
+
+    /// Copies rows first..end of a pitched BGRX picture of the kept size (rows `pitch` bytes apart) into the kept one.
+    /// Only a copy of every row makes it a picture of the screen.
+    pub fn copy(&mut self, src: &[u8], pitch: usize, rows: (usize, usize)) {
+        copy_rows(&mut self.frame, src, self.width, pitch, rows);
+        if rows.0 == 0 && rows.1 >= self.height { self.shown = true; }
+    }
+
+    /// The kept picture no wider than max_width (0: its own width), valid until the next call, shrunk again only when
+    /// `changed` or the width asked for differs; None while the screen has not handed over a whole picture.
+    pub fn view(&mut self, changed: bool, max_width: usize) -> Option<(&[u8], usize, usize)> {
+        if !self.shown { return None; }
+        let (sw, sh) = (self.width, self.height);
+        if max_width == 0 || max_width >= sw { return Some((&self.frame, sw, sh)); }
+        if changed || self.scaled_w != max_width {
+            self.scaled_h = shrink_bgrx(&mut self.scaled, &self.frame, sw, sh, max_width);
+            self.scaled_w = max_width;
+        }
+        Some((&self.scaled[..max_width * self.scaled_h * 4], max_width, self.scaled_h))
+    }
+}
+
 /// Shrinks a BGRX frame (sw×sh, tightly packed) to w wide, keeping its shape, into dst (grown when too small): each output
 /// pixel averages the source pixels it covers, so a picture of text stays legible. Answers the new height. Link's
 /// shrinkBGRX, line for line.
@@ -113,5 +163,27 @@ mod tests {
         // The whole picture, as on the first frame.
         copy_rows(&mut dst, &src, w, pitch, (0, h));
         assert!(dst.chunks_exact(w * 4).enumerate().all(|(y, r)| r.iter().all(|&b| b == y as u8 + 1)));
+    }
+
+    #[test]
+    fn kept_offers_no_picture_until_the_screen_gave_a_whole_one() {
+        let (w, h) = (4, 4);
+        let pic: Vec<u8> = (0..w * h * 4).map(|i| (i / (w * 4)) as u8 * 50 + 10).collect();
+        let mut k = Kept::default();
+        assert!(k.resize(w, h));
+        // A timeout before the first frame: no picture, not the zeroed buffer.
+        assert!(k.view(false, 0).is_none() && k.view(false, 2).is_none(), "a black picture before the first frame");
+        // A band alone (dirty rectangles) is not yet the screen.
+        k.copy(&pic, w * 4, (1, 3));
+        assert!(k.view(true, 0).is_none(), "a partly read screen offered as a picture");
+        k.copy(&pic, w * 4, (0, h));
+        assert_eq!(k.view(true, 0).map(|(p, pw, ph)| (p.to_vec(), pw, ph)), Some((pic.clone(), w, h)));
+        // A later timeout keeps it; the same size again keeps it.
+        assert!(!k.resize(w, h));
+        assert_eq!(k.view(false, 0).map(|(p, _, _)| p.to_vec()), Some(pic.clone()));
+        assert_eq!(k.view(false, 2).map(|(_, pw, ph)| (pw, ph)), Some((2, 2)));
+        // A new size (a mode change): no picture until a whole one of that size.
+        assert!(k.resize(6, 4));
+        assert!(k.view(false, 0).is_none() && k.view(false, 2).is_none(), "the zeroed buffer offered after a mode change");
     }
 }

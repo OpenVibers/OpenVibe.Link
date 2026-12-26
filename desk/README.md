@@ -112,6 +112,9 @@ does not run it there yet.
 - **No SIGUSR1:** a keyframe comes every 2 seconds.
 - **Not drawn:** the pointer is not in the picture, as on X11. A rotated screen comes unrotated.
 - **Locked screen:** while the desktop cannot be duplicated (a lock screen, a UAC prompt), the last frame stays.
+- **No picture yet:** nothing is encoded until Windows has handed over a first whole picture (and again after the
+  screen's size changed), never a black one in its place. A run that gets none before `-seconds` ends, or within 10
+  seconds without `-seconds`, sends nothing and fails: `the screen gave no picture in 2.0 s (dxgi), nothing was sent`.
 - **Measuring:** on exit, after the `done {…}` line above (CPU from GetProcessTimes, peak memory the peak working set),
   the last stderr line says what share of the screen's rows was read, for example
   `ov-desk dxgi: 150 ticks, 3.2% of the screen's rows read`. The X11 path reads 100%.

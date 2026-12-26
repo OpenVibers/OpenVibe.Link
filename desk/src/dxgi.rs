@@ -8,7 +8,11 @@
 //! `-display :N` names the screen: the N-th output over every adapter, :0 the first. The pointer is not drawn, as on
 //! X11. A rotated screen comes as Windows hands it over, unrotated. While the desktop cannot be duplicated (a locked
 //! screen, a UAC prompt, a mode change), the last frame stands and duplication is tried again on the next tick.
-use crate::pixels::{changed_rows, copy_rows, shrink_bgrx};
+//!
+//! Until Windows has handed over a first whole picture (and again after the screen's size changed) there is no frame:
+//! a timeout, a lost duplication or a pointer-only update then gives none, never the zeroed buffer as a black screen,
+//! and `ov-desk stream` fails when none came in time (stream.rs, FIRST_PICTURE_WITHIN).
+use crate::pixels::{changed_rows, Kept};
 use std::mem::size_of;
 use windows::core::Interface;
 use windows::Win32::Foundation::{HMODULE, RECT};
@@ -23,15 +27,10 @@ pub struct Dxgi {
     output: IDXGIOutput1,
     dup: Option<IDXGIOutputDuplication>,
     staging: Option<ID3D11Texture2D>,
-    pub width: usize,
-    pub height: usize,
     /// The kept frame, tightly packed BGRX at the screen's size; only changed rows are written into it.
-    frame: Vec<u8>,
+    kept: Kept,
     /// Every row must be read on the next frame: the first one, and after duplication was lost or the size changed.
     whole: bool,
-    scaled: Vec<u8>,
-    scaled_w: usize,
-    scaled_h: usize,
     boxes: Vec<(i32, i32, i32, i32)>,
     moves: Vec<DXGI_OUTDUPL_MOVE_RECT>,
     dirty: Vec<RECT>,
@@ -61,9 +60,8 @@ impl Dxgi {
                     }.map_err(err("Direct3D 11"))?;
                     let mut d = Dxgi {
                         device: device.ok_or("Direct3D 11 gave no device")?, ctx: ctx.ok_or("Direct3D 11 gave no context")?,
-                        output: output.cast().map_err(err("DXGI 1.2"))?, dup: None, staging: None, width: 0, height: 0,
-                        frame: Vec::new(), whole: true, scaled: Vec::new(), scaled_w: 0, scaled_h: 0, boxes: Vec::new(),
-                        moves: Vec::new(), dirty: Vec::new(), ticks: 0, rows_seen: 0, rows_copied: 0,
+                        output: output.cast().map_err(err("DXGI 1.2"))?, dup: None, staging: None,
+                        kept: Kept::default(), whole: true, boxes: Vec::new(), moves: Vec::new(), dirty: Vec::new(), ticks: 0, rows_seen: 0, rows_copied: 0,
                     };
                     d.duplicate()?;
                     return Ok(d);
@@ -85,11 +83,8 @@ impl Dxgi {
     }
 
     fn resize(&mut self, w: usize, h: usize) {
-        if (w, h) == (self.width, self.height) { return; }
-        (self.width, self.height) = (w, h);
-        self.frame = vec![0; w * h * 4];
+        if !self.kept.resize(w, h) { return; }
         self.staging = None;
-        self.scaled_w = 0;
         self.whole = true;
     }
 
@@ -97,22 +92,17 @@ impl Dxgi {
     pub fn paths(&self) -> (&'static str, &'static str) { ("dxgi", "none") }
 
     /// The screen as BGRX no wider than max_width (0: its own width), tightly packed, valid until the next call: the
-    /// kept frame, or its shrunk copy, made again only when a row changed.
-    pub fn frame_bgrx(&mut self, max_width: usize) -> Result<(&[u8], usize, usize), String> {
+    /// kept frame, or its shrunk copy, made again only when a row changed. None until Windows handed over a whole
+    /// picture of this size.
+    pub fn frame_bgrx(&mut self, max_width: usize) -> Result<Option<(&[u8], usize, usize)>, String> {
         let changed = self.next()?;
-        let (sw, sh) = (self.width, self.height);
-        if max_width == 0 || max_width >= sw { return Ok((&self.frame, sw, sh)); }
-        if changed || self.scaled_w != max_width {
-            self.scaled_h = shrink_bgrx(&mut self.scaled, &self.frame, sw, sh, max_width);
-            self.scaled_w = max_width;
-        }
-        Ok((&self.scaled[..max_width * self.scaled_h * 4], max_width, self.scaled_h))
+        Ok(self.kept.view(changed, max_width))
     }
 
     /// Reads what changed into the kept frame; true when a row did.
     fn next(&mut self) -> Result<bool, String> {
         self.ticks += 1;
-        self.rows_seen += self.height as u64;
+        self.rows_seen += self.kept.height as u64;
         if self.dup.is_none() && self.duplicate().is_err() { return Ok(false); }
         let dup = self.dup.clone().expect("duplicated");
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -137,7 +127,7 @@ impl Dxgi {
         let mut td = D3D11_TEXTURE2D_DESC::default();
         unsafe { tex.GetDesc(&mut td) };
         self.resize(td.Width as usize, td.Height as usize);
-        let (w, h) = (self.width, self.height);
+        let (w, h) = (self.kept.width, self.kept.height);
         if w == 0 || h == 0 { return Err("desktop duplication gave an empty picture".into()); }
         let rows = if self.whole { Some((0, h)) } else { self.reported(dup, info.TotalMetadataBufferSize as usize, w, h) };
         let Some((first, end)) = rows else { return Ok(false) };
@@ -160,7 +150,7 @@ impl Dxgi {
             self.ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut map)).map_err(err("reading the picture"))?;
             let pitch = map.RowPitch as usize;
             let src = std::slice::from_raw_parts(map.pData as *const u8, pitch * (h - 1) + w * 4);
-            copy_rows(&mut self.frame, src, w, pitch, (first, end));
+            self.kept.copy(src, pitch, (first, end));
             self.ctx.Unmap(staging, 0);
         }
         self.whole = false;

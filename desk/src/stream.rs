@@ -393,13 +393,44 @@ fn encoder(o: &Options) -> Result<Encoder, String> {
     Encoder::with_api_config(OpenH264API::from_source(), config).map_err(|e| format!("encoder: {e}"))
 }
 
+/// How long the screen has to hand over its first picture before the run fails (DXGI waits up to 500 ms a tick for it).
+const FIRST_PICTURE_WITHIN: Duration = Duration::from_secs(10);
+
+/// A screen `produce` reads: X11 through MIT-SHM (display.rs) or DXGI Desktop Duplication (dxgi.rs).
+pub trait Source {
+    /// The capture and JPEG paths, as Display::paths.
+    fn paths(&self) -> (&'static str, &'static str);
+    /// The screen as tightly packed BGRX no wider than max_width (0: its own width), valid until the next call; None
+    /// while it has no picture to give (DXGI before Windows handed over its first one): nothing is encoded for that.
+    fn picture(&mut self, max_width: usize) -> Result<Option<(&[u8], usize, usize)>, String>;
+}
+
+#[cfg(unix)]
+impl Source for crate::display::Display {
+    fn paths(&self) -> (&'static str, &'static str) { crate::display::Display::paths(self) }
+    fn picture(&mut self, max_width: usize) -> Result<Option<(&[u8], usize, usize)>, String> { self.frame_bgrx(max_width).map(Some) }
+}
+
+#[cfg(windows)]
+impl Source for crate::dxgi::Dxgi {
+    fn paths(&self) -> (&'static str, &'static str) { crate::dxgi::Dxgi::paths(self) }
+    fn picture(&mut self, max_width: usize) -> Result<Option<(&[u8], usize, usize)>, String> { self.frame_bgrx(max_width) }
+}
+
 /// The screen, captured and encoded at the paced rate: each access unit goes to `sink` with its time since the start
 /// (the capture's); the loop ends when `sink` says Stop, after -seconds, or on a capture or encoder error. `stream` and
 /// `publish` share it.
-pub fn produce(o: &Options, keyframe: &AtomicBool, what: &str, mut sink: impl FnMut(&[u8], Duration) -> Delivery) -> Result<Stats, String> {
+pub fn produce(o: &Options, keyframe: &AtomicBool, what: &str, sink: impl FnMut(&[u8], Duration) -> Delivery) -> Result<Stats, String> {
     let mut d = Capture::open(&o.display)?;
+    let enc = Screen::new(o, what)?;
+    produce_from(o, &mut d, enc, FIRST_PICTURE_WITHIN, keyframe, what, sink)
+}
+
+/// produce, from any screen. A run in which the screen gave no picture fails, whether -seconds ended first or
+/// `first_within` passed (a run without -seconds): a capture that only ever timed out is not a recording of the screen.
+fn produce_from(o: &Options, d: &mut impl Source, mut enc: Screen, first_within: Duration, keyframe: &AtomicBool, what: &str,
+                mut sink: impl FnMut(&[u8], Duration) -> Delivery) -> Result<Stats, String> {
     let (capture, _) = d.paths();
-    let mut enc = Screen::new(o, what)?;
     let mut size = (0, 0);
     let mut packed: Vec<u8> = Vec::new();
     let start = Instant::now();
@@ -409,10 +440,14 @@ pub fn produce(o: &Options, keyframe: &AtomicBool, what: &str, mut sink: impl Fn
     let mut said = false;
     let mut frames = Frames::new(o);
     let (cpu0, _) = crate::rusage();
+    let none = |waited: Duration| format!("the screen gave no picture in {:.1} s ({capture}), nothing was sent", waited.as_secs_f64());
     let r = loop {
-        if end.map(|e| Instant::now() >= e).unwrap_or(false) { break Ok(()); }
         let taken = Instant::now();
-        let (pix, w, h) = match d.frame_bgrx(o.max_width) { Ok(f) => f, Err(e) => break Err(e) };
+        if end.is_some_and(|e| taken >= e) { break if said { Ok(()) } else { Err(none(taken - start)) }; }
+        if !said && taken >= start + first_within { break Err(none(taken - start)); }
+        let got = match d.picture(o.max_width) { Ok(f) => f, Err(e) => break Err(e) };
+        // No picture yet: nothing to encode, and the screen is asked again on the next tick.
+        let Some((pix, w, h)) = got else { pace(&mut next, tick); continue };
         let (ew, eh) = (even(w), even(h));
         // The encoder reads tightly packed rows of the even size.
         let src: &[u8] = if ew == w && eh == h { pix } else {
@@ -434,14 +469,19 @@ pub fn produce(o: &Options, keyframe: &AtomicBool, what: &str, mut sink: impl Fn
             Ok(false) => break Ok(()),
             Err(e) => break Err(e),
         }
-        next += tick;
-        let now = Instant::now();
-        if next > now { std::thread::sleep(next - now); } else { next = now; }
+        pace(&mut next, tick);
     };
     let encoder = enc.used;
     drop(enc); // ffmpeg ends here, before the tally
     frames.tally.say(what, cpu0, o.skip_still, encoder);
     r.map(|()| Stats { capture, encoder, size, frame_ms: std::mem::take(&mut frames.tally.frame_ms) })
+}
+
+/// Waits for the next tick; a late one starts the pace again from now.
+fn pace(next: &mut Instant, tick: Duration) {
+    *next += tick;
+    let now = Instant::now();
+    if *next > now { std::thread::sleep(*next - now); } else { *next = now; }
 }
 
 #[cfg(test)]
@@ -889,5 +929,89 @@ mod tests {
         }
         assert_eq!(got.first(), Some(&("vaapi", true)), "{got:?}");
         assert_eq!(got.last(), Some(&("openh264", true)), "OpenH264 takes over with an IDR: {got:?}");
+    }
+
+    // DXGI before its first frame (dxgi.rs): a tick gives nothing new (a 500 ms timeout, a lost duplication, a pointer-only
+    // update) or a whole picture copied into the kept frame. The kept frame and its gate are dxgi.rs's own (pixels::Kept),
+    // fed here as dxgi.rs feeds them, so these run on every platform.
+    const PW: usize = 64;
+    const PH: usize = 48;
+    struct Ticks { kept: crate::pixels::Kept, script: VecDeque<Option<Vec<u8>>>, asked: u32 }
+    impl Source for Ticks {
+        fn paths(&self) -> (&'static str, &'static str) { ("ticks", "none") }
+        fn picture(&mut self, max_width: usize) -> Result<Option<(&[u8], usize, usize)>, String> {
+            self.asked += 1;
+            // A loop that never ends fails here rather than hanging.
+            if self.asked > 300 { return Err("still asked for a picture after 300 ticks".into()); }
+            // Past the script every tick times out.
+            let changed = match self.script.pop_front().flatten() { Some(p) => { self.kept.copy(&p, PW * 4, (0, PH)); true } None => false };
+            Ok(self.kept.view(changed, max_width))
+        }
+    }
+    fn ticks(script: Vec<Option<Vec<u8>>>) -> Ticks {
+        let mut kept = crate::pixels::Kept::default();
+        kept.resize(PW, PH);
+        Ticks { kept, script: script.into(), asked: 0 }
+    }
+    /// A known screen: its top half light grey, its bottom half dark grey.
+    fn known() -> Vec<u8> {
+        (0..PH).flat_map(|y| { let v = if y < PH / 2 { 200 } else { 60 }; std::iter::repeat([v, v, v, 0xff]).take(PW).flatten() }).collect()
+    }
+    /// Runs produce on `src`; answers what it returned and every access unit it sent, stopping after `keep` of them.
+    fn run_ticks(o: &Options, src: &mut Ticks, first_within: Duration, keep: usize) -> (Result<Stats, String>, Vec<Vec<u8>>) {
+        let mut sent: Vec<Vec<u8>> = Vec::new();
+        let r = produce_from(o, src, Screen::new(o, "test").unwrap(), first_within, &AtomicBool::new(false), "test", |au, _| {
+            sent.push(au.to_vec());
+            if sent.len() >= keep { Delivery::Stop } else { Delivery::Sent }
+        });
+        (r, sent)
+    }
+
+    #[test]
+    fn the_first_picture_sent_is_the_screen_not_the_black_before_it() {
+        let o = opts(30, false);
+        let mut src = ticks(vec![None, None, Some(known())]);
+        let (r, sent) = run_ticks(&o, &mut src, FIRST_PICTURE_WITHIN, 1);
+        assert!(r.is_ok(), "{:?}", r.err());
+        assert_eq!(src.asked, 3, "the timeouts before the first frame were not waited through");
+        assert_eq!(sent.len(), 1);
+        // The first unit sent decodes to the known screen: light above, dark below, not black (Y 16) anywhere.
+        use openh264::formats::YUVSource;
+        let mut dec = openh264::decoder::Decoder::new().unwrap();
+        let pic = dec.decode(&sent[0]).unwrap().expect("the first unit sent is a whole picture");
+        assert_eq!(pic.dimensions(), (PW, PH));
+        let (stride, _, _) = pic.strides();
+        let band = |rows: std::ops::Range<usize>| {
+            let n = rows.len() * PW;
+            rows.flat_map(|y| pic.y()[y * stride..y * stride + PW].to_vec()).map(|v| v as usize).sum::<usize>() / n
+        };
+        let (mut py, mut pu, mut pv) = (Vec::new(), Vec::new(), Vec::new());
+        crate::yuv::bgrx_to_i420_rows(&known(), PW, PH, 0..PH, &mut py, &mut pu, &mut pv);
+        let (top, bottom) = (py[0] as usize, py[(PH - 1) * PW] as usize);
+        let (got_top, got_bottom) = (band(0..PH / 2 - 2), band(PH / 2 + 2..PH));
+        assert!(got_top.abs_diff(top) <= 6 && got_bottom.abs_diff(bottom) <= 6,
+            "the first picture sent is Y {got_top}/{got_bottom}, the screen is {top}/{bottom}");
+    }
+
+    #[test]
+    fn a_run_that_only_timed_out_fails_and_sends_nothing() {
+        // -seconds ends with no picture (four 500 ms timeouts in `-seconds 2` on DXGI): a failure, not a black recording.
+        let mut o = opts(30, false);
+        o.seconds = 0.2;
+        let mut src = ticks(Vec::new());
+        let (r, sent) = run_ticks(&o, &mut src, FIRST_PICTURE_WITHIN, usize::MAX);
+        assert!(sent.is_empty(), "{} units sent from a screen that gave no picture", sent.len());
+        assert!(r.as_ref().is_err_and(|e| e.contains("no picture")), "a run without a picture ended {:?}", r.map(|s| s.size));
+        assert!(src.asked > 1);
+        // Without -seconds, the first picture's deadline ends it the same way.
+        o.seconds = 0.0;
+        let mut src = ticks(Vec::new());
+        let (r, sent) = run_ticks(&o, &mut src, Duration::from_millis(100), usize::MAX);
+        assert!(sent.is_empty() && r.as_ref().is_err_and(|e| e.contains("no picture")), "an endless run without a picture: {:?}", r.map(|s| s.size));
+        // After a picture, a timeout keeps the last one standing and -seconds ends the run as it should.
+        o.seconds = 0.2;
+        let mut src = ticks(vec![Some(known())]);
+        let (r, sent) = run_ticks(&o, &mut src, FIRST_PICTURE_WITHIN, usize::MAX);
+        assert!(r.is_ok() && sent.len() > 1, "{:?}, {} sent", r.err(), sent.len());
     }
 }
