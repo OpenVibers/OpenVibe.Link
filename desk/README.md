@@ -99,6 +99,23 @@ out. Its wall-clock keyframe (every 2 seconds, however few frames were encoded) 
 ffmpeg starts again every 2 seconds. A picture VA-API gives back one frame late comes out with the next encoded frame,
 with its own capture time; the `done {…}` line counts it under `late`, and says which `encoder` ended the run.
 
+**On Windows** (plan 306), `ov-desk stream` is the only command built so far. It is not shipped, and the Link's core
+does not run it there yet.
+- **Capture:** DXGI Desktop Duplication, Windows' own native capture. Windows says which rectangles changed (dirty
+  rectangles and moved ones). Only those rows are copied from the GPU into the kept frame.
+- **A still screen** copies nothing. The kept frame is encoded again, as the X11 path encodes every tick; with
+  `-skip-still` (above) it is left out as a still frame there too.
+- **The rest is the same loop:** the shrink, the I420 conversion and OpenH264.
+- **No VA-API:** it is Linux's. `-encoder vaapi` says `VA-API unavailable (VA-API runs on Linux only), OpenH264
+  instead`, and OpenH264 encodes. `bench-h264` is not built there.
+- **`-display :N`** is the N-th screen over every graphics adapter. `:0` is the first.
+- **No SIGUSR1:** a keyframe comes every 2 seconds.
+- **Not drawn:** the pointer is not in the picture, as on X11. A rotated screen comes unrotated.
+- **Locked screen:** while the desktop cannot be duplicated (a lock screen, a UAC prompt), the last frame stays.
+- **Measuring:** on exit, after the `done {…}` line above (CPU from GetProcessTimes, peak memory the peak working set),
+  the last stderr line says what share of the screen's rows was read, for example
+  `ov-desk dxgi: 150 ticks, 3.2% of the screen's rows read`. The X11 path reads 100%.
+
 `ov-desk publish` (v0.77) is the same capture, published over WHIP by ov-desk itself, with no pipe and no Go in
 between. The owner asked for Rust wherever it gains at all, and the Go media path (frames, RTP, SRTP) lost to Rust on
 every input (docs/computer.md).
@@ -131,14 +148,15 @@ line-for-line race against the Go helper's loop settled it; the results are in d
 does the work they tie. Where our own code does the work (the shrink, frames as fast as they go), Rust used about a
 quarter to a third less CPU, with a much lower worst case. It used about 10 MB less memory throughout.
 
-The same crate is where native capture and input go next: Windows (Graphics.Capture/DXGI and SendInput), macOS
-(ScreenCaptureKit and CGEvent) and Wayland (PipeWire).
+The same crate is where native capture and input go: Windows capture (DXGI Desktop Duplication) is in `stream`. Next
+are Windows input (SendInput), macOS (ScreenCaptureKit and CGEvent) and Wayland (PipeWire).
 
 ## Building
 
 ```sh
 cargo test --manifest-path desk/Cargo.toml
 cargo build --release --manifest-path desk/Cargo.toml
+cargo build --release --target x86_64-pc-windows-gnu --manifest-path desk/Cargo.toml   # Windows (mingw-w64, nasm)
 ```
 
 `scripts/dist.sh` builds it for Linux amd64 and arm64. The release, the .deb, the .rpm and the Linux tarballs carry it,

@@ -6,18 +6,30 @@
 //! ffmpeg's stdin and reads FLV back. Each FLV tag holds one access unit with its length; Annex B would only end at the
 //! next frame's start code, one frame late. The stream is what OpenH264 makes: Constrained Baseline, no B frames, one
 //! frame in flight (async_depth 1). A keyframe request starts ffmpeg again, so its next frame is an IDR.
+//!
+//! VA-API is Linux's. On Windows (DXGI capture, plan 306) `Vaapi::start` refuses, so `-encoder vaapi` says it is
+//! unavailable there and OpenH264 encodes, by the same fallback.
+#[cfg(any(unix, test))]
+use std::io::{ErrorKind, Read};
+#[cfg(unix)]
 use std::collections::VecDeque;
-use std::io::{ErrorKind, Read, Write};
+#[cfg(unix)]
+use std::io::Write;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::process::{Child, ChildStdin, Command, Stdio};
+#[cfg(unix)]
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_DEVICE: &str = "/dev/dri/renderD128";
 /// How long a frame may wait for its picture (ffmpeg starting, the driver opening, the GPU busy) before VA-API counts
 /// as unavailable: the first frame of a start, and every frame after.
+#[cfg(unix)]
 const FIRST_WITHIN: Duration = Duration::from_secs(5);
 
+#[cfg(any(unix, test))]
 pub fn ffmpeg_args(device: &str, w: usize, h: usize, fps: u32, kbps: u32) -> Vec<String> {
     let (size, rate, gop, rate_k) = (format!("{w}x{h}"), fps.to_string(), (fps * 2).to_string(), format!("{kbps}k"));
     [
@@ -33,6 +45,7 @@ pub fn ffmpeg_args(device: &str, w: usize, h: usize, fps: u32, kbps: u32) -> Vec
 }
 
 /// One ffmpeg h264_vaapi encoder for one frame size.
+#[cfg(unix)]
 pub struct Vaapi {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -49,6 +62,7 @@ pub struct Vaapi {
     stall: Duration,
 }
 
+#[cfg(unix)]
 impl Vaapi {
     pub fn start(device: &str, w: usize, h: usize, fps: u32, kbps: u32) -> Result<Vaapi, String> {
         if !std::path::Path::new(device).exists() { return Err(format!("no {device}")); }
@@ -108,6 +122,7 @@ impl Vaapi {
 
 /// All of `buf` into ffmpeg's (non-blocking) stdin by `deadline`: Ok(false) when it took too little in time, Err when
 /// it is gone.
+#[cfg(unix)]
 fn write_within(w: &mut ChildStdin, mut buf: &[u8], deadline: Instant) -> Result<bool, ()> {
     while !buf.is_empty() {
         match w.write(buf) {
@@ -127,6 +142,7 @@ fn write_within(w: &mut ChildStdin, mut buf: &[u8], deadline: Instant) -> Result
     Ok(true)
 }
 
+#[cfg(unix)]
 impl Drop for Vaapi {
     fn drop(&mut self) {
         drop(self.stdin.take());
@@ -135,10 +151,28 @@ impl Drop for Vaapi {
     }
 }
 
+/// Where VA-API does not exist (Windows): an encoder that never starts, so OpenH264 encodes from the first frame.
+#[cfg(not(unix))]
+#[allow(dead_code)] // never made: start refuses
+pub struct Vaapi { pub size: (usize, usize) }
+
+#[cfg(not(unix))]
+impl Vaapi {
+    pub fn start(_device: &str, _w: usize, _h: usize, _fps: u32, _kbps: u32) -> Result<Vaapi, String> {
+        Err("VA-API runs on Linux only".into())
+    }
+
+    pub fn encode(&mut self, _y: &[u8], _u: &[u8], _v: &[u8], _captured: Instant, _wait: Duration) -> Result<Vec<(Vec<u8>, Instant)>, String> {
+        Err("VA-API runs on Linux only".into())
+    }
+}
+
+#[cfg(any(unix, test))]
 fn invalid(what: &str) -> std::io::Error { std::io::Error::new(ErrorKind::InvalidData, what.to_string()) }
 
 /// FLV's H.264 video tags as Annex B access units, with whether each is a keyframe. The codec configuration (avcC)
 /// carries the SPS and PPS; they go before each keyframe that does not carry its own.
+#[cfg(any(unix, test))]
 pub fn read_flv<R: Read>(mut r: R, mut emit: impl FnMut(Vec<u8>, bool) -> bool) -> std::io::Result<()> {
     let mut head = [0u8; 9];
     r.read_exact(&mut head)?;
@@ -171,6 +205,7 @@ pub fn read_flv<R: Read>(mut r: R, mut emit: impl FnMut(Vec<u8>, bool) -> bool) 
 }
 
 /// An AVCDecoderConfigurationRecord's SPS and PPS as Annex B, and the size of the NAL lengths that follow.
+#[cfg(any(unix, test))]
 fn avcc(rec: &[u8]) -> Option<(Vec<u8>, usize)> {
     let len_size = (*rec.get(4)? & 3) as usize + 1;
     let (mut out, mut i) = (Vec::new(), 5);
@@ -188,6 +223,7 @@ fn avcc(rec: &[u8]) -> Option<(Vec<u8>, usize)> {
 }
 
 /// Length-prefixed NALs as Annex B, `params` first unless the unit has its own SPS.
+#[cfg(any(unix, test))]
 fn annexb(data: &[u8], len_size: usize, params: &[u8]) -> Option<Vec<u8>> {
     let (mut nals, mut i) = (Vec::new(), 0);
     while i < data.len() {
@@ -214,7 +250,7 @@ pub(crate) fn tag(kind: u8, body: &[u8]) -> Vec<u8> {
 }
 
 /// A stand-in for ffmpeg: it says the FLV header, the avcC and one keyframe at once, then runs `then` in sh.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn stub(then: &str, w: usize, h: usize, stall: Duration) -> Vaapi {
     let mut flv = b"FLV\x01\x01\x00\x00\x00\x09".to_vec();
     flv.extend(tag(9, &[0x17, 0, 0, 0, 0, 1, 0x42, 0, 0x1f, 0xff, 0xe1, 0, 3, 0x67, 0x42, 0x1f, 1, 0, 2, 0x68, 0xce]));
@@ -228,7 +264,7 @@ pub(crate) fn stub(then: &str, w: usize, h: usize, stall: Duration) -> Vaapi {
 }
 
 /// The sh that answers each w×h NV12 frame it reads with one P frame (after the stand-in's keyframe).
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn keeps_up(w: usize, h: usize) -> String {
     let one = tag(9, &[0x27, 1, 0, 0, 0, 0, 0, 0, 2, 0x41, 0x9a]);
     let octal: String = one.iter().map(|b| format!("\\{b:03o}")).collect();
@@ -268,8 +304,10 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn frame(w: usize, h: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) { (vec![16; w * h], vec![128; w * h / 4], vec![128; w * h / 4]) }
 
+    #[cfg(unix)]
     #[test]
     fn an_encoder_that_goes_quiet_counts_as_unavailable() {
         // It keeps reading frames but no picture comes out after the first (a GPU hang): VA-API must give up, so that
@@ -290,6 +328,7 @@ mod tests {
         assert!(err.contains("no picture"), "{err}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_encoder_that_takes_no_frames_counts_as_unavailable() {
         // It stops reading its input: a frame larger than the pipe must not block the capture loop for ever.
@@ -303,6 +342,7 @@ mod tests {
         assert!(r.is_err(), "{r:?}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_encoder_that_keeps_up_is_never_given_up() {
         // One picture for each 64×64 NV12 frame read (6144 bytes): thirty frames, thirty access units, no error.
@@ -314,9 +354,17 @@ mod tests {
         assert!(units >= 29, "{units} access units for 30 frames");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_missing_device_refuses_to_start() {
         let err = Vaapi::start("/nonexistent/renderD128", 64, 64, 15, 500).err().expect("no device, no encoder");
         assert!(err.contains("no /nonexistent"), "{err}");
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn vaapi_refuses_to_start_off_linux() {
+        let err = Vaapi::start(DEFAULT_DEVICE, 64, 64, 15, 500).err().expect("no VA-API on Windows");
+        assert!(err.contains("Linux only"), "{err}");
     }
 }

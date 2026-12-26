@@ -21,7 +21,7 @@
 //! It reconnects with backoff (1 s doubling to 30 s), says goodbye to the WHIP resource (DELETE) when it ends, and ends
 //! when stdin closes, on SIGTERM, or after -seconds. Exit 3: it never reached the server over UDP (the core falls back
 //! to its own publisher, which can relay through TURN).
-use crate::stream::{self, Delivery, Options as StreamOptions};
+use crate::stream::{self, is_key, Delivery, Options as StreamOptions};
 use std::io::{BufRead, Write};
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -384,18 +384,6 @@ fn drive(o: &Options, ctl: &Control, rx: &Receiver<(Vec<u8>, Duration)>, frames:
         }
         let _ = o;
     }
-}
-
-/// Whether an access unit holds an IDR slice (NAL type 5).
-pub(crate) fn is_key(au: &[u8]) -> bool {
-    let mut i = 0;
-    while i + 3 < au.len() {
-        if au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1 {
-            if au[i + 3] & 0x1f == 5 { return true; }
-            i += 3;
-        } else { i += 1; }
-    }
-    false
 }
 
 #[cfg(test)]

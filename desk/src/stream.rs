@@ -23,7 +23,14 @@
 //! `-encoder vaapi` (plan 306, off by default) encodes on the GPU through VA-API (vaapi.rs, `-vaapi-device`). Where
 //! VA-API cannot start or stops, OpenH264 carries on from that frame, with a keyframe (Screen). With `-skip-still` too,
 //! the rules above hold for it as well: a keyframe due or asked for starts ffmpeg again, and its first picture is the IDR.
-use crate::display::Display;
+//!
+//! On Windows (plan 306) the screen comes from DXGI Desktop Duplication (dxgi.rs), which reads only the rows Windows
+//! says changed, into this same loop (`-skip-still` included). There is no SIGUSR1 there: keyframes come every 2
+//! seconds. VA-API is Linux's: `-encoder vaapi` there says it is unavailable and OpenH264 encodes, as above.
+#[cfg(unix)]
+use crate::display::Display as Capture;
+#[cfg(windows)]
+use crate::dxgi::Dxgi as Capture;
 use crate::vaapi::Vaapi;
 use std::collections::VecDeque;
 use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, RateControlMode, UsageType};
@@ -35,6 +42,7 @@ use std::time::{Duration, Instant};
 
 /// Set by SIGUSR1: the Link's core asks for a keyframe (a PLI, a new viewer) and the next frame is an IDR.
 static KEYFRAME: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
 extern "C" fn on_keyframe_signal(_: libc::c_int) { KEYFRAME.store(true, Ordering::SeqCst); }
 
 #[derive(Clone)]
@@ -90,6 +98,19 @@ struct Gop { last: Option<Duration> }
 
 impl Gop {
     fn due(&self, at: Duration) -> bool { !matches!(self.last, Some(l) if at < l + KEYFRAME_EVERY) }
+}
+
+/// Whether an access unit holds an IDR slice (NAL type 5). Here, not in publish.rs, because this loop is built on every
+/// platform and `publish` on unix only.
+pub(crate) fn is_key(au: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 3 < au.len() {
+        if au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1 {
+            if au[i + 3] & 0x1f == 5 { return true; }
+            i += 3;
+        } else { i += 1; }
+    }
+    false
 }
 
 /// What became of an access unit handed to the sink.
@@ -308,7 +329,7 @@ impl Frames {
         loop {
             // A unit VA-API gave back late keeps its own frame's times: since its capture, and since the start.
             let at = at.saturating_sub(taken.saturating_duration_since(made));
-            if crate::publish::is_key(&self.au) {
+            if is_key(&self.au) {
                 self.key_wanted = false;
                 if let Some(g) = &mut self.gop { g.last = Some(at); }
             }
@@ -334,6 +355,7 @@ impl Frames {
 }
 
 pub fn run(o: &Options) -> Result<(), String> {
+    #[cfg(unix)]
     unsafe { libc::signal(libc::SIGUSR1, on_keyframe_signal as *const () as libc::sighandler_t) };
     let mut out = std::io::stdout().lock();
     // One whole access unit, written whole (the crate's own write takes a short write as an error). The core closing its
@@ -343,10 +365,14 @@ pub fn run(o: &Options) -> Result<(), String> {
 }
 
 /// How a run went: the paths it took and each emitted access unit's time from capture to encoded (`ov-desk bench-h264`).
+/// `bench-h264` is built on unix only (it counts ffmpeg's CPU); on Windows nothing reads these yet.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub struct Stats { pub capture: &'static str, pub encoder: &'static str, pub size: (usize, usize), pub frame_ms: Vec<f64> }
 
 /// Asks the next frame to be an IDR (a PLI, a new viewer): `ov-desk publish` sets it from the viewer's RTCP.
+#[cfg(unix)]
 pub fn request_keyframe() { KEYFRAME.store(true, Ordering::SeqCst); }
+#[cfg(unix)]
 pub fn keyframe_flag() -> &'static AtomicBool { &KEYFRAME }
 
 /// The encoder `stream` and `publish` use. OpenH264's bitrate mode drains its buffer by kbps/fps for each frame it is
@@ -371,7 +397,7 @@ fn encoder(o: &Options) -> Result<Encoder, String> {
 /// (the capture's); the loop ends when `sink` says Stop, after -seconds, or on a capture or encoder error. `stream` and
 /// `publish` share it.
 pub fn produce(o: &Options, keyframe: &AtomicBool, what: &str, mut sink: impl FnMut(&[u8], Duration) -> Delivery) -> Result<Stats, String> {
-    let mut d = Display::open(&o.display)?;
+    let mut d = Capture::open(&o.display)?;
     let (capture, _) = d.paths();
     let mut enc = Screen::new(o, what)?;
     let mut size = (0, 0);
@@ -499,7 +525,7 @@ mod tests {
         let tick = Duration::from_nanos(1_000_000_000 / fps as u64);
         let src = screen();
         let mut idrs = Vec::new();
-        let mut sink = |au: &[u8], at: Duration| { if crate::publish::is_key(au) { idrs.push(at); } Delivery::Sent };
+        let mut sink = |au: &[u8], at: Duration| { if is_key(au) { idrs.push(at); } Delivery::Sent };
         for i in 0..fps * secs {
             assert!(f.step(&src, W, H, Instant::now(), tick * i, false, &mut codec, &mut sink).unwrap());
         }
@@ -540,7 +566,7 @@ mod tests {
         let mut step = |f: &mut Frames, codec: &mut Fake, requested: bool, got: &mut Vec<(u32, bool)>| {
             let i = frame;
             frame += 1;
-            let mut sink = |au: &[u8], _: Duration| { got.push((i, crate::publish::is_key(au))); Delivery::Sent };
+            let mut sink = |au: &[u8], _: Duration| { got.push((i, is_key(au))); Delivery::Sent };
             assert!(f.step(&src, W, H, Instant::now(), tick * i, requested, codec, &mut sink).unwrap());
         };
         for _ in 0..4 { step(&mut f, &mut codec, false, &mut got); }
@@ -697,7 +723,7 @@ mod tests {
             let mut got: Vec<(u32, bool)> = Vec::new();
             for i in 0..20u32 {
                 src[(i as usize % SH) * SW * 4] ^= 0xff;
-                let mut sink = |au: &[u8], _: Duration| { got.push((i, crate::publish::is_key(au))); Delivery::Sent };
+                let mut sink = |au: &[u8], _: Duration| { got.push((i, is_key(au))); Delivery::Sent };
                 assert!(f.step(&src, SW, SH, base + tick * i, tick * i, i == 10, &mut enc, &mut sink).unwrap());
             }
             assert_eq!(starts.get(), 1, "skip {skip_still}: VA-API is tried once, not on every frame or keyframe");
@@ -705,6 +731,26 @@ mod tests {
             assert_eq!(got.first(), Some(&(0, true)), "skip {skip_still}: OpenH264's first frame is an IDR: {got:?}");
             assert!(got.contains(&(10, true)), "skip {skip_still}: a request after the fallback is an OpenH264 IDR: {got:?}");
         }
+    }
+
+    #[test]
+    fn vaapi_asked_for_where_it_cannot_run_streams_openh264_on_every_platform() {
+        // The real start (Screen::new), not a stand-in: on Linux the device is missing; on Windows (DXGI, plan 306)
+        // VA-API does not exist. Either way the stream goes on through OpenH264, starting with an IDR.
+        let o = parsed(&["-encoder", "vaapi", "-vaapi-device", "/nonexistent/renderD128", "-fps", "15"]);
+        let mut enc = Screen::new(&o, "test").unwrap();
+        let mut f = Frames::new(&o);
+        let tick = Duration::from_nanos(1_000_000_000 / 15);
+        let base = Instant::now();
+        let src = vec![40u8; SW * SH * 4];
+        let mut got = Vec::new();
+        for i in 0..3u32 {
+            let mut sink = |au: &[u8], _: Duration| { got.push(is_key(au)); Delivery::Sent };
+            assert!(f.step(&src, SW, SH, base + tick * i, tick * i, false, &mut enc, &mut sink).unwrap());
+        }
+        assert_eq!(enc.used, "openh264");
+        assert!(!enc.want_hw, "VA-API is given up for the run, not tried again on every frame");
+        assert_eq!(got.first(), Some(&true), "OpenH264's first frame is an IDR: {got:?}");
     }
 
     /// An asynchronous encoder: nothing for the first frame, then that frame's picture and the second's together.
@@ -741,7 +787,7 @@ mod tests {
             for i in 0..3u32 {
                 let mut sink = |au: &[u8], at: Duration| {
                     let n = got.len();
-                    got.push((at, crate::publish::is_key(au)));
+                    got.push((at, is_key(au)));
                     if Some(n) == stop_at { Delivery::Stop } else { Delivery::Sent }
                 };
                 let go = f.step(&src, W, H, base + tick * i, tick * i, false, &mut codec, &mut sink).unwrap();
@@ -791,6 +837,8 @@ mod tests {
         assert!(d["max_rss_kb"].as_i64().unwrap() > 0 && d["cpu_ms_per_frame"].as_f64().unwrap() >= 0.0, "{d}");
     }
 
+    // A stand-in ffmpeg in sh: unix only, as VA-API is.
+    #[cfg(unix)]
     #[test]
     fn skip_still_keeps_its_wall_clock_keyframe_on_vaapi() {
         // A stand-in ffmpeg that answers every frame and never makes an IDR of its own after its first: the 2 s
@@ -805,7 +853,7 @@ mod tests {
         let src = vec![40u8; SW * SH * 4];
         let mut idrs = Vec::new();
         for i in 0..fps * 5 {
-            let mut sink = |au: &[u8], at: Duration| { if crate::publish::is_key(au) { idrs.push(at); } Delivery::Sent };
+            let mut sink = |au: &[u8], at: Duration| { if is_key(au) { idrs.push(at); } Delivery::Sent };
             assert!(f.step(&src, SW, SH, base + tick * i, tick * i, false, &mut enc, &mut sink).unwrap());
         }
         assert_eq!(enc.used, "vaapi");
@@ -818,6 +866,8 @@ mod tests {
         assert!(f.tally.still_skipped > 0, "{:?}", f.tally);
     }
 
+    // A stand-in ffmpeg in sh: unix only, as VA-API is.
+    #[cfg(unix)]
     #[test]
     fn a_stalled_vaapi_hands_the_stream_to_openh264_with_a_keyframe() {
         let o = opts(15, false);
@@ -832,7 +882,7 @@ mod tests {
             assert!(base.elapsed() < Duration::from_secs(3), "VA-API still holds a silent stream after 3 s: {got:?}");
             src[(i as usize % SH) * SW * 4] ^= 0xff;
             let mut units = Vec::new();
-            let mut sink = |au: &[u8], _: Duration| { units.push(crate::publish::is_key(au)); Delivery::Sent };
+            let mut sink = |au: &[u8], _: Duration| { units.push(is_key(au)); Delivery::Sent };
             assert!(f.step(&src, SW, SH, base + tick * i, tick * i, false, &mut enc, &mut sink).unwrap());
             got.extend(units.into_iter().map(|k| (enc.used, k)));
             i += 1;
