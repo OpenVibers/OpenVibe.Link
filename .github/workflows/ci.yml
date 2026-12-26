@@ -79,6 +79,11 @@ jobs:
           desk/target/release/ov-desk stream -display :93 -seconds 2 > /tmp/screen.h264
           test "$(head -c 4 /tmp/screen.h264 | od -An -tx1 | tr -d ' ')" = 00000001
           test "$(stat -c %s /tmp/screen.h264)" -gt 1000
+          # VA-API asked for where there is none (plan 306): OpenH264 carries the stream and says so; the encoder bench runs.
+          desk/target/release/ov-desk stream -display :93 -seconds 2 -encoder vaapi -vaapi-device /nonexistent 2>/tmp/fallback.log > /tmp/fallback.h264
+          grep -q 'VA-API unavailable' /tmp/fallback.log && test "$(stat -c %s /tmp/fallback.h264)" -gt 1000
+          desk/target/release/ov-desk bench-h264 -display :93 -seconds 2 -encoder vaapi -vaapi-device /nonexistent | tee /tmp/h264.json
+          grep -q '"encoder":"openh264"' /tmp/h264.json
           # Many screenshots from one process: two requests on one pipe, two pictures back.
           printf '{"id":1,"max_width":640}\n{"id":2,"max_width":320}\n' | desk/target/release/ov-desk shots -display :93 > /tmp/shots.json
           grep -q '"ready":true' /tmp/shots.json && test "$(grep -c '"ok":true' /tmp/shots.json)" = 2
