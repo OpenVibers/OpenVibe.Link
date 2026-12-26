@@ -41,18 +41,6 @@ def tiny_png(w=4, h=3):
             + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
 
-def visible_windows(xdotool, cls, tries=10):
-    """The visible windows of class cls on a desktop, through its helper's xdotool. xdotool search exits 1 both when
-    there are none and when a window it was looking at went away while it looked (BadWindow: a desktop's browser makes
-    and drops windows as it starts; xdotool 3.20160805, CI's, 12-26), and the helper answers both as not ok with nothing.
-    So a not-ok answer is asked again at once, up to tries times: only a display that keeps having none answers none."""
-    for _ in range(tries):
-        r = xdotool(["xdotool", "search", "--onlyvisible", "--class", cls])
-        if r["ok"]:
-            return r["out"].split()
-    return []
-
-
 class FakeLent:
     """A lent desktop, recorded: what started it, the xdotool commands it ran, its pictures."""
     kind, sandboxed = "desktop", True
@@ -453,33 +441,50 @@ class HelperPipeTest(unittest.TestCase):
         compile(HELPER, "<helper>", "exec")
 
 
+SEARCH_TRIES = 10
+
+
+def visible_windows(lent, cls, tries=SEARCH_TRIES):
+    """A desktop's visible windows of that class. xdotool search answers not ok, with nothing, both when there are none
+    and when some other window went away while it walked the window tree (an X BadWindow error ends it: a browser that
+    has just shown opens and closes windows of its own). So a not-ok answer is asked again at once, up to tries times,
+    before it counts as none; an ok answer is the answer."""
+    for _ in range(tries):
+        r = lent.xdotool(["xdotool", "search", "--onlyvisible", "--class", cls])
+        if r["ok"]:
+            return r["out"].split()
+    return []
+
+
 class VisibleWindowsTest(unittest.TestCase):
-    """The real two-desktop test reads which windows show with visible_windows: a search that died on a window going
-    away (BadWindow) is not taken for "none show" (CI 12-26: its terminal had the keyboard, yet the search said none)."""
+    """What RealLentDesktopTest reads a desktop's windows with: a search that X ended is not read as no windows."""
 
-    def answers(self, *replies):
-        asked = []
+    class Searches:
+        def __init__(self, answers):
+            self.answers, self.argvs = list(answers), []
 
-        def xdotool(argv):
-            asked.append(argv)
-            return replies[min(len(asked), len(replies)) - 1]
-        return xdotool, asked
+        def xdotool(self, argv):
+            self.argvs.append(argv)
+            return self.answers.pop(0)
 
-    def test_a_search_that_died_is_asked_again(self):
-        died = {"ok": False, "out": "", "err": "xdotool: exit status: 1 (xdotool search --onlyvisible --class xterm)"}
-        xdotool, asked = self.answers(died, died, {"ok": True, "out": "6291468\n", "err": ""})
-        self.assertEqual(visible_windows(xdotool, "xterm"), ["6291468"])
-        self.assertEqual(asked, [["xdotool", "search", "--onlyvisible", "--class", "xterm"]] * 3)
+    def test_a_search_x_ended_is_asked_again(self):
+        # CI, 12-26: the terminal had the keyboard, but the one search after the click ended in BadWindow while the
+        # browser that had just shown changed its windows, and the test read that as "no terminal on this desktop".
+        bad = {"ok": False, "out": "", "err": "xdotool: exit status: 1 (xdotool search --onlyvisible --class xterm)"}
+        lent = self.Searches([bad, bad, {"ok": True, "out": "6291468\n6291470\n", "err": ""}])
+        self.assertEqual(visible_windows(lent, "xterm"), ["6291468", "6291470"])
+        self.assertEqual(lent.argvs, [["xdotool", "search", "--onlyvisible", "--class", "xterm"]] * 3)
 
-    def test_none_shown_is_still_none(self):
-        xdotool, asked = self.answers({"ok": False, "out": "", "err": "xdotool: exit status: 1"})
-        self.assertEqual(visible_windows(xdotool, "xterm"), [])
-        self.assertEqual(len(asked), 10, "asked a bounded number of times, then none")
+    def test_none_after_every_try_and_no_more(self):
+        bad = {"ok": False, "out": "", "err": "xdotool: exit status: 1"}
+        lent = self.Searches([bad] * (SEARCH_TRIES + 1))
+        self.assertEqual(visible_windows(lent, "chrom"), [])
+        self.assertEqual(len(lent.argvs), SEARCH_TRIES, "a desktop that has none is asked a bounded number of times")
 
-    def test_a_shown_window_is_answered_at_once(self):
-        xdotool, asked = self.answers({"ok": True, "out": "12\n34\n", "err": ""})
-        self.assertEqual(visible_windows(xdotool, "chrom"), ["12", "34"])
-        self.assertEqual(len(asked), 1)
+    def test_an_ok_answer_is_the_answer(self):
+        lent = self.Searches([{"ok": True, "out": "", "err": ""}])
+        self.assertEqual(visible_windows(lent, "xterm"), [])
+        self.assertEqual(len(lent.argvs), 1)
 
 
 @unittest.skipUnless(os.environ.get("OPENVIBE_DESK_SANDBOX_TESTS"), "a real lent desktop needs root, a delegated cgroup and the Node")
@@ -551,8 +556,7 @@ class RealLentDesktopTest(unittest.TestCase):
             self.assertEqual(shot["op"], "ack", "%r\nthe sandbox said: %s" % (shot, "\n".join(lent[desk].stderr_tail)))
 
         def shown(desk, cls):
-            """The desktop's visible windows of that class."""
-            return visible_windows(lent[desk].xdotool, cls)
+            return visible_windows(lent[desk], cls)
 
         def type_line(desk, x, line):
             """What a task's agent does: once its terminal (along the bottom) and its browser (which takes the focus when
