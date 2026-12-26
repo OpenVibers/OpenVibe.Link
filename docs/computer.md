@@ -384,7 +384,8 @@ the approval also shows what xdotool is given when it differs ("press cmd+enter 
     hold; a shape within 2 % fits, the boundary included. `guide_check` answers `waiting`, `checking` (a picture is
     still being read, the person is still changing it, or the page is busy: ask again), `ready`, `wrong_crop` (with the picture's size),
     `not_image`, `unreadable` (an image file this browser cannot open, so it is never `ready`), `other_slot` (a file
-    went into, or replaced one in, another file field) or `gone` (the page changed). An answer is only shown for the
+    went into, or replaced one in, another file field while the outlined slot is empty or still holds what it held
+    when the guide began, so an earlier picture there is never taken for the new one) or `gone` (the page changed). An answer is only shown for the
     file it was read from: when the person picks another file while one is read, the new one is read.
   - **Ending it.** `guide_end` takes the outline away. When the field leaves the page the outline goes with it and the
     check answers `gone`; a refused new `guide` leaves the earlier one as it was; closing the browser ends it, and
@@ -398,7 +399,9 @@ the approval also shows what xdotool is given when it differs ("press cmd+enter 
   - **What it refuses.** Password and one-time-code fields, also named by their label or by what holds them (their
     form, a shadow root, closed ones too, or a frame: read from the browser's own tree, which the page cannot hide from),
     and anything holding a frame from another site, which cannot be looked into: sign-ins are handed over whole, not
-    guided. A box to tick is `ready` only once it is ticked.
+    guided. That holds for the whole guide: when the page later turns the outlined field into one (a reused input) or
+    puts one under it, the outline goes at once and the next check answers `gone` ("The page made this a sign-in or
+    code field") without reading whether anything was typed there. A box to tick is `ready` only once it is ticked.
   - **A busy page.** A `guide` the page holds past the wait is answered `expired` ("guide again") and is never drawn
     later: the guide shown before stays as it was.
   - **Levels.** Guiding draws but does not act on the site, so it runs at every level without an approval. The core

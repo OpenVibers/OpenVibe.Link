@@ -19,17 +19,20 @@ can neither read the agent's words nor change what the check reports. The words 
 * ``wrong_crop`` an image is in the slot but its shape or size is not the one asked for;
 * ``not_image``  the slot holds a file that is not an image;
 * ``unreadable`` the slot holds an image file that cannot be opened here, so its size cannot be checked;
-* ``other_slot`` the outlined slot is empty but another file field on the page took (or swapped) a file since the
-  guide began;
-* ``gone``       the field (or the guide) is no longer on the page: the page changed; the outline is taken away.
+* ``other_slot`` another file field on the page took (or swapped) a file since the guide began while the outlined
+  slot is empty or still holds the file it held then;
+* ``gone``       the field (or the guide) is no longer on the page: the page changed; the outline is taken away. So
+  too when the page turns the outlined field into a password or one-time-code field (or puts one under it) after the
+  guide began: the outline is taken away before anything about the field is read.
 
 An answer is only shown for the file it was read from: a check that a newer check or a newer file overtook is read again.
 
 ``guide_end`` takes the outline away. The check reads facts, never content: whether a file is there, whether it is an
 image and its pixel size; never its name, its bytes or a typed value. Password and one-time-code fields are refused,
 also by their label or by what holds them, in a shadow root (closed ones too) or a frame included; so is anything that
-holds a frame from another site, which cannot be looked into: sign-ins and challenges are not guided here. A guide the
-page held past the wait is answered busy and never drawn later.
+holds a frame from another site, which cannot be looked into: sign-ins and challenges are not guided here. That holds
+for the whole guide, not only its start: a field the page turns into one later (or puts one under) ends the guide
+before any check reads it. A guide the page held past the wait is answered busy and never drawn later.
 """
 
 import re
@@ -95,13 +98,6 @@ def _shape(aspect):
     return "%d:%d, %s" % (w, h, "wide" if w > h else "tall")
 
 
-def _shape(aspect):
-    w, h = aspect
-    if w == h:
-        return "square (%d:%d)" % (w, h)
-    return "%d:%d, %s" % (w, h, "wide" if w > h else "tall")
-
-
 _SIGN_IN_AUTOCOMPLETE = re.compile(r"current-password|new-password|one-time-code")
 FRAMES = frozenset({"IFRAME", "FRAME", "FENCEDFRAME"})
 
@@ -145,19 +141,24 @@ def _pixels(v):
 
 
 GONE = "The page changed: the field is not there any more."
+SIGN_IN = "The page made this a sign-in or code field: that is not guided here, so the outline is gone."
 CHECKING = "Still reading this picture. A moment."
 
 
 def verdict(seen, expect):
     """The state and the words for the person, from what the page reported (the guide's check) and what was asked."""
+    if isinstance(seen, dict) and seen.get("sign_in"):
+        return {"state": "gone", "say": SIGN_IN}
     if not isinstance(seen, dict) or not seen.get("found"):
         return {"state": "gone", "say": GONE}
     if seen.get("changing") or seen.get("slow"):
         return {"state": "checking", "say": CHECKING}
+    if seen.get("kind") == "file" and seen.get("others_changed") and not (seen.get("has_file") and seen.get("own_changed")):
+        # Another slot took a new file while this one is empty or still holds what it held when the guide began: the
+        # person's file went to the wrong slot, whatever this one already held.
+        return {"state": "other_slot", "say": "That file went into a different slot. Use the outlined one."}
     if seen.get("kind") == "file" or seen.get("kind") == "img":
         if not seen.get("has_file"):
-            if seen.get("kind") == "file" and seen.get("others_changed"):
-                return {"state": "other_slot", "say": "That file went into a different slot. Use the outlined one."}
             return {"state": "waiting", "say": None}
         if expect is not None and not expect["image"]:
             return {"state": "ready", "say": "This looks right. Hand it back when you are done."}
@@ -253,9 +254,11 @@ GUIDE_SHOW_JS = r"""((selector, why, style, deadline) => {
   const type = (field.getAttribute('type') || '').toLowerCase();
   const signIn = (el) => !!el && el.nodeType === 1 && ((el.getAttribute('type') || '').toLowerCase() === 'password'
     || /current-password|new-password|one-time-code/.test((el.getAttribute('autocomplete') || '').toLowerCase()));
-  // A sign-in field is refused however it is named: itself, its label, or anything that holds one (its form).
-  if (signIn(field) || (field.tagName.toLowerCase() === 'label' && signIn(field.control))
-      || Array.from(field.querySelectorAll('[type],[autocomplete]')).some(signIn)) return 'sign-in field';
+  // A sign-in field is refused however it is named: itself, its label, or anything that holds one (its form). The page
+  // can make it one later (a reused input): every frame and every check asks again, and the guide ends at once.
+  const holdsSignIn = () => signIn(field) || (field.tagName.toLowerCase() === 'label' && signIn(field.control))
+      || Array.from(field.querySelectorAll('[type],[autocomplete]')).some(signIn);
+  if (holdsSignIn()) return 'sign-in field';
   if (type === 'hidden') return 'hidden field';
   let target = placeOf(field);
   if (!target) return 'hidden field';
@@ -265,6 +268,7 @@ GUIDE_SHOW_JS = r"""((selector, why, style, deadline) => {
     return refuse(r.right > 0 && r.bottom > 0 && r.left < v.w && r.top < v.h ? 'covered field' : 'hidden field');
   }
   if (old) old.stop();
+  delete window.__ovGuideSignIn;
   const files = Array.from(doc.querySelectorAll('input[type=file]'));
   const base = new Map(files.map((f) => [f, Array.from(f.files || [])]));
   const host = doc.createElement('div');
@@ -282,9 +286,12 @@ GUIDE_SHOW_JS = r"""((selector, why, style, deadline) => {
   let live = true;
   const g = { field, target, base, why, seq: 0, checked: null, box, ring, words: say };
   g.stop = () => { live = false; host.remove(); if (window.__ovGuide === g) delete window.__ovGuide; };
+  // Became a sign-in field: the outline goes, and the next check says so without reading anything of the field.
+  const signedIn = () => { if (!holdsSignIn()) return false; if (window.__ovGuide === g) window.__ovGuideSignIn = true; g.stop(); return true; };
   const place = () => {
     if (!live) return;
     if (!field.isConnected) { g.stop(); return; }                     // the page took the field away: so goes the guide
+    if (signedIn()) return;
     if (!g.target.isConnected) { const t = placeOf(field); if (!t) { g.stop(); return; } g.target = t; }
     if (!host.isConnected) (doc.body || html).appendChild(host);
     if (!shown(g.target)) { box.style.display = 'none'; requestAnimationFrame(place); return; }   // never a ring on nothing
@@ -316,18 +323,22 @@ GUIDE_SHOW_JS = r"""((selector, why, style, deadline) => {
   g.check = async (ms) => {
     const seq = ++g.seq;
     if (!live || !field.isConnected) { g.stop(); return { found: false }; }
-    const others = Array.from(doc.querySelectorAll('input[type=file]')).filter((o) => o !== field
-      && Array.from(o.files || []).some((x) => !(base.get(o) || []).includes(x))).length;
+    if (signedIn()) return { found: false, sign_in: true };
+    const fresh = (o) => Array.from(o.files || []).some((x) => !(base.get(o) || []).includes(x));
     if (isFile) {
       for (let round = 0; round < 3; round++) {
         const file = current();
         g.checked = file;
-        if (!file) return { seq, found: true, kind: 'file', has_file: false, others_changed: others };
-        if (!/^image\//.test(file.type || '')) return { seq, found: true, kind: 'file', has_file: true, is_image: false };
+        // Read with the slot's own file: whether another slot took a new one and whether this one did, since the guide began.
+        const others = Array.from(doc.querySelectorAll('input[type=file]')).filter((o) => o !== field && fresh(o)).length;
+        const slot = { seq, found: true, kind: 'file', others_changed: others, own_changed: fresh(field) };
+        if (!file) return Object.assign(slot, { has_file: false });
+        if (!/^image\//.test(file.type || '')) return Object.assign(slot, { has_file: true, is_image: false });
         const s = await size(file, ms);
         if (!live || window.__ovGuide !== g || !field.isConnected) return { found: false };
+        if (signedIn()) return { found: false, sign_in: true };
         if (current() !== file) continue;   // the person chose another file while this one was read: read that one
-        return Object.assign({ seq, found: true, kind: 'file', has_file: true, is_image: true }, s);
+        return Object.assign(slot, { has_file: true, is_image: true }, s);
       }
       g.checked = undefined;
       return { seq, found: true, kind: 'file', changing: true };
@@ -364,7 +375,12 @@ GUIDE_SHOW_JS = r"""((selector, why, style, deadline) => {
 GUIDE_FIND_JS = r"""(() => { let all; try { all = document.querySelectorAll(%s); } catch (e) { return null; }
   return all.length === 1 ? all[0] : null; })()"""
 
-GUIDE_CHECK_JS = r"""(() => { const g = window.__ovGuide; return g ? g.check(%d) : { found: false }; })()"""
+GUIDE_CHECK_JS = r"""(() => { const g = window.__ovGuide; if (g) return g.check(%d);
+  const signIn = !!window.__ovGuideSignIn; delete window.__ovGuideSignIn; return { found: false, sign_in: signIn }; })()"""
+
+# The shown guide's own field, as a handle for its DevTools tree: checked again for a sign-in at every check (a closed
+# shadow root or a frame the page added under it since); null when there is no guide.
+GUIDE_FIELD_JS = r"""(() => { const g = window.__ovGuide; return g ? g.field : null; })()"""
 
 GUIDE_SAY_JS = r"""(() => { const g = window.__ovGuide; return g ? g.say(%d, %s, %s) : 'gone'; })()"""
 

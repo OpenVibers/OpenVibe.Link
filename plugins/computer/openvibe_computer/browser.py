@@ -29,8 +29,8 @@ import time
 
 from openvibe_computer.fence import cap_text, fence as fence_text, parse_fenced
 from openvibe_computer.guide import (CHECKING as GUIDE_CHECKING, DECODE_S as GUIDE_DECODE_S, GUIDE_CHECK_JS, GUIDE_END_JS,
-                                    GUIDE_FIND_JS, GUIDE_SAY_JS, GUIDE_SHOW_JS, STYLE as GUIDE_STYLE, holds_sign_in,
-                                    verdict as guide_verdict)
+                                    GUIDE_FIELD_JS, GUIDE_FIND_JS, GUIDE_SAY_JS, GUIDE_SHOW_JS, STYLE as GUIDE_STYLE,
+                                    holds_sign_in, verdict as guide_verdict)
 from openvibe_computer.origins import origin_of, split_origin
 from openvibe_computer.watching import page as _watching_page
 
@@ -1415,12 +1415,12 @@ class Browser:
         if on is not None and getattr(cmd, "on", False):
             cmd.read = dict(on)
 
-    def _guide_sign_in(self, selector, where):
-        """holds_sign_in for the one element the selector names, read from the browser's own tree (closed shadow roots and
-        frames included); "" when it names none or more (the show says why), None when the page or world is gone,
-        GUIDE_BUSY when the page did not answer in time."""
+    def _guide_sign_in(self, selector, where, expression=None):
+        """holds_sign_in for the one element the selector names (or the expression answers), read from the browser's own
+        tree (closed shadow roots and frames included); "" when it names none or more (the show says why), None when the
+        page or world is gone, GUIDE_BUSY when the page did not answer in time."""
         try:
-            r = self.call("Runtime.evaluate", {"expression": GUIDE_FIND_JS % json.dumps(selector), "contextId": where["world"],
+            r = self.call("Runtime.evaluate", {"expression": expression or GUIDE_FIND_JS % json.dumps(selector), "contextId": where["world"],
                                                "objectGroup": "openvibe-guide"}, target_session=where["session"])
             if r.get("exceptionDetails"):
                 return None
@@ -1484,6 +1484,14 @@ class Browser:
         if g is None:
             return guide_verdict(None, None)
         self._guide_tab(g)
+        # The page may have made the outlined field a sign-in since (a reused input, or one added under it in a closed
+        # shadow root or a frame): the guide ends before anything of the field is read (the check asks again itself).
+        held = self._guide_sign_in(None, g, GUIDE_FIELD_JS)
+        if held is self.GUIDE_BUSY:
+            return {"state": "checking", "say": GUIDE_CHECKING}
+        if held:
+            self._guide_drop(g)
+            return guide_verdict({"sign_in": True}, None)
         for _ in range(3):
             seen = self._guide_eval(GUIDE_CHECK_JS % int(self.guide_decode_s * 1000), g)
             if seen is self.GUIDE_BUSY:   # a busy page is not a changed one: the guide stays, ask again

@@ -19,9 +19,9 @@ sys.path.insert(0, HERE)
 
 from openvibe_computer import Computer  # noqa: E402
 from openvibe_computer.browser import Browser, BrowserError, find_binary  # noqa: E402
-from openvibe_computer.guide import (COLOURS, EDGE, GUIDE_CHECK_JS, GUIDE_END_JS, GUIDE_FIND_JS, GUIDE_SAY_JS,  # noqa: E402
-                                     GUIDE_SHOW_JS, STYLE, GuideError, clean_expect, clean_why, contrast, holds_sign_in,
-                                     verdict)
+from openvibe_computer.guide import (COLOURS, EDGE, GUIDE_CHECK_JS, GUIDE_END_JS, GUIDE_FIELD_JS, GUIDE_FIND_JS,  # noqa: E402
+                                     GUIDE_SAY_JS, GUIDE_SHOW_JS, SIGN_IN, STYLE, GuideError, clean_expect, clean_why,
+                                     contrast, holds_sign_in, verdict)
 from openvibe_plugin import Runtime  # noqa: E402
 from test_browser import PUBLIC, FakeBrowser  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
@@ -37,6 +37,13 @@ class VerdictTest(unittest.TestCase):
             ({"found": False}, "gone"),
             ({"found": True, "kind": "file", "has_file": False, "others_changed": 0}, "waiting"),
             ({"found": True, "kind": "file", "has_file": False, "others_changed": 1}, "other_slot"),
+            # The slot still holds the picture it held when the guide began, and another slot took a new one.
+            ({"found": True, "kind": "file", "has_file": True, "is_image": True, "width": 800, "height": 800,
+              "others_changed": 1, "own_changed": False}, "other_slot"),
+            ({"found": True, "kind": "file", "has_file": True, "is_image": False, "others_changed": 1}, "other_slot"),
+            ({"found": True, "kind": "file", "has_file": True, "is_image": True, "width": 800, "height": 800,
+              "others_changed": 1, "own_changed": True}, "ready"),
+            ({"found": False, "sign_in": True}, "gone"),
             ({"found": True, "kind": "file", "has_file": True, "is_image": False}, "not_image"),
             ({"found": True, "kind": "file", "has_file": True, "is_image": True, "width": 800, "height": 800}, "ready"),
             ({"found": True, "kind": "file", "has_file": True, "is_image": True, "width": 805, "height": 800}, "ready"),
@@ -52,6 +59,9 @@ class VerdictTest(unittest.TestCase):
         ]
         for seen, state in cases:
             self.assertEqual(verdict(seen, SQUARE)["state"], state, seen)
+
+    def test_a_field_made_a_sign_in_says_so(self):
+        self.assertEqual(verdict({"found": False, "sign_in": True}, SQUARE), {"state": "gone", "say": SIGN_IN})
 
     def test_the_words_name_the_size_and_the_shape_asked(self):
         out = verdict({"found": True, "kind": "file", "has_file": True, "is_image": True, "width": 1600, "height": 900}, SQUARE)
@@ -116,6 +126,7 @@ class StaleAnswerTest(unittest.TestCase):
             self.assertEqual(where, {"session": "s", "world": 7, "expect": SQUARE}, "always the guide's own world")
             return answers.pop(0)
         b._guide_eval = run
+        b._guide_sign_in = lambda selector, where, expression=None: ""   # the field's tree: no sign-in under it
         return b
 
     def test_an_answer_overtaken_while_it_was_read_is_read_again(self):
@@ -146,6 +157,8 @@ class StaleAnswerTest(unittest.TestCase):
         b._guide = {"session": "s", "world": 7, "expect": SQUARE}
 
         def call(method, params=None, session=True, timeout_s=None, *, target_session=None):
+            if (params or {}).get("expression") == GUIDE_FIELD_JS:
+                return {"result": {}}   # the field's tree is read through a handle; none here, so nothing to look into
             a = answers.pop(0)
             if isinstance(a, BrowserError):
                 raise a
@@ -220,12 +233,12 @@ class GuideTabTest(unittest.TestCase):
             if method == "Runtime.releaseObjectGroup":
                 return {}
             if method == "Runtime.evaluate" and params.get("contextId") == 7:   # the guide's own world
-                for name, js, value in (("find", GUIDE_FIND_JS, None), ("show", GUIDE_SHOW_JS, ""),
+                for name, js, value in (("find", GUIDE_FIND_JS, None), ("field", GUIDE_FIELD_JS, None), ("show", GUIDE_SHOW_JS, ""),
                                         ("check", GUIDE_CHECK_JS, {"found": True, "kind": "file", "has_file": False, "seq": 1}),
                                         ("say", GUIDE_SAY_JS, "ok"), ("end", GUIDE_END_JS, True)):
                     if expression.startswith(head(js)):
                         self.guided.append((name, sid))
-                        return {"result": {"objectId": "field"}} if name == "find" else {"result": {"value": value}}
+                        return {"result": {"objectId": "field"}} if name in ("find", "field") else {"result": {"value": value}}
             return inner(method, params, session, timeout_s, target_session=target_session)
         b.call = call
 
@@ -414,7 +427,8 @@ PAGES = {
                       b"<div id=around><iframe id=apart sandbox srcdoc='<p>Sign in'></iframe></div><p><input id=name></p>"
                       b"<script>for (const [id, mode] of [['open', 'open'], ['closed', 'closed']])"
                       b" document.getElementById(id).attachShadow({ mode }).innerHTML = '<input autocomplete=current-password>';"
-                      b"document.getElementById('plain').attachShadow({ mode: 'closed' }).innerHTML = '<input id=inner>';</script>"),
+                      b"window.plainRoot = document.getElementById('plain').attachShadow({ mode: 'closed' });"
+                      b"plainRoot.innerHTML = '<input id=inner>';</script>"),
 }
 LONG = ("Write two lines about what you build and for whom, so the people who find your profile know at once "
         "whether to follow you.")
@@ -560,6 +574,20 @@ class RealGuideTest(unittest.TestCase):
         self.assertEqual(b.guide_check()["state"], "waiting", "what was there before is not the person's step")
         self.put("#cover", self.files["square"])  # the person swapped the cover's picture, not the avatar's
         self.assertEqual(b.guide_check()["state"], "other_slot")
+
+    def test_a_replacement_put_in_another_slot_is_caught_while_the_slot_holds_a_picture(self):
+        b = self.open()
+        self.put("#avatar", self.files["square"])   # the avatar already held a fitting picture before the guide
+        b.guide("#avatar", "Choose your new profile photo", SQUARE)
+        self.assertEqual(b.guide_check()["state"], "ready")
+        self.put("#cover", self.files["square"])    # the person put its replacement in the cover slot
+        out = b.guide_check()
+        self.assertEqual(out["state"], "other_slot", "the old picture in the avatar is not the person's new one: %r" % out)
+        self.assertEqual(self.geometry()["cls"], "box wrong")
+        self.put("#avatar", self.files["wide"])     # now in the outlined slot: that one is judged, wrong shape and all
+        self.assertEqual(b.guide_check()["state"], "wrong_crop")
+        self.put("#avatar", self.files["square"])
+        self.assertEqual(b.guide_check()["state"], "ready")
 
     def swap_during_decode(self, width, height):
         """While the slot's picture is read, the person picks another one (made here, width × height)."""
@@ -708,6 +736,34 @@ class RealGuideTest(unittest.TestCase):
             self.assertEqual(self.overlays(), 1, selector)
             self.assertEqual(self.world("g.field.id"), "name", "the guide shown stays as it was: %s" % selector)
         self.assertEqual(b.guide("#plain", "Fill this in")["state"], "waiting", "a shadow root without a sign-in is guided")
+
+    def test_a_field_the_page_makes_a_sign_in_later_ends_the_guide(self):
+        b = self.open("/form")
+        for make in ("el.type = 'password'", "el.setAttribute('autocomplete', 'one-time-code')",
+                     "el.parentElement.insertAdjacentHTML('beforeend', '<label for=user></label>'), el.type = 'password'"):
+            b.guide("#user", "Your name")
+            b._eval("(() => { const el = document.getElementById('user'); el.value = '123456'; %s; return true; })()" % make)
+            out = b.guide_check()
+            self.assertEqual(out, {"state": "gone", "say": SIGN_IN}, "%s: nothing about what is typed there is read" % make)
+            self.assertNotIn("has_value", out)
+            self.assertEqual(self.overlays(), 0, make)
+            self.assertIsNone(b._guide, make)
+            self.open("/form")
+        b.guide("#user", "Your name")
+        b._eval("document.getElementById('user').type = 'password'")
+        self.assertEqual(b._eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() =>"
+                                 " r(document.querySelectorAll('[data-ov-guide]').length))))"), 0,
+                         "the outline leaves the field even before anyone checks")
+        self.assertEqual(b.guide_check(), {"state": "gone", "say": SIGN_IN})
+        self.assertEqual(b.guide_check()["state"], "gone")
+
+    def test_a_sign_in_the_page_later_puts_in_a_closed_shadow_root_ends_the_guide(self):
+        b = self.open("/hosts")
+        self.assertEqual(b.guide("#plain", "Fill this in")["state"], "waiting")
+        b._eval("plainRoot.innerHTML = '<input autocomplete=current-password>'")   # the page's own reference: unseen by the guide's script
+        self.assertEqual(b.guide_check(), {"state": "gone", "say": SIGN_IN})
+        self.assertEqual(self.overlays(), 0)
+        self.assertIsNone(b._guide)
 
     def test_a_guide_the_page_held_past_the_wait_is_never_drawn(self):
         b = self.open("/hosts")
