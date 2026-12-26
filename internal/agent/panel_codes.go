@@ -25,6 +25,7 @@ import (
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/panel"
 	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
+	"github.com/OpenVibers/OpenVibe.Link/internal/worker"
 )
 
 const (
@@ -563,14 +564,21 @@ func (n *Agent) probeCodesAgents() []panel.CodesAgent {
 }
 
 // panelStopCodesTask stops the local run the way Codes' own stop does: cancel its Run job here, which kills the
-// worker's process and makes its job_exit say cancelled. A task that is not running on this computer is refused.
+// worker's process and makes its job_exit say cancelled. A task that is not running on this computer is refused, and
+// so is one whose Run job already ended while the list still says running: that stop stopped nothing.
 func (n *Agent) panelStopCodesTask(id string) error {
 	if n.codes == nil {
 		return errors.New("that task is not running on this computer")
 	}
 	jobID, ok := n.codes.runningJob(id)
-	if !ok || n.worker == nil || !n.worker.Cancel(jobID) {
+	if !ok || n.worker == nil {
 		return errors.New("that task is not running on this computer")
 	}
-	return nil
+	switch n.worker.CancelHeld(jobID) {
+	case worker.CancelStopped, worker.CancelStopping:
+		return nil
+	case worker.CancelEnded:
+		return errors.New("that task already ended")
+	}
+	return errors.New("that task is not running on this computer")
 }

@@ -26,6 +26,7 @@ import (
 	"github.com/OpenVibers/OpenVibe.Link/internal/plugins"
 	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
 	"github.com/OpenVibers/OpenVibe.Link/internal/send"
+	"github.com/OpenVibers/OpenVibe.Link/internal/worker"
 )
 
 // panelCapabilities are the switches the window shows, in its order. Every one is a switch the daemon already has:
@@ -859,13 +860,7 @@ func (n *Agent) panelStop(id string) error {
 	case strings.HasPrefix(id, "approval:"):
 		return n.answerApproval(strings.TrimPrefix(id, "approval:"), false)
 	case strings.HasPrefix(id, "job:"):
-		jid := strings.TrimPrefix(id, "job:")
-		if n.worker != nil && n.worker.Cancel(jid) {
-			n.addActivity("Stopped a job")
-			return nil
-		}
-		n.jobCancel(protocol.JobCancel{ID: jid})
-		return nil
+		return n.panelStopJob(strings.TrimPrefix(id, "job:"))
 	case strings.HasPrefix(id, "share:"):
 		port, err := strconv.Atoi(strings.TrimPrefix(id, "share:"))
 		if err != nil {
@@ -878,6 +873,28 @@ func (n *Agent) panelStop(id string) error {
 		return errors.New("a desk is stopped by the agent that started it, or by Pause everything")
 	}
 	return fmt.Errorf("nothing is running with the id %q", id)
+}
+
+// panelStopJob stops one job this computer's worker holds. A malformed id, a job the worker does not hold (never here,
+// or forgotten after its end was acknowledged) and a job that already ended are refused, so the panel never says
+// "stopped" for something it did not stop. A job already being stopped answers as stopped, without a second line.
+func (n *Agent) panelStopJob(jid string) error {
+	if !protocol.ValidJobID(jid) {
+		return errors.New("that is not a job id")
+	}
+	if n.worker == nil {
+		return errors.New("no job runs on this computer: its worker is off")
+	}
+	switch n.worker.CancelHeld(jid) {
+	case worker.CancelStopped:
+		n.addActivity("Stopped a job")
+		return nil
+	case worker.CancelStopping:
+		return nil
+	case worker.CancelEnded:
+		return errors.New("that job already ended")
+	}
+	return errors.New("no job with that id is running on this computer")
 }
 
 // answerApproval lets one waiting request run or refuses it; the tray, the CLI and the window all end here. For a copilot

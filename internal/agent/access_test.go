@@ -181,8 +181,10 @@ func TestWorkerCancelAndStatusTakeOnlyAnID(t *testing.T) {
 	if _, answer, err := n.dispatchRelay(session, "worker", relayRequest{ID: "mrl_one", Action: "status", Data: json.RawMessage(`{"id":"` + id + `"}`)}); err != nil || answer == nil {
 		t.Fatalf("a plain status was refused: %v", err)
 	}
-	if _, answer, err := n.dispatchRelay(session, "worker", relayRequest{ID: "mrl_one", Action: "cancel", Data: json.RawMessage(` { "id" : "` + id + `" } `)}); err != nil || answer == nil || !strings.Contains(logs.String(), "job_cancel") {
-		t.Fatalf("a plain cancel did not reach the job: %v %s", err, logs.String())
+	// A plain cancel gets past the id check to the cancel itself. This Link has no worker, so nothing was stopped and
+	// the answer says so instead of "cancelled" (TestRelayCancelRefusesAnEndedJob covers a worker that holds the job).
+	if _, answer, err := n.dispatchRelay(session, "worker", relayRequest{ID: "mrl_one", Action: "cancel", Data: json.RawMessage(` { "id" : "` + id + `" } `)}); answer != nil || err == nil || err.Error() != "job not found" {
+		t.Fatalf("a plain cancel with no worker answered %v, %v", answer, err)
 	}
 
 	// The asking side refuses the same data before it asks Network for a grant token.

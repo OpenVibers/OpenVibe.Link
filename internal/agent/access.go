@@ -17,6 +17,7 @@ import (
 	"github.com/OpenVibers/OpenVibe.Link/internal/mono"
 	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
 	"github.com/OpenVibers/OpenVibe.Link/internal/send"
+	"github.com/OpenVibers/OpenVibe.Link/internal/worker"
 )
 
 func (n *Agent) agentResultAck(taskID, failure string) {
@@ -824,8 +825,18 @@ func (n *Agent) dispatchRelay(session *machineRelay, scope string, request relay
 				}
 				return true, result, nil
 			}
-			n.jobCancel(protocol.JobCancel{ID: id})
-			return true, map[string]any{"cancelled": true}, nil
+			// Answered from what the worker found, under its lock: a job that already ended (its job_exit not out yet)
+			// or is no longer held was not cancelled, and the answer must not say it was.
+			if n.worker == nil {
+				return true, nil, errors.New("job not found")
+			}
+			switch n.worker.CancelHeld(id) {
+			case worker.CancelStopped, worker.CancelStopping:
+				return true, map[string]any{"cancelled": true}, nil
+			case worker.CancelEnded:
+				return true, nil, errors.New("job already ended")
+			}
+			return true, nil, errors.New("job not found")
 		}
 		var job protocol.Job
 		if json.Unmarshal(request.Data, &job) != nil || !protocol.ValidJobID(job.ID) {
