@@ -38,7 +38,9 @@ Command kinds and their answers (the ack's ``data``):
 * ``input`` ``{"action", "x"?, "y"?, "width"?, "height"?, "dy"?, "text"?, "keys"?}`` → ``{done, action, x?, y?}``: move,
   click, double_click or right_click at a point, scroll by ``dy`` clicks, type ``text`` into whatever has focus, or press
   one key or chord (``keys``, for example ``ctrl+s``). ``x``/``y`` are in the space of a screen picture ``width`` ×
-  ``height`` (the ``screen`` answer) and are scaled to the real screen. An acting command: refused at observe, approved
+  ``height`` (the ``screen`` answer) and are scaled to the real screen. On a desk, ``seq`` names the picture they were
+  aimed at (its ``frame.seq``): its own size is used, and the input is refused (``expired``) once the desk shows
+  another picture. An acting command: refused at observe, approved
   one by one at ask. xdotool on X11, cliclick on macOS (no scroll there); none on Wayland yet. Config
   ``allow_input: false`` turns it off.
 * **Copilot** (``copilot.py``): with config ``copilot: true``, or ``"copilot": true`` on one ``input`` or browser step
@@ -139,6 +141,7 @@ from .egress import EgressProxy, not_public
 from .stream import PageScreencast, capture_kinds, desktop_capture
 from .files import Files, Handles
 from .frames import Frames
+from . import frames as _frames
 from . import copilot as _copilot
 from . import ocr as _ocr
 
@@ -727,7 +730,7 @@ class Computer(Plugin):
         errors.extend(self._close_desk_browsers())
         self._end_desk_programs()
         self.desks.stop_all()
-        self.desk_frames.forget_all()   # every desk's count starts again with its next run
+        self.desk_frames.forget_all()   # every desk's next run is a new count, above every number handed out
         self._drop_desk_profiles()
         self._kill_exec_descendants()
         self._retire_kept_shots()   # its display connection goes with this stop, and so does a plugin exit (stop first)
@@ -1502,7 +1505,7 @@ class Computer(Plugin):
                     try:
                         st = self.desks.start(name, width, height, kind)
                         if not active:
-                            # A new run of the desk (also after one that ended on its own): its count starts again.
+                            # A new run of the desk (also after one that ended on its own): a new count, above the old numbers.
                             self.desk_frames.forget(name)
                         with self.mu:
                             if self._generation_changed():
@@ -2208,13 +2211,17 @@ class Computer(Plugin):
             elif v.get("x") is not None:
                 point = (_int(v.get("x"), "x", 0, 16384, None), _int(v.get("y"), "y", 0, 16384, None),
                          _int(v.get("width"), "width", 1, 16384, None), _int(v.get("height"), "height", 1, 16384, None))
+                if v.get("seq") is not None:   # the size of the picture it was aimed at (checked by _input_op)
+                    point = point[:2] + self._aimed(desk, v["seq"], point[2], point[3])
+                    step["width"], step["height"] = point[2:]
                 if page:   # a browser desk's page scales the point itself when the step runs
                     at = point[:2]
                 else:
                     at = self._real_point(tool, point, env, desk)
                     box = _copilot.point_box(*at)
             if box is not None:
-                for k in ("target", "width", "height"):
+                # The person accepts the outlined place on the real screen: the step acts there, as accepted.
+                for k in ("target", "width", "height", "seq"):
                     step.pop(k, None)
                 step["x"], step["y"] = at
             run, _ = self._input_op(tool, step, env=env, desk=desk)
@@ -3057,6 +3064,16 @@ class Computer(Plugin):
             if (w is None) != (h is None):
                 raise Fault("bad_value", "width and height come together")
             point = (x, y, w, h)
+        seq = v.get("seq")
+        if seq is not None:
+            # Aimed at a picture of the desk (plan item 170): mapped with that picture's own size, refused when old.
+            if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
+                raise Fault("bad_value", "seq is the number of a desk's picture (its frame's seq), 1 or more")
+            if point is None:
+                raise Fault("bad_value", "seq is for a point given by x and y")
+            if not desk:
+                raise Fault("bad_value", "seq names a picture of a desk (screen with desk answers it in frame)")
+            point = point[:2] + self._aimed(desk, seq, point[2], point[3])
         if action == "scroll":
             dy = _int(v.get("dy"), "dy", -20, 20, None)
             if not dy:
@@ -3075,6 +3092,8 @@ class Computer(Plugin):
         def run():
             nonlocal point
             self._check_identity()
+            if seq is not None:
+                self._aimed(desk, seq, *point[2:])   # still the desk's picture now (after any wait for approval)?
             if tool == "page":
                 return self._on_page(desk, lambda b: self._page_input(b, action, point, v), env=env)
             if lent is None and (target is not None or receipt):
@@ -3160,6 +3179,15 @@ class Computer(Plugin):
         if receipt:
             summary += ", with a receipt"
         return run, summary
+
+    def _aimed(self, desk, seq, width, height):
+        """The size of picture seq of a desk, or a Fault: expired when the desk shows another picture now."""
+        try:
+            return self.desk_frames.aimed(desk, seq, width, height)
+        except _frames.Stale as e:
+            raise Fault("expired", str(e))
+        except ValueError as e:
+            raise Fault("bad_value", str(e))
 
     def _desk_scale(self, point, desk="private"):
         """A point in a picture of the desk, on the desk's own display (the desk the command names, at its size)."""
