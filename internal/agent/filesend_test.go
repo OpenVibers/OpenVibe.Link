@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -295,4 +296,124 @@ func TestFileSendStopEndsTheUploadAtOnce(t *testing.T) {
 			}
 		})
 	}
+}
+
+// fs send acts (bot.command@1 1.3.0, the contract OpenVibe.Bot validates it against): the file leaves this computer, so
+// observe refuses it and ask holds it for the owner, naming the file's bytes and the machine. The bytes sent are the
+// bytes the owner approved, even when the file changes while the approval waits.
+func TestFileSendActsAndAsksTheOwner(t *testing.T) {
+	laptopKey, err := send.LoadOrCreate(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	laptop := send.Machine{ID: "lnk_laptop", Name: "Laptop", Online: true, PublicKey: send.Public(laptopKey)}
+	start := func(t *testing.T, level string) (*env, *stubSendRelay, string) {
+		relay := &stubSendRelay{targets: func(int) ([]send.Machine, error) { return []send.Machine{laptop}, nil }}
+		e, work := startComputerWith(t, level, func(_ *config.PluginConfig, opt *Options) {
+			opt.Config.FileSend = true
+			opt.FileSendRelay = relay
+		})
+		notes := filepath.Join(work, "notes.txt")
+		if err := os.WriteFile(notes, []byte("plan for tuesday\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return e, relay, notes
+	}
+	sendCmd := func(t *testing.T, e *env, id, path string) {
+		b, _ := json.Marshal(map[string]any{"op": "send", "path": path, "to": "lnk_laptop"})
+		if err := e.conn.Command(protocol.Command{ID: id, Kind: "fs", Value: b}, 20000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// answer blocks on the approval event the Link relays to Bot (it lists the approval just before), runs before,
+	// and answers it on the machine.
+	answer := func(t *testing.T, e *env, id string, approve bool, before func()) protocol.Event {
+		t.Helper()
+		var ev protocol.Event
+		if _, err := e.conn.Expect(protocol.TypeTelemetry, 15*time.Second, func(m protocol.Message) bool {
+			tv, _ := m.(protocol.Telemetry)
+			for _, x := range tv.Events {
+				if x.Name == "approval" && x.Fields["id"] == id {
+					ev = x
+					return true
+				}
+			}
+			return false
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if before != nil {
+			before()
+		}
+		var nonce string
+		for _, a := range e.node.Approvals() {
+			if a.CommandID == id {
+				nonce = a.ID
+			}
+		}
+		cmd := localctl.CmdDeny
+		if approve {
+			cmd = localctl.CmdApprove
+		}
+		if r, err := localctl.Call(e.paths.SocketPath(), localctl.Request{Cmd: cmd, ID: nonce}, 2*time.Second); err != nil || !r.OK {
+			t.Fatal(err, r.Error)
+		}
+		return ev
+	}
+
+	t.Run("observe refuses it", func(t *testing.T) {
+		e, relay, notes := start(t, "observe")
+		nk := nackOf(t, e.computerCmd("send-observe", "fs", map[string]any{"op": "send", "path": notes, "to": "lnk_laptop"}, 10*time.Second))
+		if nk.FaultCode != protocol.FaultNotAllowed || relay.items() != 0 {
+			t.Fatalf("observe: %#v, %d items", nk, relay.items())
+		}
+	})
+
+	t.Run("ask sends only what the owner approved", func(t *testing.T) {
+		e, relay, notes := start(t, "ask")
+		sendCmd(t, e, "send-ask", notes)
+		ev := answer(t, e, "send-ask", true, func() {
+			if relay.items() != 0 {
+				t.Fatal("sent before the owner answered")
+			}
+			if err := os.WriteFile(notes, []byte("changed after the ask\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		})
+		summary, _ := ev.Fields["summary"].(string)
+		for _, part := range []string{"send ", notes, "17 bytes", "to your machine Laptop"} {
+			if !strings.Contains(summary, part) {
+				t.Fatalf("the approval %q does not name %q", summary, part)
+			}
+		}
+		r, err := e.conn.Reply("send-ask", 10*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d := dataOf(t, r); d["to"] != "lnk_laptop" || d["bytes"] != float64(17) || relay.items() != 1 {
+			t.Fatalf("approved send: %v, %d items", d, relay.items())
+		}
+		raw, err := lockeropen.DecodeEnvelope(relay.sent[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		plain, err := lockeropen.Open(raw, lockeropen.JWK{Kty: laptopKey.Kty, Crv: laptopKey.Crv, X: laptopKey.X, Y: laptopKey.Y, D: laptopKey.D},
+			lockeropen.Subject{Type: "link", ID: "lnk_laptop"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if packed, err := send.Unpack(plain); err != nil || string(packed.Data) != "plan for tuesday\n" {
+			t.Fatalf("sent %q, not the approved bytes (%v)", packed.Data, err)
+		}
+
+		sendCmd(t, e, "send-denied", notes)
+		answer(t, e, "send-denied", false, nil)
+		r, err = e.conn.Reply("send-denied", 10*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if nk := nackOf(t, r); nk.FaultCode != protocol.FaultNotAllowed || relay.items() != 1 {
+			t.Fatalf("denied: %#v, %d items", nk, relay.items())
+		}
+	})
 }

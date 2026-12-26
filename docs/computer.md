@@ -133,13 +133,15 @@ your graphical session for `screen`; without one the plugin simply does not offe
 ### Sending a file to your other machine
 
 `{"op": "send", "path", "to"}` hands one file to another of your own machines through Link Send. It is off until you
-set `"file_send": true` in Link's config on this computer. `to` is a machine id (`lnk_…`) or the one machine with that
-name on your account; any other machine, this one, or a list that could not be read is refused and nothing is sent. The
-file is read like an `fs` `read` (your folders and level apply, whole files of at most `max_read_bytes` only), the
-machine list is read again right before sending, and the item is sealed for that machine's key, as the window's Send
-does: it arrives in that machine's Send inbox (or Downloads, when it saves your own machines' items by itself). It
-counts as acting, so a stop refuses it and a stop during the upload ends it. A machine using an access grant cannot send
-your files on. The answer names the `item`, the machine it went `to`, the file's `name` and its `bytes`.
+set `"file_send": true` in Link's config on this computer. `to` is the machine's Link id (`lnk_…`), the only form
+OpenVibe.Bot carries (`bot.command@1` 1.3.0); any other machine, this one, or a list that could not be read is refused
+and nothing is sent. It acts, because the file leaves this computer: at `observe` it is refused, at `ask` you approve
+each one (the request names the file, its size and sha256, and the machine it goes to), and the bytes sent are the bytes
+you approved. Your folders apply and only whole files of at most `max_read_bytes` are sent. The machine list is read
+again right before sending (the same machine, by its id), and the item is sealed for that machine's key, as the
+window's Send does: it arrives in that machine's Send inbox (or Downloads, when it saves your own machines' items by
+itself). A stop refuses it and a stop during the upload ends it. A machine using an access grant cannot send your files
+on. The answer names the `item`, the machine it went `to`, the file's `name` and its `bytes`.
 
 ### The person always wins (Link automations step 2)
 

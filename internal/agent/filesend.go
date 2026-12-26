@@ -1,10 +1,10 @@
 package agent
 
 // fs send (plan 129): an agent hands one file on this computer to another of the owner's own machines through Link
-// Send. The file is read through the computer plugin, so its folders, level and approvals apply exactly as to an fs
-// read; the receiving machine must be on this account's own machine list, which is read again right before sealing;
-// and the item is sealed for that machine's key, as the window's Send does. Off unless file_send is set in the
-// local config.
+// Send. The file is read through the computer plugin's own send op, so its folders apply and it acts (bot.command@1
+// 1.3.0): refused at observe, approved one by one at ask, naming the file's bytes and the machine. The receiving
+// machine must be on this account's own machine list, which is read again right before sealing, and the item is
+// sealed for that machine's key, as the window's Send does. Off unless file_send is set in the local config.
 
 import (
 	"bytes"
@@ -120,7 +120,8 @@ func (n *Agent) fileSend(c protocol.Command, entry *safety.Entry, p *plugins.Plu
 		ctx, cancel := context.WithDeadline(n.ctx, deadline)
 		defer cancel()
 		fail := func(f *fileSendFault) { nack(f.code, f.msg) }
-		if _, f := n.ownMachine(ctx, relay, v.To); f != nil {
+		first, f := n.ownMachine(ctx, relay, v.To)
+		if f != nil {
 			fail(f)
 			return
 		}
@@ -129,7 +130,9 @@ func (n *Agent) fileSend(c protocol.Command, entry *safety.Entry, p *plugins.Plu
 			fail(&fileSendFault{protocol.FaultExpired, "the deadline passed before the file was read; nothing was sent"})
 			return
 		}
-		read, _ := json.Marshal(map[string]string{"op": "read", "path": v.Path})
+		// The plugin's own send op (bot.command@1 1.3.0: fs send acts): refused at observe, approved one by one at ask
+		// with the file's size and sha256 and the machine it goes to, and it answers with exactly those bytes.
+		read, _ := json.Marshal(map[string]string{"op": "send", "path": v.Path, "to": orName(first.Name, first.ID)})
 		r := p.BeginAs(n.ctx, c.ID, protocol.KindFS, read, left, c.Operator)()
 		n.mu.Lock()
 		delete(n.approvals, c.ID)
@@ -174,7 +177,8 @@ func (n *Agent) fileSend(c protocol.Command, entry *safety.Entry, p *plugins.Plu
 			fail(&fileSendFault{protocol.FaultExpired, "the deadline passed before the file was sent; nothing was sent"})
 			return
 		}
-		target, f := n.ownMachine(ctx, relay, v.To)
+		// The machine the owner approved, by its id: a name that now belongs to another machine never redirects it.
+		target, f := n.ownMachine(ctx, relay, first.ID)
 		if f != nil {
 			fail(f)
 			return
