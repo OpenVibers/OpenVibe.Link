@@ -3334,7 +3334,12 @@ class Computer(Plugin):
                     elif action == "screenshot":
                         out = b.screenshot(width)
                     elif action == "guide":
-                        out = b.guide(selector, why, expect)
+                        # It may have waited for the lock behind another command: what its command has left now bounds
+                        # the drawing, so a guide answered expired never replaces the person's outline afterwards.
+                        left = None if deadline is None or deadline[0] is None else deadline[0] - ROUTINE_ANSWER_S - deadline[1]()
+                        if left is not None and left <= 0:
+                            raise Fault("expired", "its deadline passed while it waited for the browser: nothing was drawn")
+                        out = b.guide(selector, why, expect, left=left)
                     elif action == "guide_check":
                         out = b.guide_check()
                     elif action == "guide_end":

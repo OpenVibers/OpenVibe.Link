@@ -1375,6 +1375,7 @@ class Browser:
                                             "field: guide the one field itself"),
         "hidden field": ("bad_value", "the person cannot see that field (hidden, see-through or off the page): guide the one they use"),
         "covered field": ("bad_value", "something on the page covers that field: have it closed first"),
+        "page changed": ("not_ready", "the page changed while that field was checked: guide again"),
     }
     guide_decode_s = GUIDE_DECODE_S
     guide_show_share = 0.8   # a show still runs only within this share of the wait, so it is answered before the wait ends
@@ -1415,34 +1416,56 @@ class Browser:
         if on is not None and getattr(cmd, "on", False):
             cmd.read = dict(on)
 
-    def _guide_sign_in(self, selector, where, expression=None):
+    def _guide_sign_in(self, selector, where, expression=None, then=None):
         """holds_sign_in for the one element the selector names (or the expression answers), read from the browser's own
-        tree (closed shadow roots and frames included); "" when it names none or more (the show says why), None when the
-        page or world is gone, GUIDE_BUSY when the page did not answer in time."""
+        tree (closed shadow roots and frames included); "" when the expression answers no element, the lookup's reason
+        when the selector names none or more, None when the page or world is gone, GUIDE_BUSY when the page did not
+        answer in time. then(handle), when given, runs on that very element once its tree is found clean, before the
+        handle is let go, and its answer is the answer: what is shown is what was checked, never a later lookup."""
+        group = {"objectGroup": "openvibe-guide"}
         try:
-            r = self.call("Runtime.evaluate", {"expression": expression or GUIDE_FIND_JS % json.dumps(selector), "contextId": where["world"],
-                                               "objectGroup": "openvibe-guide"}, target_session=where["session"])
+            r = self.call("Runtime.evaluate", dict(group, expression=expression or GUIDE_FIND_JS % json.dumps(selector),
+                                                   contextId=where["world"]), target_session=where["session"])
             if r.get("exceptionDetails"):
                 return None
-            handle = r.get("result", {}).get("objectId")
+            result = r.get("result", {})
+            handle = result.get("objectId")
             if not handle:
-                return ""
+                reason = result.get("value")
+                return reason if isinstance(reason, str) else ""
             node = self.call("DOM.describeNode", {"objectId": handle, "depth": -1, "pierce": True},
                              target_session=where["session"]).get("node")
-            self.call("Runtime.releaseObjectGroup", {"objectGroup": "openvibe-guide"}, target_session=where["session"])
+            held = holds_sign_in(node) if isinstance(node, dict) else "sign-in field"   # an unread tree is not a clean one
+            out = held if held or then is None else then(handle)
         except BrowserError as e:
             return self.GUIDE_BUSY if e.code == "expired" else None
-        return holds_sign_in(node) if isinstance(node, dict) else "sign-in field"   # an unread tree is not a clean one
+        if out is not self.GUIDE_BUSY:   # a page that holds the show would hold this too: the next lookup lets it go
+            try:
+                self.call("Runtime.releaseObjectGroup", group, target_session=where["session"])
+            except BrowserError:
+                pass   # the page went: the handle went with it, the answer stands
+        return out
 
-    def _guide_show(self, selector, why, where):
-        """Check the named element for a sign-in anywhere under it, then show the guide in where's world; the page's
-        reason, "" when shown, None when the page or world is gone, GUIDE_BUSY when the page did not answer in time."""
-        held = self._guide_sign_in(selector, where)
-        if held is None or held is self.GUIDE_BUSY or held:
-            return held
-        deadline = int((time.time() + self.timeout_s * self.guide_show_share) * 1000)
-        shown = self._guide_eval(GUIDE_SHOW_JS % (json.dumps(selector), json.dumps(why), json.dumps(GUIDE_STYLE), deadline), where)
-        return self.GUIDE_BUSY if shown == "late" else shown
+    def _guide_show(self, selector, why, where, end=None):
+        """Check the named element for a sign-in anywhere under it, then show the guide on that same element in where's
+        world; the page's reason, "" when shown, None when the page or world is gone, GUIDE_BUSY when the page did not
+        answer in time. end: when its command's time is up (time.time(); it may have waited for the browser behind other
+        commands): the show draws nothing after that, nor after its share of the browser's wait."""
+        def show(handle):
+            at = time.time() + self.timeout_s * self.guide_show_share
+            deadline = int((at if end is None else min(at, end)) * 1000)
+            try:
+                r = self.call("Runtime.callFunctionOn", {
+                    "functionDeclaration": GUIDE_SHOW_JS, "objectId": handle, "returnByValue": True, "awaitPromise": True,
+                    "arguments": [{"objectId": handle}, {"value": selector}, {"value": why}, {"value": GUIDE_STYLE},
+                                  {"value": deadline}]}, target_session=where["session"])
+            except BrowserError as e:
+                return self.GUIDE_BUSY if e.code == "expired" else None
+            if r.get("exceptionDetails"):
+                return None
+            shown = r.get("result", {}).get("value")
+            return self.GUIDE_BUSY if shown == "late" else shown
+        return self._guide_sign_in(selector, where, then=show)
 
     def _guide_drop(self, g):
         """Take a guide's outline away (if its page is still there) and forget it."""
@@ -1450,9 +1473,10 @@ class Browser:
             self._guide = None
         return self._guide_eval(GUIDE_END_JS, g) is True
 
-    def guide(self, selector, why, expect=None):
+    def guide(self, selector, why, expect=None, left=None):
         """Outline one field for the person and say why; answers its state at once (guide_check). A refused field leaves
-        an earlier guide as it was."""
+        an earlier guide as it was. left: the seconds its command still has, past which nothing is drawn."""
+        end = None if left is None else time.time() + left
         self._need()
         session = self._on()   # the tab this command is bound to: the field is looked up, checked and outlined there
         on = getattr(self._command(), "read", None)
@@ -1460,10 +1484,10 @@ class Browser:
         here = reason = None
         if old is not None and old["session"] == session and getattr(old["session"], "gen", None) == getattr(session, "gen", None):
             here = old   # the same page: the new guide replaces the old one in its world, once it is accepted
-            reason = self._guide_show(selector, why, here)
+            reason = self._guide_show(selector, why, here, end)
         if reason is None:   # no guide on this page yet, or its world went with a navigation
             here = self._guide_world(session)
-            reason = self._guide_show(selector, why, here)
+            reason = self._guide_show(selector, why, here, end)
             if reason is None:
                 raise BrowserError("bad_value", "the browser refused the page script")
         if reason is self.GUIDE_BUSY:

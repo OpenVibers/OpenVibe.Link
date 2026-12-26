@@ -9,6 +9,7 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import zlib
 
@@ -55,10 +56,19 @@ class VerdictTest(unittest.TestCase):
             ({"found": True, "kind": "img", "has_file": False}, "waiting"),
             ({"found": True, "kind": "img", "has_file": True, "is_image": True, "width": 512, "height": 512}, "ready"),
             ({"found": True, "kind": "text", "has_value": False}, "waiting"),
-            ({"found": True, "kind": "text", "has_value": True}, "ready"),
+            # A square photo was asked for: a filled text field (or a ticked box) is not one.
+            ({"found": True, "kind": "text", "has_value": True}, "waiting"),
         ]
         for seen, state in cases:
             self.assertEqual(verdict(seen, SQUARE)["state"], state, seen)
+
+    def test_a_picture_asked_is_never_ready_without_a_picture(self):
+        filled = {"found": True, "kind": "text", "has_value": True}
+        for expect in (SQUARE, clean_expect({"aspect": "1:1"}), clean_expect({}), clean_expect({"image": True})):
+            out = verdict(filled, expect)
+            self.assertEqual((out["state"], out["say"]), ("waiting", None), expect)
+        for expect in (None, clean_expect({"image": False})):
+            self.assertEqual(verdict(filled, expect)["state"], "ready", "no picture asked: a filled field is done")
 
     def test_a_field_made_a_sign_in_says_so(self):
         self.assertEqual(verdict({"found": False, "sign_in": True}, SQUARE), {"state": "gone", "say": SIGN_IN})
@@ -229,6 +239,68 @@ class StaleAnswerTest(unittest.TestCase):
         self.assertEqual(sent[-1], GUIDE_END_JS, "the outline was taken away")
         self.assertIsNone(b._guide)
 
+    def test_the_outline_goes_on_the_very_element_whose_tree_was_checked(self):
+        # The page may rerender between the lookup and the drawing: the show is called on the inspected element's own
+        # handle, never on a second lookup of the selector, and that handle is let go only after it.
+        sent = []
+
+        def call(method, params=None, session=True, timeout_s=None, *, target_session=None):
+            sent.append((method, params))
+            if method == "Page.getFrameTree":
+                return {"frameTree": {"frame": {"id": "main"}}}
+            if method == "Page.createIsolatedWorld":
+                return {"executionContextId": 8}
+            if method == "Runtime.evaluate" and params["expression"] == GUIDE_FIND_JS % json.dumps("#avatar"):
+                return {"result": {"type": "object", "objectId": "inspected-1"}}
+            if method == "DOM.describeNode":
+                self.assertEqual(params["objectId"], "inspected-1")
+                return {"node": {"nodeType": 1, "nodeName": "INPUT", "attributes": ["type", "file"], "children": []}}
+            if method == "Runtime.callFunctionOn":
+                return {"result": {"value": ""}}
+            if method == "Runtime.evaluate" and params["expression"] == GUIDE_FIELD_JS:
+                return {"result": {"type": "object", "objectId": "inspected-1"}}
+            if method == "Runtime.evaluate" and params["expression"].startswith(GUIDE_CHECK_JS.split("%")[0]):
+                return {"result": {"value": {"seq": 1, "found": True, "kind": "file", "has_file": False}}}
+            return {"result": {"value": "ok"}}
+        b = Browser.__new__(Browser)
+        b.session, b._need, b._on, b.call, b.timeout_s = "s", lambda: None, lambda: "s", call, 15.0
+        self.assertEqual(b.guide("#avatar", "Choose your profile photo", SQUARE)["state"], "waiting")
+        methods = [m for m, _ in sent]
+        shows = [p for m, p in sent if m == "Runtime.callFunctionOn"]
+        self.assertEqual(len(shows), 1, methods)
+        self.assertEqual((shows[0]["functionDeclaration"], shows[0]["objectId"], shows[0]["arguments"][0]),
+                         (GUIDE_SHOW_JS, "inspected-1", {"objectId": "inspected-1"}), "drawn on the element checked")
+        self.assertFalse([p for m, p in sent if m == "Runtime.evaluate" and "data-ov-guide" in p["expression"]],
+                         "no second lookup draws on whatever the selector names by then")
+        self.assertLess(methods.index("Runtime.callFunctionOn"), methods.index("Runtime.releaseObjectGroup"),
+                        "the checked handle is held until the show ran on it")
+
+    def test_the_drawing_ends_with_its_command_not_a_fresh_wait(self):
+        # A guide that waited for the browser behind another command draws only within what its command has left.
+        shows = []
+
+        def call(method, params=None, session=True, timeout_s=None, *, target_session=None):
+            if method == "Runtime.evaluate" and params["expression"].startswith("(() => { let all"):
+                return {"result": {"objectId": "inspected-1"}}
+            if method == "DOM.describeNode":
+                return {"node": {"nodeType": 1, "nodeName": "INPUT", "attributes": [], "children": []}}
+            if method == "Runtime.callFunctionOn":
+                shows.append(params["arguments"][4]["value"])
+                return {"result": {"value": "late"}}
+            return {"result": {}, "executionContextId": 8, "frameTree": {"frame": {"id": "main"}}}
+        b = Browser.__new__(Browser)
+        b.session, b._need, b._on, b.call, b.timeout_s = "s", lambda: None, lambda: "s", call, 15.0
+        b._guide = {"session": "s", "world": 7, "expect": None, "on": None}
+        before = time.time()
+        with self.assertRaises(BrowserError) as late:
+            b.guide("#avatar", "Choose your profile photo", SQUARE, left=0.5)
+        self.assertEqual(late.exception.code, "expired")
+        self.assertTrue(shows, "the show ran")
+        self.assertTrue(all(d <= (time.time() + 0.5) * 1000 for d in shows),
+                        "the page is told to draw nothing past the command's own deadline, not %.1f s from now"
+                        % ((max(shows) / 1000) - before))
+        self.assertEqual(b._guide["world"], 7, "the guide shown stays the one known")
+
     def test_no_guide_and_no_browser_needed(self):
         b = Browser.__new__(Browser)
         self.assertEqual(b.guide_check()["state"], "gone")
@@ -254,8 +326,12 @@ class GuideTabTest(unittest.TestCase):
                 return {"node": {"nodeType": 1, "nodeName": "INPUT", "attributes": ["type", "file"], "children": []}}
             if method == "Runtime.releaseObjectGroup":
                 return {}
+            if method == "Runtime.callFunctionOn" and params.get("functionDeclaration") == GUIDE_SHOW_JS:
+                self.assertEqual(params["objectId"], "field", "drawn on the element whose tree was read")
+                self.guided.append(("show", sid))
+                return {"result": {"value": ""}}
             if method == "Runtime.evaluate" and params.get("contextId") == 7:   # the guide's own world
-                for name, js, value in (("find", GUIDE_FIND_JS, None), ("field", GUIDE_FIELD_JS, None), ("show", GUIDE_SHOW_JS, ""),
+                for name, js, value in (("find", GUIDE_FIND_JS, None), ("field", GUIDE_FIELD_JS, None),
                                         ("check", GUIDE_CHECK_JS, {"found": True, "kind": "file", "has_file": False, "seq": 1}),
                                         ("say", GUIDE_SAY_JS, "ok"), ("end", GUIDE_END_JS, True)):
                     if expression.startswith(head(js)):
@@ -339,8 +415,11 @@ class SignInTreeTest(unittest.TestCase):
 class GuidingBrowser(FakeBrowser):
     extra_args = ()   # a task's origins set a proxy on it (Computer._set_task_origins)
 
-    def guide(self, selector, why, expect=None):
+    left = None   # what the last guide's command had left when it drew
+
+    def guide(self, selector, why, expect=None, left=None):
         self.calls.append(("guide", selector, why, expect))
+        self.left = left
         return {"state": "waiting", "say": None, "selector": selector}
 
     def guide_check(self):
@@ -416,6 +495,39 @@ class GuideCommandTest(unittest.TestCase):
         self.assertEqual(self.cmd({"action": "guide_check", "origins": mine})["data"]["state"], "ready", "its own task still checks")
         self.assertEqual(self.cmd({"action": "guide_end", "origins": mine})["data"], {"done": True, "was_shown": True})
         self.assertEqual([c[0] for c in b.calls], ["guide", "guide_check", "guide_end"])
+
+    def queue_behind(self, seconds):
+        """The browser is busy with another command: taking its lock takes that many seconds (on the runtime's clock)."""
+        now = [1000.0]
+        self.rt.clock = lambda: now[0]
+
+        class Busy:
+            def __enter__(self):
+                now[0] += seconds
+                return self
+
+            def __exit__(self, *a):
+                return False
+        self.plugin.browser_locks["main"] = Busy()
+        return now
+
+    def test_a_guide_that_waited_past_its_deadline_draws_nothing(self):
+        self.boot("ask")
+        self.cmd({"action": "guide", "selector": "#avatar", "why": "Choose your profile photo"})
+        self.queue_behind(31.0)
+        got = self.cmd({"action": "guide", "selector": "#cover", "why": "Now the cover"})
+        self.assertEqual((got["op"], got["fault_code"]), ("nack", "expired"), got)
+        self.assertEqual([c[:2] for c in self.made[0].calls], [("guide", "#avatar")],
+                         "the person's outline was not replaced after the command's deadline")
+
+    def test_a_guide_draws_only_within_what_its_command_has_left(self):
+        self.boot("ask")
+        self.cmd({"action": "guide", "selector": "#avatar", "why": "Choose your profile photo"})
+        self.queue_behind(20.0)
+        got = self.cmd({"action": "guide", "selector": "#cover", "why": "Now the cover"})
+        self.assertEqual(got["op"], "ack", got)
+        self.assertIsNotNone(self.made[0].left)
+        self.assertTrue(0 < self.made[0].left <= 10.0, "30 s asked, 20 s spent waiting: %r" % self.made[0].left)
 
     def test_what_it_refuses_before_any_browser_starts(self):
         self.boot("ask")
@@ -828,6 +940,50 @@ class RealGuideTest(unittest.TestCase):
                          "the outline leaves the field even before anyone checks")
         self.assertEqual(b.guide_check(), {"state": "gone", "say": SIGN_IN})
         self.assertEqual(b.guide_check()["state"], "gone")
+
+    def test_a_picture_asked_of_a_filled_text_field_is_never_ready(self):
+        b = self.open("/form")
+        self.assertEqual(b.guide("#user", "Choose your profile photo", SQUARE)["state"], "waiting")
+        b._eval("document.getElementById('user').value = 'typed instead'")
+        self.assertEqual(b.guide_check()["state"], "waiting", "no picture is in the slot: the upload is not done")
+        self.assertEqual(self.geometry()["cls"], "box")
+
+    def test_a_rerender_between_the_check_and_the_drawing_takes_no_outline(self):
+        # Between the sign-in check of the element the selector named and its outline, the page swaps that element for
+        # a look-alike holding a password field in a closed shadow root: nothing is drawn, the guide shown stays.
+        b = self.open("/hosts")
+        b.guide("#plain", "Fill this in")
+        inner, swapped = b.call, []
+
+        def call(method, params=None, *a, **kw):
+            out = inner(method, params, *a, **kw)
+            if method == "DOM.describeNode" and not swapped:
+                swapped.append(True)
+                inner("Runtime.evaluate", {"expression": """(() => { const old = document.getElementById('name');
+                    const n = document.createElement('span'); n.id = 'name';
+                    n.style.cssText = 'display:inline-block;width:200px;height:30px';
+                    n.attachShadow({ mode: 'closed' }).innerHTML = '<input type=password style="width:190px">';
+                    old.replaceWith(n); return true; })()""", "returnByValue": True})
+            return out
+        b.call = call
+        try:
+            with self.assertRaises(BrowserError) as changed:
+                b.guide("#name", "Your name")
+        finally:
+            del b.call
+        self.assertTrue(swapped)
+        self.assertEqual(changed.exception.code, "not_ready")
+        self.assertEqual(self.overlays(), 1)
+        self.assertEqual(self.world("[g.field.id, g.words.textContent]"), ["plain", "Fill this in"])
+        self.assertEqual(b.guide_check()["state"], "waiting")
+
+    def test_a_guide_whose_command_ran_out_draws_nothing(self):
+        b = self.open("/hosts")
+        b.guide("#name", "Your name")
+        with self.assertRaises(BrowserError) as late:
+            b.guide("#plain", "Fill this in", left=-1)
+        self.assertEqual(late.exception.code, "expired")
+        self.assertEqual(self.world("[g.field.id, g.words.textContent]"), ["name", "Your name"])
 
     def test_a_sign_in_the_page_later_puts_in_a_closed_shadow_root_ends_the_guide(self):
         b = self.open("/hosts")

@@ -14,8 +14,9 @@ can neither read the agent's words nor change what the check reports. The words 
 
 * ``waiting``    the field is there and still empty;
 * ``checking``   a picture is still being read, the person is still changing it, or the page is busy: ask again;
-* ``ready``      an image is in the outlined slot and fits the asked crop (or a non-image field has something in it,
-  a box to tick is ticked);
+* ``ready``      an image is in the outlined slot and fits the asked crop (or, when no picture is asked for, a
+  non-image field has something in it, a box to tick is ticked); a field that shows no picture is never ready for a
+  picture asked;
 * ``wrong_crop`` an image is in the slot but its shape or size is not the one asked for;
 * ``not_image``  the slot holds a file that is not an image;
 * ``unreadable`` the slot holds an image file that cannot be opened here, so its size cannot be checked;
@@ -177,6 +178,10 @@ def verdict(seen, expect):
                     "say": "This picture is %d × %d, smaller than %d × %d. Choose a larger one."
                            % (w, h, want.get("min_width") or w, want.get("min_height") or h)}
         return {"state": "ready", "width": w, "height": h, "say": "This picture fits. Hand it back when you are done."}
+    if expect is not None and expect["image"]:
+        # A picture was asked for and this slot shows none (a text field, a box to tick, a slot whose picture the page
+        # took away): what is typed or ticked there is not the upload, so it is never handed back as done.
+        return {"state": "waiting", "say": None}
     if seen.get("has_value"):
         return {"state": "ready", "say": "This looks filled in. Hand it back when you are done."}
     return {"state": "waiting", "say": None}
@@ -206,11 +211,13 @@ STYLE = (
      "ready_fg": COLOURS["ready"][1], "wrong_bg": COLOURS["wrong"][0], "wrong_fg": COLOURS["wrong"][1]}
 
 
-# Show, in the guide's own isolated world: find exactly one field, refuse sign-in fields and fields the person cannot
-# see, outline the place the person uses and keep it in place. Only once the new field is accepted does it replace an
+# Show, in the guide's own isolated world, on the very element whose browser tree was checked for a sign-in
+# (GUIDE_FIND_JS's handle, called with Runtime.callFunctionOn): a page that rerendered since, so that the selector names
+# another element now (or that one left the page), is refused, never outlined in its place. Refuse sign-in fields and
+# fields the person cannot see, outline the place the person uses and keep it in place. Only once the new field is accepted does it replace an
 # earlier guide (a refused one leaves the earlier guide as it was). The baseline of the page's file fields (the very
 # files they hold) lets a check say a file went into, or replaced one in, the wrong slot. Answers a reason or "".
-GUIDE_SHOW_JS = r"""((selector, why, style, deadline) => {
+GUIDE_SHOW_JS = r"""function (field, selector, why, style, deadline) {
   // Run only while the one who asked still waits: a show the page held past it was answered "busy", so it draws nothing.
   if (Date.now() > deadline) return 'late';
   const doc = document, html = doc.documentElement;
@@ -248,9 +255,8 @@ GUIDE_SHOW_JS = r"""((selector, why, style, deadline) => {
   const old = window.__ovGuide;
   const refuse = (reason) => { if (old && old.target.isConnected) old.target.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }); return reason; };
   let all; try { all = doc.querySelectorAll(selector); } catch (e) { return 'bad selector'; }
-  if (all.length === 0) return 'nothing on the page matches';
-  if (all.length > 1) return 'more than one element matches: name exactly one';
-  const field = all[0];
+  // Only the element that was checked: another one in its place since is not known to be clean.
+  if (!field || !field.isConnected || all.length !== 1 || all[0] !== field) return refuse('page changed');
   const type = (field.getAttribute('type') || '').toLowerCase();
   const signIn = (el) => !!el && el.nodeType === 1 && ((el.getAttribute('type') || '').toLowerCase() === 'password'
     || /current-password|new-password|one-time-code/.test((el.getAttribute('autocomplete') || '').toLowerCase()));
@@ -372,11 +378,13 @@ GUIDE_SHOW_JS = r"""((selector, why, style, deadline) => {
   window.__ovGuide = g;
   place();
   return '';
-})(%s, %s, %s, %d)"""
+}"""
 
-# The one element a selector names, as a handle for its DevTools tree (holds_sign_in); null when it names none or more.
-GUIDE_FIND_JS = r"""(() => { let all; try { all = document.querySelectorAll(%s); } catch (e) { return null; }
-  return all.length === 1 ? all[0] : null; })()"""
+# The one element a selector names, as a handle for its DevTools tree (holds_sign_in) and then for the show itself;
+# the reason as text when it names none or more.
+GUIDE_FIND_JS = r"""(() => { let all; try { all = document.querySelectorAll(%s); } catch (e) { return 'bad selector'; }
+  return all.length === 1 ? all[0] : (all.length ? 'more than one element matches: name exactly one'
+                                                  : 'nothing on the page matches'); })()"""
 
 GUIDE_CHECK_JS = r"""(() => { const g = window.__ovGuide; if (g) return g.check(%d);
   const signIn = !!window.__ovGuideSignIn; delete window.__ovGuideSignIn; return { found: false, sign_in: signIn }; })()"""

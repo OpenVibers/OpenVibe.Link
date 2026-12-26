@@ -408,7 +408,8 @@ the approval also shows what xdotool is given when it differs ("press cmd+enter 
     when the guide began, so an earlier picture there is never taken for the new one) or `gone` (the page changed). An answer is only shown for the
     file it was read from: when the person picks another file while one is read, the new one is read. The other file
     fields are read as they are when the answer is given (after the picture is read) and must still be so when it is
-    shown, so a file put in another slot meanwhile is never painted over with `ready`.
+    shown, so a file put in another slot meanwhile is never painted over with `ready`. When a picture is asked for
+    (any `expect` but `{"image": false}`), a field that shows none (text typed, a box ticked) stays `waiting`, never `ready`.
   - **Ending it.** `guide_end` takes the outline away. When the field leaves the page the outline goes with it and the
     check answers `gone`; a refused new `guide` leaves the earlier one as it was; closing the browser ends it, and
     `guide_check`/`guide_end` never start a browser. A task bound to other `origins` than the browser's is not given its
@@ -427,7 +428,10 @@ the approval also shows what xdotool is given when it differs ("press cmd+enter 
     code field") without reading whether anything was typed there. When the browser's tree of the field cannot be read
     at a check, the field is not known to be clean: the guide ends the same way (`gone`). A box to tick is `ready` only once it is ticked.
   - **A busy page.** A `guide` the page holds past the wait is answered `expired` ("guide again") and is never drawn
-    later: the guide shown before stays as it was.
+    later: the guide shown before stays as it was. So is one that waited behind another browser command past its own
+    deadline: what its command has left bounds the drawing, not a fresh wait.
+  - **What is drawn is what was checked.** The outline goes on the very element whose tree was checked for a sign-in;
+    a page that swapped it since (a rerender) is answered `not_ready` ("guide again") and the guide shown stays.
   - **Levels.** Guiding draws but does not act on the site, so it runs at every level without an approval. The core
     still refuses it while the stop is latched.
 - **Receipts.** `click`, `press` and `back` answer with a `receipt` of what they changed: `url_changed`, the first lines
