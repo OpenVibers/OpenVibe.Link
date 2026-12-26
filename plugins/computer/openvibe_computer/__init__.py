@@ -375,6 +375,47 @@ def _digest(data):
     return hashlib.sha256(data).hexdigest()[:16]
 
 
+class _ShellSummary(str):
+    """An exec approval summary that shows a shell line (a decoded PowerShell command, `cmd /c`, `sh -c`).
+
+    `private`: its detail stays in the private approval view (the tray menu, `openvibe-link approvals`), never in a
+    desktop notice or the general activity. `refuse`: why it cannot be shown in full; checked only when an approval is
+    asked, so a level that never asks (trusted, full) is not refused for a display limit it never meets."""
+    private = True
+
+    def __new__(cls, text, refuse=None):
+        obj = super().__new__(cls, text)
+        obj.refuse = refuse
+        return obj
+
+
+# A shell line is shown whole for approval or not at all: longer than this (or a stdin script longer than
+# SHELL_STDIN_SHOWN_MAX) and the ask is refused rather than approved from a cut view.
+SHELL_SHOWN_MAX = 400
+SHELL_STDIN_SHOWN_MAX = 200
+SHELL_TOO_LONG = "the shell line is too long to show in full for approval, so it will not run unshown"
+SHELL_STDIN_TOO_LONG = "the shell's stdin is too long to show in full for approval, so it will not run unshown"
+SHELL_ENCODED_ARGS = "PowerShell's encoded argument list cannot be shown for approval, so it will not run unshown"
+# Programs whose argv is a shell line (or a script on stdin) whatever its switches: `bash -lc`, `sh -e -c`, `sh -s`.
+POSIX_SHELLS = ("sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish")
+# Stands in the shown argv for an -EncodedCommand payload; the decoded command follows it. shlex.quote never leaves
+# `<` bare, so no argument can read as this mark.
+DECODED_MARK = "<decoded-command>"
+PRIVATE_NOTICE = ("Your agent asks to run a shell line. Its detail stays in the approval view: read it in full "
+                  "in the tray's menu or with `%s`, and answer it there." % FULL_VIEW_HINT)
+
+
+def _exact(value):
+    """_plain that also doubles each backslash, so every escape reads one way: a newline (`\\n`) never looks like a
+    backslash and an n (`\\\\n`). Two different values never show the same."""
+    return _plain(str(value).replace("\\", "\\\\"))
+
+
+def _exact_quote(value):
+    """One value as a single shell-quoted token of _exact text: where it starts and ends is never in doubt."""
+    return shlex.quote(_exact(value))
+
+
 def _argv_text(argv):
     """A full argv, one shell-quoted argument at a time, control characters escaped."""
     return " ".join(shlex.quote(_plain(a)) for a in argv)
@@ -2089,18 +2130,25 @@ class Computer(Plugin):
             # expiry on the plugin's, so the time left on that deadline is what caps the approval.
             left = cmd.deadline - self._deadline_clock()()
             expires = self.clock() + min(self.approval_timeout_s, left)
+            refuse = getattr(summary, "refuse", None)
+            if refuse:
+                # Never asked from a cut view: a summary that cannot be shown in full is refused here, at the ask.
+                raise Fault("bad_value", refuse)
             with self.mu:
                 if cmd.id in self.pending or cmd.id in self.proposals:
                     raise Fault("not_ready", "an approval with id %s already waits on the machine" % _plain(cmd.id))
                 if len(set(self.pending) | set(self.proposals)) >= MAX_WAITING:
                     raise Fault("not_ready", "%d requests already wait for approval on the machine" % MAX_WAITING)
                 self.pending[cmd.id] = ((run, threaded, cmd.deadline), expires, summary)
-            self.emit_event("approval", id=cmd.id, kind=cmd.kind, summary=summary,
-                            expires_s=max(1, min(self.approval_timeout_s, int(round(expires - self.clock())))))
+            extra = {"private": True} if getattr(summary, "private", False) else {}
+            self.emit_event("approval", id=cmd.id, kind=cmd.kind, summary=str(summary),
+                            expires_s=max(1, min(self.approval_timeout_s, int(round(expires - self.clock())))), **extra)
             self._notify(cmd.id, summary)
-            self.log("waiting for approval %s: %s", cmd.id, summary)
+            # The summary can carry a shell line or a stdin-fed script: full detail lives in the private
+            # approval view only, never in the (shared) plugin log — here and at the denied/approved lines.
+            self.log("waiting for approval %s (%s)", cmd.id, cmd.kind)
             raise Deferred()
-        self.log("%s %s: %s", cmd.kind, cmd.id, summary)
+        self.log("%s %s", cmd.kind, cmd.id)
         if threaded:
             return self._start(cmd, run, generation=generation)
         with self._slot():
@@ -2120,6 +2168,22 @@ class Computer(Plugin):
         editable = copilot and prop.plan is not None and prop.plan.edit is not None
         yes, no = ("Accept", "Skip") if copilot else ("Approve", "Deny")
         title = "OpenVibe: your agent proposes a step" if copilot else "OpenVibe: your agent asks"
+        if getattr(summary, "private", False):
+            # A shell line's detail (a decoded command, a stdin script) is never put in a desktop notice: the notice
+            # says only that one waits, offers no button, and points at the private approval view.
+            if self.platform.startswith("linux") and (self.env.get("DISPLAY") or self.env.get("WAYLAND_DISPLAY")) and self.which("notify-send"):
+                argv = ["notify-send", "--app-name=OpenVibe Link", "--urgency=critical",
+                        "--expire-time=%d" % (self.approval_timeout_s * 1000), "--", title, _markup(PRIVATE_NOTICE)]
+            elif self.platform == "darwin" and self.which("osascript"):
+                argv = ["osascript", "-e", 'display notification "%s" with title "%s"' % (
+                    PRIVATE_NOTICE.replace("\\", "\\\\").replace('"', '\\"'), title)]
+            else:
+                return
+            try:
+                self.popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            except OSError:
+                pass
+            return
         summary = _plain(summary)
         q = shlex.quote(_plain(cid))
         hint = ("accept: openvibe-link approve %s, skip: openvibe-link deny %s" % (q, q) if copilot else
@@ -2581,7 +2645,7 @@ class Computer(Plugin):
         run, threaded, deadline = work
         self.emit_event("approval_done", id=cid, approved=bool(approved))
         if not approved:
-            self.log("denied %s: %s", cid, summary)
+            self.log("denied %s", cid)
             self.fail(cid, "not_allowed", "the owner denied it on the machine")
             return
         try:
@@ -2603,7 +2667,7 @@ class Computer(Plugin):
             # no approved effect runs until the guard is clear.
             self.fail(cid, "not_ready", "the agent is driving the mouse or keyboard right now")
             return
-        self.log("approved %s: %s", cid, summary)
+        self.log("approved %s", cid)
         gated = self._authorized(run, expires, generation, deadline=deadline)
         if threaded:
             try:
@@ -2658,6 +2722,61 @@ class Computer(Plugin):
         threading.Thread(target=work, name="computer-%s" % cid, daemon=True).start()
 
     # ---- exec ------------------------------------------------------------------------------------------------------
+    @staticmethod
+    def _shell_line(argv, stdin):
+        """(shell name, index of an encoded payload or None, decoded command or None, stdin shown or None, refusal)
+        when argv runs a shell, else None.
+
+        `powershell -Command <script>`, `-EncodedCommand <base64>`, `cmd /c <line>` and `sh -c <script>` pass the
+        argv shape check but are shell lines. Every argument of one is material (`sh -c 'rm "$1"' _ <target>`, a
+        PowerShell switch, a cmd switch), so the summary shows the whole argv exactly, an encoded command decoded and
+        a stdin script in full. An encoded command that cannot be read is refused rather than run unshown. `refusal`
+        names a line too long to show in full; it refuses only an ask (see _ShellSummary), never a level that runs
+        without one."""
+        prog = argv[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if prog.endswith(".exe"):
+            prog = prog[:-4]
+        args = argv[1:]
+        refuse = None
+        payload = decoded = None
+        if prog in ("powershell", "pwsh"):
+            name_of = "PowerShell"
+            for i, a in enumerate(args):
+                # PowerShell takes a switch after -, /, an en or em dash or a horizontal bar, and a second dash.
+                if not a or a[0] not in "-/\u2013\u2014\u2015":
+                    continue
+                name = a[1:]
+                if name and name[0] in "-\u2013\u2014\u2015":
+                    name = name[1:]
+                name = name.lower()
+                if name in ("e", "ec") or (len(name) >= 3 and "encodedcommand".startswith(name)):
+                    payload = i + 2
+                    raw = args[i + 1] if i + 1 < len(args) else ""
+                    try:
+                        # PowerShell's base64 reader skips whitespace; anything else unreadable is refused.
+                        decoded = base64.b64decode("".join(raw.split()), validate=True).decode("utf-16le")
+                    except Exception:
+                        raise Fault("bad_value", "the encoded PowerShell command could not be read to show it for approval")
+                    break
+                if name == "ea" or (len(name) >= 8 and "encodedarguments".startswith(name)):
+                    refuse = SHELL_ENCODED_ARGS
+                    break
+                if name in ("c", "f") or (len(name) >= 3 and ("command".startswith(name) or "file".startswith(name))):
+                    break  # the rest is the script (or the file and its arguments), shown as argv
+        elif prog == "cmd":
+            name_of = "cmd"
+        elif prog in POSIX_SHELLS:
+            name_of = prog
+        else:
+            return None
+        shown_stdin = None
+        if stdin:
+            if len(stdin) > SHELL_STDIN_SHOWN_MAX:
+                refuse = refuse or SHELL_STDIN_TOO_LONG
+            else:
+                shown_stdin = stdin
+        return (name_of, payload, decoded, shown_stdin, refuse)
+
     def _exec_summary(self, argv, cwd, stdin, desk, detached=False):
         """What the owner is asked to run: the full argv, the program it resolves to, the cwd, stdin and the fact that
         it runs with everything the account can reach, not only the folders."""
@@ -2670,18 +2789,37 @@ class Computer(Plugin):
             resolved = os.path.realpath(found) if found else "%s (not found on PATH)" % _plain(program)
         account = "%s with everything that account can reach, not only the folders %s" % (
             _account_name(), ", ".join(_plain(r) for r in self.roots) or "allowed")
+        shell = self._shell_line(argv, None if detached else stdin)
+        if shell:
+            # A shell line is shown exactly, every value one quoted token with every character told apart (a newline
+            # from a backslash and an n), so two different requests never read the same. Never approve from a cut
+            # view: one too long to show whole is refused at the ask (normal and detached alike, both built here); a
+            # level that runs it without asking never meets this limit.
+            name, payload, decoded, shown_stdin, refuse = shell
+            line = " ".join(DECODED_MARK if i == payload else _exact_quote(a) for i, a in enumerate(argv))
+            if decoded is not None:
+                line += "; %s = %s" % (DECODED_MARK, _exact_quote(decoded))
+            if not refuse and len(line) > SHELL_SHOWN_MAX:
+                refuse = SHELL_TOO_LONG
+            if shown_stdin is not None:
+                line += "; stdin text %s" % _exact_quote(shown_stdin)
+            lead = "shell line (%s): %s" % (name, line)
+            show = _exact_quote
+            wrap = lambda text: _ShellSummary(text, refuse)
+        else:
+            lead, show, wrap = _argv_text(argv), _plain, str
         if detached:
             where = "the private desk" if desk == "private" else "desk %s" % desk
-            return ("start %s on %s (it keeps running until the desk stops); executable %s; cwd %s; stdin none; "
-                    "runs as %s" % (_argv_text(argv), where, _plain(resolved), _plain(cwd or "none"), account))
+            return wrap("start %s on %s (it keeps running until the desk stops); executable %s; cwd %s; stdin none; "
+                        "runs as %s" % (lead, where, show(resolved), show(cwd or "none"), account))
         where = "" if desk == "main" else (" on the private desk" if desk == "private" else " on desk %s" % desk)
         if stdin is None:
             cinfo = "none"
         else:
             data = stdin.encode("utf-8")
             cinfo = "%d bytes, sha256 %s" % (len(data), _digest(data))
-        return ("run %s; executable %s; cwd %s%s; stdin %s; runs as %s"
-                % (_argv_text(argv), _plain(resolved), _plain(cwd or "none"), where, cinfo, account))
+        return wrap("run %s; executable %s; cwd %s%s; stdin %s; runs as %s"
+                    % (lead, show(resolved), show(cwd or "none"), where, cinfo, account))
 
     @staticmethod
     def _child_preexec(cwd_fd=None):

@@ -407,7 +407,7 @@ func machineID(st Status) string {
 func (n *Agent) panelRunning(st Status) []panel.Running {
 	out := []panel.Running{}
 	for _, a := range n.Approvals() {
-		title := strings.TrimSpace(a.Summary)
+		title := a.publicText()
 		if title == "" {
 			title = "Waiting for your approval"
 		}
@@ -958,8 +958,13 @@ func (n *Agent) answer(nonce string, approved bool, edit *string) error {
 	case a.Copilot:
 		verb = "skipped"
 	}
-	n.addActivity(fmt.Sprintf("You %s: %s", verb, strings.TrimSpace(a.Summary)))
+	n.addActivity(answeredActivity(a, verb))
 	return nil
+}
+
+// answeredActivity is the panel's activity line for an answer: never a private request's detail.
+func answeredActivity(a Approval, verb string) string {
+	return fmt.Sprintf("You %s: %s", verb, a.publicText())
 }
 
 // notePanelView reports one desktop app page view when Link's own window opens, only if analytics is enabled and

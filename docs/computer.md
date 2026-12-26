@@ -63,6 +63,17 @@ whether stdin is given with its size and digest; a write's path, mode, size and 
 or its length and digest. Control, ANSI and bidi characters are escaped. A notification or dialog that cannot show all
 of it offers no **Approve** button: answer that request from `openvibe-link approvals`.
 
+A **shell line** (any `powershell`/`pwsh`, `cmd` or `sh`/`bash`/`zsh`/`dash`/`ksh`/`fish` argv: `-Command`, `cmd /c`,
+`bash -lc`, `sh -c '…' _ <argument>`) is marked as one and shown exactly, only where you read and answer it: the tray's
+menu and `openvibe-link approvals`. Every argument is shown, one quoted value each, with backslashes doubled so a newline
+(`\n`) never reads like a backslash and an n (`\\n`); an `-EncodedCommand` (however it is spelled) is shown decoded in
+place of its base64, and stdin given to a shell is shown in full; an encoded argument list (`-EncodedArguments`) is
+refused at `ask`. In the tray's menu each line of the request sits between two `│` marks, so a space where a line is cut
+stays visible, and underscores (Linux) and ampersands (Windows) show as themselves. Desktop notifications and the Link
+window's activity and running list say only that a shell line waits, with no **Approve** button. A shell line too long to
+show whole (over 400 characters, or stdin over 200) is refused at `ask`, never approved from a cut view; at `trusted` and
+`full`, which never ask, the display limit does not apply.
+
 **What an approval does not limit.** Approving a program lets it run as your account, with everything that account can
 reach: the folders are the plugin's own limit, not a sandbox around the program. Read what it would do before you
 approve it.
@@ -73,10 +84,12 @@ desktop session, not in the service, and talks to the Link over the same local s
 
 - the icon is blue when all is well, amber while a request waits, red while a stop is latched, grey when the Link does
   not answer;
-- the menu lists what waits (kind and what it would do), each with **Approve** and **Deny**, then **Stop everything**
-  (the kill switch), **Resume** and your machines page on openvibe.bot;
+- the menu lists what waits (kind and what it would do); each request opens to its whole text, line by line, above
+  **Approve** and **Deny** (one too long for the menu offers only **Deny**: read it with `openvibe-link approvals`),
+  then **Stop everything** (the kill switch), **Resume** and your machines page on openvibe.bot;
 - a new request raises a notification with **Approve** and **Deny** buttons (Linux, any desktop with
-  org.freedesktop.Notifications; without buttons it names the command to answer with).
+  org.freedesktop.Notifications; without buttons it names the command to answer with). One longer than 300 characters,
+  or a shell line, shows no detail and only **Deny**: read and answer it in the menu or with `openvibe-link approvals`.
 
 KDE, XFCE, Cinnamon and MATE show tray icons; GNOME needs the AppIndicator extension, and its notifications still ask.
 While the tray runs, the plugin's own prompts below stay quiet.
