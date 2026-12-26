@@ -258,7 +258,7 @@ func TestScreenNativeRunsOnlyOvDeskOnAnXDisplay(t *testing.T) {
 		{&screenNative{Exe: exe, Display: ":0; rm -rf /"}, false},
 		{&screenNative{Exe: exe, Display: ":0", XAuthority: "relative"}, false},
 	} {
-		argv, _, err := c.n.command(15, false)
+		argv, _, err := c.n.command(15, config.ScreenConfig{})
 		if (err == nil) != c.ok {
 			t.Fatalf("%+v: err %v", c.n, err)
 		}
@@ -280,7 +280,7 @@ func TestScreenNativeSkipStillOnlyWhenTheSettingIsOn(t *testing.T) {
 		t.Fatal("screen.skip_still is on by default")
 	}
 	for _, on := range []bool{false, true} {
-		argv, _, err := n.command(15, on)
+		argv, _, err := n.command(15, config.ScreenConfig{SkipStill: on})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -337,4 +337,82 @@ func TestScreenStreamPassesSkipStillWhenSet(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	dataOf(t, e.computerCmd("n2", protocol.KindScreenStream, map[string]any{"action": "stop"}, 10*time.Second))
+}
+
+// Plan 306: with this machine's screen.encoder set to vaapi, the core starts ov-desk publish, and the stream it falls
+// back to, with -encoder vaapi; unset (every config made before the setting), neither gets it.
+func TestScreenStreamPassesTheLocalEncoderToOvDesk(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("ov-desk captures X11 on Linux; the plugin offers it nowhere else")
+	}
+	for _, encoder := range []string{"", "vaapi"} {
+		bin := t.TempDir()
+		argvFile := filepath.Join(bin, "argv")
+		fake := "#!/bin/sh\necho \"$@\" >> '" + argvFile + "'\n[ \"$1\" = publish ] && exit 2\nexec sleep 30\n"
+		exe := filepath.Join(bin, "ov-desk")
+		if err := os.WriteFile(exe, []byte(fake), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		e, _ := startComputerWith(t, "observe", func(pc *config.PluginConfig, o *Options) {
+			pc.Env["DISPLAY"] = ":99"
+			pc.Env["OPENVIBE_DESK_EXE"] = exe
+			delete(pc.Env, "WAYLAND_DISPLAY")
+			pc.Config["notify"] = false
+			o.VideoLoopback = true
+			o.Config.Screen.Encoder = encoder
+		})
+		_, url := screenWHIP(t)
+		if d := dataOf(t, e.computerCmd("n1", protocol.KindScreenStream, map[string]any{"action": "start", "whip_url": url, "publish_key": "ork_screen_test_key", "seconds": 60}, 20*time.Second)); d["native"] != true {
+			t.Fatalf("not the native screen: %+v", d)
+		}
+		tail := ""
+		if encoder == "vaapi" {
+			tail = " -encoder vaapi"
+		}
+		want := []string{
+			"publish -whip " + url + " -display :99 -fps 15 -max-width 1600 -kbps 2500" + tail,
+			"stream -display :99 -fps 15 -max-width 1600 -kbps 2500" + tail,
+		}
+		deadline := time.Now().Add(20 * time.Second)
+		for {
+			got, _ := os.ReadFile(argvFile)
+			if lines := strings.Split(strings.TrimSpace(string(got)), "\n"); len(lines) >= 2 {
+				if lines[0] != want[0] || lines[1] != want[1] {
+					t.Fatalf("encoder %q: ov-desk ran with %q, want %q", encoder, lines, want)
+				}
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("encoder %q: ov-desk ran with %q", encoder, got)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		dataOf(t, e.computerCmd("n2", protocol.KindScreenStream, map[string]any{"action": "stop"}, 10*time.Second))
+	}
+}
+
+// Both plan 306 settings together: ov-desk gets -skip-still and -encoder vaapi, for stream and publish alike, and
+// screen.encoder alone adds only -encoder vaapi.
+func TestScreenNativeSkipStillAndEncoderTogether(t *testing.T) {
+	exe := filepath.Join(t.TempDir(), "ov-desk")
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	n := &screenNative{Exe: exe, Display: ":0"}
+	for screen, tail := range map[config.ScreenConfig]string{
+		{SkipStill: true, Encoder: "vaapi"}: " -skip-still -encoder vaapi",
+		{Encoder: "vaapi"}:                  " -encoder vaapi",
+		{Encoder: "openh264"}:               "",
+	} {
+		argv, _, err := n.command(15, screen)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := strings.Join(argv[1:], " "), "stream -display :0 -fps 15 -max-width 1600 -kbps 2500"+tail; got != want {
+			t.Fatalf("%+v: %q, want %q", screen, got, want)
+		}
+		if got, want := strings.Join(publishArgv(argv, "https://live.example/whip")[1:], " "), "publish -whip https://live.example/whip -display :0 -fps 15 -max-width 1600 -kbps 2500"+tail; got != want {
+			t.Fatalf("%+v: %q, want %q", screen, got, want)
+		}
+	}
 }

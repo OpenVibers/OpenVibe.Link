@@ -309,6 +309,12 @@ You can watch your machine's screen live on openvibe.bot (**Your machines** → 
   When the screen moves, Rust's media path wins, and it always uses about a quarter less memory. The pure-Rust crypto
   backend won, and it is the build. The media path alone was raced on real recordings as well: splitting the frames,
   RTP and SRTP took 11–44% less CPU in Rust (webrtc-rs) than in Go (pion).
+- **Encoding on the GPU (plan 306, off by default).** `"screen": {"encoder": "vaapi"}` in this machine's config.json
+  makes the core start `ov-desk stream` and `ov-desk publish` with `-encoder vaapi`. ov-desk then encodes H.264 through
+  VA-API (ffmpeg's h264_vaapi on `/dev/dri/renderD128`), and uses OpenH264 where VA-API cannot run. Only the local
+  config turns it on; no network role or command can. The Link reads the setting when it starts, and an ov-desk
+  without `-encoder` ignores it. `openvibe-link desk check` encodes one test frame on the GPU and says whether VA-API
+  H.264 works on this machine, and which encoder the setting asks for.
 - **Skipping still frames (plan 306, off by default).** `"screen": {"skip_still": true}` in this machine's config.json
   makes the core start `ov-desk stream` and `ov-desk publish` with `-skip-still`: ov-desk converts only the rows that
   changed and sends a still screen 5 times a second instead of 15. Only the local config turns it on; no network role
@@ -394,6 +400,15 @@ the approval also shows what xdotool is given when it differs ("press cmd+enter 
 - **Receipts.** `click`, `press` and `back` answer with a `receipt` of what they changed: `url_changed`, the first lines
   that `appeared` (up to 8) and how many lines are `gone`. An agent knows at once whether its click did anything,
   without another read.
+- **The intended control, or why not** (plan item 23). Before `click` and `fill` touch an element, they check it the
+  way a person would meet it. A control that is turned off, not shown, or under something else (an open suggestion
+  list or a dialog over the Save button) is refused with `bad_value`. So is a field that is read-only, takes no typed
+  words, or does not take the keyboard focus, since typed words go wherever the focus is. Nothing is clicked or typed.
+  The message starts with the state: `disabled`, `hidden`, `covered` (with the covering element's tag and role, never
+  its words), `read_only`, `not_text` or `not_focused`. Among several matches, the first one shown is the target, for
+  `click` and `fill` alike. The origins check picks the same one. A control counts as on top when any of its boxes is
+  (a link that wraps onto a second line has two), and a custom field that hands its focus to an input inside it is
+  checked by that input.
 - **Popups and new tabs** (Link v0.24.0). A page the page opens, such as a "Sign in with Google" popup or a link to a
   new tab, comes to the front. The agent reads and acts on it, and a browser desk shows it, with `"page": "opened"` in
   the receipt. When it closes (a sign-in popup closes itself), the page it came from is in front again
@@ -455,7 +470,9 @@ browser steps. Nothing of the machine's own session, screen or input is describe
 
 An agent can work on a desk of its own instead of your screen (plan track K: Vibe's agent mode):
 - **What it is.** An Xvfb display on your machine with a window manager (metacity, openbox, xfwm4 or fluxbox, whichever
-  is installed) and a D-Bus session of its own, so apps opened there open there, not on your screen. Linux named
+  is installed) and a D-Bus session of its own, so apps opened there open there, not on your screen. `desk start`
+  answers once that window manager takes windows (a probe window mapped on the desk gets `WM_STATE`; at most 5 s, and
+  one that never says so does not fail the start): a window mapped while it is still starting can stay unshown for good. Linux named
   desks give their child programs a private, per-start runtime directory instead of inheriting the signed-in
   desktop's Wayland, accessibility or audio endpoints. A whole desk uses only the D-Bus socket it started; when
   the bus is unavailable it doesn't look for another. The Linux headless browser desk does not start a bus.
@@ -524,6 +541,35 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   handle, never by name.
 - **Needs** Linux with `Xvfb` (Debian/Ubuntu: `apt install xvfb`), `xdotool` for input and ImageMagick `import` or `scrot`
   for screenshots. Not offered elsewhere; `allow_desk: false` turns it off.
+- **Before setup** (`openvibe-link desk check [--json]`), the Link says which routes this Linux computer can offer. It
+  is read-only: it looks at the session's variables and for programs on PATH (the PATH in the plugin's own `env`
+  entries when it has one, since that is where the plugin looks), and installs and writes nothing; the only program it
+  starts is ffmpeg, for the GPU's one test frame (see *Encoding on the GPU*), which goes nowhere. When the
+  Link runs as a system service (the installer's `--computer`; its unit names the same `--home`, or none), the plugin
+  gets the service's environment, not your terminal's: no `DISPLAY` or `WAYLAND_DISPLAY` unless its `env` names them,
+  and systemd's PATH. The check reads it that way, so your own screen is `unsupported` there until you do.
+  - **The routes.** It names the desktop and its compositor (Cinnamon's Muffin, GNOME's Mutter, KDE's KWin, sway…)
+    and lists three routes, each `ready`, `needs setup`, `unsupported`, `unknown` or `off`. The state is what an agent
+    gets now: the computer's prerequisites (`machine`) and the Link's own config (`policy`) together, and each route
+    also shows both apart. No computer plugin (or a disabled one, or a config the plugin refuses at setup: any field, such
+    as a `copilot` that is not true or false or a `browser_egress` it does not know) offers nothing, so
+    every route is `off` while the computer's own readiness still shows. At level `observe` (the plugin's default) or
+    with a stop latched the screen is `watch only` and the private desk is off (starting one acts); `allow_input: false`
+    makes both `watch only`:
+    - `private`, the private desk: Xvfb, a window manager, `import` or `scrot`, `xdotool`;
+    - `screen`, your own screen: X11 under any window manager, or Wayland only on a wlroots compositor (`grim`, watch
+      only). Cinnamon, GNOME and KDE on Wayland are unsupported; a compositor it does not know, or a session whose
+      variables it cannot verify (`XDG_SESSION_TYPE` with no matching `DISPLAY`/`WAYLAND_DISPLAY`, read with the
+      plugin's own `env` entries over this shell's), is `unknown`;
+    - `greeter`, the login screen: always off. It needs root, and the check gives no recipe for it.
+  - **What comes first.** The private desk is first wherever it can run and is offered, on Cinnamon too, so an agent
+    never shares your windows, mouse or keyboard. When the config offers no route, nothing is first, and the setup line
+    says which route would be.
+  - **What is left.** It ends with the `apt install` line for what is missing, and says when the computer plugin is not
+    configured or `allow_desk` is false. The global `--home` and `--log-level` may come before `desk` too.
+  - **The encoder.** After the routes it says whether VA-API H.264 encoded its test frame on this machine (or why
+    not), and which encoder `screen.encoder` asks for; `--json` gives the same as `vaapi` and `encoder` beside the
+    routes. A config that cannot be read is an error, never the default.
 
 ### Browser desks (`"kind": "browser"`, Link v0.23.0)
 
@@ -624,6 +670,39 @@ person's desktop:
 
 ```sh
 OPENVIBE_EXPECT_X11=1 python3 plugins/computer/tests/test_native_fixture.py -v RealNativeFixtureTest
+```
+
+**More outcomes of the same window (DESK-02, a test fixture only).** `plugins/computer/tests/native_outcomes.py` writes
+one `link.desk-native-outcome@1` record for each outcome below, each on a fresh desk. A click "the owner must accept"
+is a `copilot: true` click: it waits as a proposal, as on a real machine.
+
+| `outcome` | what happens on the desk | what a measured record shows |
+|---|---|---|
+| `no_change` | a click with `receipt: true` on the window, which never changes | `changed` (the whole desk's receipt) and `window_changed: false` |
+| `pending` | a click the owner must accept; they accept after 2.5 s | `held: true` (nothing happened while it waited), then `landed_on: "fixture"` |
+| `refusal` | the owner skips the click | `answer: "skipped"`, `landed_on: null` |
+| `deadline` | nobody answers within the 1.5 s deadline; an accept comes later | `answer: "not_allowed"`, `landed_on: null` |
+| `offline` | the core goes quiet while the click waits, then comes back; an accept comes later | `answer: "local_stop"`, `answers: 1`, `windows_ended: true`, `landed_on: null` |
+| `owner_focus` | a second window, standing for the owner's work, holds the focus; the agent clicks the fixture | `focus_kept`: whether the owner's window still has the focus |
+| `accessibility` | the desk is asked for the window's name and box | `name`, `box`, `box_exact`, `box_shows_fixture`; `tree: "unsupported"` |
+
+- A click that should not run but reached the window makes the record `failed`.
+- `answers` counts what the machine answered for a click the owner must accept. More than one makes the record
+  `failed`: something ran after the first answer. After `offline` the stop has ended the window, so a late
+  accept that runs can no longer land on it. Only its second answer shows that it ran.
+- What nothing confirmed is `unknown`.
+- `window_changed` asks whether the change reaches inside the window. A window manager that focuses the window on a
+  click repaints its frame, which is a change on the desk, not in the window. A window that moved during the click
+  makes the record `unknown`.
+- The window logs where it is (`placed`) each time a window manager frames or moves it. Each outcome waits until the
+  window has stayed still for 1 s.
+- On metacity, an agent's click takes the focus (`focus_kept: false`). `xdotool getwindowgeometry` gave a box that
+  is not the window's own (`box_exact: false`), but it still shows the window.
+- A private desk runs no AT-SPI, so there is no tree of roles and states.
+- `owner_focus` uses a stand-in window on the desk: the owner's own screen is never used.
+
+```sh
+OPENVIBE_EXPECT_X11=1 python3 plugins/computer/tests/test_native_outcomes.py -v RealOutcomesTest
 ```
 
 ### Kept profiles (`"profile": "<name>"`, Link v0.24.0)
