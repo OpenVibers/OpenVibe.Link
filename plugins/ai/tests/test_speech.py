@@ -172,6 +172,21 @@ class SpeechTest(unittest.TestCase):
         self.assertEqual(r["op"], "ack", r)
         self.assertEqual(SpeechServer.seen[-1][1]["speed"], 1, "the person's speed is 1 when it is not sent")
 
+    def test_own_use_where_counts_the_speech_server(self):
+        # ai.uses.own.where (AW-03) counts every server the owner's own words go to: a finished answer read aloud goes
+        # to the speech server, so one elsewhere on the owner's network must not leave it saying "this machine".
+        caps = self.boot({"endpoint": self.chat})[0]["capabilities"]["ai"]
+        self.assertEqual(caps["uses"]["own"]["where"], "this machine")
+        caps = self.boot(self.config())[0]["capabilities"]["ai"]
+        self.assertEqual(caps["uses"]["own"]["where"], "this machine", "a speech server on loopback stays this machine")
+        caps = self.boot({"endpoint": self.chat, "speech": {"endpoint": "http://192.168.7.20:8880", "voices": ["af_heart"]}})[0]["capabilities"]["ai"]
+        self.assertIs(caps["speech"], True)
+        self.assertEqual(caps["uses"]["own"]["where"], "your network")
+        self.assertIn("your own network", caps["uses"]["own"]["says"])
+        self.assertNotIn("kokoro", caps["uses"]["own"]["models"], "the speech model answers no chat")
+        self.assertFalse(caps["uses"]["sharing"]["on"], "read-aloud never turns sharing on")
+        self.assertEqual(SpeechServer.seen, [])
+
     def test_refused_before_the_speech_server_is_contacted(self):
         self.boot(self.config())
         for value, operator, code in (

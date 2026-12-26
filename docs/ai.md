@@ -189,7 +189,8 @@ and `ai_sharing`, and `ai.uses.own.states` / `ai.uses.sharing.states` give the s
 
 `own.where` says where your prompts may go, from every model server configured for them (the endpoint and every
 `extra_endpoints` server, answering or not: a request for a model not known yet reads them again and goes to the one that
-lists it; no name lookup), and the farthest counts. It is `this machine` (loopback) or `your network` (a private or
+lists it; no name lookup) and the `speech` server below when one is set (it reads your finished answers), and the
+farthest counts. It is `this machine` (loopback) or `your network` (a private or
 link-local address, or a machine pool); a screen must not say "on this machine" unless it says `this machine`. No proxy
 is on the way: the model-server transport ignores `http_proxy`/`https_proxy` and refuses redirects, and a public address
 is refused before contact (below), so `elsewhere` is only the fallback for an address it cannot read. `own.models` are the models known when the plugin started; `sharing.models` are
@@ -269,7 +270,8 @@ It is off until you set it up, in the plugin's config:
 | `timeout_s` | `60` | how long one reading may take (5 to 300) |
 
 `describe` then says `ai.speech: true`, lists `ai.voices`, and adds the speech model to `ai.models`. The speech model
-is never offered to the network, and a chat or embedding for it is refused.
+is never offered to the network, and a chat or embedding for it is refused. The speech server counts in
+`ai.uses.own.where`, so a speech server on another machine of your network makes it `your network`.
 
 `ai` `{"model", "input": text, "voice", "speed"?}` → `{model, voice, mime_type, audio}` (base64).
 

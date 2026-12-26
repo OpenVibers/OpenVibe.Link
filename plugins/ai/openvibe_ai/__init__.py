@@ -926,6 +926,8 @@ class Ai(Plugin):
         else:
             bases = [self.endpoint] if self.endpoint else list(DEFAULT_ENDPOINTS)
             bases += [e for e in (self.cfg.get("extra_endpoints") or []) if isinstance(e, str)]
+        if self.speech:
+            bases.append(self.speech["endpoint"])   # a finished answer read aloud goes to the owner's speech server
         return max((_where(b) for b in bases), key=_WHERE_ORDER.index, default="this machine")
 
     def _answering_extra(self):
