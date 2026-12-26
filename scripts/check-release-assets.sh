@@ -58,7 +58,7 @@ runs() {
 s=$(grep -n '^OS="$(uname -s)"$' "$ROOT/install/install.sh" | cut -d: -f1)
 # shellcheck disable=SC2016
 e=$(grep -n '^if \[ "$OS" = darwin \] && \[ "$ARCH" = armv7 \]' "$ROOT/install/install.sh" | cut -d: -f1)
-[ -n "$s" ] && [ -n "$e" ] || { echo "release: install.sh's platform block was not found" >&2; exit 1; }
+if [ -z "$s" ] || [ -z "$e" ]; then echo "release: install.sh's platform block was not found" >&2; exit 1; fi
 # shellcheck disable=SC2016 # the lines are for platform.sh, which expands them
 { echo 'die() { exit 3; }'; sed -n "${s},${e}p" "$ROOT/install/install.sh"; echo 'echo "$OS $ARCH"'; } >"$T/platform.sh"
 mkdir "$T/stub"
@@ -113,7 +113,7 @@ for pair in amd64:x86_64 arm64:aarch64; do
 		v="$(dpkg-deb -f "$deb" Version)"
 		[ -z "$site" ] || [ "$v" = "$site" ] || bad "$(basename "$deb") is version $v; openvibe.link links openvibe-link_${site}_$arch.deb for $VERSION"
 		[ -n "$pkgver" ] || pkgver="$v"
-		[ "$v" = "$pkgver" ] && [ "$(basename "$deb")" = "openvibe-link_${v}_$arch.deb" ] || bad "$(basename "$deb") says Version $v"
+		if [ "$v" != "$pkgver" ] || [ "$(basename "$deb")" != "openvibe-link_${v}_$arch.deb" ]; then bad "$(basename "$deb") says Version $v"; fi
 		dpkg-deb -x "$deb" "$T/deb-$arch"
 		cmp -s "$bin" "$T/deb-$arch/usr/local/bin/openvibe-link" || bad "$(basename "$deb") does not carry openvibe-link-linux-$arch"
 		[ "$host" != "linux $arch" ] || runs "$T/deb-$arch/usr/local/bin/openvibe-link" "$(basename "$deb")"
@@ -139,7 +139,7 @@ for t in linux:amd64 linux:arm64 darwin:amd64 darwin:arm64; do
 	mkdir "$T/tar-$os-$arch"
 	tar -xzf "$DIST/$name" -C "$T/tar-$os-$arch"
 	set -- "$T/tar-$os-$arch"/*/
-	[ $# = 1 ] && [ -d "$1" ] || { bad "$name does not unpack to one folder"; continue; }
+	if [ $# != 1 ] || [ ! -d "$1" ]; then bad "$name does not unpack to one folder"; continue; fi
 	d="${1%/}"
 	# `sudo ./install.sh --local .` copies exactly these two (install/install.sh: "---- download ----").
 	cmp -s "$DIST/openvibe-link-$os-$arch" "$d/openvibe-link-$os-$arch" || bad "$name does not carry openvibe-link-$os-$arch for install.sh --local"
