@@ -309,6 +309,12 @@ You can watch your machine's screen live on openvibe.bot (**Your machines** → 
   When the screen moves, Rust's media path wins, and it always uses about a quarter less memory. The pure-Rust crypto
   backend won, and it is the build. The media path alone was raced on real recordings as well: splitting the frames,
   RTP and SRTP took 11–44% less CPU in Rust (webrtc-rs) than in Go (pion).
+- **Encoding on the GPU (plan 306, off by default).** `"screen": {"encoder": "vaapi"}` in this machine's config.json
+  makes the core start `ov-desk stream` and `ov-desk publish` with `-encoder vaapi`. ov-desk then encodes H.264 through
+  VA-API (ffmpeg's h264_vaapi on `/dev/dri/renderD128`), and uses OpenH264 where VA-API cannot run. Only the local
+  config turns it on; no network role or command can. The Link reads the setting when it starts, and an ov-desk
+  without `-encoder` ignores it. `openvibe-link desk check` encodes one test frame on the GPU and says whether VA-API
+  H.264 works on this machine, and which encoder the setting asks for.
 - **Skipping still frames (plan 306, off by default).** `"screen": {"skip_still": true}` in this machine's config.json
   makes the core start `ov-desk stream` and `ov-desk publish` with `-skip-still`: ov-desk converts only the rows that
   changed and sends a still screen 5 times a second instead of 15. Only the local config turns it on; no network role
