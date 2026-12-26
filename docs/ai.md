@@ -48,7 +48,7 @@ computer's models** for the machine on openvibe.link/machines.
 
 | key | default | meaning |
 |---|---|---|
-| `endpoint` | the first that answers above | the model server's OpenAI-compatible base, without `/v1` |
+| `endpoint` | the first that answers above | the model server's OpenAI-compatible base, without `/v1`; loopback, private or link-local only (a public host is refused before any connection) |
 | `models` | everything the server lists | the models you offer (a list) |
 | `max_tokens` | `2048` | the most one reply may be (at most 32768) |
 | `timeout_s` | `180` | how long one reply may take (at most 900) |
@@ -87,6 +87,31 @@ to the shared node and to people's own machines). Name them in the plugin's `ser
   Bot passes them on to OpenVibe.AI with the rest of the machine's status.
 - **Routing:** the `ai` command routes by model alias to that model's server; `models` narrows which of the ready ones
   are offered.
+- **You keep working (AW-03):** each `llama-server` starts under `nice -n 10`, so it and every thread it makes run
+  below the programs it shares a CPU group with, and its session group is lowered too (Linux's autogroup, where it is
+  on). There a model that answers while you work answers more slowly; your programs get the CPU first. A nice value
+  counts only inside its CPU group: with the cgroup cpu controller on (as systemd sets it up on the machine measured),
+  the installed service runs in `system.slice` and your desktop in `user.slice`, each slice gets an equal share, and
+  the model is **not** below your programs (measured below). Each running entry of `ai.serving` carries `nice`, the
+  value read from the system while it runs (never the one asked for), and `nice_scope`: `machine` when no CPU group
+  holds the server apart, so the nice counts against every program here, or `cgroup` when it counts only inside the
+  server's own group. This is the priority only: a model's memory and disk use are what **Fit** measures.
+
+  Measured by `plugins/ai/tests/test_attended.py`: a throwaway local model server (127.0.0.1 only) keeps 4 busy
+  workers while it answers your own request, and your own CPU work shares one core with them. Someone at the keyboard
+  pauses community requests, never your own; the answer carries a word only that run's local server knows; nothing
+  beyond loopback is asked.
+
+  | Platform | Where | You got, beside one model worker | Without this change |
+  |---|---|---|---|
+  | Linux x86_64 (Intel i7-10750H, 12 threads, kernel 7.0), 2026-12-22 | a test run already at nice 15 beside other work (the model held at 19) | 37% of the shared core vs 16% (2.4×) | 20% vs 20% (1.0×) |
+  | Linux x86_64 (Intel i7-10750H, 12 threads, kernel 7.0), 2026-12-23 | the plugin's `Served` and the person in two sibling cgroups (cpu controller on, both at nice 15, the model held at 19), as the installed service and your desktop are | 49% of the shared core, the model the rest (1.0×) | the same: a nice value does not cross CPU groups |
+
+  The test shares one CPU group between the person and the model; the second row is why that matters. Only the
+  platform above was measured. At nice 0 against 10 the scheduler's weights give about 9× inside one group; that is
+  arithmetic, not a measurement. `serve` runs llama.cpp's Linux builds only, so macOS and Windows have no served
+  model to measure; Linux arm64 was not measured. A model server you start yourself (`endpoint`) runs at the priority
+  you give it.
 
 ## Offer to the network
 
@@ -148,6 +173,29 @@ openvibe.link/machines shows it when the offer is on.
 router as pending until the requester is charged; a volunteer (price 0) earns kudos instead, which never expire and
 buy queue priority and a bigger free limit, never cash. Cash payouts are a separate, later switch.
 
+## Three separate things: your use, sharing, the desktop
+
+Using your own models, sharing them with the network and letting an agent use the screen or browser are three
+different choices. Turning one on never turns on another. `status.capabilities.ai` reports each one apart, as
+`ai.uses`, with a plain sentence (`says`) a screen can show as it is. Describe is read once, when the plugin starts, so
+it holds only what the configuration fixes; what own use and sharing are doing now is in every telemetry, as `ai_own`
+and `ai_sharing`, and `ai.uses.own.states` / `ai.uses.sharing.states` give the sentence for each state:
+
+| key | `on` | states (telemetry) |
+|---|---|---|
+| `own` | `true` while the plugin is here | `ai_own`: `ready`, `busy` (every slot is answering now), `offline` (no server answered the last check; a request checks again and is refused if none answers, never sent elsewhere) |
+| `sharing` | `offer.enabled` only | `ai_sharing`: `off`, `ready`, `closed` (outside its hours), `paused` (the machine is in use), `offline`, `waiting` (a pool) |
+| `desktop` | always `false` | `separate` (in describe): this plugin never grants the screen, keyboard, files or browser; the computer plugin has its own permission |
+
+`own.where` says where your prompts may go, from every model server configured for them (the endpoint and every
+`extra_endpoints` server, answering or not: a request for a model not known yet reads them again and goes to the one that
+lists it; no name lookup), and the farthest counts. It is `this machine` (loopback) or `your network` (a private or
+link-local address, or a machine pool); a screen must not say "on this machine" unless it says `this machine`. No proxy
+is on the way: the model-server transport ignores `http_proxy`/`https_proxy` and refuses redirects, and a public address
+is refused before contact (below), so `elsewhere` is only the fallback for an address it cannot read. `own.models` are the models known when the plugin started; `sharing.models` are
+only the ones offered (empty while sharing is off). Every state comes from what was observed: a server that answered,
+replies running now, the clock and the busy check. Nothing in `ai.uses` is a switch: it changes nothing on the machine.
+
 ## Where your models answer
 
 Once "Let my AI use this computer's models" is on for the machine, on openvibe.link/machines:
@@ -172,7 +220,8 @@ When the machine is off or its model server is down, the request fails and says 
 - At most 200 messages of 64 KB each. A model the machine does not offer is refused (`bad_value`), and so is a request
   while another runs (`not_ready`).
 - When no model server answers, the command is `not_ready` and `describe` says `ai.ready: false`.
-- Its telemetry (Link v0.29.0) says whether a model is answering now (`ai_busy`). Once one has answered, it also gives
+- Its telemetry (Link v0.29.0) says whether a model is answering now (`ai_busy`), and what own use and sharing are doing
+  now (`ai_own`, `ai_sharing`, the states of `ai.uses` above). Once one has answered, it also gives
   how fast the last model answered here (`ai_model`, `ai_tokens_per_s`): the reply's tokens over the whole answer's
   time, averaged with the earlier answers, the latest counting most. openvibe.link/machines shows it beside the models.
   Only a current measurement is shown (ai plugin, AW-03): a speed goes after 15 minutes without a new answer, when its
@@ -196,7 +245,12 @@ says `ai.embed: true`. OpenVibe.AI uses it to run embeddings on the shared node 
 `{"image": base64}` (a data URL is fine; at most 2 MB, 8 images per request) for a model that embeds images, such as CLIP.
 `extra_endpoints` (at most 4 bases) names more OpenAI-compatible servers on the machine, each answering the models it
 lists: Vision's CLIP server (`npm run clip-server` in OpenVibe.Vision, `http://127.0.0.1:7997`) beside Ollama gives
-`clip-vit-b-32`, and its requests go to it even while Ollama is down.
+`clip-vit-b-32`, and its requests go to it even while Ollama is down. Both `endpoint` and `extra_endpoints` must be on
+this machine's own network (loopback, private or link-local); a public address is refused before contact, never tried
+as an external fallback. Discovery, chat and embeddings never follow a redirect or proxy off an approved local server
+(a redirect is refused) while model/build downloads keep their separate provisioning transport. The whole config is
+validated before any setting or readiness changes, so a refused config leaves the accepted one in place. Turning on an
+own model never turns on the network offer, and the desktop/browser plugins have separate controls and permissions.
 
 ## Machine pools (Linux)
 
