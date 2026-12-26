@@ -313,6 +313,8 @@ GUIDE_SHOW_JS = r"""((selector, why, style, deadline) => {
     const img = slotImg();
     return img ? (img.currentSrc || img.src || null) : null;
   };
+  const fresh = (o) => Array.from(o.files || []).some((x) => !(base.get(o) || []).includes(x));
+  const othersFresh = () => Array.from(doc.querySelectorAll('input[type=file]')).filter((o) => o !== field && fresh(o)).length;
   const size = (file, ms) => new Promise((done) => {
     const timer = setTimeout(() => done({ slow: true }), ms);
     createImageBitmap(file).then((b) => { const s = { width: b.width, height: b.height }; b.close(); clearTimeout(timer); done(s); },
@@ -324,21 +326,21 @@ GUIDE_SHOW_JS = r"""((selector, why, style, deadline) => {
     const seq = ++g.seq;
     if (!live || !field.isConnected) { g.stop(); return { found: false }; }
     if (signedIn()) return { found: false, sign_in: true };
-    const fresh = (o) => Array.from(o.files || []).some((x) => !(base.get(o) || []).includes(x));
     if (isFile) {
       for (let round = 0; round < 3; round++) {
         const file = current();
         g.checked = file;
-        // Read with the slot's own file: whether another slot took a new one and whether this one did, since the guide began.
-        const others = Array.from(doc.querySelectorAll('input[type=file]')).filter((o) => o !== field && fresh(o)).length;
-        const slot = { seq, found: true, kind: 'file', others_changed: others, own_changed: fresh(field) };
-        if (!file) return Object.assign(slot, { has_file: false });
-        if (!/^image\//.test(file.type || '')) return Object.assign(slot, { has_file: true, is_image: false });
+        // Read with the slot's own file, as it is when the answer is given (after a picture's decode, which the person
+        // may spend putting a file in another slot): whether another slot took a new one and whether this one did,
+        // since the guide began. The words are painted only while the other slots still read so (g.say).
+        const slot = () => { g.others = othersFresh(); return { seq, found: true, kind: 'file', others_changed: g.others, own_changed: fresh(field) }; };
+        if (!file) return Object.assign(slot(), { has_file: false });
+        if (!/^image\//.test(file.type || '')) return Object.assign(slot(), { has_file: true, is_image: false });
         const s = await size(file, ms);
         if (!live || window.__ovGuide !== g || !field.isConnected) return { found: false };
         if (signedIn()) return { found: false, sign_in: true };
         if (current() !== file) continue;   // the person chose another file while this one was read: read that one
-        return Object.assign(slot, { has_file: true, is_image: true }, s);
+        return Object.assign(slot(), { has_file: true, is_image: true }, s);
       }
       g.checked = undefined;
       return { seq, found: true, kind: 'file', changing: true };
@@ -358,10 +360,11 @@ GUIDE_SHOW_JS = r"""((selector, why, style, deadline) => {
     const value = 'value' in field ? String(field.value || '') : (field.isContentEditable ? field.textContent || '' : '');
     return { seq, found: true, kind: 'text', has_value: value.trim().length > 0 };
   };
-  // The words and the colour of a check's state, only while that check is the newest and its file still in the slot.
+  // The words and the colour of a check's state, only while that check is the newest, its file still in the slot and
+  // the other file slots as it read them.
   g.say = (seq, state, text) => {
     if (!live || window.__ovGuide !== g) return 'gone';
-    if (seq !== g.seq || current() !== g.checked) return 'stale';
+    if (seq !== g.seq || current() !== g.checked || (isFile && othersFresh() !== g.others)) return 'stale';
     box.className = 'box' + (state === 'ready' ? ' ready' : (state === 'waiting' || state === 'checking' ? '' : ' wrong'));
     say.textContent = text || why;
     return 'ok';

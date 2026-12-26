@@ -1489,6 +1489,9 @@ class Browser:
         held = self._guide_sign_in(None, g, GUIDE_FIELD_JS)
         if held is self.GUIDE_BUSY:
             return {"state": "checking", "say": GUIDE_CHECKING}
+        if held is None:   # the tree could not be read: an unchecked field is never read, the guide ends
+            self._guide_drop(g)
+            return guide_verdict(None, None)
         if held:
             self._guide_drop(g)
             return guide_verdict({"sign_in": True}, None)

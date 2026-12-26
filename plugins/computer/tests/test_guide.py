@@ -207,6 +207,28 @@ class StaleAnswerTest(unittest.TestCase):
         self.assertEqual(shows, [False], "only the lookup ran: an unread tree is not a clean one, so nothing was shown")
         self.assertIsNone(b._guide)
 
+    def test_a_field_whose_tree_cannot_be_read_is_never_read(self):
+        # The check asks the browser's own tree again for a sign-in (a closed shadow root, a frame); when that tree cannot
+        # be read, the field is not known to be clean: the guide ends and the field's state is never read.
+        sent = []
+
+        def call(method, params=None, session=True, timeout_s=None, *, target_session=None):
+            expression = (params or {}).get("expression")
+            sent.append(expression if method == "Runtime.evaluate" else method)
+            if expression == GUIDE_FIELD_JS:
+                return {"result": {"objectId": "field"}}
+            if method == "DOM.describeNode":
+                raise BrowserError("bad_value", "DOM.describeNode: Could not find node")
+            return {"result": {"value": True}}
+        b = Browser.__new__(Browser)
+        b._guide = {"session": "s", "world": 7, "expect": SQUARE}
+        b.call = call
+        self.assertEqual(b.guide_check()["state"], "gone")
+        self.assertFalse([e for e in sent if isinstance(e, str) and e.startswith(GUIDE_CHECK_JS.split("%")[0])],
+                         "the field was not read: %r" % sent)
+        self.assertEqual(sent[-1], GUIDE_END_JS, "the outline was taken away")
+        self.assertIsNone(b._guide)
+
     def test_no_guide_and_no_browser_needed(self):
         b = Browser.__new__(Browser)
         self.assertEqual(b.guide_check()["state"], "gone")
@@ -315,6 +337,8 @@ class SignInTreeTest(unittest.TestCase):
 
 
 class GuidingBrowser(FakeBrowser):
+    extra_args = ()   # a task's origins set a proxy on it (Computer._set_task_origins)
+
     def guide(self, selector, why, expect=None):
         self.calls.append(("guide", selector, why, expect))
         return {"state": "waiting", "say": None, "selector": selector}
@@ -375,6 +399,23 @@ class GuideCommandTest(unittest.TestCase):
         self.assertEqual(len(self.made), 1, "after close, no new browser")
         self.assertEqual([c[0] for c in self.made[0].calls], ["guide", "close"],
                          "nothing was asked of the closed browser")
+
+    def test_a_task_bound_to_other_origins_never_reads_or_ends_the_guide(self):
+        # A browser scoped to one task's origins is that task's: another task, restricted to another site, is never
+        # given its guide's state (whether the field is filled, an image's size), nor ends it.
+        self.boot("ask")
+        mine, theirs = ["https://a.example"], ["https://b.example"]
+        self.assertEqual(self.cmd({"action": "guide", "selector": "#avatar", "why": "Choose your profile photo",
+                                   "origins": mine})["data"]["state"], "waiting")
+        b = self.made[0]
+        self.addCleanup(b.task_egress.stop)
+        self.assertEqual(self.cmd({"action": "guide_check", "origins": theirs})["data"]["state"], "gone")
+        self.assertEqual(self.cmd({"action": "guide_end", "origins": theirs})["data"], {"done": True, "was_shown": False})
+        self.assertEqual([c[0] for c in b.calls], ["guide"], "nothing of the guide was read or ended for the other task")
+        self.assertEqual(len(self.made), 1, "and no browser was started for it")
+        self.assertEqual(self.cmd({"action": "guide_check", "origins": mine})["data"]["state"], "ready", "its own task still checks")
+        self.assertEqual(self.cmd({"action": "guide_end", "origins": mine})["data"], {"done": True, "was_shown": True})
+        self.assertEqual([c[0] for c in b.calls], ["guide", "guide_check", "guide_end"])
 
     def test_what_it_refuses_before_any_browser_starts(self):
         self.boot("ask")
@@ -588,6 +629,37 @@ class RealGuideTest(unittest.TestCase):
         self.assertEqual(b.guide_check()["state"], "wrong_crop")
         self.put("#avatar", self.files["square"])
         self.assertEqual(b.guide_check()["state"], "ready")
+
+    def cover_during_decode(self, path):
+        """While the outlined slot's picture is read, the person puts the file at path in the cover slot instead."""
+        with open(path, "rb") as f:
+            data = list(f.read())
+        self.assertTrue(self.world("""(() => { const file = new File([new Uint8Array(%s)], 'cover.png', { type: 'image/png' });
+            const real = createImageBitmap;
+            globalThis.createImageBitmap = (f) => { globalThis.createImageBitmap = real;
+              const dt = new DataTransfer(); dt.items.add(file); document.querySelector('#cover').files = dt.files; return real(f); };
+            return true; })()""" % json.dumps(data)))
+
+    def test_a_replacement_put_in_another_slot_while_the_old_picture_is_read_is_caught(self):
+        b = self.open()
+        self.put("#avatar", self.files["square"])   # the avatar already held a fitting picture before the guide
+        b.guide("#avatar", "Choose your new profile photo", SQUARE)
+        self.cover_during_decode(self.files["square"])   # its replacement goes to the cover while the old one is read
+        out = b.guide_check()
+        self.assertEqual(out["state"], "other_slot", "the old picture is not reported ready over a wrong slot: %r" % out)
+        self.assertEqual(self.geometry()["cls"], "box wrong")
+
+    def test_an_answer_is_not_painted_once_another_slot_changed_since_it_was_read(self):
+        b = self.open()
+        self.put("#avatar", self.files["square"])
+        b.guide("#avatar", "Choose your new profile photo", SQUARE)
+        got = self.world("""(async () => { const a = await g.check(3000);
+            const dt = new DataTransfer(); dt.items.add(new File(['x'], 'c.png', { type: 'image/png' }));
+            document.querySelector('#cover').files = dt.files;
+            return [a.others_changed, g.say(a.seq, 'ready', 'for slots that changed since'), g.words.textContent]; })()""")
+        self.assertEqual(got[:2], [0, "stale"], "the ready read before the cover changed is not shown")
+        self.assertNotEqual(got[2], "for slots that changed since")
+        self.assertEqual(b.guide_check()["state"], "other_slot", "read again, it is caught")
 
     def swap_during_decode(self, width, height):
         """While the slot's picture is read, the person picks another one (made here, width × height)."""

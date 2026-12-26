@@ -112,8 +112,8 @@ latch, never this computer.
 
 `probe`, `fs`, `input`, `screen` and `browser` take only the fields they read: those in the table, `desk` on `screen`,
 `input` and `browser`, plus `find` (`screen`), `target`, `receipt`, `copilot` and `seq` (`input`), and `copilot`,
-`page_check`'s, a routine's (`routine`, `inputs`, `resume`, `confirm`), the saved sign-ins' and the blind fill's fields
-(`browser`). Any other field, a misspelled one too, is refused with
+`page_check`'s, a routine's (`routine`, `inputs`, `resume`, `confirm`), a guide's (`why`, `expect`), the saved sign-ins'
+and the blind fill's fields (`browser`). Any other field, a misspelled one too, is refused with
 `bad_value` naming it, before the owner is asked or anything runs; it is never ignored.
 A computer action used from another machine (`machine_use`, scope `computer`) may still carry `level` in its data: the
 sending Link moves it beside the data, where the target checks it against its own level, and never passes it to the
@@ -395,10 +395,13 @@ the approval also shows what xdotool is given when it differs ("press cmd+enter 
     `not_image`, `unreadable` (an image file this browser cannot open, so it is never `ready`), `other_slot` (a file
     went into, or replaced one in, another file field while the outlined slot is empty or still holds what it held
     when the guide began, so an earlier picture there is never taken for the new one) or `gone` (the page changed). An answer is only shown for the
-    file it was read from: when the person picks another file while one is read, the new one is read.
+    file it was read from: when the person picks another file while one is read, the new one is read. The other file
+    fields are read as they are when the answer is given (after the picture is read) and must still be so when it is
+    shown, so a file put in another slot meanwhile is never painted over with `ready`.
   - **Ending it.** `guide_end` takes the outline away. When the field leaves the page the outline goes with it and the
     check answers `gone`; a refused new `guide` leaves the earlier one as it was; closing the browser ends it, and
-    `guide_check`/`guide_end` never start a browser.
+    `guide_check`/`guide_end` never start a browser. A task bound to other `origins` than the browser's is not given its
+    guide: its `guide_check` answers `gone` and its `guide_end` `was_shown: false`, nothing read or ended.
   - **Its tab.** A `guide` is drawn on the tab its command is bound to (the `tab` it names, else the agent's tab in
     front). `guide_check` and `guide_end` read that tab's own page, even when a popup came forward meanwhile, and their
     answer's `tab` names it; one that names another tab is refused with `not_ready` and leaves the guide as it was.
@@ -410,7 +413,8 @@ the approval also shows what xdotool is given when it differs ("press cmd+enter 
     and anything holding a frame from another site, which cannot be looked into: sign-ins are handed over whole, not
     guided. That holds for the whole guide: when the page later turns the outlined field into one (a reused input) or
     puts one under it, the outline goes at once and the next check answers `gone` ("The page made this a sign-in or
-    code field") without reading whether anything was typed there. A box to tick is `ready` only once it is ticked.
+    code field") without reading whether anything was typed there. When the browser's tree of the field cannot be read
+    at a check, the field is not known to be clean: the guide ends the same way (`gone`). A box to tick is `ready` only once it is ticked.
   - **A busy page.** A `guide` the page holds past the wait is answered `expired` ("guide again") and is never drawn
     later: the guide shown before stays as it was.
   - **Levels.** Guiding draws but does not act on the site, so it runs at every level without an approval. The core

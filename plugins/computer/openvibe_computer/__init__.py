@@ -294,8 +294,8 @@ SHARED_DESK_KINDS = frozenset({"screen", "input", "browser"})
 # checked further, asked about or run, never ignored: a misspelled "max_widht", an "offest" or a "copilot" on a kind
 # that has none would otherwise run with the default the caller meant to change. OpenVibe.Bot's bot.command@1 takes a
 # subset of each (browser's routine, inputs, resume and confirm too, plan item 310); the rest (find, target, receipt,
-# copilot, input's seq, page_check's, the profile and blind-fill fields, browser's tab) are this plugin's own, sent by
-# the core or a local caller. A routine's "from" is not one: it is refused here like any other unknown field.
+# copilot, input's seq, page_check's, the profile and blind-fill fields, browser's tab, a guide's why and expect) are
+# this plugin's own, sent by the core or a local caller. A routine's "from" is not one: it is refused here like any other unknown field.
 KNOWN_FIELDS = {
     "probe": frozenset({"target", "timeout_s"}),
     "fs": frozenset({"op", "path", "offset", "length", "content_b64", "mode"}),
@@ -304,7 +304,7 @@ KNOWN_FIELDS = {
                         "seq"}),
     "browser": frozenset({"action", "url", "origins", "selector", "text", "key", "max_width", "widths", "themes", "shots",
                           "profile", "site", "request_id", "origin", "username", "password", "code", "submit",
-                          "copilot", "desk", "tab", "routine", "inputs", "resume", "confirm"}),
+                          "copilot", "desk", "tab", "routine", "inputs", "resume", "confirm", "why", "expect"}),
 }
 
 
@@ -3175,7 +3175,10 @@ class Computer(Plugin):
                 # These never start a browser: after a close (or before any guide) there is no outline to check or end.
                 with self.mu:
                     b = self.desk_browsers.get(desk) if env else self.browser
-                if b is None or not b.alive() or getattr(b, "retired", False):
+                # A browser scoped to other origins is another task's, as browser() and _desk_browser() hold: its guide
+                # (the field's state, an image's size) is not this task's to read or end.
+                if (b is None or not b.alive() or getattr(b, "retired", False)
+                        or (origins is not None and getattr(b, "allowed_origins", None) != tuple(origins))):
                     return guide_verdict(None, None) if action == "guide_check" else {"done": True, "was_shown": False}
             else:
                 b = browser()
