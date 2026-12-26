@@ -103,7 +103,7 @@ latch, never this computer.
 
 | kind     | value                                                                                         | answer (`ack.data`) |
 |----------|-----------------------------------------------------------------------------------------------|---------------------|
-| `exec`   | `argv` (a program and its arguments: never a shell line), `cwd`, `timeout_s`, `stdin` (≤ 64 KB), `desk`, `detach` (Link v0.26.0: see "Programs on a desk") | `exit_code`, `stdout`, `stderr` (each cut at `max_output_bytes`), `truncated`, `timed_out`, `duration_ms`; detached: `started`, `pid`, `desk` |
+| `exec`   | `argv` (a program and its arguments, 1 to 64 non-empty strings of at most 4096 characters: never a shell line), `cwd` (an absolute folder as written: no `~`, no relative name), `timeout_s` (a whole number, 1 to 600), `stdin` (at most 64 KB: 65,536 bytes once encoded as UTF-8), `desk` (`main`, `private` or `desk-<name>`), `detach` (true or false) (Link v0.26.0: see "Programs on a desk"). These are `bot.command@1`'s fields, checked as OpenVibe.Bot checks them, each one before an approval is asked; a wrong one, a null, or any other field (`timeout` too) is refused with `bad_value`, never ignored. Link refuses beyond the contract only what no program can take: a NUL byte or a lone surrogate (a JSON `\ud800`, not UTF-8 text) in `argv` or `cwd`, a `cwd` not absolute as written, and `stdin` over 65,536 bytes (the contract counts characters, so accented text or emoji reaches the limit sooner) | `exit_code`, `stdout`, `stderr` (each cut at `max_output_bytes`), `truncated`, `timed_out`, `duration_ms`; detached: `started`, `pid`, `desk` |
 | `fs`     | `op` `list` / `stat` / `read` (`offset`, `length`) / `write` (`content_b64`, `mode` `create`, `overwrite` or `append`) / `mkdir`, and an absolute `path` | `entries` (≤ 1000), the stat, `content_b64` (≤ `max_read_bytes`), `written`, `created` |
 | `probe`  | `target`: `http(s)://…` (one GET, no redirect followed) or `tcp://host:port`; `timeout_s` | `status`, `content_type`, `etag`, `last_modified`, `body` (≤ 64 KB), `ms`; or `open`, `ms` |
 | `screen` | `max_width` (default 1280)                                                                    | `format` (`jpeg` with Pillow, else `png` ≤ 300 KB), `width`, `height`, `content_b64`; on a desk also `frame` (`seq`, `changed`, `blank`) |
@@ -346,7 +346,11 @@ at `ask` (the approval says exactly what it would do: "click at 640, 360 of a 12
 saw (`width` × `height`), scaled to your real screen. It uses `xdotool` on an X11 session and `cliclick` on macOS
 (`brew install cliclick`; no scrolling there); Wayland has no general input tool yet, so it is not offered there. Typed
 text and keys are passed to the tool as arguments, never through a shell, and `keys` takes only letters, digits, `+`,
-`-` and `_`.
+`-` and `_`. Each part of `keys` must name a key (a letter or digit, `Return`/`enter`, `Tab`, `Escape`, `BackSpace`,
+`Delete`, arrows, `Home`, `End`, `page_up`, `F1`–`F24`, `space`, `minus`, `plus` and the like) after modifiers (`ctrl`,
+`alt`/`option`, `shift`, `super`/`cmd`/`meta`/`win`); any other word, such as `Hello` or `12`, is refused before the
+approval is asked, on X11 (xdotool would skip it or read it as a raw keycode), on macOS and on a browser desk's page. Text is `type`. On X11
+the approval also shows what xdotool is given when it differs ("press cmd+enter (super+Return)").
 
 **The browser** (`browser`) is a Chromium-family browser (Chromium, Chrome, Edge or Brave) the agent drives:
 - **Its own profile.** It runs in a folder of its own (`browser_profile`, by default `~/.local/share/openvibe-link/browser`; on Windows `%LOCALAPPDATA%\openvibe-link\browser`), so the agent never sees the sessions of your own browser unless you point it at one. Sign it in to a site yourself (`browser_headless: false` shows its window) if you want the agent to work there as you.
