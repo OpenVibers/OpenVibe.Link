@@ -87,8 +87,7 @@ class WalkBudgetTest(unittest.TestCase):
         fake = types.SimpleNamespace(
             STATE_FOCUSED="focused", ROLE_PASSWORD_TEXT="password",
             Registry=types.SimpleNamespace(getDesktop=lambda _i: tree))
-        # The Linux AT-SPI walk is the one under test: on a Windows or macOS runner the probe would otherwise ask that
-        # platform's own accessibility API (PowerShell UI Automation answers "no" on a CI desktop) and never walk.
+        # The AT-SPI walk is the Linux probe: pin the platform, or on Windows the real UI Automation probe answers.
         with mock.patch.dict(sys.modules, {"pyatspi": fake}), mock.patch.object(curtain.sys, "platform", "linux"):
             got = _password_field_focused(budget_s=3600.0, max_nodes=10, clock=lambda: 0.0)
         self.assertIsNone(got, "ran out of budget must be unsure (None), never a false clear")
