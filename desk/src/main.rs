@@ -16,6 +16,7 @@ mod browser;
 mod keys;
 mod publish;
 mod serve;
+mod shots;
 mod stream;
 mod vaapi;
 mod yuv;
@@ -25,6 +26,7 @@ use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: ov-desk desk-display WIDTH HEIGHT APPS_JSON
        ov-desk stream [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500] [-seconds 0] [-skip-still] [-encoder openh264|vaapi]
+       ov-desk shots [-display :0] [-idle-seconds 60]
        ov-desk bench [-display :0] [-seconds 10] [-fps 30] [-width 0] [-moves 2000]
        ov-desk bench-h264 [-display :0] [-seconds 10] [-fps 15] [-skip-still] [-encoder openh264|vaapi]
 ";
@@ -154,6 +156,7 @@ fn main() {
         Some("bench") => bench(&args[2..]),
         Some("bench-h264") => bench_h264(&args[2..]),
         Some("shot") => shot(&args[2..]),
+        Some("shots") => shots::run(&args[2..]),
         Some("stream") => match stream::run(&stream::Options::parse(&args[2..])) { Ok(()) => 0, Err(e) => { eprintln!("ov-desk stream: {e}"); 1 } },
         Some("browser") => browser::run(&args[2..]),
         Some("publish") => match publish::Options::parse(&args[2..]).and_then(publish::run) { Ok(c) => c, Err(e) => { eprintln!("ov-desk publish: {e}"); 1 } },

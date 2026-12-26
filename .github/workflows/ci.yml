@@ -48,6 +48,8 @@ jobs:
         with:
           node-version: "22"
       - run: node --test internal/skills/skill_runner.test.js
+      # The window's roles in the real panel.js against a stand-in DOM (states in words, newest answer, Link down).
+      - run: node --test internal/panel/panel.test.js
       # A job's private root holds /usr only: put the runner's Node.js where the root sandbox test below can see it.
       - run: sudo install -m 0755 "$(command -v node)" /usr/local/bin/node
       - run: go test -race -count=1 ./...
@@ -82,6 +84,9 @@ jobs:
           grep -q 'VA-API unavailable' /tmp/fallback.log && test "$(stat -c %s /tmp/fallback.h264)" -gt 1000
           desk/target/release/ov-desk bench-h264 -display :93 -seconds 2 -encoder vaapi -vaapi-device /nonexistent | tee /tmp/h264.json
           grep -q '"encoder":"openh264"' /tmp/h264.json
+          # Many screenshots from one process: two requests on one pipe, two pictures back.
+          printf '{"id":1,"max_width":640}\n{"id":2,"max_width":320}\n' | desk/target/release/ov-desk shots -display :93 > /tmp/shots.json
+          grep -q '"ready":true' /tmp/shots.json && test "$(grep -c '"ok":true' /tmp/shots.json)" = 2
           kill %1
       # The tray's desktop notifications, against a fake notification server on a private session bus.
       - name: tray notifications (private D-Bus)
@@ -185,7 +190,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        # macOS machines are few and shared by every repository: a change waited hours for its two macOS jobs with all
+        # else green (12-25). They run on main after each merge and on a release's own change; Windows runs on every one.
+        os: ${{ fromJSON((github.event_name != 'pull_request' || startsWith(github.head_ref, 'release/')) && '["macos-latest", "windows-latest"]' || '["windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -225,7 +232,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.9", "3.11", "3.12", "3.13"]
+        # The oldest and 3.11 (it carries the browser and desk steps below) on a change; every version on main and on a release's own change.
+        python: ${{ fromJSON((github.event_name != 'pull_request' || startsWith(github.head_ref, 'release/')) && '["3.9", "3.11", "3.12", "3.13"]' || '["3.9", "3.11"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -281,7 +289,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: ${{ fromJSON((github.event_name != 'pull_request' || startsWith(github.head_ref, 'release/')) && '["windows-latest", "macos-latest"]' || '["windows-latest"]') }}   # as go-other-os
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
