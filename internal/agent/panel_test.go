@@ -5,6 +5,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -16,7 +17,10 @@ import (
 	"github.com/OpenVibers/OpenVibe.Link/internal/connect"
 	"github.com/OpenVibers/OpenVibe.Link/internal/localctl"
 	"github.com/OpenVibers/OpenVibe.Link/internal/panel"
+	"github.com/OpenVibers/OpenVibe.Link/internal/plugins"
 	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
+	"github.com/OpenVibers/OpenVibe.Link/internal/safety"
+	"github.com/OpenVibers/OpenVibe.Link/internal/worker"
 )
 
 func panelTestNode(t *testing.T, paths config.Paths) *Agent {
@@ -157,6 +161,305 @@ func TestPanelStateComesFromTheNode(t *testing.T) {
 	for _, absent := range []string{`"devices"`, `"gpu"`, `"earnings_today"`} {
 		if strings.Contains(string(b), absent) {
 			t.Fatalf("%s was invented: %s", absent, b)
+		}
+	}
+}
+
+// The window shows each role the owner picked on the hub as one of five distinct states, and says "on" only for what
+// is verified ready here now: an assigned role with nothing set up here, a set-up driver that is not ready, a paused
+// computer and a role list the hub may since have changed each say so instead of claiming the role is on.
+func TestPanelStateShowsTheRolesAndWhetherTheyAreOnHere(t *testing.T) {
+	dir, err := os.MkdirTemp("", "ovp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	n := panelTestNode(t, config.HomePaths(dir))
+	if roles := n.panelState().Roles; len(roles) != 0 {
+		t.Fatalf("roles shown before the hub sent any: %+v", roles)
+	}
+	desk := config.PluginConfig{Name: "computer", Config: map[string]any{"allow_desk": true}}
+	ai := config.PluginConfig{Name: "ai"}
+	robot := config.PluginConfig{Name: "dryrun"}
+	computerReady := PluginStatus{Name: "computer", State: plugins.StateReady, Capabilities: map[string]any{"desk": map[string]any{}}}
+	computerNoDesk := PluginStatus{Name: "computer", State: plugins.StateReady, Capabilities: map[string]any{"files": true}}
+	aiReady := PluginStatus{Name: "ai", State: plugins.StateReady, Capabilities: map[string]any{"ai": map[string]any{"ready": true}}}
+	aiNoModel := PluginStatus{Name: "ai", State: plugins.StateReady, Capabilities: map[string]any{"ai": map[string]any{"ready": false}}}
+	robotReady := PluginStatus{Name: "dryrun", State: plugins.StateReady, Capabilities: map[string]any{"drive": map[string]any{}}}
+	robotDown := PluginStatus{Name: "dryrun", State: plugins.StateDown}
+	paused := safety.LatchState{Local: true}
+
+	type role struct{ state, note string }
+	cases := []struct {
+		name     string
+		role     string
+		cfg      []config.PluginConfig
+		worker   string // "", "enabled", "running"
+		plugins  []PluginStatus
+		latch    safety.LatchState
+		offline  bool
+		want     role
+		lastKnow bool
+	}{
+		{name: "worker off in the settings", role: RoleCodesWorker, want: role{"off", "Off in this computer's settings"}},
+		{name: "worker set up but no sandbox", role: RoleCodesWorker, worker: "enabled",
+			want: role{"configured", "Set up here, but jobs cannot run safely in a sandbox here"}},
+		{name: "worker running", role: RoleCodesWorker, worker: "running", want: role{"on", "On here"}},
+		{name: "worker running, paused", role: RoleCodesWorker, worker: "running", latch: paused,
+			want: role{"off", "Paused on this computer: nothing runs until you resume"}},
+		{name: "desks: no desk host", role: RoleDesksHost, want: role{"assigned", "No desk host is set up on this computer"}},
+		{name: "desks: the computer plugin is starting", role: RoleDesksHost, cfg: []config.PluginConfig{desk},
+			plugins: []PluginStatus{{Name: "computer", State: plugins.StateStarting}},
+			want:    role{"configured", "Set up here, but the driver is starting"}},
+		{name: "desks: no plugin running at all", role: RoleDesksHost, cfg: []config.PluginConfig{desk},
+			want: role{"configured", "Set up here, but the desk host is not ready"}},
+		{name: "desks: ready without desks", role: RoleDesksHost, cfg: []config.PluginConfig{desk}, plugins: []PluginStatus{computerNoDesk},
+			want: role{"configured", "Set up here, but the desk host is not ready"}},
+		{name: "desks: ready with desks", role: RoleDesksHost, cfg: []config.PluginConfig{desk}, plugins: []PluginStatus{computerReady},
+			want: role{"on", "On here"}},
+		{name: "desks: ready, paused", role: RoleDesksHost, cfg: []config.PluginConfig{desk}, plugins: []PluginStatus{computerReady}, latch: paused,
+			want: role{"off", "Paused on this computer: nothing runs until you resume"}},
+		{name: "ai: no model server", role: RoleAIHost, want: role{"assigned", "No model server is set up on this computer"}},
+		{name: "ai: no model ready", role: RoleAIHost, cfg: []config.PluginConfig{ai}, plugins: []PluginStatus{aiNoModel},
+			want: role{"configured", "Set up here, but the model server has no model ready"}},
+		{name: "ai: ready", role: RoleAIHost, cfg: []config.PluginConfig{ai}, plugins: []PluginStatus{aiReady}, want: role{"on", "On here"}},
+		{name: "robot: no driver", role: RoleBotRobot, want: role{"assigned", "No robot driver is set up on this computer"}},
+		{name: "robot: only the computer plugin", role: RoleBotRobot, cfg: []config.PluginConfig{desk}, plugins: []PluginStatus{computerReady},
+			want: role{"assigned", "No robot driver is set up on this computer"}},
+		{name: "robot: driver down", role: RoleBotRobot, cfg: []config.PluginConfig{robot}, plugins: []PluginStatus{robotDown},
+			want: role{"configured", "Set up here, but the driver is down"}},
+		{name: "robot: driver ready", role: RoleBotRobot, cfg: []config.PluginConfig{robot}, plugins: []PluginStatus{robotReady},
+			want: role{"on", "On here"}},
+		{name: "robot: driver ready, paused", role: RoleBotRobot, cfg: []config.PluginConfig{robot}, plugins: []PluginStatus{robotReady}, latch: paused,
+			want: role{"off", "Paused on this computer: nothing runs until you resume"}},
+		{name: "robot: driver ready, stopped from Bot", role: RoleBotRobot, cfg: []config.PluginConfig{robot}, plugins: []PluginStatus{robotReady},
+			latch: safety.LatchState{Remote: true}, want: role{"off", "Stopped from OpenVibe.Bot: nothing runs until it is cleared there"}},
+		{name: "robot: nothing set up, paused", role: RoleBotRobot, latch: paused,
+			want: role{"assigned", "No robot driver is set up on this computer"}},
+		{name: "an unknown role", role: "nope.nope", want: role{"unknown", "This version of Link does not know this role"}},
+		{name: "hub link down", role: RoleBotRobot, cfg: []config.PluginConfig{robot}, plugins: []PluginStatus{robotReady}, offline: true,
+			want: role{"unknown", "Not connected to OpenVibe.Network: this is the last role list it sent"}, lastKnow: true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			n.opt.Config.Plugins = c.cfg
+			n.opt.Config.Worker.Enabled = c.worker != ""
+			var w *worker.Worker
+			if c.worker == "running" {
+				w = worker.New(n.opt.Config.Worker, func(protocol.Message) {}, n.log)
+			}
+			n.mu.Lock()
+			n.roles, n.configured, n.worker = []string{c.role}, !c.offline, w
+			n.mu.Unlock()
+			st := n.Status()
+			st.Plugins, st.Latch = c.plugins, c.latch
+			// The computer plugin has said its level (a desk host's role waits for it: TestPanelDeskRoleWaitsForTheComputersLevel).
+			st.Telemetry.Sensors = map[string]any{"computer_level": "ask"}
+			got := n.panelRoles(st)
+			n.mu.Lock()
+			n.worker = nil
+			n.mu.Unlock()
+			if len(got) != 1 {
+				t.Fatalf("roles: %+v", got)
+			}
+			r := got[0]
+			if r.ID != c.role || r.State != c.want.state || r.Note != c.want.note || r.On != (c.want.state == panel.RoleOn) || r.LastKnown != c.lastKnow {
+				t.Fatalf("got %+v\nwant state %q note %q last_known %v", r, c.want.state, c.want.note, c.lastKnow)
+			}
+		})
+	}
+
+	// Through the window's own state: the hub's order is kept, the pause and the link are the Agent's real ones.
+	n.opt.Config.Plugins, n.opt.Config.Worker.Enabled = []config.PluginConfig{desk}, false
+	n.mu.Lock()
+	n.roles, n.configured = []string{RoleDesksHost, RoleCodesWorker, RoleBotRobot}, true
+	n.mu.Unlock()
+	states := func() []string {
+		out := []string{}
+		for _, r := range n.panelState().Roles {
+			out = append(out, r.ID+"="+r.State)
+		}
+		return out
+	}
+	// No plugin has described itself in this test: the desk host is set up but not verified ready, so not "on".
+	if got, want := states(), []string{"desks.host=configured", "codes.worker=off", "bot.robot=assigned"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("roles: %v, want %v", got, want)
+	}
+	if err := n.panelPause(true); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := states(), []string{"desks.host=off", "codes.worker=off", "bot.robot=assigned"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("paused roles: %v, want %v", got, want)
+	}
+	if err := n.panelPause(false); err != nil {
+		t.Fatal(err)
+	}
+	// A lost link, and a new one before the hub's config comes, both leave the role list last-known.
+	for _, drop := range []func(){func() { n.Disconnected(errors.New("gone")) }, n.Connected} {
+		n.mu.Lock()
+		n.configured = true
+		n.mu.Unlock()
+		drop()
+		for _, r := range n.panelState().Roles {
+			if r.State != panel.RoleUnknown || !r.LastKnown || r.On {
+				t.Fatalf("after the link dropped, a role still claims its state: %+v", r)
+			}
+		}
+	}
+	// Showing the roles turns nothing on: the worker the local configuration has off stays off.
+	n.mu.Lock()
+	working := n.worker != nil
+	n.mu.Unlock()
+	if working {
+		t.Fatal("showing the roles started the job worker")
+	}
+}
+
+// A switch turned off in the window refuses every command of the role it serves, and level observe refuses starting a
+// desk: the role says off, never "On here", while the plugin itself is ready and offers it.
+func TestPanelRolesFollowTheWindowsSwitchesAndTheLevel(t *testing.T) {
+	dir, err := os.MkdirTemp("", "ovp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	n := panelTestNode(t, config.HomePaths(dir))
+	n.opt.Config.Plugins = []config.PluginConfig{{Name: "computer", Config: map[string]any{"allow_desk": true}}, {Name: "ai"}}
+	n.mu.Lock()
+	n.roles, n.configured = []string{RoleDesksHost, RoleAIHost}, true
+	n.mu.Unlock()
+	roles := func(level string) map[string]panel.Role {
+		st := n.Status()
+		st.Plugins = []PluginStatus{
+			{Name: "computer", State: plugins.StateReady, Capabilities: map[string]any{"desk": map[string]any{}}},
+			{Name: "ai", State: plugins.StateReady, Capabilities: map[string]any{"ai": map[string]any{"ready": true}}},
+		}
+		st.Telemetry.Sensors = map[string]any{"computer_level": level}
+		out := map[string]panel.Role{}
+		for _, r := range n.panelRoles(st) {
+			out[r.ID] = r
+		}
+		return out
+	}
+	if got := roles("trusted"); got[RoleDesksHost].State != panel.RoleOn || got[RoleAIHost].State != panel.RoleOn {
+		t.Fatalf("ready plugins, switches on: %+v", got)
+	}
+	for _, id := range []string{"desk", "ai"} {
+		if err := n.setCapability(id, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !n.capabilityOff(protocol.KindDesk) || !n.capabilityOff(protocol.KindAI) {
+		t.Fatal("the switches did not refuse their commands")
+	}
+	got := roles("trusted")
+	for id, note := range map[string]string{
+		RoleDesksHost: "Off in this computer's settings: the desk switch is off here",
+		RoleAIHost:    "Off in this computer's settings: the AI models switch is off here",
+	} {
+		if r := got[id]; r.State != panel.RoleOff || r.On || r.Note != note {
+			t.Errorf("%s with its switch off: %+v, want off %q", id, r, note)
+		}
+	}
+	if err := n.setCapability("desk", true); err != nil {
+		t.Fatal(err)
+	}
+	if r := roles("observe")[RoleDesksHost]; r.State != panel.RoleOff || r.On ||
+		r.Note != "Off here: this computer is at level observe, so no desk can start" {
+		t.Errorf("desks at level observe: %+v", r)
+	}
+	if r := roles("ask")[RoleDesksHost]; r.State != panel.RoleOn {
+		t.Fatalf("desks at level ask with the switch back on: %+v", r)
+	}
+}
+
+// The desk role and the window's desk switch say the same thing: a computer plugin that came back ready but has not
+// said its level yet (its first telemetry after a restart) may be at level observe, where no desk can start, so the
+// desk switch shows off and the role is not "On here" until the level is known.
+func TestPanelDeskRoleWaitsForTheComputersLevel(t *testing.T) {
+	dir, err := os.MkdirTemp("", "ovp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	n := panelTestNode(t, config.HomePaths(dir))
+	n.opt.Config.Plugins = []config.PluginConfig{{Name: "computer", Config: map[string]any{"allow_desk": true}}}
+	n.mu.Lock()
+	n.roles, n.configured = []string{RoleDesksHost}, true
+	n.mu.Unlock()
+	view := func() (panel.Role, bool) {
+		st := n.Status()
+		st.Plugins = []PluginStatus{{Name: "computer", State: plugins.StateReady, Capabilities: map[string]any{"desk": map[string]any{}}}}
+		deskOn := false
+		for _, c := range n.panelCapabilities(st) {
+			if c.ID == "desk" {
+				deskOn = c.On
+			}
+		}
+		return n.panelRoles(st)[0], deskOn
+	}
+	n.output(plugins.Output{Plugin: "computer", Kind: plugins.OutTelemetry, Data: map[string]any{"sensors": map[string]any{"computer_level": "ask"}}})
+	if r, desk := view(); r.State != panel.RoleOn || !desk {
+		t.Fatalf("level ask: role %+v, desk switch on %v", r, desk)
+	}
+	// The plugin restarts: its last process's frame is retired, and the new one is ready before it reports.
+	n.output(plugins.Output{Plugin: "computer", Kind: plugins.OutState, Data: map[string]any{"state": plugins.StateStarting}})
+	r, desk := view()
+	if desk {
+		t.Fatal("the desk switch says on with the level not known")
+	}
+	if r.State == panel.RoleOn || r.On || r.State != panel.RoleConfigured ||
+		r.Note != "Set up here, but the computer has not said its level yet" {
+		t.Fatalf("level not known yet: the desk role says %+v, want configured, not on", r)
+	}
+	n.output(plugins.Output{Plugin: "computer", Kind: plugins.OutTelemetry, Data: map[string]any{"sensors": map[string]any{"computer_level": "observe"}}})
+	if r, desk := view(); r.State != panel.RoleOff || desk {
+		t.Fatalf("level observe: role %+v, desk switch on %v", r, desk)
+	}
+}
+
+// configHook is a log handler that runs a function when the Agent logs the config it applied: a point inside
+// applyConfig, after the first status and the stop state went out.
+type configHook struct{ at func() }
+
+func (h configHook) Enabled(context.Context, slog.Level) bool { return true }
+func (h configHook) Handle(_ context.Context, r slog.Record) error {
+	if r.Message == "config" && h.at != nil {
+		h.at()
+	}
+	return nil
+}
+func (h configHook) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h configHook) WithGroup(string) slog.Handler      { return h }
+
+// After a reconnect, the window never shows the last connection's roles as this one's: once the hub's config says
+// the link is current, the roles are the ones that config carries (a role removed on the hub while the link was down
+// is not shown "On here" while the first status goes out).
+func TestPanelRolesAreNeverTheLastConnectionsOnceConfigured(t *testing.T) {
+	dir, err := os.MkdirTemp("", "ovp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	var seen []panel.Role
+	hook := &configHook{}
+	n, err := New(Options{Config: &config.Config{}, Paths: config.HomePaths(dir), Log: slog.New(hook),
+		CodesAgents: func() []panel.CodesAgent { return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.Connected()
+	n.applyConfig(protocol.Config{Roles: []string{RoleAIHost}})
+	n.Disconnected(errors.New("gone"))
+	n.Connected()
+	hook.at = func() { seen = n.panelRoles(n.Status()) }
+	n.applyConfig(protocol.Config{Roles: []string{RoleCodesWorker}})
+	if seen == nil {
+		t.Fatal("the config was not logged")
+	}
+	for _, r := range seen {
+		if !r.LastKnown && r.ID != RoleCodesWorker {
+			t.Fatalf("during the new connection's config the window showed the last one's role as current: %+v", seen)
 		}
 	}
 }

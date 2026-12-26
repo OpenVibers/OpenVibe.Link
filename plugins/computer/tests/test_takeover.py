@@ -105,6 +105,50 @@ class ClickingBrowser(PipeBrowser):
     read = Browser.read
 
 
+class RoutinePage:
+    """The page an approved routine replays on (plan item 310): each effect is a real message through the Browser, so
+    the step's fence sees it. on_act runs right after an effect went out."""
+
+    def __init__(self, browser):
+        self.browser, self.on_act = browser, lambda step: None
+
+    def context(self):
+        return "tab-1"
+
+    def origin(self):
+        return "https://example.org"
+
+    def locate(self, match):
+        return [1 for _ in match]
+
+    def act(self, step, pick, origin, value):
+        self.browser.call("Input.insertText", {"text": value or step["id"]})
+        self.on_act(step)
+        return "ok"
+
+    def seen(self, expect):
+        return True
+
+    def pause(self):
+        pass
+
+
+class RoutinePipeBrowser(PipeBrowser):
+    def __init__(self, binary, profile, headless):
+        super().__init__(binary, profile, headless)
+        self.page = RoutinePage(self)
+
+    def routine_driver(self, left=None):
+        return self.page
+
+
+def two_steps():
+    return {"name": "Send a note", "version": 1, "origin": "https://example.org", "inputs": ["note"], "steps": [
+        {"id": "type", "do": "fill", "match": [["#note"]], "input": "note"},
+        {"id": "send", "do": "click", "match": [["#send"]], "expect": {"text": "Sent"}},
+    ]}
+
+
 class TakeoverTest(unittest.TestCase):
     def boot(self, level, kind=None):
         self.made = []
@@ -311,6 +355,33 @@ class TakeoverTest(unittest.TestCase):
         self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_ready"), r)
         self.assertIn("after this step was sent", r["message"])
         self.assertNotIn("Input.insertText", self.made[0].out.sent)
+
+
+    def test_a_routine_taken_over_while_it_runs_holds_and_still_answers_its_receipt(self):
+        # A routine is many effects under one command (plan item 310). A takeover after its first effect holds it
+        # before the next one, as "taken" (not "uncertain": nothing more was sent), and its receipt still answers
+        # with the resume token, so the agent learns where it held. It resumes only after the hand back.
+        self.boot("full", kind=RoutinePipeBrowser)
+        reply(self.out, self.cmd({"action": "read"}))
+        self.made[0].page.on_act = lambda step: self.take(True)
+        value = {"action": "routine", "routine": two_steps(), "inputs": {"note": "hello"}}
+        cid = self.cmd(value)
+        self.out.wait_for(lambda m: m.get("op") == "event" and m.get("name") == "approval" and m.get("id") == cid)
+        self.plugin.on_approval(cid, True)   # a revision new on this machine is the person's at the machine
+        r = reply(self.out, cid)
+        self.assertEqual(r["op"], "ack", r)
+        data = r["data"]
+        self.assertEqual((data["state"], data["hold"], data["at"], data["checkpoint"]), ("held", "taken", "send", 1))
+        self.assertNotIn("uncertain", data)
+        self.assertEqual(self.inputs(), ["Input.insertText"], "the second effect never reached the person's tab")
+        self.made[0].page.on_act = lambda step: None
+        resume = dict(value, resume=data["resume"])
+        r = reply(self.out, self.cmd(resume))
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_ready"), "not while the person has the browser")
+        self.take(False)
+        r = reply(self.out, self.cmd(resume))
+        self.assertEqual((r["op"], r["data"]["state"]), ("ack", "done"), r)
+        self.assertEqual(self.inputs(), ["Input.insertText"] * 2, "after the hand back only the step it held at runs")
 
 
 if __name__ == "__main__":
