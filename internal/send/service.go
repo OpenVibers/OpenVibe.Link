@@ -2,7 +2,9 @@ package send
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -22,6 +24,21 @@ const maxClipboardText = 64 << 10
 // padding. While auto-accept is off, the service only opens items below it, so a large file is never marked accepted
 // just to learn that it is not clipboard text.
 const maxClipboardEnvelope = 160 << 10
+
+// clipboardHoldLease is how long a manual clipboard transfer pauses automatic sync unless the window renews it. A window
+// that is closed in the middle of one never leaves sync paused for longer than this.
+const clipboardHoldLease = 30 * time.Second
+
+// clipboardHoldLimit bounds one hold however often it is renewed. The window's Accept makes two relay calls, each of
+// which may take the client's 45 s, so a slow relay outlasts one lease; a window whose transfer hangs still never pauses
+// sync for longer than this.
+const clipboardHoldLimit = 2 * time.Minute
+
+// maxClipboardHolds bounds how many manual transfers can pause sync at once.
+const maxClipboardHolds = 8
+
+// ErrTooManyHolds is returned when too many manual clipboard transfers already run.
+var ErrTooManyHolds = errors.New("too many clipboard transfers are running; wait for one to finish")
 
 // Relay is the part of *Client the service uses, so the service can be tested without a network.
 type Relay interface {
@@ -67,6 +84,13 @@ type Service struct {
 	clipPrimed bool
 	clipLast   string
 	clipKnown  string
+	// holds are the manual clipboard transfers running in the window, by id.
+	holds map[string]clipboardHold
+}
+
+// clipboardHold is one manual transfer's pause: until is when its lease ends, limit when it ends however it is renewed.
+type clipboardHold struct {
+	until, limit time.Time
 }
 
 func NewService(opt ServiceOptions) *Service {
@@ -79,7 +103,7 @@ func NewService(opt ServiceOptions) *Service {
 	if opt.Clipboard == nil {
 		opt.Clipboard = SystemClipboard()
 	}
-	return &Service{opt: opt, handled: map[string]bool{}, inspected: map[string]Settings{}, failed: map[string]bool{}}
+	return &Service{opt: opt, handled: map[string]bool{}, inspected: map[string]Settings{}, failed: map[string]bool{}, holds: map[string]clipboardHold{}}
 }
 
 // Run polls the relay and the direct queue, and reads this machine's clipboard while the person has that switch on,
@@ -123,6 +147,10 @@ type waiting struct {
 func (s *Service) poll(ctx context.Context) {
 	settings := s.settings()
 	if !settings.AutoAccept && !settings.Clipboard {
+		return
+	}
+	if !settings.AutoAccept && s.clipboardHeld() {
+		// Only clipboard items could be handled now, and the window is moving clipboard text by hand.
 		return
 	}
 	var items []waiting
@@ -227,9 +255,29 @@ func (s *Service) handle(ctx context.Context, settings Settings, item waiting) {
 			s.fail(item, "Copied text from another machine was too large to put on this clipboard.")
 			return
 		}
+		if s.clipboardHeld() {
+			// Left unmarked: the next poll after the manual transfer puts it on the clipboard.
+			return
+		}
 		text := string(packed.Data)
+		before, countErr := ReadChangeCount(ctx, s.opt.Clipboard)
+		if s.clipboardHeld() {
+			// The window took a hold while the count was read: it is putting its own text there now.
+			return
+		}
 		if err := s.opt.Clipboard.Write(ctx, text); err != nil {
 			s.opt.Log.Warn("copied text could not be put on the clipboard", "err", err)
+			s.inspect(item, settings)
+			return
+		}
+		// Remembered as received even when the write cannot be confirmed below: if it landed after all, the next sync
+		// must not send it back out as a copy made here.
+		s.mu.Lock()
+		s.clipKnown = text
+		s.mu.Unlock()
+		if !s.landed(ctx, text, before, countErr) {
+			// The sender keeps waiting and the item stays in the window, rather than being reported as delivered.
+			s.opt.Log.Warn("copied text did not reach the clipboard", "id", item.id)
 			s.inspect(item, settings)
 			return
 		}
@@ -299,6 +347,99 @@ func (s *Service) fail(item waiting, text string) {
 	s.activity(text)
 }
 
+// landed says whether a write reached the clipboard: its change count advanced past the one read before the write.
+// A clipboard without a change count (X11 and Wayland tools) has to read the text back instead.
+func (s *Service) landed(ctx context.Context, text string, before uint64, countErr error) bool {
+	if countErr == nil {
+		after, err := ReadChangeCount(ctx, s.opt.Clipboard)
+		// A count that wrapped around still differs, so "advanced" is any change.
+		return err == nil && after != before
+	}
+	got, err := s.opt.Clipboard.Read(ctx)
+	return err == nil && got == text
+}
+
+// HoldClipboard pauses automatic clipboard sync while the window moves clipboard text by hand, so the daemon neither
+// sends the same text a second time nor writes over what the window is putting there. It returns the hold's id; the
+// pause ends at ReleaseClipboard or when its lease runs out, whichever comes first (see RenewClipboard).
+func (s *Service) HoldClipboard() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	id := "clh_" + hex.EncodeToString(b)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneHoldsLocked()
+	if len(s.holds) >= maxClipboardHolds {
+		return "", ErrTooManyHolds
+	}
+	now := s.opt.Now()
+	s.holds[id] = clipboardHold{until: now.Add(clipboardHoldLease), limit: now.Add(clipboardHoldLimit)}
+	return id, nil
+}
+
+// RenewClipboard extends one running hold by another lease, so a transfer that waits on a slow relay stays paused while
+// the window still works on it, but never past clipboardHoldLimit. A hold that already ended is not started again: it
+// returns false.
+func (s *Service) RenewClipboard(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneHoldsLocked()
+	hold, ok := s.holds[id]
+	if !ok {
+		return false
+	}
+	hold.until = s.opt.Now().Add(clipboardHoldLease)
+	if hold.until.After(hold.limit) {
+		hold.until = hold.limit
+	}
+	s.holds[id] = hold
+	return true
+}
+
+// ReleaseClipboard ends one hold. It is fenced by id: a late release of a hold that already ran out, or of another
+// window's hold, changes nothing and returns false.
+func (s *Service) ReleaseClipboard(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneHoldsLocked()
+	if _, ok := s.holds[id]; !ok {
+		return false
+	}
+	delete(s.holds, id)
+	s.resumeLocked()
+	return true
+}
+
+func (s *Service) clipboardHeld() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneHoldsLocked()
+	return len(s.holds) > 0
+}
+
+func (s *Service) pruneHoldsLocked() {
+	if len(s.holds) == 0 {
+		return
+	}
+	now := s.opt.Now()
+	for id, hold := range s.holds {
+		if !now.Before(hold.until) {
+			delete(s.holds, id)
+		}
+	}
+	s.resumeLocked()
+}
+
+// resumeLocked starts sync again from what is on the clipboard now: the text a manual transfer put there or sent is
+// only remembered, never sent again.
+func (s *Service) resumeLocked() {
+	if len(s.holds) == 0 {
+		s.clipPrimed = false
+	}
+}
+
 // syncClipboard sends copied text to the person's other machines while the switch is on. Text only, and the first
 // thing it sees after the switch is turned on is only remembered, never sent.
 func (s *Service) syncClipboard(ctx context.Context) {
@@ -307,6 +448,9 @@ func (s *Service) syncClipboard(ctx context.Context) {
 		s.mu.Lock()
 		s.clipPrimed = false
 		s.mu.Unlock()
+		return
+	}
+	if s.clipboardHeld() {
 		return
 	}
 	text, err := s.opt.Clipboard.Read(ctx)
@@ -349,6 +493,10 @@ func (s *Service) syncClipboard(ctx context.Context) {
 		if err != nil {
 			s.opt.Log.Debug("a clipboard item could not be sealed", "machine", machine.ID, "err", err)
 			continue
+		}
+		if s.clipboardHeld() {
+			// The window took a hold while the clipboard was read or the machines were listed: this is its text.
+			break
 		}
 		if err := s.opt.Relay.Send(ctx, machine.ID, base64.StdEncoding.EncodeToString(sealed)); err != nil {
 			s.opt.Log.Debug("a clipboard item was not sent", "machine", machine.ID, "err", err)

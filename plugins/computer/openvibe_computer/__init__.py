@@ -20,8 +20,9 @@ Command kinds and their answers (the ack's ``data``):
 
 * ``exec`` ``{"argv": [...], "cwd"?, "timeout_s"?, "stdin"?, "desk"?, "detach"?}`` → ``{exit_code, stdout, stderr,
   truncated, timed_out, duration_ms}``. A program and its arguments, never a shell line; output is cut at
-  ``max_output_bytes``. ``desk`` (Node v0.26) runs it in that desk's session (its display, bus and temp folder), so a
-  program with windows opens on the desk. ``detach`` (a whole desk only) starts a program that keeps running (an office
+  ``max_output_bytes``. Each field is checked as OpenVibe.Bot's ``bot.command@1`` checks it, before any approval,
+  plus what no program can take (EXEC_FIELDS); any other field (``timeout`` too) is refused, never ignored. ``desk`` (Node v0.26) runs it in that desk's session
+  (its display, bus and temp folder), so a program with windows opens on the desk. ``detach`` (a whole desk only) starts a program that keeps running (an office
   suite, a terminal) and answers at once ``{started, pid, desk}``; it is ended when its desk stops (at most
   MAX_DESK_PROGRAMS per desk).
 * ``fs`` ``{"op": "list"|"stat"|"read"|"write"|"mkdir", "path", …}``: ``read`` takes ``offset``/``length`` and answers
@@ -141,7 +142,7 @@ from .browser import EXACT_HTTPS_ORIGIN, PROFILE_MAX_BYTES, KEY_CODES, TAB_HANDL
 from .origins import OriginError, allowed as origins_allow, parse_origins
 from .curtain import (Curtain, EnvPrintDetector, Hotkey, PasswordFieldDetector, SecretFileDetector, SiteDetector,
                       _active_window, install_sigusr1)
-from .desk import MAX_DESKS_CAP, BrowserDesk, Desks, PrivateDesk, default_max_desks
+from .desk import DESK_NAME, MAX_DESKS_CAP, BrowserDesk, Desks, PrivateDesk, default_max_desks
 from .sandbox_desk import SandboxDesktop
 from .egress import EgressProxy, not_public
 from .stream import PageScreencast, capture_kinds, desktop_capture
@@ -222,6 +223,15 @@ STREAM_MAX_FAILURES = 5
 RECEIPT_WIDTH = 960
 RECEIPT_SETTLE_S = 0.35
 RECEIPT_THRESHOLD = 24
+# exec's fields: exactly those of bot.command@1 (OpenVibe.Contracts), the contract OpenVibe.Bot checks every exec
+# against, so what Bot refuses is refused here too (an access relay reaches this plugin without Bot's check). The only
+# extra refusals are what no program can take, each named in docs/computer.md: a NUL byte or a lone surrogate (JSON's
+# "\ud800" is no UTF-8 text) in argv or cwd, a cwd that is not absolute as written ("~" too), and stdin over
+# MAX_STDIN bytes once encoded as UTF-8 (the contract counts characters; the pipe takes bytes). A field it does not
+# know is refused before any approval prompt, never ignored: a "timeout": 5 that is dropped would run the program
+# for the owner's whole timeout_s.
+EXEC_FIELDS = ("argv", "cwd", "timeout_s", "stdin", "desk", "detach")
+EXEC_TIMEOUT_MAX = 600   # bot.command@1's timeout_s maximum; the owner's timeout_s caps it further
 INPUT_ACTIONS = frozenset({"move", "click", "double_click", "right_click", "scroll", "type", "key"})
 BROWSER_READS = frozenset({"read", "screenshot", "close", "active_origin", "guide", "guide_check", "guide_end"})
 # page_check (plan §AD.25): opens a page like open does (so it is an act at level ask) and answers it as a phone and a
@@ -320,6 +330,18 @@ def _account_name():
         return _plain(getpass.getuser())
     except Exception:  # noqa: BLE001 - no passwd entry, a container without one
         return str(os.geteuid()) if hasattr(os, "geteuid") else "this account"
+
+
+def _exec_text(value):
+    """An exec argument or folder: a string of 1 to MAX_ARG_LEN characters (bot.command@1 counts characters) that a
+    program can be given, so no NUL byte and no lone surrogate (JSON lets "\\ud800" through; no UTF-8 encodes it)."""
+    if not isinstance(value, str) or not 0 < len(value) <= MAX_ARG_LEN or "\x00" in value:
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _no_new_privs_available():
@@ -2510,24 +2532,18 @@ class Computer(Plugin):
         return {"cwd": None, "pass_fds": (fd,), "_cwd_fd": fd}
 
     def _exec_op(self, cmd, v, level):
-        argv = v.get("argv")
-        if not isinstance(argv, list) or not argv or len(argv) > MAX_ARGS or \
-                not all(isinstance(a, str) and len(a) <= MAX_ARG_LEN and "\x00" not in a for a in argv) or not argv[0]:
-            raise Fault("bad_value", "argv is a list of 1 to %d strings: a program and its arguments" % MAX_ARGS)
+        self._exec_fields(v)   # every field, each on its own, before any is used
+        argv = v["argv"]
         if not _no_new_privs_available():
             raise Fault("unsupported", "no_new_privs is unavailable on this machine: running a program could gain a privilege")
-        cwd = self._path(v["cwd"], level) if v.get("cwd") is not None else self._default_cwd(level)
+        cwd = self._path(v["cwd"], level) if "cwd" in v else self._default_cwd(level)
         if cwd is not None:
             cwd.remember()   # what it is now: a folder that is swapped later is refused
         stdin = v.get("stdin")
-        if stdin is not None and (not isinstance(stdin, str) or len(stdin.encode("utf-8")) > MAX_STDIN):
-            raise Fault("bad_value", "stdin is a string of at most 64 KB")
-        timeout = _int(v.get("timeout_s"), "timeout_s", 1, self.timeout_s, self.timeout_s)
+        timeout = min(int(v["timeout_s"]), self.timeout_s) if "timeout_s" in v else self.timeout_s
         deadline = cmd.deadline
         desk = v.get("desk", "main")
         detach = v.get("detach", False)
-        if not isinstance(detach, bool):
-            raise Fault("bad_value", "detach is true or false")
         env = None
         if desk != "main":
             env = self._desk_env(v)   # checks the name and that the desk runs
@@ -2553,6 +2569,47 @@ class Computer(Plugin):
             return out
 
         return run, self._exec_summary(argv, cwd.path if cwd is not None else None, stdin, desk)
+
+    @staticmethod
+    def _exec_fields(v):
+        """Check exec's value field by field, as bot.command@1 does, or raise a bad_value naming the first that is wrong.
+
+        Nothing is converted, clamped or compared before this: a supplied field is the right type and in range, or the
+        command is refused before an approval is asked. A field given as null counts as given (Bot refuses it too)."""
+        unknown = sorted(k for k in v if k not in EXEC_FIELDS)
+        if unknown:
+            named = ", ".join(_plain(str(k))[:40] for k in unknown[:3]) + (" …" if len(unknown) > 3 else "")
+            raise Fault("bad_value", "exec does not take %s: it takes %s" % (named, ", ".join(EXEC_FIELDS)))
+        argv = v.get("argv")
+        if not isinstance(argv, list) or not argv or len(argv) > MAX_ARGS or \
+                not all(_exec_text(a) for a in argv):
+            raise Fault("bad_value", "argv is a list of 1 to %d non-empty strings of UTF-8 text: a program and its arguments"
+                        % MAX_ARGS)
+        if "cwd" in v:
+            cwd = v["cwd"]
+            # Absolute as written, on this machine's own rules (C:\\ on Windows): no "~" or relative name is resolved
+            # into one, so the folder the owner approves is the one the request named.
+            if not _exec_text(cwd) or not os.path.isabs(cwd):
+                raise Fault("bad_value", "cwd is an absolute folder: a non-empty string of UTF-8 text")
+        if "timeout_s" in v:
+            t = v["timeout_s"]
+            whole = isinstance(t, int) or (isinstance(t, float) and t.is_integer())
+            if isinstance(t, bool) or not whole or not 1 <= t <= EXEC_TIMEOUT_MAX:
+                raise Fault("bad_value", "timeout_s is a whole number of seconds from 1 to %d" % EXEC_TIMEOUT_MAX)
+        if "stdin" in v:
+            stdin = v["stdin"]
+            try:
+                fits = isinstance(stdin, str) and len(stdin.encode("utf-8")) <= MAX_STDIN
+            except UnicodeEncodeError:   # a lone surrogate from JSON's \ud800: not text it could write
+                fits = False
+            if not fits:
+                raise Fault("bad_value", "stdin is text of at most 64 KB (%d bytes) as UTF-8" % MAX_STDIN)
+        if "desk" in v:
+            desk = v["desk"]
+            if not isinstance(desk, str) or not (desk == "main" or DESK_NAME.fullmatch(desk)):
+                raise Fault("bad_value", "desk is main, private or desk-<name> (lower-case letters, digits and dashes, at most 29 characters)")
+        if "detach" in v and not isinstance(v["detach"], bool):
+            raise Fault("bad_value", "detach is true or false")
 
     def _default_cwd(self, level):
         """The folder a program runs in when the request names none: the first root, as a handle."""
