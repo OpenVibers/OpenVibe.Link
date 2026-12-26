@@ -406,9 +406,26 @@ PRIVATE_NOTICE = ("Your agent asks to run a shell line. Its detail stays in the 
 
 
 def _exact(value):
-    """_plain that also doubles each backslash, so every escape reads one way: a newline (`\\n`) never looks like a
-    backslash and an n (`\\\\n`). Two different values never show the same."""
-    return _plain(str(value).replace("\\", "\\\\"))
+    """A value as printable ASCII that reads one way: each backslash doubled, a newline, return or tab as `\\n`, `\\r`,
+    `\\t`, and every other character outside printable ASCII as its code (`\\xHH`, `\\uHHHH`, `\\UHHHHHHHH`). So a
+    newline never looks like a backslash and an n, and a no-break space, a Cyrillic а or a combining mark never looks
+    like a space, a Latin a or nothing: two different values never show the same."""
+    out = []
+    for ch in str(value):
+        code = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif 0x20 <= code <= 0x7e:
+            out.append(ch)
+        elif ch in "\n\r\t":
+            out.append({"\n": "\\n", "\r": "\\r", "\t": "\\t"}[ch])
+        elif code <= 0xff:
+            out.append("\\x%02x" % code)
+        elif code <= 0xffff:
+            out.append("\\u%04x" % code)
+        else:
+            out.append("\\U%08x" % code)
+    return "".join(out)
 
 
 def _exact_quote(value):

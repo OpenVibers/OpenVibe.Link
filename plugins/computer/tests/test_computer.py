@@ -521,6 +521,42 @@ class ComputerTest(unittest.TestCase):
         self.rt.dispatch({"op": "approval", "id": cid, "approved": False})
         self.assertEqual(reply(self.out, cid)["fault_code"], "not_allowed")
 
+    def test_private_approval_shows_lookalike_characters_distinctly(self):
+        # Two strings that differ only by a character a person cannot tell apart on screen read the same to the
+        # approver: "rm -rf /<no-break space>tmp" removes one odd name, "rm -rf / tmp" removes /. The private view
+        # shows a shell line as printable ASCII only, every other character by its code, so such a pair reads
+        # differently. Only summaries are built; nothing runs.
+        self.boot("ask")
+        enc = lambda text: base64.b64encode(text.encode("utf-16le")).decode()
+
+        def summary(argv, stdin=None, detached=False):
+            return self.plugin._exec_summary(argv, self.dir, stdin, "main", detached=detached)
+
+        pairs = [
+            ((["sh", "-c", "rm -rf /\u00a0DUMMY"],), (["sh", "-c", "rm -rf / DUMMY"],)),          # no-break space
+            ((["sh", "-c", "echo \u0430lpha"],), (["sh", "-c", "echo alpha"],)),                 # Cyrillic а
+            ((["sh", "-c", "echo a\u0301"],), (["sh", "-c", "echo \u00e1"],)),                   # combining mark
+            ((["cmd", "/c", "echo", "a\u2003b"],), (["cmd", "/c", "echo", "a b"],)),             # em space
+            ((["powershell", "-EncodedCommand", enc("Get-Date\u3000-Format o")],),
+             (["powershell", "-EncodedCommand", enc("Get-Date -Format o")],)),                  # ideographic space
+            ((["bash", "-s"], "echo \u0440"), (["bash", "-s"], "echo p")),                       # stdin, Cyrillic р
+            ((["sh", "-c", "echo \U0001d68a"],), (["sh", "-c", "echo a"],)),                     # mathematical a
+        ]
+        for one, other in pairs:
+            a, b = summary(*one), summary(*other)
+            self.assertNotEqual(a, b, (one, other))
+            for s in (a, b):
+                self.assertTrue(s.private, s)
+                self.assertFalse(s.refuse, s)
+                line = s.split("; executable ", 1)[0]
+                self.assertTrue(all(0x20 <= ord(c) <= 0x7e for c in line),
+                                "the shell line reads as printable ASCII only: %r" % line)
+        self.assertIn("/\\xa0DUMMY", summary(["sh", "-c", "rm -rf /\u00a0DUMMY"]))
+        self.assertIn("\\u0430lpha", summary(["sh", "-c", "echo \u0430lpha"]))
+        self.assertIn("\\U0001d68a", summary(["sh", "-c", "echo \U0001d68a"]))
+        # A backslash is still doubled, so a code never reads like the character it stands for.
+        self.assertNotEqual(summary(["sh", "-c", "echo \\xa0"]), summary(["sh", "-c", "echo \u00a0"]))
+
     def test_display_cap_never_refuses_a_level_that_does_not_ask(self):
         # Trusted never shows an approval, so the approval view's display limit must not refuse it. Inert on every
         # platform: the program does not exist, so it fails to start instead of running anything.
