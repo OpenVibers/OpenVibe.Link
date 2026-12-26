@@ -331,6 +331,7 @@ func (n *Agent) startPanel(ctx context.Context) {
 		SendAccept:    transfer.accept,
 		SendDecline:   transfer.decline,
 		SendComplete:  transfer.complete,
+		Network:       n.panelNetwork,
 		OnPageView:    n.notePanelView,
 		Log:           n.log,
 		// A Link that is not paired for Send has no service: the window then says sync is not available.

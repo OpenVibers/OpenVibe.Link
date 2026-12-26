@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/firstrun"
+	"github.com/OpenVibers/OpenVibe.Link/internal/mesh"
 )
 
 //go:embed ui/index.html ui/panel.css ui/panel.js
@@ -201,6 +202,27 @@ type IncomingSend struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
+// Network is GET /panel/api/network, the window's read-only "Your private network": the owner's other machines and the
+// current access grants between each and this one, from the same read as `openvibe-link mesh preview`. It connects
+// nothing and changes nothing. GrantsIncomplete: Network's grant list reached its cap (mesh.GrantListCap), so an older
+// current grant may be missing from it, as `mesh preview` says too.
+type Network struct {
+	Machines         []NetworkMachine `json:"machines"`
+	GrantsIncomplete bool             `json:"grants_incomplete"`
+}
+
+// NetworkMachine is one of them. NotListed: Network did not list it among the owner's machines, but a current grant
+// connects it (only its id is known). Online is Network's last report. No grants: it is not connected to this one,
+// unless GrantsIncomplete says Network's list was cut off and a current grant may be missing.
+type NetworkMachine struct {
+	ID               string           `json:"id"`
+	Name             string           `json:"name,omitempty"`
+	Online           bool             `json:"online"`
+	NotListed        bool             `json:"not_listed,omitempty"`
+	Grants           []mesh.PeerGrant `json:"grants"`
+	GrantsIncomplete bool             `json:"grants_incomplete"`
+}
+
 // Options are what the daemon gives the panel: its state, and the actions the window can ask for.
 type Options struct {
 	// Token is the per-run secret the page sends as X-Link-Panel. Required.
@@ -238,6 +260,9 @@ type Options struct {
 	SendClipboardHold    func() (string, error)
 	SendClipboardRenew   func(id string) bool
 	SendClipboardRelease func(id string) bool
+	// Network reads the owner's machines and grants for "Your private network" (two reads on Network, no write). An
+	// error is shown as such, never as "no machines".
+	Network func() (mesh.Directory, error)
 	// OnPageView, when set, is told after the panel page itself (GET /panel/) has been served. Static assets,
 	// HEAD requests and API calls do not count as a page view; a failure here never affects the response.
 	OnPageView func(method, path string, status int, bytes int64, duration time.Duration)
@@ -357,6 +382,24 @@ func (s *Server) api() http.Handler {
 				st = s.opt.State()
 			}
 			writeJSON(w, http.StatusOK, st)
+		case path == "network" && r.Method == http.MethodGet:
+			if s.opt.Network == nil {
+				writeJSON(w, http.StatusServiceUnavailable, errBody("this Link cannot list your private network"))
+				return
+			}
+			dir, err := s.opt.Network()
+			if err == nil && dir.Self == "" {
+				err = errors.New("this machine's own id is not known yet")
+			}
+			if err != nil {
+				writeJSON(w, http.StatusServiceUnavailable, errBody(err.Error()))
+				return
+			}
+			out := Network{Machines: []NetworkMachine{}, GrantsIncomplete: dir.Capped()}
+			for _, p := range mesh.Peers(dir, "", "", time.Now()) {
+				out.Machines = append(out.Machines, NetworkMachine{ID: p.ID, Name: p.Name, Online: p.Online, NotListed: p.NotListed, Grants: p.Grants, GrantsIncomplete: p.GrantsIncomplete})
+			}
+			writeJSON(w, http.StatusOK, out)
 		case path == "send/key" && r.Method == http.MethodGet:
 			if s.opt.SendKey == nil {
 				writeJSON(w, http.StatusServiceUnavailable, errBody("receiving is not available on this machine"))

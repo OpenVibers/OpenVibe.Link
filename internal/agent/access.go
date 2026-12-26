@@ -1332,33 +1332,11 @@ func (n *Agent) accessControl(action string, raw json.RawMessage) localctl.Respo
 			return responseJSON(map[string]any{"requests": publicJSON(requests), "grants": publicJSON(grants)})
 		}
 	case "machines":
-		// `mesh preview` reads the owner's other machines and the grants between them and this one. Decoding into
-		// mesh.Directory keeps only id, name, online and the grant fields: no key, address or token goes on.
-		var machines, grants json.RawMessage
-		machines, err = n.accessClient.Machines(ctx)
-		if err == nil {
-			grants, err = n.accessClient.Grants(ctx)
+		dir, err := n.meshDirectory(ctx)
+		if err != nil {
+			return localctl.Response{Error: err.Error()}
 		}
-		if err == nil {
-			// Both lists must be there: an answer without one (an empty body, `{}`, `null`) is not "none", and a
-			// preview built on it would say that nothing connects this machine when Network did not say.
-			var listed struct {
-				Machines *[]mesh.Machine `json:"machines"`
-			}
-			var held struct {
-				Grants *[]mesh.Grant `json:"grants"`
-			}
-			if json.Unmarshal(machines, &listed) != nil || json.Unmarshal(grants, &held) != nil || listed.Machines == nil || held.Grants == nil {
-				return localctl.Response{Error: "Network returned an invalid machine list"}
-			}
-			// Network lists at most mesh.GrantListCap grants, the newest first and revoked ones too, with no next page:
-			// at the cap an older current grant may be left out, so the reply says the list may be incomplete.
-			dir := mesh.Directory{Machines: *listed.Machines, Grants: *held.Grants, GrantsIncomplete: len(*held.Grants) >= mesh.GrantListCap}
-			if n.opt.Creds != nil {
-				dir.Self = n.opt.Creds.Principal
-			}
-			return responseJSON(dir)
-		}
+		return responseJSON(dir)
 	case "approve", "deny":
 		data, err = n.accessClient.Answer(ctx, args.ID, action == "approve", args.Scopes, args.Duration)
 	case "revoke":
@@ -1373,6 +1351,49 @@ func (n *Agent) accessControl(action string, raw json.RawMessage) localctl.Respo
 		n.addActivity("Machine access " + action + " completed")
 	}
 	return localctl.Response{OK: true, Data: publicData(data)}
+}
+
+// meshDirectory is the owner's other machines and the grants between them and this one, read from Network (two GETs,
+// nothing written). `mesh preview` (the `machines` access action) and Link's window ("Your private network") both
+// read it here. Decoding into mesh.Directory keeps only id, name, online and the grant fields: no key, address or
+// token goes on. An answer without either list, or a machine whose own id is not known, is an error, never "none":
+// a list built on it would say that nothing connects this machine when Network did not say so.
+func (n *Agent) meshDirectory(ctx context.Context) (mesh.Directory, error) {
+	var dir mesh.Directory
+	if n.accessClient == nil {
+		return dir, errors.New("pair this machine through OpenVibe.Network first")
+	}
+	if n.opt.Creds == nil || n.opt.Creds.Principal == "" {
+		return dir, errors.New("this machine's own id is not known yet")
+	}
+	machines, err := n.accessClient.Machines(ctx)
+	if err != nil {
+		return dir, err
+	}
+	grants, err := n.accessClient.Grants(ctx)
+	if err != nil {
+		return dir, err
+	}
+	var listed struct {
+		Machines *[]mesh.Machine `json:"machines"`
+	}
+	var held struct {
+		Grants *[]mesh.Grant `json:"grants"`
+	}
+	if json.Unmarshal(machines, &listed) != nil || json.Unmarshal(grants, &held) != nil || listed.Machines == nil || held.Grants == nil {
+		return dir, errors.New("Network returned an invalid machine list")
+	}
+	// Network lists at most mesh.GrantListCap grants, the newest first and revoked ones too, with no next page: at the
+	// cap an older current grant may be left out, so the directory says the list may be incomplete and neither the
+	// window nor the preview reads a machine without a listed grant as "not connected".
+	return mesh.Directory{Self: n.opt.Creds.Principal, Machines: *listed.Machines, Grants: *held.Grants, GrantsIncomplete: len(*held.Grants) >= mesh.GrantListCap}, nil
+}
+
+// panelNetwork is Link's window's "Your private network": the same read as `mesh preview`, with the same time limit.
+func (n *Agent) panelNetwork() (mesh.Directory, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), localctl.AccessTimeout)
+	defer cancel()
+	return n.meshDirectory(ctx)
 }
 
 type incomingAccessRequest struct {
