@@ -556,32 +556,55 @@ func (n *Agent) machineUse(raw json.RawMessage) localctl.Response {
 // relayTimeoutError is machine_use's answer when the target does not answer in time.
 var relayTimeoutError = fmt.Sprintf("machine did not answer within %d seconds", int(access.RelayAnswerWait/time.Second))
 
+func requestedComputerLevel(raw json.RawMessage) string {
+	var object struct {
+		Level string `json:"level"`
+	}
+	_ = json.Unmarshal(raw, &object)
+	switch object.Level {
+	case "observe", "ask", "trusted", "full":
+		return object.Level
+	}
+	return "ask"
+}
+
 // computerRelayData splits the level a caller asks for out of a computer action's data. The level travels beside the
 // data in the relay body, where the target checks it against its own; the data goes to the computer plugin, which
-// refuses any field its kind does not read (plan item 13), so "level" must not stay in it. A missing or unknown level
-// asks for "ask". ok is false when the data is not a JSON object.
+// refuses any field its kind does not read (plan item 13), so "level" must not stay in it. The level is read as
+// requestedComputerLevel reads it and taken out as withoutRelayLevel does (any letter case, as encoding/json matches
+// it), so the sender and the target agree on what the level was. ok is false when the data is not a JSON object.
 func computerRelayData(raw json.RawMessage) (level string, data json.RawMessage, ok bool) {
 	var object map[string]json.RawMessage
 	if json.Unmarshal(raw, &object) != nil || object == nil {
 		return "", raw, false
 	}
-	level = "ask"
-	var asked string
-	if json.Unmarshal(object["level"], &asked) == nil {
-		switch asked {
-		case "observe", "ask", "trusted", "full":
-			level = asked
+	return requestedComputerLevel(raw), withoutRelayLevel(raw), true
+}
+
+// withoutRelayLevel is a relayed computer action's data without the level the sender put in it (requestedComputerLevel
+// reads it there; every Link release does). The level belongs to the relay, which has already checked it against this
+// machine's own: it is no field of the command, and a plugin that refuses fields it does not know (exec) must not see
+// it. Data that is not an object goes on as it came, for the plugin to refuse.
+func withoutRelayLevel(raw json.RawMessage) json.RawMessage {
+	var object map[string]json.RawMessage
+	if json.Unmarshal(raw, &object) != nil || object == nil {
+		return raw
+	}
+	found := false
+	for key := range object {
+		if strings.EqualFold(key, "level") { // as encoding/json matched it for requestedComputerLevel
+			delete(object, key)
+			found = true
 		}
 	}
-	if _, present := object["level"]; !present {
-		return level, raw, true
+	if !found {
+		return raw
 	}
-	delete(object, "level")
-	rest, err := json.Marshal(object)
+	out, err := json.Marshal(object)
 	if err != nil {
-		return "", raw, false
+		return raw
 	}
-	return level, rest, true
+	return out
 }
 
 func computerRank(level string) int {
@@ -795,10 +818,8 @@ func (n *Agent) dispatchRelay(session *machineRelay, scope string, request relay
 		}
 		value := request.Data
 		if scope == "computer" {
-			// A Link from before plan item 13 also left the level in the data; the plugin would refuse it there.
-			if _, rest, ok := computerRelayData(value); ok {
-				value = rest
-			}
+			// A Link from before plan item 13 also leaves the level in the data; the plugin would refuse it there.
+			value = withoutRelayLevel(value)
 		}
 		n.mu.Lock()
 		n.relaySources[request.ID] = relaySource{to: session.Peer, scope: scope, relay: session.ID, bodyID: request.ID}

@@ -137,6 +137,9 @@ func TestComputerRelayLevelLeavesTheActionData(t *testing.T) {
 		{`{"op":"stat","level":5}`, "ask", `{"op":"stat"}`},
 		{`{"level":null}`, "ask", `{}`},
 		{`{}`, "ask", `{}`},
+		// Read and taken out in any letter case, as encoding/json matches it and the target strips it (withoutRelayLevel).
+		{`{"op":"stat","Level":"observe"}`, "observe", `{"op":"stat"}`},
+		{`{"op":"stat","LEVEL":"full","path":"/tmp/a"}`, "full", `{"op":"stat","path":"/tmp/a"}`},
 	} {
 		level, data, ok := computerRelayData(json.RawMessage(tc.in))
 		if !ok || level != tc.level {

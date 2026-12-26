@@ -3,11 +3,13 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/access"
@@ -66,12 +68,38 @@ func answer(id json.RawMessage, value any, errCode int, errText string) any {
 
 // Serve reads one JSON-RPC message per line. Stdout is only the protocol.
 func Serve(in io.Reader, out io.Writer, caller Caller) error {
-	scan := bufio.NewScanner(in)
-	scan.Buffer(make([]byte, 4096), maxLine)
+	return ServeOptions(in, out, caller, Options{})
+}
+
+// ServeOptions is Serve with the local owner's options.
+func ServeOptions(in io.Reader, out io.Writer, caller Caller, opt Options) error {
+	// The input is read on its own goroutine, so a client's cancellation is
+	// seen while a long call (a batch) still runs; the lines are still
+	// handled one at a time, in order.
+	lines := make(chan []byte, 64)
+	done := make(chan struct{})
+	defer close(done)
+	cancels := &cancellations{ids: map[string]bool{}}
+	var readErr error
+	go func() {
+		defer close(lines)
+		scan := bufio.NewScanner(in)
+		scan.Buffer(make([]byte, 4096), maxLine)
+		for scan.Scan() {
+			line := append([]byte(nil), scan.Bytes()...)
+			cancels.note(line)
+			select {
+			case lines <- line:
+			case <-done:
+				return
+			}
+		}
+		readErr = scan.Err()
+	}()
 	enc := json.NewEncoder(out)
-	for scan.Scan() {
+	for line := range lines {
 		var req request
-		if json.Unmarshal(scan.Bytes(), &req) != nil || req.JSONRPC != "2.0" {
+		if json.Unmarshal(line, &req) != nil || req.JSONRPC != "2.0" {
 			if err := enc.Encode(answer(json.RawMessage("null"), nil, -32700, "invalid JSON-RPC message")); err != nil {
 				return err
 			}
@@ -89,7 +117,7 @@ func Serve(in io.Reader, out io.Writer, caller Caller) error {
 		case "ping":
 			result = map[string]any{}
 		case "tools/list":
-			result = map[string]any{"tools": Tools}
+			result = map[string]any{"tools": listed(opt)}
 		case "tools/call":
 			var p struct {
 				Name      string          `json:"name"`
@@ -97,6 +125,11 @@ func Serve(in io.Reader, out io.Writer, caller Caller) error {
 			}
 			if json.Unmarshal(req.Params, &p) != nil {
 				code, msg = -32602, "invalid tool parameters"
+				break
+			}
+			if opt.Batch && p.Name == BatchTool {
+				id := requestKey(req.ID)
+				result, code, msg = runBatch(caller, p.Arguments, func() bool { return cancels.has(id) })
 				break
 			}
 			if err := validate(p.Name, p.Arguments); err != nil {
@@ -112,15 +145,66 @@ func Serve(in io.Reader, out io.Writer, caller Caller) error {
 				code, msg = -32603, "local Link unavailable"
 				break
 			}
+			// A call read while an earlier one (a batch) ran may have been
+			// cancelled while it waited: it does not start.
+			if cancels.has(requestKey(req.ID)) {
+				result = toolResult(nil, errors.New("the call was cancelled before it started"))
+				break
+			}
 			result = toolResult(caller.Call(p.Name, p.Arguments))
 		default:
 			code, msg = -32601, "method not found"
 		}
+		cancels.forget(requestKey(req.ID))
 		if err := enc.Encode(answer(req.ID, result, code, msg)); err != nil {
 			return err
 		}
 	}
-	return scan.Err()
+	return readErr
+}
+
+// cancellations are the request ids a client has cancelled with
+// notifications/cancelled.
+type cancellations struct {
+	mu  sync.Mutex
+	ids map[string]bool
+}
+
+func (c *cancellations) note(line []byte) {
+	var m struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+		Params struct {
+			RequestID json.RawMessage `json:"requestId"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(line, &m) != nil || len(m.ID) != 0 || m.Method != "notifications/cancelled" || len(m.Params.RequestID) == 0 {
+		return
+	}
+	c.mu.Lock()
+	c.ids[requestKey(m.Params.RequestID)] = true
+	c.mu.Unlock()
+}
+
+func (c *cancellations) has(id string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.ids[id]
+}
+
+func (c *cancellations) forget(id string) {
+	c.mu.Lock()
+	delete(c.ids, id)
+	c.mu.Unlock()
+}
+
+// requestKey is a JSON-RPC id in one spelling, so 7 and 7 with spaces match.
+func requestKey(id json.RawMessage) string {
+	var b bytes.Buffer
+	if json.Compact(&b, id) != nil {
+		return string(id)
+	}
+	return b.String()
 }
 
 func toolResult(data json.RawMessage, err error) any {
