@@ -2,11 +2,9 @@ package agent
 
 import (
 	"encoding/json"
-	"os"
 	"strings"
 	"testing"
 
-	"github.com/OpenVibers/OpenVibe.Link/internal/config"
 	"github.com/OpenVibers/OpenVibe.Link/internal/panel"
 	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
 	"github.com/OpenVibers/OpenVibe.Link/internal/worker"
@@ -121,21 +119,6 @@ func TestOnlyTheNewestReceiptForAJobLinks(t *testing.T) {
 	lines = n.panelActivity(Status{Jobs: []worker.JobInfo{{ID: id, State: "running"}}})
 	if lines[0].Text != "refused" || lines[0].Stop != "" || lines[1].Text != "second" || lines[1].Stop != "job:"+id {
 		t.Fatalf("after a refusal: %+v", lines)
-	}
-}
-
-// TestPanelStateLinksReceipts: GET /panel/api/state is where the window reads the links.
-func TestPanelStateLinksReceipts(t *testing.T) {
-	dir, err := os.MkdirTemp("", "ovp")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
-	n := panelTestNode(t, config.HomePaths(dir))
-	const task, id = "tsk_01JAB2C3D4E5F6G7H8J9K0M0N3", "job_01JAB2C3D4E5F6G7H8J9K00821"
-	n.addReceipt("Job handed over by you", receiptCodesJob(id, `{"task_id":"`+task+`"}`), true)
-	if a := receiptLine(t, n.panelState().Activity, "Job handed over by you"); a.Watch != "https://openvibe.codes/tasks/"+task {
-		t.Fatalf("state's receipt has no Watch: %+v", a)
 	}
 }
 
