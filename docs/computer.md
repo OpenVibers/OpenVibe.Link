@@ -320,6 +320,12 @@ You can watch your machine's screen live on openvibe.bot (**Your machines** → 
   When the screen moves, Rust's media path wins, and it always uses about a quarter less memory. The pure-Rust crypto
   backend won, and it is the build. The media path alone was raced on real recordings as well: splitting the frames,
   RTP and SRTP took 11–44% less CPU in Rust (webrtc-rs) than in Go (pion).
+- **Encoding on the GPU (plan 306, off by default).** `"screen": {"encoder": "vaapi"}` in this machine's config.json
+  makes the core start `ov-desk stream` and `ov-desk publish` with `-encoder vaapi`. ov-desk then encodes H.264 through
+  VA-API (ffmpeg's h264_vaapi on `/dev/dri/renderD128`), and uses OpenH264 where VA-API cannot run. Only the local
+  config turns it on; no network role or command can. The Link reads the setting when it starts, and an ov-desk
+  without `-encoder` ignores it. `openvibe-link desk check` encodes one test frame on the GPU and says whether VA-API
+  H.264 works on this machine, and which encoder the setting asks for.
 - **Skipping still frames (plan 306, off by default).** `"screen": {"skip_still": true}` in this machine's config.json
   makes the core start `ov-desk stream` and `ov-desk publish` with `-skip-still`: ov-desk converts only the rows that
   changed and sends a still screen 5 times a second instead of 15. Only the local config turns it on; no network role
@@ -472,6 +478,11 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   the bus is unavailable it doesn't look for another. The Linux headless browser desk does not start a bus.
   This keeps ordinary child programs from discovering the signed-in desktop by default. It is not a filesystem
   or same-user process sandbox, and it does not enable a Wayland or AT-SPI desk.
+- **What stop removes.** Stopping a desk removes its runtime and temp folders. If an app there mounted something in
+  them (gvfs puts a FUSE mount at `gvfs` in the runtime folder), stop unmounts it with `fusermount3 -u -z` (or
+  `fusermount`). It never deletes through a mount or a symlink, the folder's own name included (a link put in its place
+  goes, not what it points to). A read-only folder there goes too. A mount that won't come off stays, and the stop
+  answer names it in `left` (at most 20 paths; the folder stands for the rest). Stop itself doesn't fail because of it.
 - **Ready means ready for windows.** `start` answers once the window manager takes windows: a 1×1 window mapped on
   the desk gets `WM_STATE` from it. openbox claims the screen before it reads map requests, and a window opened in
   between stayed unmapped for good (about one fresh desk in six lost its first app's window, 12-26). The wait is at
