@@ -278,15 +278,18 @@ jobs:
           set -o pipefail   # a failed test fails the step: "1 failed, 15 passed" still matched the grep below
           sudo apt-get update -qq && sudo apt-get install -y -qq xvfb xdotool imagemagick openbox
           OPENVIBE_EXPECT_X11=1 python -m pytest -q -rs -s plugins/computer/tests/test_native_fixture.py -k "not RealLentNativeFixtureTest" | tee /tmp/native.log
-          grep -qE '[0-9]+ passed' /tmp/native.log && ! grep -q skipped /tmp/native.log
+          # not the step's last line: bash -e ignores a failing "! grep", so this exits by itself
+          grep -qE '[0-9]+ passed' /tmp/native.log && ! grep -qE '^SKIPPED |[0-9]+ skipped' /tmp/native.log || exit 1
           grep -q '"state": "minimized", "status": "measured"' /tmp/native.log
       # The fixture's other outcomes (DESK-02): no change, pending, refusal, deadline, offline, owner focus and 2D
-      # accessibility, each its own record on a fresh desk.
+      # accessibility, each its own record on a fresh desk. -s prints the records, and a refusal's answer is the word
+      # "skipped": only pytest's own skip lines ("SKIPPED [1] ...", "6 passed, 1 skipped") fail the step.
       - name: computer plugin native desk fixture outcomes (Xvfb)
         if: matrix.python == '3.11'
         run: |
+          set -o pipefail   # a failed test fails the step, whatever the greps below match
           OPENVIBE_EXPECT_X11=1 python -m pytest -q -rs -s plugins/computer/tests/test_native_outcomes.py | tee /tmp/outcomes.log
-          grep -qE '[0-9]+ passed' /tmp/outcomes.log && ! grep -q skipped /tmp/outcomes.log
+          grep -qE '[0-9]+ passed' /tmp/outcomes.log && ! grep -qE '^SKIPPED |[0-9]+ skipped' /tmp/outcomes.log
       - run: python -m pytest -q plugins/voice/tests
       # The machine-pool tests run llama.cpp RPC's stand-ins in their own user and network namespaces.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true

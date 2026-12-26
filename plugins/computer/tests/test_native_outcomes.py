@@ -5,7 +5,9 @@ machines that break a promise; a real one runs on Xvfb through the computer plug
 import io
 import json
 import os
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -273,6 +275,68 @@ class RealOutcomesTest(unittest.TestCase):
         acc = r["accessibility"]
         self.assertEqual((acc["status"], acc["named"], acc["box_shows_fixture"], acc["tree"]),
                          ("measured", True, True, "unsupported"), acc)
+
+
+CI = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(HERE))), ".github", "workflows", "ci.yml")
+REFUSAL = json.dumps({"answer": "skipped", "landed_on": None, "state": "refusal", "status": "measured",
+                      "teardown": "clean"}, sort_keys=True)
+MINIMIZED = '{"state": "minimized", "status": "measured", "teardown": "clean"}'
+
+
+def _ci_step(name):
+    """The run: block of the CI step called name, as bash gets it."""
+    with open(CI, encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    at = lines.index("      - name: " + name)
+    run = next(i for i in range(at + 1, len(lines)) if lines[i].strip() == "run: |")
+    indent = len(lines[run + 1]) - len(lines[run + 1].lstrip())
+    block = []
+    for line in lines[run + 1:]:
+        if line.strip() and len(line) - len(line.lstrip()) < indent:
+            break
+        block.append(line[indent:])
+    return block
+
+
+@unittest.skipIf(os.name == "nt" or not shutil.which("bash"), "the CI step runs in bash on Linux")
+class CiSkipCheckTest(unittest.TestCase):
+    """The native fixture steps print every record (-s), and a refusal's answer is "skipped": the step's check must
+    fail only on pytest's own skip lines, on a failed test and on a missing record, never on a passing run."""
+
+    def step_passes(self, name, log, rc=0):
+        work = tempfile.mkdtemp(prefix="ov-ci-step-")
+        self.addCleanup(shutil.rmtree, work, True)
+        with open(os.path.join(work, "pytest.out"), "w") as f:
+            f.write(log)
+        script = ["fake_pytest() { cat %s/pytest.out; return %d; }" % (work, rc)]
+        for line in _ci_step(name):
+            if line.startswith("sudo "):   # the step's package install
+                continue
+            if "python -m pytest" in line:
+                line = "fake_pytest" + line[line.index(" | tee "):]
+            script.append(re.sub(r"/tmp/(\w+\.log)", work + r"/\1", line))
+        # A run: block with no shell named runs as bash -e {0}.
+        return subprocess.run(["bash", "-e", "-c", "\n".join(script)], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).returncode == 0
+
+    def test_outcomes_step(self):
+        step = "computer plugin native desk fixture outcomes (Xvfb)"
+        self.assertTrue(self.step_passes(step, ".%s\n.......\n9 passed in 4.21s\n" % REFUSAL))
+        self.assertFalse(self.step_passes(step, "%s\n8 passed, 1 skipped in 3.10s\n" % REFUSAL))
+        self.assertFalse(self.step_passes(step, "SKIPPED [1] test_native_outcomes.py:245: needs xdotool\n"
+                                                "8 passed in 3.10s\n"))
+        self.assertFalse(self.step_passes(step, "%s\n1 failed, 8 passed in 3.10s\n" % REFUSAL, rc=1))
+        self.assertFalse(self.step_passes(step, "no tests ran in 0.01s\n", rc=5))
+
+    def test_fixture_step(self):
+        step = "computer plugin native desk fixture (Xvfb)"
+        self.assertTrue(self.step_passes(step, '%s\n{"why": "skipped a stale log line"}\n'
+                                               '15 passed, 1 deselected in 9.80s\n' % MINIMIZED))
+        self.assertFalse(self.step_passes(step, "%s\n14 passed, 1 skipped, 1 deselected in 9.80s\n" % MINIMIZED))
+        self.assertFalse(self.step_passes(step, "SKIPPED [1] test_native_fixture.py:470: needs openbox\n"
+                                                "%s\n15 passed in 9.80s\n" % MINIMIZED))
+        self.assertFalse(self.step_passes(step, "%s\n1 failed, 14 passed in 9.80s\n" % MINIMIZED, rc=1))
+        self.assertFalse(self.step_passes(step, "15 passed in 9.80s\n"))
 
 
 if __name__ == "__main__":
