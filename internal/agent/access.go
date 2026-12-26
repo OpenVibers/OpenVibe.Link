@@ -450,8 +450,10 @@ var screenStreamProbe = json.RawMessage(`{"action":"features"}`)
 // the caller asked for a private desk and would publish the person's screen. Nothing is asked for data that names no
 // desk (main, the person's own screen, is what every target streams). desk is matched in any letter case, as an older
 // target's encoding/json would match "action" in any case; this target refuses a "Desk" itself (unknownFields).
+// A stop is never asked about: it starts nothing on any target (an older one drops the desk and stops), and a stop
+// held back for the question would leave the owner's live screen streaming.
 func screenDeskSupported(data json.RawMessage, ask func(json.RawMessage) localctl.Response) error {
-	if !screenStreamNamesDesk(data) {
+	if screenStreamStop(data) || !screenStreamNamesDesk(data) {
 		return nil
 	}
 	answer := ask(screenStreamProbe)
@@ -469,6 +471,15 @@ func screenDeskSupported(data json.RawMessage, ask func(json.RawMessage) localct
 		return nil
 	}
 	return errors.New("the target did not confirm it streams the desk named; nothing was started: update the target's Link")
+}
+
+// screenStreamStop: the data is a stop as every target reads it. The action is decoded as screenCommand decodes it,
+// with encoding/json (the key in any letter case, the last of duplicate keys), so a start is never read as a stop.
+func screenStreamStop(data json.RawMessage) bool {
+	var v struct {
+		Action string `json:"action"`
+	}
+	return json.Unmarshal(data, &v) == nil && v.Action == "stop"
 }
 
 // screenStreamNamesDesk: the data carries a desk (in any letter case) other than main, the person's own screen.

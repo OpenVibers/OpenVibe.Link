@@ -138,7 +138,7 @@ field, a misspelled one too, is refused with `bad_value` naming it, before Live 
 starts. A `screen_stream` start's `desk` reaches the plugin: a desk's live screen shows that desk (refused while it
 does not run), never the person's own screen; `{"action":"features"}` answers `{"features":["desk"]}` so a caller
 can tell this from an older Link, which drops the desk (machine_use asks before every relayed start that names a
-desk, and refuses it without that answer). The `desk` action, relayed, still has the `level` that machine_use_details@4
+desk, and refuses it without that answer; a stop is never held back for the question). The `desk` action, relayed, still has the `level` that machine_use_details@4
 offered taken out; `desk.stream` never took one, and a `level` in it is refused relayed as it is sent directly. Like every computer command, a `screen_stream` or `desk.stream` that
 arrives after its `deadline_ms` is refused with `expired` before the plugin or OpenVibe.Live sees it; only a stop and a
 `desk.stream` curtain raised (`up: true`), which end or hide a stream, still run late.

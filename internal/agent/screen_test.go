@@ -203,6 +203,13 @@ func TestScreenStreamNamedDeskStartNeedsTheTargetsYes(t *testing.T) {
 		{"no desk", json.RawMessage(`{"action":"start","whip_url":"https://live.example/whip","publish_key":"k"}`), older, false, true},
 		{"desk main", json.RawMessage(`{"action":"start","desk":"main","whip_url":"https://live.example/whip","publish_key":"k"}`), older, false, true},
 		{"a stop", json.RawMessage(`{"action":"stop"}`), older, false, true},
+		// A stop that names a desk reaches an older target, which drops the desk and stops; held back for the
+		// question, the owner's live screen would keep streaming.
+		{"a stop that names a desk to an older target", json.RawMessage(`{"action":"stop","desk":"private"}`), older, false, true},
+		{"a stop in another letter case that names a desk", json.RawMessage(`{"Action":"stop","Desk":"desk-a"}`), older, false, true},
+		{"a start after a stop key", json.RawMessage(`{"action":"stop","ACTION":"start","desk":"private"}`), older, true, false},
+		{"a stop after a start key", json.RawMessage(`{"action":"start","Action":"stop","desk":"private"}`), older, false, true},
+		{"an action that is no string", json.RawMessage(`{"action":["stop"],"desk":"private"}`), older, true, false},
 	} {
 		var asked []string
 		err := screenDeskSupported(c.data, func(data json.RawMessage) localctl.Response {

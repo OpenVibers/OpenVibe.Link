@@ -58,7 +58,7 @@ characters, `x-max-bytes` and every `*_bytes` count UTF-8 bytes) and gives, for 
   with no level check (they run at `observe` without asking the owner); `screen_stream` streams the `desk` named (`main`, the
   default, is the target's own screen; a desk that does not run is refused with `not_ready`; before a start that names
   any other desk the asking Link asks the target `{"action":"features"}` and sends the start only when it answers
-  `{"features":["desk"]}`, since an older target drops the desk and would stream its owner's own screen), publishes to the `whip_url` in `data` and replaces any running screen stream; `desk.stream` opens a stream on OpenVibe.Live with the visibility in
+  `{"features":["desk"]}`, since an older target drops the desk and would stream its owner's own screen; a stop is sent without asking), publishes to the `whip_url` in `data` and replaces any running screen stream; `desk.stream` opens a stream on OpenVibe.Live with the visibility in
   `data` (`private` unless it says `unlisted` or `public`);
 - `limits` and the scope's `transport`, each saying what it counts: the call's JSON-RPC line at most 1,048,576 bytes,
   data's JSON at most 1,048,576 bytes, the request sent to the target at most 262,144 bytes of JSON, the answer's data
