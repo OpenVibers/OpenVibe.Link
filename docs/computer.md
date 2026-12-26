@@ -461,6 +461,11 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   the bus is unavailable it doesn't look for another. The Linux headless browser desk does not start a bus.
   This keeps ordinary child programs from discovering the signed-in desktop by default. It is not a filesystem
   or same-user process sandbox, and it does not enable a Wayland or AT-SPI desk.
+- **What stop removes.** Stopping a desk removes its runtime and temp folders. If an app there mounted something in
+  them (gvfs puts a FUSE mount at `gvfs` in the runtime folder), stop unmounts it with `fusermount3 -u -z` (or
+  `fusermount`). It never deletes through a mount or a symlink, the folder's own name included (a link put in its place
+  goes, not what it points to). A read-only folder there goes too. A mount that won't come off stays, and the stop
+  answer names it in `left` (at most 20 paths; the folder stands for the rest). Stop itself doesn't fail because of it.
 - **Ready means ready for windows.** `start` answers once the window manager takes windows: a 1×1 window mapped on
   the desk gets `WM_STATE` from it. openbox claims the screen before it reads map requests, and a window opened in
   between stayed unmapped for good (about one fresh desk in six lost its first app's window, 12-26). The wait is at
