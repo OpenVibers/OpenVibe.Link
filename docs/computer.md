@@ -108,7 +108,7 @@ latch, never this computer.
 | `probe`  | `target`: `http(s)://…` (one GET, no redirect followed) or `tcp://host:port`; `timeout_s` | `status`, `content_type`, `etag`, `last_modified`, `body` (≤ 64 KB), `ms`; or `open`, `ms` |
 | `screen` | `max_width` (default 1280)                                                                    | `format` (`jpeg` with Pillow, else `png` ≤ 300 KB), `width`, `height`, `content_b64`; on a desk also `frame` (`seq`, `changed`, `blank`) |
 | `input`  | `action`: `move`, `click`, `double_click`, `right_click` (`x`, `y`), `scroll` (`dy` clicks, ±20), `type` (`text`, ≤ 2000), `key` (`keys`: one key or chord, `ctrl+s`, `Return`); `width`, `height`: the picture `x`, `y` are measured in; `copilot`: propose it first (see "Copilot") | `done`, `action`, and the real `x`, `y` it used |
-| `browser` | `action`: `open` (`url`, http or https), `click` (`selector`, or the `text` a button or link shows), `fill` (`selector`, `text` ≤ 2000), `press` (`key`: Enter, Tab, Escape, Backspace, Delete, arrows, PageUp, PageDown, Home, End, Space), `back`, `read`, `screenshot` (`max_width`), `close` | a page: `url`, `title`, `text` (visible text, capped at 20,000 serialized bytes), `truncated`, `links` (up to 60); `screenshot`: `format`, `width`, `height`, `content_b64`; `fill`: `done`, `chars` |
+| `browser` | `action`: `open` (`url`, http or https), `click` (`selector`, or the `text` a button or link shows), `fill` (`selector`, `text` ≤ 2000), `press` (`key`: Enter, Tab, Escape, Backspace, Delete, arrows, PageUp, PageDown, Home, End, Space), `back`, `read`, `screenshot` (`max_width`), `close`; optional `tab` (run only on that tab) | a page: `url`, `title`, `text` (visible text, capped at 20,000 serialized bytes), `truncated`, `links` (up to 60); `screenshot`: `format`, `width`, `height`, `content_b64`; `fill`: `done`, `chars`; each names its `tab` and `front` |
 
 A program runs in its own process group with the Link account's rights, at most 2 at a time, and is killed at
 `timeout_s` (the owner's `timeout_s` is the cap). A write with `overwrite` replaces the file atomically. Screens come
@@ -254,6 +254,16 @@ You can watch your machine's screen live on openvibe.bot (**Your machines** → 
   with Pillow. On a 1280×800 screen at 640 wide, over 3 rounds of 40, CPU went from 165–169 ms to 11 ms a picture
   (−93%) and the wait from 145 ms to 14 ms. The pictures are about a quarter larger (24 KB against 19), since
   Pillow's optimized Huffman tables are not used. An older ov-desk, Wayland or `OPENVIBE_SCREEN_SHOT=0` keep the tool.
+- **One helper for many screenshots (off by default).** With `OPENVIBE_SCREEN_SHOTS_KEEP=1` in the Link's
+  environment, the plugin keeps one `ov-desk shots` running and asks it for each picture over a pipe, so a find or an
+  input's two receipt pictures no longer start a process and open the display each time. The helper belongs to the
+  stop it was started after: a stop or the plugin's exit ends it at once, the plugin ends it after a minute with no
+  picture (and it ends itself then, or when the plugin's pipe closes), and a picture asked for across a stop or past its
+  command's deadline is dropped, with no fallback. Each picture is of the screen as it is now: the helper checks the
+  screen's size before each one and opens the display again after a resolution change. One deadline (15 s, never past
+  the command's) covers the whole picture; an answer that is not exactly the picture asked for ends the helper. An
+  ov-desk without `shots`, a helper that ends or hangs, or a bad answer fall back to `ov-desk shot` once per picture
+  while that deadline lasts.
 - **You are told.** The desktop says when it starts ("Your screen is live on OpenVibe"), and `openvibe-link status`
   shows `Screen: live … until …` while it runs.
 - **It ends** when its time is up, when you press Stop, when capturing fails five times in a row, and at once on
@@ -320,6 +330,27 @@ text and keys are passed to the tool as arguments, never through a shell, and `k
   the receipt. When it closes (a sign-in popup closes itself), the page it came from is in front again
   (`"page": "closed"`). Pages are followed at most 5 deep, and only pages opened from the followed ones. The agent's
   clicks count as a person's (user activation), so a site may open its sign-in popup from them.
+- **One owner per tab** (plan item 22). The browser reserves a tab for the agent before it attaches to it, and attaches
+  only to tabs it reserved in the browser process that is running: its first page and the popups those pages open. A
+  tab a person opens in the same browser is never driven. A tab's handle (`tab-<8 hex>-<n>`) is drawn once in the
+  plugin's life, across the main browser and every desk's, so it never names another desk's tab, a tab of a browser
+  that was closed or restarted, or one from before the plugin restarted. Every page answer (not saved sign-ins) carries
+  `tab`, the tab the command acted on (or, for a read, the tab it read), and `front`, the tab whose page the answer
+  shows (read after the action; without such a read, the tab in front when it answered); they differ when the action
+  opened a popup (`front` is the popup, its `from` the tab it came from) or closed its own page (`tab` then says
+  `"closed": true`). Each has its handle and `kind` (`main` or `popup`); an action on a page that is not one of the
+  agent's tabs answers `"tab": null`, never the front's name. After an action `tab` also carries `focus`,
+  read before and after on that tab's own page: `kept`, `taken` (its window took the focus: DevTools never raises it, a
+  page can), `lost`, or `unknown` when either reading could not be made (the tab closed, the browser restarted, the page
+  would not say). Every command is bound to one tab until it acts: the tab it names (`tab`, a handle from an earlier
+  `front`), else the tab its first read finds in front. Its reads and checks (the page, the top origin, a screenshot, a
+  click's link checked against the task's origins, a desk point scaled to the page) and its action all run on that
+  tab's page session in the same browser process, each addressed to that page explicitly; if another tab comes to the
+  front, that tab closes or the browser restarts in between, the step is refused with `not_ready` before the page is
+  touched. So a popup that comes forward meanwhile (a desk's live view follows it) never receives the step, and a call
+  for a tab of a browser that restarted is never sent to the new one. A step whose own page closes fails rather than
+  run again on the page behind it, and waiting for an action to settle waits for that tab's own navigation, never
+  another tab's.
 - **Closing.** It closes after `browser_idle_s` without a command and at the kill switch.
 - **Platforms.** Linux and macOS; not offered on Windows yet.
 
@@ -474,6 +505,39 @@ A whole desk is a whole computer, so an agent can work in real applications ther
   editor. On a desk host, install the applications its desks should have (`apt install libreoffice xterm`).
 - `exec` keeps its rules: the folders you allow, the level (approved one by one at `ask`), and `allow_exec`.
   `describe` says `terminal.desks: true`.
+
+**A measured native window (plan card 22, DESK-02, a test fixture only).** `plugins/computer/tests/native_fixture.py`
+puts a harmless window on a fresh Linux desk. The window is one solid colour, with no files or network, and ends
+after 60 s at most. The fixture uses only the plugin's own `desk`, `exec` (detach), `screen` and `input` commands, as
+an agent would. It writes one `link.desk-native-fixture@1` record for each state:
+
+| `state` | what happens on the desk | what a record on Linux X11 shows |
+|---|---|---|
+| `foreground` | the window is on top | `visible: true`, `landed_on: "fixture"` |
+| `covered` | a second window is put on top of it | `visible: false`, `landed_on: "cover"` |
+| `minimized` | `xdotool windowminimize`; this needs the desk's window manager | `visible: false`, `landed_on: "nothing"`; with no window manager, `status: "unsupported"` |
+
+Each record also has these times, in milliseconds from the launch:
+- `app_drawn_ms`: the window's first Expose.
+- `first_frame_ms`: the first desk frame that shows the window. This includes the time the capture takes.
+
+`click_ms` runs from the `input` command to the click reaching a window. `landed_on: "nothing"` needs the desk to
+say the pointer is over a window that is not the fixture's (`xdotool getmouselocation`). When no window logs the click
+and the desk does not say where it landed, the record is `status: "unknown"` with `landed_on: "unknown"`, never
+`measured`. A minimized window counts only while it stays unmapped: a window manager that takes it over late unmaps
+it and maps it straight back, which is `unsupported`, and a window mapped again before the click is measured makes the
+record `unknown`. So does a window that ended or was unmapped before the click was measured (a covered fixture
+whose cover went, a window whose process ended), and a `windowminimize` that failed itself, since that says nothing
+about what the desk can minimize. `teardown` is `clean` when the desk's stop ended every window, and `unknown` when a window's start gave no
+pid to check. The windows' logs are read as untrusted: a line that is not a whole record, or one from before this run's
+launch, is skipped, so it can't stop a record or give it a negative time. A state that can't be measured at all is an
+`unknown` record of its own and never costs the other states theirs. One passing state proves nothing about another. A covered or minimized window gets no click:
+the plugin never claims to control a window in the background on its own. Run it on a test machine, never on a
+person's desktop:
+
+```sh
+OPENVIBE_EXPECT_X11=1 python3 plugins/computer/tests/test_native_fixture.py -v RealNativeFixtureTest
+```
 
 ### Kept profiles (`"profile": "<name>"`, Link v0.24.0)
 

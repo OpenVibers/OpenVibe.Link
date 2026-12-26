@@ -1,0 +1,132 @@
+// The window's roles, run in the real ui/panel.js against a small stand-in DOM: each of the five states is said in
+// words, an older state answer that arrives after a newer one is not drawn, and when Link stops answering the last
+// roles stay shown as unknown (nothing still claims to be on). Run: node --test internal/panel/panel.test.js
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const source = fs.readFileSync(path.join(__dirname, 'ui', 'panel.js'), 'utf8');
+
+class El {
+    constructor(tag) { this.tagName = tag; this.children = []; this.attrs = {}; this.hidden = false; this.className = ''; this.own = ''; this.listeners = {}; this.style = { setProperty() {} }; this.classList = { add() {}, remove() {} }; this.dataset = {}; this.value = ''; this.checked = false; }
+    get textContent() { return this.own + this.children.map((c) => c.textContent).join(''); }
+    set textContent(t) { this.own = String(t); this.children = []; }
+    get options() { return this.children; }
+    append(...c) { for (const x of c) this.children.push(typeof x === 'string' ? Object.assign(new El('#text'), { own: x }) : x); }
+    replaceChildren(...c) { this.children = c; }
+    add(o) { this.children.push(o); }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+    addEventListener(t, f) { (this.listeners[t] = this.listeners[t] || []).push(f); }
+    querySelectorAll() { return []; }
+    reset() {}
+}
+
+// The window, with fetch answered by the test: every state load waits until the test settles it.
+function windowUnderTest() {
+    const found = new Map();
+    const root = new El('main');
+    root.querySelector = (sel) => { if (!found.has(sel)) found.set(sel, new El('x')); return found.get(sel); };
+    const docListeners = {};
+    const loads = [];
+    const sandbox = {
+        document: {
+            querySelector: (sel) => (sel === '.lk' ? root : null),
+            createElement: (tag) => new El(tag),
+            createTextNode: (t) => Object.assign(new El('#text'), { own: String(t) }),
+            addEventListener: (t, f) => { (docListeners[t] = docListeners[t] || []).push(f); },
+            visibilityState: 'visible',
+        },
+        location: { hash: '#t=abcdefghijklmnopqrstuvwxyz012345' },
+        navigator: {},
+        Option: function Option(text, value) { const o = new El('option'); o.own = text; o.value = value; return o; },
+        setInterval: () => 0,
+        setTimeout: () => 0,
+        fetch: (url) => {
+            if (url !== '/panel/api/state') return new Promise(() => {});
+            return new Promise((resolve, reject) => loads.push({
+                answer: (state) => resolve({ ok: true, status: 200, json: () => Promise.resolve(state) }),
+                fail: () => reject(new Error('connection refused')),
+            }));
+        },
+        Promise, Error, Date, Number, String, Array, Object, JSON, Math, isFinite, isNaN,
+    };
+    vm.runInNewContext(source, sandbox, { filename: 'panel.js' });
+    const roles = () => found.get('[data-lk-roles]').children.map((li) => ({ state: li.getAttribute('data-state'), on: li.className === 'is-on', text: li.textContent }));
+    return {
+        loads,
+        roles,
+        rolesHidden: () => found.get('[data-lk-sec="roles"]').hidden,
+        refresh: () => docListeners.visibilitychange.forEach((f) => f()),
+    };
+}
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+const role = (id, state, note) => ({ id, name: id, state, on: state === 'on', note });
+
+test('each role state is said in its own words, and only "on" is drawn as on', async () => {
+    const w = windowUnderTest();
+    w.loads[0].answer({ machine: { name: 'x' }, roles: [
+        role('codes.worker', 'on', 'On here'),
+        role('desks.host', 'configured', 'Set up here, but the driver is starting'),
+        role('ai.host', 'off', 'Paused on this computer: nothing runs until you resume'),
+        role('bot.robot', 'assigned', 'No robot driver is set up on this computer'),
+        role('nope.nope', 'unknown', 'This version of Link does not know this role'),
+    ] });
+    await settle();
+    assert.equal(w.rolesHidden(), false);
+    assert.deepEqual(w.roles(), [
+        { state: 'on', on: true, text: 'codes.workerOn here' },
+        { state: 'configured', on: false, text: 'desks.hostSet up, not ready · Set up here, but the driver is starting' },
+        { state: 'off', on: false, text: 'ai.hostOff here · Paused on this computer: nothing runs until you resume' },
+        { state: 'assigned', on: false, text: 'bot.robotNot set up here · No robot driver is set up on this computer' },
+        { state: 'unknown', on: false, text: 'nope.nopeUnknown · This version of Link does not know this role' },
+    ]);
+});
+
+test('a role with no state it knows, even one that says on, is not drawn as on', async () => {
+    const w = windowUnderTest();
+    w.loads[0].answer({ roles: [{ id: 'codes.worker', name: 'Runs your coding jobs', on: true, note: 'On here' }] });
+    await settle();
+    assert.deepEqual(w.roles().map((r) => [r.state, r.on]), [['unknown', false]]);
+});
+
+test('an older state that arrives after a newer one is not drawn', async () => {
+    const w = windowUnderTest();
+    w.refresh();
+    assert.equal(w.loads.length, 2);
+    w.loads[1].answer({ roles: [role('codes.worker', 'off', 'Off in this computer\u2019s settings')] });
+    await settle();
+    w.loads[0].answer({ roles: [role('codes.worker', 'on', 'On here')] });
+    await settle();
+    assert.deepEqual(w.roles().map((r) => [r.state, r.on]), [['off', false]]);
+    // And an older load that fails after a newer one answered does not mark the window down.
+    w.refresh();
+    w.refresh();
+    w.loads[3].answer({ roles: [role('codes.worker', 'on', 'On here')] });
+    await settle();
+    w.loads[2].fail();
+    await settle();
+    assert.deepEqual(w.roles().map((r) => [r.state, r.on]), [['on', true]]);
+});
+
+test('when Link stops answering, the last roles stay shown as unknown, not on', async () => {
+    const w = windowUnderTest();
+    w.loads[0].answer({ roles: [role('codes.worker', 'on', 'On here'), role('bot.robot', 'assigned', 'No robot driver is set up on this computer')] });
+    await settle();
+    w.refresh();
+    w.loads[1].fail();
+    await settle();
+    assert.equal(w.rolesHidden(), false);
+    assert.deepEqual(w.roles(), [
+        { state: 'unknown', on: false, text: 'codes.workerUnknown · Last known: Link is not answering' },
+        { state: 'unknown', on: false, text: 'bot.robotUnknown · Last known: Link is not answering' },
+    ]);
+    // Back again: the daemon's answer is drawn as it says.
+    w.refresh();
+    w.loads[2].answer({ roles: [role('codes.worker', 'on', 'On here')] });
+    await settle();
+    assert.deepEqual(w.roles().map((r) => [r.state, r.on]), [['on', true]]);
+});
