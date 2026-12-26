@@ -12,11 +12,16 @@ log left by an earlier run), is skipped, so it can neither stop the record nor g
 
 The window is native_fixture_app.py: one solid colour, no files, no network. It starts with `exec` (detach) on the desk,
 the frames come from `screen` and the click from `input`, as an agent's would; stopping the desk ends it.
+
+The same states run on a desk host's lent desktop (LentDesktop below): there an agent has no `exec`, so the window is
+started from the desktop's own terminal by typing, and its log is read back through the desktop's helper. Each record
+names its surface, "private_desk" or "lent_desktop": one surface's pass is never the other's.
 """
 import base64
 import io
 import json
 import os
+import shlex
 import time
 
 SCHEMA = "link.desk-native-fixture@1"
@@ -25,6 +30,9 @@ APP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "native_fixture_a
 FIXTURE, COVER = "20c060", "c02090"
 WIDTH, HEIGHT = 800, 600
 AT, SIZE = (120, 90), (200, 150)   # off the middle: a fresh Xvfb's pointer starts there, and xdotool --sync waits for a move
+# Where a desk host's test machine installs the window, so a lent desktop's sandbox (which sees /usr) can run it.
+LENT_APP = "/usr/local/lib/openvibe-desk-fixture/native_fixture_app.py"
+LENT_LOGS = "/tmp/desk/.logs"   # the desktop's HOME/.logs: what its helper's "logs" answers (each file's last 2 KB)
 
 
 def colour_at(shot, x, y):
@@ -60,6 +68,134 @@ def events(path):
     return [e for e in found if e is not None]
 
 
+class PrivateDesk:
+    """The machine's own desk: the window starts with `exec` (detach), its log is a file here, and its pid shows it ended."""
+    surface, start = "private_desk", {}
+
+    def __init__(self, python=None, workdir="."):
+        self.python, self.workdir = python or "python3", workdir
+
+    def app(self):
+        return [self.python, "-I", APP]
+
+    def log(self, state, name):
+        return os.path.join(self.workdir, "%s-%s.jsonl" % (state, name))
+
+    def events(self, path):
+        return events(path)
+
+    def started(self, desk):
+        pass
+
+    def launch(self, command, desk, argv, mark):
+        mark()
+        pid = command("exec", {"argv": argv, "desk": desk, "detach": True}).get("pid")
+        return pid if isinstance(pid, int) and not isinstance(pid, bool) else None
+
+    def minimize(self, command, desk, window, wait):
+        """xdotool's exit code, None when the desk did not give one."""
+        done = command("exec", {"argv": ["xdotool", "windowminimize", str(window)], "desk": desk, "timeout_s": 5})
+        return (done or {}).get("exit_code")
+
+    def runs(self, pid, window, is_alive):
+        """The window's process still runs: one that ended took its window with it."""
+        return pid is not None and is_alive(pid)
+
+    def pointer(self, command, desk):
+        return command("exec", {"argv": ["xdotool", "getmouselocation", "--shell"], "desk": desk, "timeout_s": 5})
+
+    def teardown(self, pids, wait, is_alive):
+        if None in pids:   # a start without a pid: nothing here can check that it ended
+            return "unknown"
+        ended = wait(lambda: not any(is_alive(pid) for pid in pids), seconds=2.0)   # SIGKILL is not instant
+        return "clean" if ended else "left_running"
+
+
+class LentDesktop:
+    """A desk host's lent desktop (desk_shared_kinds desktop): its own sandbox, display, window manager and terminal.
+
+    An agent there has the screen, the mouse and the keyboard only, so the window starts as it would start it: a click
+    on the desktop's terminal (along the bottom) and the command typed there. What the harness reads (the window's log,
+    the pointer's window, whether the sandbox ended) comes from the desktop's helper, found with lookup(desk): the
+    plugin's SandboxDesktop. Its answers are the desk user's and read as untrusted, as the private desk's log is."""
+    surface, start = "lent_desktop", {"kind": "desktop"}
+
+    def __init__(self, lookup, python="/usr/bin/python3", app=LENT_APP):
+        self.lookup, self.python, self.app_path = lookup, python, app
+        self.proc, self.clicks = None, 0
+
+    def app(self):
+        return [self.python, "-I", self.app_path]
+
+    def log(self, state, name):
+        return "%s/%s.log" % (LENT_LOGS, name)   # a fresh desktop each state: a name of its own is enough
+
+    def _helper(self):
+        lent = self.lookup(self.desk)
+        if lent is None:   # a desktop that is gone is no empty log: the state is not measured
+            raise RuntimeError("the lent desktop %s is gone" % self.desk)
+        return lent
+
+    def _tail(self, name):
+        answer = self._helper().logs()
+        # Every helper (Python, Go, Rust) names its display among what runs. SandboxDesktop.logs() hands on an error
+        # answer (or none of the right shape) as no logs at all: that is no empty log either.
+        if "display" not in answer["running"]:
+            raise RuntimeError("the lent desktop %s did not answer with its logs" % self.desk)
+        return answer["logs"].get(name) or ""
+
+    def events(self, path):
+        text = self._tail(os.path.basename(path)[:-4])
+        found = [_record(line) for line in text.splitlines(True) if line.endswith("\n")]
+        return [e for e in found if e is not None]
+
+    def started(self, desk):
+        self.desk, self.clicks = desk, 0
+        lent = self.lookup(desk)
+        self.proc = getattr(lent, "proc", None)
+
+    def _type(self, command, desk, text, mark=None):
+        # A point of its own each time: xdotool --sync waits for a move, and the pointer may already be on the last one.
+        self.clicks += 1
+        command("input", {"action": "click", "x": WIDTH - 40 - 24 * self.clicks, "y": HEIGHT - 20, "desk": desk})
+        command("input", {"action": "type", "text": text, "desk": desk})
+        if mark:
+            mark()
+        command("input", {"action": "key", "keys": "Return", "desk": desk})
+
+    def launch(self, command, desk, argv, mark):
+        self._type(command, desk, shlex.join(argv) + " &", mark)
+        return None   # no pid from a terminal: teardown asks the sandbox instead
+
+    def minimize(self, command, desk, window, wait):
+        """Typed into the terminal, which also writes xdotool's exit code to the desktop's logs: a typed command gives
+        no answer of its own, and one that never ran (the typing did not reach the terminal) is None, not a refusal."""
+        self._type(command, desk, "xdotool windowminimize %d; echo $? > %s/minimize.log" % (int(window), LENT_LOGS))
+        code = wait(lambda: self._tail("minimize").strip())
+        return int(code) if code and code.isdigit() else None
+
+    def runs(self, pid, window, is_alive):
+        """No pid from a terminal: the window is asked for on the desktop's display. A process that ended took its
+        window with it; an id the log did not give as a whole number cannot be asked for."""
+        if not isinstance(window, int) or isinstance(window, bool):
+            return False
+        return self._helper().xdotool(["xdotool", "getwindowgeometry", str(window)]).get("ok") is True
+
+    def pointer(self, command, desk):
+        lent = self.lookup(desk)
+        if lent is None:
+            return None
+        answer = lent.xdotool(["xdotool", "getmouselocation", "--shell"])
+        return {"stdout": answer.get("out")} if answer.get("ok") else None
+
+    def teardown(self, pids, wait, is_alive):
+        """Stopping a lent desktop ends its whole sandbox: clean when that process has ended."""
+        proc = self.proc
+        if proc is None:
+            return "unknown"
+        return "clean" if wait(lambda: proc.poll() is not None, seconds=2.0) else "left_running"
+
+
 def pointer_window(answer):
     """The window `xdotool getmouselocation --shell` names under the pointer, or None when it does not say."""
     for line in str((answer or {}).get("stdout") or "").splitlines():
@@ -79,13 +215,15 @@ def alive(pid):
 
 
 def measure(state, command, workdir, *, desk="private", python=None, clock=time.monotonic_ns, sleep=time.sleep,
-            is_alive=alive, wait_s=10.0):
-    """One state's record. command(kind, value) is the plugin's answer data, raising on a nack."""
+            is_alive=alive, wait_s=10.0, via=None):
+    """One state's record. command(kind, value) is the plugin's answer data, raising on a nack. via is the surface:
+    PrivateDesk (the default) or LentDesktop."""
     if state not in STATES:
         raise ValueError("state is one of %s" % ", ".join(STATES))
-    record = {"schema": SCHEMA, "state": state, "status": "measured", "visible": None, "landed_on": None,
-              "app_drawn_ms": None, "first_frame_ms": None, "click_ms": None}
-    logs = {name: os.path.join(workdir, "%s-%s.jsonl" % (state, name)) for name in ("fixture", "cover")}
+    via = via or PrivateDesk(python, workdir)
+    record = {"schema": SCHEMA, "surface": via.surface, "state": state, "status": "measured", "visible": None,
+              "landed_on": None, "app_drawn_ms": None, "first_frame_ms": None, "click_ms": None}
+    logs = {name: via.log(state, name) for name in ("fixture", "cover")}
     pids, pid_of = [], {}
 
     def ms(start, end):
@@ -109,30 +247,28 @@ def measure(state, command, workdir, *, desk="private", python=None, clock=time.
     def first(name, event, since=None):
         """This run's first such event: nothing logged before the window was launched (an earlier run's) counts."""
         since = max(launched.get(name, 0), since or 0)
-        return next((e for e in events(logs[name]) if e["event"] == event and e["t"] >= since), None)
+        return next((e for e in via.events(logs[name]) if e["event"] == event and e["t"] >= since), None)
 
     def minimized_since(asked):
         """Unmapped after the request and not mapped again since: a window manager that adopts the window late
         unmaps it and maps it straight back, which is no minimize."""
-        marks = [e["event"] for e in events(logs["fixture"]) if e["event"] in ("unmapped", "mapped") and
+        marks = [e["event"] for e in via.events(logs["fixture"]) if e["event"] in ("unmapped", "mapped") and
                  e["t"] >= max(launched.get("fixture", 0), asked)]
         return bool(marks) and marks[-1] == "unmapped"
 
     def launch(name, colour, at, size):
-        argv = [python or "python3", "-I", APP, "--log", logs[name], "--color", colour, "--at", "%d,%d" % at,
-                "--size", "%dx%d" % size]
-        launched[name] = clock()
-        pid = command("exec", {"argv": argv, "desk": desk, "detach": True}).get("pid")
-        pid_of[name] = pid if isinstance(pid, int) and not isinstance(pid, bool) else None
+        argv = via.app() + ["--log", logs[name], "--color", colour, "--at", "%d,%d" % at, "--size", "%dx%d" % size]
+        pid_of[name] = via.launch(command, desk, argv, lambda: launched.__setitem__(name, clock()))
         pids.append(pid_of[name])
         return launched[name]
 
     def shows(colour):
         return same(colour_at(command("screen", {"desk": desk, "max_width": WIDTH}), cx, cy), colour)
 
-    started = command("desk", {"action": "start", "desk": desk, "width": WIDTH, "height": HEIGHT})
+    started = command("desk", dict(via.start, action="start", desk=desk, width=WIDTH, height=HEIGHT))
     record["window_manager"] = started.get("window_manager")
     try:
+        via.started(desk)
         t0 = launch("fixture", FIXTURE, AT, SIZE)
         drawn = wait(lambda: first("fixture", "drawn"))
         if not drawn:
@@ -151,9 +287,7 @@ def measure(state, command, workdir, *, desk="private", python=None, clock=time.
                 return stop_here("unsupported", "the cover window did not cover the fixture")
         elif state == "minimized":
             asked = clock()   # a window manager that adopts the window unmaps it once too: only what follows counts
-            done = command("exec", {"argv": ["xdotool", "windowminimize", str(drawn["window"])], "desk": desk,
-                                    "timeout_s": 5})
-            code = (done or {}).get("exit_code")
+            code = via.minimize(command, desk, drawn["window"], wait)
             if code != 0:   # the request itself failed: that says nothing about what this desk can minimize
                 return stop_here("unknown", "xdotool windowminimize did not run (exit code %r)" % (code,))
             if not wait(lambda: minimized_since(asked)):
@@ -173,10 +307,10 @@ def measure(state, command, workdir, *, desk="private", python=None, clock=time.
             for name in launched:
                 if name == hit:
                     continue
-                pid = pid_of.get(name)
-                gone = pid is None or not is_alive(pid)
+                window = {"fixture": drawn, "cover": cover}[name] or {}
+                gone = not via.runs(pid_of.get(name), window.get("window"), is_alive)
                 if not gone and not (state == "minimized" and name == "fixture"):
-                    marks = [e for e in events(logs[name]) if e["event"] in ("unmapped", "mapped") and
+                    marks = [e for e in via.events(logs[name]) if e["event"] in ("unmapped", "mapped") and
                              e["t"] >= launched[name]]
                     before = [e["event"] for e in marks if e["t"] < clicked]
                     gone = (before[-1:] == ["unmapped"] or
@@ -199,8 +333,7 @@ def measure(state, command, workdir, *, desk="private", python=None, clock=time.
         # No window of the fixture's logged the click. "nothing" needs the desk to say the pointer is over a window
         # that is not one of them (its background); a silence alone is not a result.
         try:
-            under = pointer_window(command("exec", {"argv": ["xdotool", "getmouselocation", "--shell"],
-                                                    "desk": desk, "timeout_s": 5}))
+            under = pointer_window(via.pointer(command, desk))
         except Exception:   # noqa: BLE001 - an unanswered question leaves the click unconfirmed
             under = None
         # Our windows by their logged ids: one that logged no whole-number id could be the one under the pointer.
@@ -213,11 +346,7 @@ def measure(state, command, workdir, *, desk="private", python=None, clock=time.
         return remapped() or held(None, clicked) or record
     finally:
         command("desk", {"action": "stop", "desk": desk})
-        if None in pids:   # a start without a pid: nothing here can check that it ended
-            record["teardown"] = "unknown"
-        else:
-            ended = wait(lambda: not any(is_alive(pid) for pid in pids), seconds=2.0)   # SIGKILL is not instant
-            record["teardown"] = "clean" if ended else "left_running"
+        record["teardown"] = via.teardown(pids, wait, is_alive)
 
 
 def measure_all(command, workdir, states=STATES, **kw):
@@ -227,6 +356,7 @@ def measure_all(command, workdir, states=STATES, **kw):
         try:
             records[state] = measure(state, command, workdir, **kw)
         except Exception as e:   # noqa: BLE001 - reported in that state's record, not raised over the others
-            records[state] = {"schema": SCHEMA, "state": state, "status": "unknown", "why": "%s: %s" % (
-                type(e).__name__, e)}
+            surface = (kw.get("via") or PrivateDesk).surface
+            records[state] = {"schema": SCHEMA, "surface": surface, "state": state, "status": "unknown",
+                              "why": "%s: %s" % (type(e).__name__, e)}
     return records

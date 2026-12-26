@@ -614,6 +614,49 @@ person's desktop:
 OPENVIBE_EXPECT_X11=1 python3 plugins/computer/tests/test_native_fixture.py -v RealNativeFixtureTest
 ```
 
+**The same window on a lent desktop.** Each record says where it ran: `"surface": "private_desk"` (the machine's own
+desk) or `"surface": "lent_desktop"` (a desk host's desktop for other people, in its own `openvibe-link desk-sandbox`).
+A pass on one surface says nothing about the other. An agent on a lent desktop has no `exec`, so the fixture starts the
+window as that agent would: a click on the desktop's terminal, then the command typed there. The window must be
+installed where the sandbox can see it (`/usr/local/lib/openvibe-desk-fixture/`). The harness reads the window's log
+through the desktop's helper and checks that stopping the desk ended the whole sandbox. A desktop that is gone in the
+middle of a state, or whose helper answers its logs with an error, makes that record `unknown`; neither is ever
+read as an empty log. A terminal gives no pid, so whether a window still runs is asked of the desktop's display
+(`xdotool getwindowgeometry` through its helper), and the typed `windowminimize` writes its exit code to the desktop's
+logs. A window over the terminal keeps the typing from reaching it: the minimize never runs, so that state is `unknown`,
+neither a pass nor `unsupported`. CI's root step runs it
+(`RealLentNativeFixtureTest`, which needs root, a delegated cgroup and the Node).
+
+**More outcomes of the same window (DESK-02, a test fixture only).** `plugins/computer/tests/native_outcomes.py` writes
+one `link.desk-native-outcome@1` record for each outcome below, each on a fresh desk. A click "the owner must accept"
+is a `copilot: true` click: it waits as a proposal, as on a real machine.
+
+| `outcome` | what happens on the desk | what a measured record shows |
+|---|---|---|
+| `no_change` | a click with `receipt: true` on the window, which never changes | `changed` (the whole desk's receipt) and `window_changed: false` |
+| `pending` | a click the owner must accept; they accept after 2.5 s | `held: true` (nothing happened while it waited), then `landed_on: "fixture"` |
+| `refusal` | the owner skips the click | `answer: "skipped"`, `landed_on: null` |
+| `deadline` | nobody answers within the 1.5 s deadline; an accept comes later | `answer: "not_allowed"`, `landed_on: null` |
+| `offline` | the core goes quiet while the click waits, then comes back; an accept comes later | `answer: "local_stop"`, `windows_ended: true`, `landed_on: null` |
+| `owner_focus` | a second window, standing for the owner's work, holds the focus; the agent clicks the fixture | `focus_kept`: whether the owner's window still has the focus |
+| `accessibility` | the desk is asked for the window's name and box | `name`, `box`, `box_exact`, `box_shows_fixture`; `tree: "unsupported"` |
+
+- A click that should not run but reached the window makes the record `failed`.
+- What nothing confirmed is `unknown`.
+- `window_changed` asks whether the change reaches inside the window. A window manager that focuses the window on a
+  click repaints its frame, which is a change on the desk, not in the window. A window that moved during the click
+  makes the record `unknown`.
+- The window logs where it is (`placed`) each time a window manager frames or moves it. Each outcome waits until the
+  window has stayed still for 1 s.
+- On metacity, an agent's click takes the focus (`focus_kept: false`). `xdotool getwindowgeometry` gave a box that
+  is not the window's own (`box_exact: false`), but it still shows the window.
+- A private desk runs no AT-SPI, so there is no tree of roles and states.
+- `owner_focus` uses a stand-in window on the desk: the owner's own screen is never used.
+
+```sh
+OPENVIBE_EXPECT_X11=1 python3 plugins/computer/tests/test_native_outcomes.py -v RealOutcomesTest
+```
+
 ### Kept profiles (`"profile": "<name>"`, Link v0.24.0)
 
 Each agent task gets a desk of its own, and with it a fresh browser. A **kept profile** carries the person's sign-ins

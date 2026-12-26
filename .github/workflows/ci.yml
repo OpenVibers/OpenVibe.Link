@@ -109,7 +109,7 @@ jobs:
         run: |
           # A lent desktop (Link v0.65) needs its display, window manager, input, screenshots and terminal from /usr,
           # and encodes its pictures with libjpeg-turbo (v0.68).
-          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb openbox xdotool imagemagick xterm libturbojpeg
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb openbox xdotool imagemagick xterm libturbojpeg python3-pil
           d=$(mktemp -d) && chmod 755 "$d"
           go build -o "$d/openvibe-link" ./cmd/openvibe-link
           # Where a desk host installs it: under /usr the sandbox sees it, so a lent desktop runs a native helper rather
@@ -117,6 +117,9 @@ jobs:
           sudo install -m 0755 "$d/openvibe-link" /usr/local/bin/openvibe-link
           cargo build --quiet --release --locked --manifest-path desk/Cargo.toml
           sudo install -m 0755 desk/target/release/ov-desk /usr/local/bin/ov-desk
+          # The native desk fixture's window (DESK-02), where a lent desktop's sandbox sees it: its agent starts it from
+          # the desktop's terminal, and its records say "surface": "lent_desktop", apart from the private desk's.
+          sudo install -D -m 0644 plugins/computer/tests/native_fixture_app.py /usr/local/lib/openvibe-desk-fixture/native_fixture_app.py
           mkdir -m 700 "$d/config" "$d/state"
           echo '{"worker":{"enabled":true,"run_as":{"uid":65534,"gid":65534}}}' > "$d/config/config.json"
           sudo systemd-run --scope --quiet -p Delegate=yes env OPENVIBE_DESK_SANDBOX_TESTS=require \
@@ -128,7 +131,11 @@ jobs:
               python3 plugins/computer/tests/test_shared_desks.py -v RealSharedDeskTest > /tmp/shared-desks.log 2>&1; rc=$?
               cat /tmp/shared-desks.log
               # Both real desks ran (one desk, then two tasks side by side) and none skipped: "OK (skipped=1)" fails.
-              [ $rc = 0 ] && grep -q "^Ran 2 tests" /tmp/shared-desks.log && grep -qx OK /tmp/shared-desks.log &&
+              [ $rc = 0 ] && grep -q "^Ran 2 tests" /tmp/shared-desks.log && grep -qx OK /tmp/shared-desks.log || exit 1
+              # The native fixture on a lent desktop (DESK-02) ran as well, and did not skip either.
+              python3 plugins/computer/tests/test_native_fixture.py -v RealLentNativeFixtureTest > /tmp/lent-fixture.log 2>&1; rc=$?
+              cat /tmp/lent-fixture.log
+              [ $rc = 0 ] && grep -q "^Ran 1 test in" /tmp/lent-fixture.log && grep -qx OK /tmp/lent-fixture.log &&
               exec python3 plugins/computer/tests/test_lent_desktops.py -v RealLentDesktopTest'
 
   build:
@@ -263,15 +270,26 @@ jobs:
           OPENVIBE_EXPECT_X11=1 python -m pytest -q -rs plugins/computer/tests/test_copilot_x11.py plugins/computer/tests/test_desk_input_x11.py | tee /tmp/x11.log
           grep -qE '[0-9]+ passed' /tmp/x11.log && ! grep -q skipped /tmp/x11.log
       # A native window on a real private desk (DESK-02): foreground, covered and minimized, each its own record with
-      # first paint and the first click; openbox minimizes it, ImageMagick takes the frames.
+      # first paint and the first click; openbox minimizes it, ImageMagick takes the frames. The lent desktop's real run
+      # needs root and is the shared desk host step's: left out here (deselected, not skipped), so no skip still holds.
       - name: computer plugin native desk fixture (Xvfb)
         if: matrix.python == '3.11'
         run: |
           set -o pipefail   # a failed test fails the step: "1 failed, 15 passed" still matched the grep below
           sudo apt-get update -qq && sudo apt-get install -y -qq xvfb xdotool imagemagick openbox
-          OPENVIBE_EXPECT_X11=1 python -m pytest -q -rs -s plugins/computer/tests/test_native_fixture.py | tee /tmp/native.log
-          grep -qE '[0-9]+ passed' /tmp/native.log && ! grep -q skipped /tmp/native.log
+          OPENVIBE_EXPECT_X11=1 python -m pytest -q -rs -s plugins/computer/tests/test_native_fixture.py -k "not RealLentNativeFixtureTest" | tee /tmp/native.log
+          # not the step's last line: bash -e ignores a failing "! grep", so this exits by itself
+          grep -qE '[0-9]+ passed' /tmp/native.log && ! grep -qE '^SKIPPED |[0-9]+ skipped' /tmp/native.log || exit 1
           grep -q '"state": "minimized", "status": "measured"' /tmp/native.log
+      # The fixture's other outcomes (DESK-02): no change, pending, refusal, deadline, offline, owner focus and 2D
+      # accessibility, each its own record on a fresh desk. -s prints the records, and a refusal's answer is the word
+      # "skipped": only pytest's own skip lines ("SKIPPED [1] ...", "6 passed, 1 skipped") fail the step.
+      - name: computer plugin native desk fixture outcomes (Xvfb)
+        if: matrix.python == '3.11'
+        run: |
+          set -o pipefail   # a failed test fails the step, whatever the greps below match
+          OPENVIBE_EXPECT_X11=1 python -m pytest -q -rs -s plugins/computer/tests/test_native_outcomes.py | tee /tmp/outcomes.log
+          grep -qE '[0-9]+ passed' /tmp/outcomes.log && ! grep -qE '^SKIPPED |[0-9]+ skipped' /tmp/outcomes.log
       - run: python -m pytest -q plugins/voice/tests
       # The machine-pool tests run llama.cpp RPC's stand-ins in their own user and network namespaces.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
