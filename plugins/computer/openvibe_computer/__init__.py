@@ -290,6 +290,22 @@ SANDBOX_ENV = ("HOME=/tmp/desk", "TMPDIR=/tmp/desk", "PATH=/usr/bin:/bin", "LANG
 # No screen_stream: the live view goes to the machine owner's one stream, which is the host's operator's, not the
 # person's whose desk it is (a desk is seen there through screen, a picture answered to the command).
 SHARED_DESK_KINDS = frozenset({"screen", "input", "browser"})
+# The fields each of these kinds reads (plan item 13). Any other field is refused with bad_value before the command is
+# checked further, asked about or run, never ignored: a misspelled "max_widht", an "offest" or a "copilot" on a kind
+# that has none would otherwise run with the default the caller meant to change. OpenVibe.Bot's bot.command@1 takes a
+# subset of each (browser's routine, inputs, resume and confirm too, plan item 310); the rest (find, target, receipt,
+# copilot, input's seq, page_check's, the profile and blind-fill fields, browser's tab) are this plugin's own, sent by
+# the core or a local caller. A routine's "from" is not one: it is refused here like any other unknown field.
+KNOWN_FIELDS = {
+    "probe": frozenset({"target", "timeout_s"}),
+    "fs": frozenset({"op", "path", "offset", "length", "content_b64", "mode"}),
+    "screen": frozenset({"max_width", "find", "desk"}),
+    "input": frozenset({"action", "x", "y", "width", "height", "dy", "text", "keys", "target", "receipt", "copilot", "desk",
+                        "seq"}),
+    "browser": frozenset({"action", "url", "origins", "selector", "text", "key", "max_width", "widths", "themes", "shots",
+                          "profile", "site", "request_id", "origin", "username", "password", "code", "submit",
+                          "copilot", "desk", "tab", "routine", "inputs", "resume", "confirm"}),
+}
 
 
 
@@ -1213,6 +1229,7 @@ class Computer(Plugin):
         v = cmd.value
         if not isinstance(v, dict):
             raise Fault("bad_value", "value must be an object")
+        self._known_fields(cmd.kind, v)   # before the desk is looked up, the owner is asked or anything runs
         level = self.effective_level()
         if self._shared():
             self._shared_check(cmd.kind, v)
@@ -1308,6 +1325,19 @@ class Computer(Plugin):
             run, summary = self._exec_op(cmd, v, level)
             return self._act(cmd, level, run, summary, threaded=True)
         raise Fault("unsupported", "kind %s not supported" % cmd.kind)
+
+    @staticmethod
+    def _known_fields(kind, v):
+        """Refuse a probe, fs, input, screen or browser command that carries a field its kind does not read, naming
+        the field (escaped, at most three). The field's name is checked only, never its value, so a refused secret
+        (a blind fill's password sent to the wrong kind) is not repeated in the answer."""
+        known = KNOWN_FIELDS.get(kind)
+        if known is None:
+            return
+        unknown = sorted(str(k) for k in v if k not in known)
+        if unknown:
+            named = ", ".join(_plain(k)[:40] for k in unknown[:3]) + (" …" if len(unknown) > 3 else "")
+            raise Fault("bad_value", "%s does not take %s: it takes %s" % (kind, named, ", ".join(sorted(known))))
 
     def _shared_check(self, kind, v):
         """On a desk host for other people: browser desks (started without a kept profile) and the commands that act on
