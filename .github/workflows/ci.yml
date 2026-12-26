@@ -48,6 +48,8 @@ jobs:
         with:
           node-version: "22"
       - run: node --test internal/skills/skill_runner.test.js
+      # The window's roles in the real panel.js against a stand-in DOM (states in words, newest answer, Link down).
+      - run: node --test internal/panel/panel.test.js
       # A job's private root holds /usr only: put the runner's Node.js where the root sandbox test below can see it.
       - run: sudo install -m 0755 "$(command -v node)" /usr/local/bin/node
       - run: go test -race -count=1 ./...
@@ -77,6 +79,9 @@ jobs:
           desk/target/release/ov-desk stream -display :93 -seconds 2 > /tmp/screen.h264
           test "$(head -c 4 /tmp/screen.h264 | od -An -tx1 | tr -d ' ')" = 00000001
           test "$(stat -c %s /tmp/screen.h264)" -gt 1000
+          # Many screenshots from one process: two requests on one pipe, two pictures back.
+          printf '{"id":1,"max_width":640}\n{"id":2,"max_width":320}\n' | desk/target/release/ov-desk shots -display :93 > /tmp/shots.json
+          grep -q '"ready":true' /tmp/shots.json && test "$(grep -c '"ok":true' /tmp/shots.json)" = 2
           kill %1
       # The tray's desktop notifications, against a fake notification server on a private session bus.
       - name: tray notifications (private D-Bus)
@@ -120,7 +125,10 @@ jobs:
               mkdir "$cg/openvibe-link" && echo $$ > "$cg/openvibe-link/cgroup.procs"
               echo "+memory +pids +cpu +io" > "$cg/cgroup.subtree_control"
               : | "$OPENVIBE_LINK_EXE" desk-sandbox --memory-mb 256 -- /bin/sh -c "echo desk-sandbox runs >&4" 3<&0 4>&1 | cat
-              python3 plugins/computer/tests/test_shared_desks.py -v RealSharedDeskTest &&
+              python3 plugins/computer/tests/test_shared_desks.py -v RealSharedDeskTest > /tmp/shared-desks.log 2>&1; rc=$?
+              cat /tmp/shared-desks.log
+              # Both real desks ran (one desk, then two tasks side by side) and none skipped: "OK (skipped=1)" fails.
+              [ $rc = 0 ] && grep -q "^Ran 2 tests" /tmp/shared-desks.log && grep -qx OK /tmp/shared-desks.log &&
               exec python3 plugins/computer/tests/test_lent_desktops.py -v RealLentDesktopTest'
 
   build:
@@ -177,7 +185,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        # macOS machines are few and shared by every repository: a change waited hours for its two macOS jobs with all
+        # else green (12-25). They run on main after each merge and on a release's own change; Windows runs on every one.
+        os: ${{ fromJSON((github.event_name != 'pull_request' || startsWith(github.head_ref, 'release/')) && '["macos-latest", "windows-latest"]' || '["windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -217,7 +227,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.9", "3.11", "3.12", "3.13"]
+        # The oldest and 3.11 (it carries the browser and desk steps below) on a change; every version on main and on a release's own change.
+        python: ${{ fromJSON((github.event_name != 'pull_request' || startsWith(github.head_ref, 'release/')) && '["3.9", "3.11", "3.12", "3.13"]' || '["3.9", "3.11"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -241,13 +252,24 @@ jobs:
           OPENVIBE_HEADLESS_SHELL="$d/chrome-headless-shell/chrome-headless-shell" python -m pytest -q plugins/computer/tests/test_browser.py -k RealHeadlessShellTest -rs | tee /tmp/chs.log
           grep -qE '[0-9]+ passed' /tmp/chs.log && ! grep -q skipped /tmp/chs.log
       # Copilot's outline on a real X11 display (Link automations step 2): the test's own Xvfb, read back with xwininfo,
-      # clicked with xdotool; OPENVIBE_EXPECT_X11 makes a missing tool a failure, not a skip.
-      - name: computer plugin copilot outline (Xvfb)
+      # clicked with xdotool; and a click at a fresh desk's centre, where its pointer already is, seen landing by xev
+      # (DESK-02). OPENVIBE_EXPECT_X11 makes a missing tool a failure, not a skip.
+      - name: computer plugin copilot outline and desk click (Xvfb)
         if: matrix.python == '3.11'
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq xvfb x11-utils xdotool
-          OPENVIBE_EXPECT_X11=1 python -m pytest -q -rs plugins/computer/tests/test_copilot_x11.py | tee /tmp/x11.log
+          OPENVIBE_EXPECT_X11=1 python -m pytest -q -rs plugins/computer/tests/test_copilot_x11.py plugins/computer/tests/test_desk_input_x11.py | tee /tmp/x11.log
           grep -qE '[0-9]+ passed' /tmp/x11.log && ! grep -q skipped /tmp/x11.log
+      # A native window on a real private desk (DESK-02): foreground, covered and minimized, each its own record with
+      # first paint and the first click; openbox minimizes it, ImageMagick takes the frames.
+      - name: computer plugin native desk fixture (Xvfb)
+        if: matrix.python == '3.11'
+        run: |
+          set -o pipefail   # a failed test fails the step: "1 failed, 15 passed" still matched the grep below
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb xdotool imagemagick openbox
+          OPENVIBE_EXPECT_X11=1 python -m pytest -q -rs -s plugins/computer/tests/test_native_fixture.py | tee /tmp/native.log
+          grep -qE '[0-9]+ passed' /tmp/native.log && ! grep -q skipped /tmp/native.log
+          grep -q '"state": "minimized", "status": "measured"' /tmp/native.log
       - run: python -m pytest -q plugins/voice/tests
       # The machine-pool tests run llama.cpp RPC's stand-ins in their own user and network namespaces.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
@@ -263,7 +285,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: ${{ fromJSON((github.event_name != 'pull_request' || startsWith(github.head_ref, 'release/')) && '["windows-latest", "macos-latest"]' || '["windows-latest"]') }}   # as go-other-os
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
