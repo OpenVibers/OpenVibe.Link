@@ -688,10 +688,13 @@ class Browser:
             self._spawn_and_attach_pipes()
             generation = self.generation
         # Do not hold the spawn lock while waiting for Chrome's first reply. A local stop can close the pipes.
-        target = self.call("Target.createTarget", {"url": "about:blank"}, session=False, timeout_s=max(self.timeout_s, STARTUP_S))["targetId"]
+        # One cold-start budget covers the first page as well: Page.enable waits for its renderer, which on a cold
+        # runner starts well after createTarget answered (CI, 12-26: Page.enable unanswered after 15 s).
+        deadline = time.monotonic() + max(self.timeout_s, STARTUP_S)
+        target = self.call("Target.createTarget", {"url": "about:blank"}, session=False, timeout_s=self._left(deadline))["targetId"]
         self.target, self.behind = target, []
         self._reserve(target, "main", generation=generation)
-        self._attach(target)
+        self._attach(target, deadline)
         # Pages this page opens (a sign-in popup, a link to a new tab) are followed: see _follow.
         self.call("Target.setDiscoverTargets", {"discover": True}, session=False)
         self._apply_download_policy()
@@ -759,21 +762,28 @@ class Browser:
         self.tabs[target] = tab
         return tab
 
-    def _attach(self, target):
+    def _left(self, deadline):
+        """What is left of a start's deadline for one call, never less than the usual answer time; None without one."""
+        return None if deadline is None else max(self.timeout_s, deadline - time.monotonic())
+
+    def _attach(self, target, deadline=None):
         """Drive that page: a session of its own, its events on, and a browser desk's exact size. Only a tab reserved
-        for this agent (_reserve) in the running browser process is attached."""
+        for this agent (_reserve) in the running browser process is attached. deadline: the first start's (_start),
+        whose first page may still be starting; a popup's attach has the usual answer time."""
         tab = self.tabs.get(target)
         if tab is None or tab.get("gen") != self.generation:
             raise BrowserError("not_allowed", "that tab is not this agent's")
-        session = self.call("Target.attachToTarget", {"targetId": target, "flatten": True}, session=False)["sessionId"]
+        session = self.call("Target.attachToTarget", {"targetId": target, "flatten": True}, session=False,
+                            timeout_s=self._left(deadline))["sessionId"]
         if tab.get("gen") != self.generation:
             raise BrowserError("not_ready", "the browser restarted")   # a closed process's tab is never the page in front
         self.session = session
-        self.call("Page.enable")
-        self.call("Runtime.enable")
+        self.call("Page.enable", timeout_s=self._left(deadline))
+        self.call("Runtime.enable", timeout_s=self._left(deadline))
         if self.page_size:
             self.call("Emulation.setDeviceMetricsOverride", {"width": self.page_size[0], "height": self.page_size[1],
-                                                              "deviceScaleFactor": 1, "mobile": False})
+                                                              "deviceScaleFactor": 1, "mobile": False},
+                      timeout_s=self._left(deadline))
 
     def _follow(self):
         """Keep the page in front in front: a page this page opened (a sign-in popup, a link that opens a new tab)

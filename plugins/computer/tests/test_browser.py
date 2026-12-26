@@ -22,6 +22,38 @@ from openvibe_plugin import Runtime  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
 
 
+class StartBudgetTest(unittest.TestCase):
+    def test_a_first_start_gives_its_first_page_the_cold_start_budget_and_a_popup_the_usual_time(self):
+        # CI, 12-26: on a cold runner the first page's Page.enable waits for its renderer, and was refused after the
+        # usual 15 s although createTarget had 90 s. The first page's attach shares the start's one deadline.
+        from openvibe_computer.browser import STARTUP_S
+        b = Browser("chromium", "/nonexistent")
+        b.page_size = (1000, 600)   # a browser desk: its page gets its size too
+        waits = []
+
+        def call(method, params=None, session=True, timeout_s=None, target_session=None):
+            waits.append((method, timeout_s))
+            if method == "Target.createTarget":
+                return {"targetId": "T%d" % len(waits)}
+            if method == "Target.attachToTarget":
+                return {"sessionId": "S-" + params["targetId"]}
+            return {}
+        b.call = call
+        b._spawn_and_attach_pipes = lambda: None
+        b._start()
+        first = {m: t for m, t in waits}
+        for method in ("Target.createTarget", "Target.attachToTarget", "Page.enable", "Runtime.enable",
+                       "Emulation.setDeviceMetricsOverride"):
+            self.assertGreater(first[method] or 0, b.timeout_s, method)
+            self.assertLessEqual(first[method], STARTUP_S, method)
+        del waits[:]
+        b._reserve("T9", "popup", b.target)
+        b._attach("T9")
+        self.assertEqual({m: t for m, t in waits}, dict.fromkeys(
+            ("Target.attachToTarget", "Page.enable", "Runtime.enable", "Emulation.setDeviceMetricsOverride")),
+            "a popup's page has the usual answer time")
+
+
 class BrowserRetirementTests(unittest.TestCase):
     def test_retirement_withdraws_permission_to_spawn_without_starting_a_process(self):
         def require_no_process(*args, **kwargs):
@@ -976,7 +1008,7 @@ class RealBrowserTest(unittest.TestCase):
             n[0] += 1
             rt.dispatch({"op": "command", "id": "b%d" % n[0], "kind": kind, "value": dict(value, desk="desk-t"), "deadline_ms": 60000})
             cid = "b%d" % n[0]
-            r = out.wait_for(lambda m: m.get("id") == cid and m.get("op") in ("ack", "nack"), timeout=60)   # a first start is slow
+            r = out.wait_for(lambda m: m.get("id") == cid and m.get("op") in ("ack", "nack"), timeout=120)   # the browser gets STARTUP_S (90 s) for a first start
             self.assertEqual(r["op"], "ack", r)
             return r["data"]
         self.assertEqual(cmd("desk", {"action": "start", "kind": "browser", "width": 1000, "height": 600})["kind"], "browser")
