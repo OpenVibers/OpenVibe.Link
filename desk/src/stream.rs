@@ -7,7 +7,7 @@
 //! second by default, with a keyframe every 2 seconds and one at once on SIGUSR1 (the core's RequestKeyframe: a PLI or a
 //! new viewer).
 //!
-//!   ov-desk stream [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500] [-seconds 0] [-skip-still]
+//!   ov-desk stream [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500] [-seconds 0] [-skip-still] [-encoder openh264|vaapi]
 //!
 //! It ends when stdout closes (the core stopped reading), on SIGTERM, or after -seconds, and then says on stderr what
 //! it did: frames taken, still frames skipped, frames encoded and what became of them (skipped by the codec, emitted,
@@ -20,13 +20,19 @@
 //! repeated until the codec makes the IDR. OpenH264's rate control then goes by the frames' timestamps, not by their
 //! count (see encoder()).
 //!
+//! `-encoder vaapi` (plan 306, off by default) encodes on the GPU through VA-API (vaapi.rs, `-vaapi-device`). Where
+//! VA-API cannot start or stops, OpenH264 carries on from that frame, with a keyframe (Screen). With `-skip-still` too,
+//! the rules above hold for it as well: a keyframe due or asked for starts ffmpeg again, and its first picture is the IDR.
+//!
 //! On Windows (plan 306) the screen comes from DXGI Desktop Duplication (dxgi.rs), which reads only the rows Windows
 //! says changed, into this same loop (`-skip-still` included). There is no SIGUSR1 there: keyframes come every 2
-//! seconds.
+//! seconds. VA-API is Linux's: `-encoder vaapi` there says it is unavailable and OpenH264 encodes, as above.
 #[cfg(unix)]
-use crate::display::Display as Screen;
+use crate::display::Display as Capture;
 #[cfg(windows)]
-use crate::dxgi::Dxgi as Screen;
+use crate::dxgi::Dxgi as Capture;
+use crate::vaapi::Vaapi;
+use std::collections::VecDeque;
 use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, RateControlMode, UsageType};
 use openh264::formats::YUVSlices;
 use openh264::{OpenH264API, Timestamp};
@@ -40,7 +46,11 @@ static KEYFRAME: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_keyframe_signal(_: libc::c_int) { KEYFRAME.store(true, Ordering::SeqCst); }
 
 #[derive(Clone)]
-pub struct Options { pub display: String, pub fps: u32, pub max_width: usize, pub kbps: u32, pub seconds: f64, pub skip_still: bool }
+pub struct Options {
+    pub display: String, pub fps: u32, pub max_width: usize, pub kbps: u32, pub seconds: f64, pub skip_still: bool,
+    /// "openh264" (the default) or "vaapi".
+    pub encoder: String, pub vaapi_device: String,
+}
 
 impl Options {
     pub fn parse(args: &[String]) -> Options {
@@ -54,6 +64,8 @@ impl Options {
             kbps: num("-kbps", 2500.0).clamp(200.0, 20000.0) as u32,
             seconds: num("-seconds", 0.0).max(0.0),
             skip_still: args.iter().any(|a| a == "-skip-still"),
+            encoder: if get("-encoder").as_deref() == Some("vaapi") { "vaapi".into() } else { "openh264".into() },
+            vaapi_device: get("-vaapi-device").unwrap_or_else(|| crate::vaapi::DEFAULT_DEVICE.into()),
         }
     }
 }
@@ -118,17 +130,103 @@ trait Codec {
     fn force_idr(&mut self);
     /// The access unit for these planes (w×h I420) at `at` since the start, into `au`; left empty when the codec
     /// skipped the frame (its rate control).
-    fn encode_planes(&mut self, planes: (&[u8], &[u8], &[u8]), w: usize, h: usize, at: Duration, au: &mut Vec<u8>) -> Result<(), String>;
+    /// Also left empty while VA-API's picture is still on its way. Returns the capture time of the frame the unit is:
+    /// `taken` (when these planes were captured), but for a picture VA-API gives back a call late.
+    fn encode_planes(&mut self, planes: (&[u8], &[u8], &[u8]), w: usize, h: usize, taken: Instant, at: Duration, au: &mut Vec<u8>) -> Result<Instant, String>;
+    /// A further access unit out of the same call, oldest first, into `au` (cleared first), with its frame's capture
+    /// time: VA-API's ffmpeg can answer two frames at once. OpenH264 never has one.
+    fn next_unit(&mut self, _au: &mut Vec<u8>) -> Option<Instant> { None }
 }
 
 impl Codec for Encoder {
     fn force_idr(&mut self) { self.force_intra_frame(); }
-    fn encode_planes(&mut self, planes: (&[u8], &[u8], &[u8]), w: usize, h: usize, at: Duration, au: &mut Vec<u8>) -> Result<(), String> {
+    fn encode_planes(&mut self, planes: (&[u8], &[u8], &[u8]), w: usize, h: usize, taken: Instant, at: Duration, au: &mut Vec<u8>) -> Result<Instant, String> {
         let planes = YUVSlices::new(planes, (w, h), (w, w / 2, w / 2));
         // Real timestamps: OpenH264's rate control and its keyframe requests go by them (encode() sends 0 every time).
         let bits = self.encode_at(&planes, Timestamp::from_millis(at.as_millis() as u64)).map_err(|e| format!("encode: {e}"))?;
         bits.write_vec(au);
-        Ok(())
+        Ok(taken)
+    }
+}
+
+/// Starts a VA-API encoder for a w×h frame (Vaapi::start with the options' device, rate and bitrate; a stand-in in tests).
+type StartVaapi = Box<dyn FnMut(usize, usize) -> Result<Vaapi, String>>;
+
+/// The screen's encoder: VA-API while it works when `-encoder vaapi` asks for it, OpenH264 otherwise and from the first
+/// frame VA-API cannot take (no device, no ffmpeg, no picture in time, ffmpeg ended), with a keyframe.
+struct Screen {
+    sw: Encoder,
+    hw: Option<Vaapi>,
+    start: StartVaapi,
+    want_hw: bool,
+    /// An IDR is owed from VA-API: ffmpeg starts again for the next frame, and its first picture is one.
+    force: bool,
+    tick: Duration,
+    what: String,
+    /// Units of the last call after the first one (next_unit).
+    more: VecDeque<(Vec<u8>, Instant)>,
+    /// The encoder that made the last frame: "vaapi" or "openh264".
+    used: &'static str,
+}
+
+impl Screen {
+    fn new(o: &Options, what: &str) -> Result<Screen, String> {
+        let (device, fps, kbps) = (o.vaapi_device.clone(), o.fps, o.kbps);
+        Ok(Screen::with(encoder(o)?, o.encoder == "vaapi", Box::new(move |w, h| Vaapi::start(&device, w, h, fps, kbps)),
+            Duration::from_secs_f64(1.0 / o.fps as f64), what))
+    }
+
+    fn with(sw: Encoder, want_hw: bool, start: StartVaapi, tick: Duration, what: &str) -> Screen {
+        Screen { sw, hw: None, start, want_hw, force: false, tick, what: what.into(), more: VecDeque::new(), used: "openh264" }
+    }
+
+    /// VA-API is given up for this run: said once, and OpenH264 encodes from this frame on, starting with an IDR.
+    fn fall_back(&mut self, why: &str) {
+        eprintln!("ov-desk {}: VA-API unavailable ({why}), OpenH264 instead", self.what);
+        self.hw = None;
+        self.want_hw = false;
+        self.sw.force_intra_frame();
+    }
+}
+
+impl Codec for Screen {
+    fn force_idr(&mut self) { if self.want_hw { self.force = true; } else { self.sw.force_intra_frame(); } }
+
+    fn encode_planes(&mut self, (y, u, v): (&[u8], &[u8], &[u8]), w: usize, h: usize, taken: Instant, at: Duration, au: &mut Vec<u8>) -> Result<Instant, String> {
+        self.more.clear();
+        if self.want_hw {
+            // A keyframe owed or a new size starts ffmpeg again: its first frame is an IDR with SPS and PPS.
+            if self.force || self.hw.as_ref().map(|e| e.size != (w, h)).unwrap_or(true) {
+                self.force = false;
+                drop(self.hw.take()); // the old ffmpeg ends before the new one opens the device
+                match (self.start)(w, h) {
+                    Ok(e) => self.hw = Some(e),
+                    Err(e) => self.fall_back(&e),
+                }
+            }
+            if let Some(hw) = self.hw.as_mut() {
+                match hw.encode(y, u, v, taken, self.tick) {
+                    Ok(units) => {
+                        self.used = "vaapi";
+                        let mut units = units.into_iter();
+                        let Some((first, made)) = units.next() else { return Ok(taken) };
+                        au.extend_from_slice(&first);
+                        self.more.extend(units);
+                        return Ok(made);
+                    }
+                    Err(e) => self.fall_back(&e),
+                }
+            }
+        }
+        self.used = "openh264";
+        self.sw.encode_planes((y, u, v), w, h, taken, at, au)
+    }
+
+    fn next_unit(&mut self, au: &mut Vec<u8>) -> Option<Instant> {
+        let (unit, made) = self.more.pop_front()?;
+        au.clear();
+        au.extend_from_slice(&unit);
+        Some(made)
     }
 }
 
@@ -137,24 +235,34 @@ impl Codec for Encoder {
 /// emitted (the sink took it), dropped (the sink left it out) or unsent (the sink had stopped). rows are the pixel rows
 /// actually converted (whole 2-row chroma pairs). frame_ms is from the capture to the encoded frame, for the frames
 /// emitted.
+/// With VA-API, codec_skipped also counts a frame whose picture comes on a later call, and late counts the further
+/// units a call gave back (VA-API answering two frames at once), each of them emitted, dropped or unsent as well:
+/// encoded + late = codec_skipped + emitted + dropped + unsent. encoder names the one that made the last frame.
 #[derive(Default, Debug)]
 struct Tally {
     frames: u64, still_skipped: u64, failed: u64, encoded: u64, codec_skipped: u64, emitted: u64, dropped: u64, unsent: u64,
     rows: u64, rows_all: u64, frame_ms: Vec<f64>,
+    late: u64,
 }
 
 impl Tally {
-    fn say(&self, what: &str, cpu0: f64, skip_still: bool) {
+    fn say(&self, what: &str, cpu0: f64, skip_still: bool, encoder: &str) {
+        eprintln!("ov-desk {what}: done {}", self.done(cpu0, skip_still, encoder));
+    }
+
+    /// The done line's fields, with this process's CPU since `cpu0` (ms) and its peak memory.
+    fn done(&self, cpu0: f64, skip_still: bool, encoder: &str) -> serde_json::Value {
         let (cpu1, rss) = crate::rusage();
         let n = self.frames.max(1) as f64;
-        eprintln!("ov-desk {what}: done {}", serde_json::json!({
+        serde_json::json!({
             "skip_still": skip_still, "frames": self.frames, "still_skipped": self.still_skipped, "failed": self.failed,
             "encoded": self.encoded, "codec_skipped": self.codec_skipped, "emitted": self.emitted, "dropped": self.dropped,
             "unsent": self.unsent,
+            "encoder": encoder, "late": self.late,
             "rows_converted_pct": self.rows as f64 * 100.0 / self.rows_all.max(1) as f64,
             "frame_ms_p50": crate::pct(&self.frame_ms, 0.5), "frame_ms_p99": crate::pct(&self.frame_ms, 0.99),
             "cpu_ms_per_frame": (cpu1 - cpu0) / n, "max_rss_kb": rss,
-        }));
+        })
     }
 }
 
@@ -207,10 +315,10 @@ impl Frames {
         self.tally.rows += crate::yuv::bgrx_to_i420_rows(src, w, h, rows, &mut self.py, &mut self.pu, &mut self.pv) as u64;
         if key { codec.force_idr(); }
         self.au.clear();
-        if let Err(e) = codec.encode_planes((&self.py[..], &self.pu[..], &self.pv[..]), w, h, at, &mut self.au) {
-            self.tally.failed += 1;
-            return Err(e);
-        }
+        let mut made = match codec.encode_planes((&self.py[..], &self.pu[..], &self.pv[..]), w, h, taken, at, &mut self.au) {
+            Ok(made) => made,
+            Err(e) => { self.tally.failed += 1; return Err(e); }
+        };
         self.tally.encoded += 1;
         if self.au.is_empty() {
             self.tally.codec_skipped += 1;
@@ -218,19 +326,30 @@ impl Frames {
             return Ok(true);
         }
         self.unsent_change = false;
-        if is_key(&self.au) {
-            self.key_wanted = false;
-            if let Some(g) = &mut self.gop { g.last = Some(at); }
-        }
-        let ms = taken.elapsed().as_secs_f64() * 1000.0;
-        match sink(&self.au, at) {
-            Delivery::Sent => {
-                self.tally.emitted += 1;
-                if self.tally.frame_ms.len() < 100_000 { self.tally.frame_ms.push(ms); }
-                Ok(true)
+        loop {
+            // A unit VA-API gave back late keeps its own frame's times: since its capture, and since the start.
+            let at = at.saturating_sub(taken.saturating_duration_since(made));
+            if is_key(&self.au) {
+                self.key_wanted = false;
+                if let Some(g) = &mut self.gop { g.last = Some(at); }
             }
-            Delivery::Dropped => { self.tally.dropped += 1; Ok(true) }
-            Delivery::Stop => { self.tally.unsent += 1; Ok(false) }
+            let ms = made.elapsed().as_secs_f64() * 1000.0;
+            match sink(&self.au, at) {
+                Delivery::Sent => {
+                    self.tally.emitted += 1;
+                    if self.tally.frame_ms.len() < 100_000 { self.tally.frame_ms.push(ms); }
+                }
+                Delivery::Dropped => self.tally.dropped += 1,
+                Delivery::Stop => {
+                    self.tally.unsent += 1;
+                    while codec.next_unit(&mut self.au).is_some() { self.tally.late += 1; self.tally.unsent += 1; }
+                    return Ok(false);
+                }
+            }
+            match codec.next_unit(&mut self.au) {
+                Some(t) => { made = t; self.tally.late += 1; }
+                None => return Ok(true),
+            }
         }
     }
 }
@@ -242,7 +361,13 @@ pub fn run(o: &Options) -> Result<(), String> {
     // One whole access unit, written whole (the crate's own write takes a short write as an error). The core closing its
     // end is how a stream normally stops.
     produce(o, &KEYFRAME, "stream", |au, _at| if out.write_all(au).is_ok() && out.flush().is_ok() { Delivery::Sent } else { Delivery::Stop })
+        .map(|_| ())
 }
+
+/// How a run went: the paths it took and each emitted access unit's time from capture to encoded (`ov-desk bench-h264`).
+/// `bench-h264` is built on unix only (it counts ffmpeg's CPU); on Windows nothing reads these yet.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct Stats { pub capture: &'static str, pub encoder: &'static str, pub size: (usize, usize), pub frame_ms: Vec<f64> }
 
 /// Asks the next frame to be an IDR (a PLI, a new viewer): `ov-desk publish` sets it from the viewer's RTCP.
 #[cfg(unix)]
@@ -271,10 +396,11 @@ fn encoder(o: &Options) -> Result<Encoder, String> {
 /// The screen, captured and encoded at the paced rate: each access unit goes to `sink` with its time since the start
 /// (the capture's); the loop ends when `sink` says Stop, after -seconds, or on a capture or encoder error. `stream` and
 /// `publish` share it.
-pub fn produce(o: &Options, keyframe: &AtomicBool, what: &str, mut sink: impl FnMut(&[u8], Duration) -> Delivery) -> Result<(), String> {
-    let mut d = Screen::open(&o.display)?;
+pub fn produce(o: &Options, keyframe: &AtomicBool, what: &str, mut sink: impl FnMut(&[u8], Duration) -> Delivery) -> Result<Stats, String> {
+    let mut d = Capture::open(&o.display)?;
     let (capture, _) = d.paths();
-    let mut enc = encoder(o)?;
+    let mut enc = Screen::new(o, what)?;
+    let mut size = (0, 0);
     let mut packed: Vec<u8> = Vec::new();
     let start = Instant::now();
     let end = if o.seconds > 0.0 { Some(start + Duration::from_secs_f64(o.seconds)) } else { None };
@@ -294,13 +420,16 @@ pub fn produce(o: &Options, keyframe: &AtomicBool, what: &str, mut sink: impl Fn
             for y in 0..eh { packed.extend_from_slice(&pix[y * w * 4..y * w * 4 + ew * 4]); }
             &packed
         };
+        size = (ew, eh);
+        let at = taken.duration_since(start);
+        let stepped = frames.step(src, ew, eh, taken, at, keyframe.swap(false, Ordering::SeqCst), &mut enc, &mut sink);
+        // Said after the first frame, once it is known which encoder took it (VA-API may have given way already).
         if !said {
-            eprintln!("ov-desk {what}: {ew}×{eh} at {} a second, {} kbit/s, capture {capture}, H.264 screen content{}", o.fps, o.kbps,
-                if o.skip_still { ", still frames skipped" } else { "" });
+            eprintln!("ov-desk {what}: {ew}×{eh} at {} a second, {} kbit/s, capture {capture}, encoder {}, H.264 screen content{}", o.fps,
+                o.kbps, enc.used, if o.skip_still { ", still frames skipped" } else { "" });
             said = true;
         }
-        let at = taken.duration_since(start);
-        match frames.step(src, ew, eh, taken, at, keyframe.swap(false, Ordering::SeqCst), &mut enc, &mut sink) {
+        match stepped {
             Ok(true) => {}
             Ok(false) => break Ok(()),
             Err(e) => break Err(e),
@@ -309,8 +438,10 @@ pub fn produce(o: &Options, keyframe: &AtomicBool, what: &str, mut sink: impl Fn
         let now = Instant::now();
         if next > now { std::thread::sleep(next - now); } else { next = now; }
     };
-    frames.tally.say(what, cpu0, o.skip_still);
-    r
+    let encoder = enc.used;
+    drop(enc); // ffmpeg ends here, before the tally
+    frames.tally.say(what, cpu0, o.skip_still, encoder);
+    r.map(|()| Stats { capture, encoder, size, frame_ms: std::mem::take(&mut frames.tally.frame_ms) })
 }
 
 #[cfg(test)]
@@ -318,7 +449,7 @@ mod tests {
     use super::*;
 
     fn opts(fps: u32, skip_still: bool) -> Options {
-        Options { display: ":0".into(), fps, max_width: 1600, kbps: 2500, seconds: 0.0, skip_still }
+        Options { display: ":0".into(), fps, max_width: 1600, kbps: 2500, seconds: 0.0, skip_still, encoder: "openh264".into(), vaapi_device: String::new() }
     }
 
     fn encoded(o: &Options, changed: impl Fn(u32) -> bool, key: impl Fn(u32) -> bool) -> Vec<u32> {
@@ -366,17 +497,17 @@ mod tests {
 
     impl Codec for Fake {
         fn force_idr(&mut self) { self.force = true; }
-        fn encode_planes(&mut self, (y, u, v): (&[u8], &[u8], &[u8]), w: usize, h: usize, _: Duration, au: &mut Vec<u8>) -> Result<(), String> {
+        fn encode_planes(&mut self, (y, u, v): (&[u8], &[u8], &[u8]), w: usize, h: usize, taken: Instant, _: Duration, au: &mut Vec<u8>) -> Result<Instant, String> {
             assert_eq!((y.len(), u.len(), v.len()), (w * h, w * h / 4, w * h / 4));
             let call = self.calls;
             self.calls += 1;
             if self.fail == Some(call) { return Err("encode: scripted failure".into()); }
-            if self.skip.contains(&call) { self.force = false; return Ok(()); }
+            if self.skip.contains(&call) { self.force = false; return Ok(taken); }
             let idr = self.force || self.since >= self.period;
             self.force = false;
             self.since = if idr { 1 } else { self.since + 1 };
             au.extend_from_slice(if idr { IDR } else { P });
-            Ok(())
+            Ok(taken)
         }
     }
 
@@ -549,5 +680,214 @@ mod tests {
         assert!(f.step(&src, W, H, Instant::now(), at, false, &mut codec, &mut sink).is_err());
         let t = &f.tally;
         assert_eq!((t.frames, t.failed, t.encoded, t.emitted), (2, 1, 1, 1));
+    }
+
+    fn parsed(a: &[&str]) -> Options { Options::parse(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>()) }
+
+    #[test]
+    fn openh264_unless_vaapi_is_asked_for() {
+        assert_eq!(parsed(&[]).encoder, "openh264");
+        assert_eq!(parsed(&["-encoder", "nvenc"]).encoder, "openh264");
+        let o = parsed(&["-encoder", "vaapi", "-vaapi-device", "/dev/dri/renderD129"]);
+        assert_eq!((o.encoder.as_str(), o.vaapi_device.as_str()), ("vaapi", "/dev/dri/renderD129"));
+        assert_eq!(parsed(&["-encoder", "vaapi"]).vaapi_device, crate::vaapi::DEFAULT_DEVICE);
+        // Both plan 306 switches together, each still off unless named.
+        let both = parsed(&["-skip-still", "-encoder", "vaapi"]);
+        assert!(both.skip_still && both.encoder == "vaapi");
+    }
+
+    const SW: usize = 64;
+    const SH: usize = 64;
+
+    /// The screen's encoder with VA-API asked for, `start` standing in for Vaapi::start; and how often it was called.
+    fn screen_with(o: &Options, start: impl FnMut(usize, usize) -> Result<Vaapi, String> + 'static) -> Screen {
+        Screen::with(encoder(o).unwrap(), true, Box::new(start), Duration::from_millis(20), "test")
+    }
+
+    fn counting(starts: &std::rc::Rc<std::cell::Cell<u32>>, mut f: impl FnMut(usize, usize) -> Result<Vaapi, String> + 'static)
+        -> impl FnMut(usize, usize) -> Result<Vaapi, String> + 'static {
+        let starts = starts.clone();
+        move |w, h| { starts.set(starts.get() + 1); f(w, h) }
+    }
+
+    #[test]
+    fn vaapi_that_cannot_start_gives_way_to_openh264_once_with_a_keyframe() {
+        for skip_still in [false, true] {
+            let o = opts(15, skip_still);
+            let starts = std::rc::Rc::new(std::cell::Cell::new(0));
+            let mut enc = screen_with(&o, counting(&starts, |_, _| Err("no /dev/dri/renderD128".into())));
+            let mut f = Frames::new(&o);
+            let tick = Duration::from_nanos(1_000_000_000 / 15);
+            let base = Instant::now();
+            let mut src = vec![40u8; SW * SH * 4];
+            let mut got: Vec<(u32, bool)> = Vec::new();
+            for i in 0..20u32 {
+                src[(i as usize % SH) * SW * 4] ^= 0xff;
+                let mut sink = |au: &[u8], _: Duration| { got.push((i, is_key(au))); Delivery::Sent };
+                assert!(f.step(&src, SW, SH, base + tick * i, tick * i, i == 10, &mut enc, &mut sink).unwrap());
+            }
+            assert_eq!(starts.get(), 1, "skip {skip_still}: VA-API is tried once, not on every frame or keyframe");
+            assert_eq!(enc.used, "openh264");
+            assert_eq!(got.first(), Some(&(0, true)), "skip {skip_still}: OpenH264's first frame is an IDR: {got:?}");
+            assert!(got.contains(&(10, true)), "skip {skip_still}: a request after the fallback is an OpenH264 IDR: {got:?}");
+        }
+    }
+
+    #[test]
+    fn vaapi_asked_for_where_it_cannot_run_streams_openh264_on_every_platform() {
+        // The real start (Screen::new), not a stand-in: on Linux the device is missing; on Windows (DXGI, plan 306)
+        // VA-API does not exist. Either way the stream goes on through OpenH264, starting with an IDR.
+        let o = parsed(&["-encoder", "vaapi", "-vaapi-device", "/nonexistent/renderD128", "-fps", "15"]);
+        let mut enc = Screen::new(&o, "test").unwrap();
+        let mut f = Frames::new(&o);
+        let tick = Duration::from_nanos(1_000_000_000 / 15);
+        let base = Instant::now();
+        let src = vec![40u8; SW * SH * 4];
+        let mut got = Vec::new();
+        for i in 0..3u32 {
+            let mut sink = |au: &[u8], _: Duration| { got.push(is_key(au)); Delivery::Sent };
+            assert!(f.step(&src, SW, SH, base + tick * i, tick * i, false, &mut enc, &mut sink).unwrap());
+        }
+        assert_eq!(enc.used, "openh264");
+        assert!(!enc.want_hw, "VA-API is given up for the run, not tried again on every frame");
+        assert_eq!(got.first(), Some(&true), "OpenH264's first frame is an IDR: {got:?}");
+    }
+
+    /// An asynchronous encoder: nothing for the first frame, then that frame's picture and the second's together.
+    struct Late { calls: u32, first: Option<Instant>, more: VecDeque<(Vec<u8>, Instant)> }
+
+    impl Codec for Late {
+        fn force_idr(&mut self) {}
+        fn encode_planes(&mut self, _: (&[u8], &[u8], &[u8]), _: usize, _: usize, taken: Instant, _: Duration, au: &mut Vec<u8>) -> Result<Instant, String> {
+            self.calls += 1;
+            match self.calls {
+                1 => { self.first = Some(taken); Ok(taken) }
+                2 => { au.extend_from_slice(IDR); self.more.push_back((P.to_vec(), taken)); Ok(self.first.unwrap()) }
+                _ => { au.extend_from_slice(P); Ok(taken) }
+            }
+        }
+        fn next_unit(&mut self, au: &mut Vec<u8>) -> Option<Instant> {
+            let (unit, made) = self.more.pop_front()?;
+            au.clear();
+            au.extend_from_slice(&unit);
+            Some(made)
+        }
+    }
+
+    #[test]
+    fn a_late_picture_keeps_its_own_time_and_the_tally_adds_up() {
+        let tick = Duration::from_nanos(1_000_000_000 / 15);
+        for stop_at in [None, Some(0usize)] {
+            let o = opts(15, false);
+            let mut f = Frames::new(&o);
+            let mut codec = Late { calls: 0, first: None, more: VecDeque::new() };
+            let base = Instant::now();
+            let src = screen();
+            let mut got: Vec<(Duration, bool)> = Vec::new();
+            for i in 0..3u32 {
+                let mut sink = |au: &[u8], at: Duration| {
+                    let n = got.len();
+                    got.push((at, is_key(au)));
+                    if Some(n) == stop_at { Delivery::Stop } else { Delivery::Sent }
+                };
+                let go = f.step(&src, W, H, base + tick * i, tick * i, false, &mut codec, &mut sink).unwrap();
+                if !go { break; }
+            }
+            let t = &f.tally;
+            assert_eq!(t.encoded + t.late, t.codec_skipped + t.emitted + t.dropped + t.unsent, "{t:?}");
+            assert_eq!((t.codec_skipped, t.late), (1, 1), "{t:?}");
+            if stop_at.is_none() {
+                // Frame 0's picture is sent with frame 0's time, not frame 1's; frame 1's follows at once.
+                assert_eq!(got, vec![(Duration::ZERO, true), (tick, false), (tick * 2, false)]);
+                assert_eq!(t.emitted, 3);
+                assert!(f.gop.is_none());
+            } else {
+                // The sink stopped on the first of the two: the second is unsent too, and the loop ends.
+                assert_eq!(got, vec![(Duration::ZERO, true)]);
+                assert_eq!((t.emitted, t.unsent), (0, 2));
+            }
+        }
+    }
+
+    #[test]
+    fn the_done_line_keeps_mains_counts_and_adds_the_encoders() {
+        // main's -skip-still done line (#272) with every count it had, unsent among them, and this change's encoder
+        // and late beside them, from a run where a late unit was stopped unsent.
+        let tick = Duration::from_nanos(1_000_000_000 / 15);
+        let o = opts(15, true);
+        let mut f = Frames::new(&o);
+        let mut codec = Late { calls: 0, first: None, more: VecDeque::new() };
+        let base = Instant::now();
+        let mut src = screen();
+        let mut n = 0;
+        for i in 0..2u32 {
+            dirty(&mut src, i as usize);
+            let mut sink = |_: &[u8], _: Duration| { n += 1; if n == 1 { Delivery::Sent } else { Delivery::Stop } };
+            if !f.step(&src, W, H, base + tick * i, tick * i, false, &mut codec, &mut sink).unwrap() { break; }
+        }
+        let d = f.tally.done(crate::rusage().0, true, "vaapi");
+        let keys: Vec<&str> = d.as_object().unwrap().keys().map(String::as_str).collect();
+        for k in ["skip_still", "frames", "still_skipped", "failed", "encoded", "codec_skipped", "emitted", "dropped", "unsent",
+            "rows_converted_pct", "frame_ms_p50", "frame_ms_p99", "cpu_ms_per_frame", "max_rss_kb", "encoder", "late"] {
+            assert!(keys.contains(&k), "{k} missing from the done line: {d}");
+        }
+        assert_eq!((d["frames"].as_u64(), d["encoded"].as_u64(), d["codec_skipped"].as_u64()), (Some(2), Some(2), Some(1)), "{d}");
+        assert_eq!((d["emitted"].as_u64(), d["unsent"].as_u64(), d["late"].as_u64()), (Some(1), Some(1), Some(1)), "{d}");
+        assert_eq!((d["encoder"].as_str(), d["skip_still"].as_bool()), (Some("vaapi"), Some(true)), "{d}");
+        assert!(d["max_rss_kb"].as_i64().unwrap() > 0 && d["cpu_ms_per_frame"].as_f64().unwrap() >= 0.0, "{d}");
+    }
+
+    // A stand-in ffmpeg in sh: unix only, as VA-API is.
+    #[cfg(unix)]
+    #[test]
+    fn skip_still_keeps_its_wall_clock_keyframe_on_vaapi() {
+        // A stand-in ffmpeg that answers every frame and never makes an IDR of its own after its first: the 2 s
+        // keyframe under -skip-still (main's rule) must come from starting it again, on a still screen too.
+        let fps = 15;
+        let o = opts(fps, true);
+        let starts = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut enc = screen_with(&o, counting(&starts, |w, h| Ok(crate::vaapi::stub(&crate::vaapi::keeps_up(w, h), w, h, Duration::from_secs(5)))));
+        let mut f = Frames::new(&o);
+        let tick = Duration::from_nanos(1_000_000_000 / fps as u64);
+        let base = Instant::now();
+        let src = vec![40u8; SW * SH * 4];
+        let mut idrs = Vec::new();
+        for i in 0..fps * 5 {
+            let mut sink = |au: &[u8], at: Duration| { if is_key(au) { idrs.push(at); } Delivery::Sent };
+            assert!(f.step(&src, SW, SH, base + tick * i, tick * i, false, &mut enc, &mut sink).unwrap());
+        }
+        assert_eq!(enc.used, "vaapi");
+        assert_eq!(idrs.first(), Some(&Duration::ZERO), "{idrs:?}");
+        for pair in idrs.windows(2) {
+            assert!(pair[1] - pair[0] <= KEYFRAME_EVERY + tick, "{:?} between keyframes: {idrs:?}", pair[1] - pair[0]);
+        }
+        assert!(idrs.len() >= 3, "5 s with {} keyframes: {idrs:?}", idrs.len());
+        assert_eq!(starts.get() as usize, idrs.len(), "each keyframe is a fresh ffmpeg");
+        assert!(f.tally.still_skipped > 0, "{:?}", f.tally);
+    }
+
+    // A stand-in ffmpeg in sh: unix only, as VA-API is.
+    #[cfg(unix)]
+    #[test]
+    fn a_stalled_vaapi_hands_the_stream_to_openh264_with_a_keyframe() {
+        let o = opts(15, false);
+        let mut enc = screen_with(&o, |w, h| Ok(crate::vaapi::stub("exec cat >/dev/null", w, h, Duration::from_millis(200))));
+        let mut f = Frames::new(&o);
+        let tick = Duration::from_nanos(1_000_000_000 / 15);
+        let base = Instant::now();
+        let mut src = vec![40u8; SW * SH * 4];
+        let mut got: Vec<(&'static str, bool)> = Vec::new();
+        let mut i = 0u32;
+        while got.last().map(|g| g.0) != Some("openh264") {
+            assert!(base.elapsed() < Duration::from_secs(3), "VA-API still holds a silent stream after 3 s: {got:?}");
+            src[(i as usize % SH) * SW * 4] ^= 0xff;
+            let mut units = Vec::new();
+            let mut sink = |au: &[u8], _: Duration| { units.push(is_key(au)); Delivery::Sent };
+            assert!(f.step(&src, SW, SH, base + tick * i, tick * i, false, &mut enc, &mut sink).unwrap());
+            got.extend(units.into_iter().map(|k| (enc.used, k)));
+            i += 1;
+        }
+        assert_eq!(got.first(), Some(&("vaapi", true)), "{got:?}");
+        assert_eq!(got.last(), Some(&("openh264", true)), "OpenH264 takes over with an IDR: {got:?}");
     }
 }

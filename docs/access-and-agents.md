@@ -38,7 +38,7 @@ Set `agents_talk: true` in Link's config to turn on **Let my agents talk**. It i
 | `machine_use` | `{"machine":"lnk_…","scope":"send","action":"offer","data":{"envelope":"<sealed Locker envelope>"}}` | One operation's answer, or a refusal |
 | `machine_use_details` | `{"scope":"computer","action":"exec"}` | One scope's operations, or one of them: the `data` it takes, what the target checks, what is kept |
 
-`machine_use` accepts `task` for `agent`, `offer` for `send`, `screen` or `screen_stream` for `screen`, `desk` or `desk.stream` for `desk`, `exec`, `fs`, `input`, `browser` or `probe` for `computer`, and `run`, `status` or `cancel` for `worker`. Its `data` is the existing local feature's JSON value, except an `offer` wraps an `envelope`, `run` carries a platform job, and worker `status`/`cancel` take `{ "id": "job_…" }`. The target checks the specific scope before dispatch. Agent tasks are queued; they do not silently start an agent CLI.
+`machine_use` accepts `task` for `agent`, `offer` for `send`, `screen` or `screen_stream` for `screen`, `desk` or `desk.stream` for `desk`, `exec`, `fs`, `input`, `browser` or `probe` for `computer`, and `run`, `status` or `cancel` for `worker`. Its `data` is the existing local feature's JSON value, except an `offer` wraps an `envelope`, `run` carries a platform job, and worker `status`/`cancel` take `{ "id": "job_…" }` and nothing else: any other field (or `"ID"`) is refused by the asking Link before it asks Network for a grant token, and by the target, never ignored. The target checks the specific scope before dispatch. Agent tasks are queued; they do not silently start an agent CLI.
 
 `machine_use_details` keeps the tool list short: an agent asks for the one operation it is about to run instead of
 reading every one up front. The `openvibe-link mcp` process answers it itself, from the same action list and the same
@@ -83,6 +83,14 @@ characters, `x-max-bytes` and every `*_bytes` count UTF-8 bytes) and gives, for 
 
 For `computer`, `data.level` (`ask` when left out) is refused when the target's own level is lower and never changes
 it: the target's own level decides what waits for its owner.
+
+Set `mcp_batch: true` in Link's config to add one more tool, `machine_use_batch`. It is off by default. It runs up to 8 `machine_use` steps on one machine in order (for example look, click, look again) and returns one combined answer, so the agent reads one result instead of one per step:
+
+```json
+{"machine":"lnk_…","steps":[{"scope":"screen","action":"screen"},{"scope":"computer","action":"input","data":{"action":"click","x":10,"y":20}},{"scope":"screen","action":"screen"}]}
+```
+
+Every step is checked as a `machine_use` call before any step runs; a batch with one bad step runs nothing. Each step then goes through the same path as a single `machine_use`: the grant, the target's switches and level, and the approval at `ask` all apply to each step, and the target records each step in its activity as usual. The batch stops at the first step that fails, after 5 minutes (no new step starts), when the answers together pass 1 MiB, or when the agent CLI cancels the call (`notifications/cancelled`; the step already running finishes, no new one starts). The steps after that are listed as skipped. A call the agent CLI sent while a batch ran, and cancelled while it waited, does not start. A batch that stopped early is marked as an error, and it still carries the answers of the steps that ran.
 
 For a CLI that supports an MCP server, Link can print the configuration to add by hand, or offer to install it. Installing prompts before writing any tool configuration:
 

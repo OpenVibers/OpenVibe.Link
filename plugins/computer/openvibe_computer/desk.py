@@ -28,6 +28,9 @@ from openvibe_plugin import Fault
 WINDOW_MANAGERS = ("metacity", "openbox", "xfwm4", "fluxbox")
 DISPLAYS = range(90, 100)
 START_TIMEOUT_S = 8.0
+# How long a start waits for its window manager to take windows. One mapped before that can be lost: on Ubuntu 24.04
+# openbox left about one in four windows mapped in its first milliseconds unmapped for good, the app never drawn.
+WM_READY_S = 5.0
 
 
 # A Unix socket's path: at most 108 bytes on Linux, 104 on macOS (sockaddr_un.sun_path, with its NUL).
@@ -83,6 +86,53 @@ def _session_env(base, runtime=None, display=None, bus=None):
     return env
 
 
+def _wm_ready(display, sleep=time.sleep, seconds=0.25):
+    """True once a window manager on display :N takes windows: a 1×1 probe window mapped there gets WM_STATE (ICCCM:
+    every manager sets it on a window it manages) within `seconds`; the probe is destroyed either way. A root property
+    says too little: openbox sets _NET_SUPPORTING_WM_CHECK before it loads its theme and only then reads events, and a
+    window mapped in between was never managed. Also True when nothing can be asked (no libX11, the display does not
+    answer): then there is nothing to wait for."""
+    try:
+        import ctypes
+        import ctypes.util
+        x11 = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
+        vp, ul, ui, i = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_uint, ctypes.c_int
+        x11.XOpenDisplay.restype, x11.XOpenDisplay.argtypes = vp, [ctypes.c_char_p]
+        x11.XDefaultRootWindow.restype, x11.XDefaultRootWindow.argtypes = ul, [vp]
+        x11.XInternAtom.restype, x11.XInternAtom.argtypes = ul, [vp, ctypes.c_char_p, i]
+        x11.XCreateSimpleWindow.restype = ul
+        x11.XCreateSimpleWindow.argtypes = [vp, ul, i, i, ui, ui, ui, ul, ul]
+        x11.XStoreName.argtypes = [vp, ul, ctypes.c_char_p]
+        x11.XGetWindowProperty.argtypes = [vp, ul, ul, ctypes.c_long, ctypes.c_long, i, ul, ctypes.POINTER(ul),
+                                           ctypes.POINTER(i), ctypes.POINTER(ul), ctypes.POINTER(ul), ctypes.POINTER(vp)]
+        x11.XMapWindow.argtypes = [vp, ul]
+        x11.XSync.argtypes = [vp, i]
+        x11.XFree.argtypes, x11.XCloseDisplay.argtypes = [vp], [vp]
+    except (OSError, AttributeError):
+        return True
+    dpy = x11.XOpenDisplay((":%d" % display).encode())
+    if not dpy:
+        return True
+    try:
+        state = x11.XInternAtom(dpy, b"WM_STATE", 0)
+        probe = x11.XCreateSimpleWindow(dpy, x11.XDefaultRootWindow(dpy), 0, 0, 1, 1, 0, 0, 0)
+        x11.XStoreName(dpy, probe, b"OpenVibe desk check")
+        x11.XMapWindow(dpy, probe)
+        x11.XSync(dpy, 0)
+        for _ in range(max(1, int(seconds / 0.01))):
+            kind, fmt, n, after, data = ul(), i(), ul(), ul(), vp()
+            got = x11.XGetWindowProperty(dpy, probe, state, 0, 2, 0, 0, ctypes.byref(kind), ctypes.byref(fmt),
+                                         ctypes.byref(n), ctypes.byref(after), ctypes.byref(data))
+            if data.value:
+                x11.XFree(data)
+            if got == 0 and n.value > 0:
+                return True
+            sleep(0.01)
+        return False
+    finally:
+        x11.XCloseDisplay(dpy)   # destroys the probe with the connection
+
+
 def _owns_bus_address(address, socket):
     parts = address.split(",")
     # Require the exact Unix path requested from our child; no alternate addresses or transports.
@@ -95,8 +145,9 @@ class PrivateDesk:
     kind = "desktop"
 
     def __init__(self, which=shutil.which, popen=subprocess.Popen, clock=time.time, sleep=time.sleep,
-                 exists=os.path.exists, base_env=None, displays=DISPLAYS):
+                 exists=os.path.exists, base_env=None, displays=DISPLAYS, wm_ready=_wm_ready):
         self.which = which
+        self.wm_ready = wm_ready
         self.popen = popen
         self.clock = clock
         self.sleep = sleep
@@ -160,9 +211,12 @@ class PrivateDesk:
                 self.bus = self._start_bus()
                 self.wm = self.window_manager()
                 if self.wm:
-                    self.procs.append((self.wm, self.popen([self.wm], env=self._env_locked(), stdin=subprocess.DEVNULL,
-                                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                                           start_new_session=True)))
+                    wm = self.popen([self.wm], env=self._env_locked(), stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                    self.procs.append((self.wm, wm))
+                    # The desk is handed out once its window manager takes windows: an app started on it at once must
+                    # not be lost. One that never says so (or ends) costs WM_READY_S, never the start.
+                    self._wait_for(lambda: wm.poll() is not None or self.wm_ready(n), WM_READY_S)
                 return self._status_locked()
             except BaseException:
                 self._end_locked()
@@ -195,8 +249,8 @@ class PrivateDesk:
                 return n
         raise Fault("not_ready", "no free display number for a private desk (:%d to :%d are taken)" % (self.displays[0], self.displays[-1]))
 
-    def _wait_for(self, ready):
-        end = self.clock() + START_TIMEOUT_S
+    def _wait_for(self, ready, seconds=START_TIMEOUT_S):
+        end = self.clock() + seconds
         while self.clock() < end:
             if ready():
                 return True
