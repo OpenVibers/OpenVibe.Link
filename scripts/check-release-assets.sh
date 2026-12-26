@@ -5,7 +5,7 @@
 # - the Windows programs the site offers (and the one install.sh names) are Windows programs for their CPU;
 # - each .deb, .rpm and tarball names its CPU, matches its SHA256SUMS line, carries the version openvibe.link names it
 #   by for a release tag, and holds that same program (byte for byte); a tarball holds it under the name
-#   `install.sh --local .` looks for, with the plugin bundle and this tree's install.sh;
+#   `install.sh --local .` looks for, with the plugin bundle, this tree's install.sh and a SHA256SUMS both match;
 # - the program built for this machine, and its copy in each package, runs and says VERSION.
 #   scripts/check-release-assets.sh DIST VERSION
 # OV_DESK_REQUIRED=1 also requires ov-desk; without rpmbuild here a missing .rpm is skipped, as package.sh skips it.
@@ -141,9 +141,17 @@ for t in linux:amd64 linux:arm64 darwin:amd64 darwin:arm64; do
 	set -- "$T/tar-$os-$arch"/*/
 	if [ $# != 1 ] || [ ! -d "$1" ]; then bad "$name does not unpack to one folder"; continue; fi
 	d="${1%/}"
-	# `sudo ./install.sh --local .` copies exactly these two (install/install.sh: "---- download ----").
+	# `sudo ./install.sh --local .` copies exactly these two and the folder's SHA256SUMS, and refuses them unless each
+	# has its own line there that matches (install/install.sh: "---- download ----", plan 313).
 	cmp -s "$DIST/openvibe-link-$os-$arch" "$d/openvibe-link-$os-$arch" || bad "$name does not carry openvibe-link-$os-$arch for install.sh --local"
 	cmp -s "$DIST/openvibe-link-plugins.tar.gz" "$d/openvibe-link-plugins.tar.gz" || bad "$name does not carry the plugin bundle"
+	if [ ! -s "$d/SHA256SUMS" ]; then bad "$name has no SHA256SUMS, so install.sh --local refuses it"; else
+		for f in "openvibe-link-$os-$arch" openvibe-link-plugins.tar.gz; do
+			awk -v n="$f" '$2 == n || $2 == "*" n' "$d/SHA256SUMS" >"$T/line"
+			if [ "$(wc -l <"$T/line")" -ne 1 ]; then bad "$name's SHA256SUMS has no single line for $f"
+			elif ! (cd "$d" && sha256sum -c "$T/line" >/dev/null 2>&1); then bad "$name's SHA256SUMS does not match its $f"; fi
+		done
+	fi
 	cmp -s "$ROOT/install/install.sh" "$d/install.sh" || bad "$name does not carry this install.sh"
 	[ "$host" != "$os $arch" ] || [ ! -e "$d/openvibe-link-$os-$arch" ] || runs "$d/openvibe-link-$os-$arch" "$name"
 done

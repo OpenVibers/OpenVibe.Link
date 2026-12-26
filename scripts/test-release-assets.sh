@@ -59,6 +59,23 @@ mv "$T/tgz/$top/openvibe-link-linux-amd64" "$T/tgz/$top/openvibe-link"
 tar -czf "$D/$tgz" -C "$T/tgz" "$top" && rm -rf "$T/tgz" && resum
 fails "a tarball whose program install.sh --local cannot find" "$tgz does not carry openvibe-link-linux-amd64 for install.sh --local"
 
+# install.sh --local refuses an unpacked tarball without its own SHA256SUMS (plan 313).
+copy
+tgz=$(cd "$D" && echo openvibe-link_*_linux_arm64.tar.gz)
+mkdir "$T/tgz" && tar -xzf "$D/$tgz" -C "$T/tgz"
+top=$(cd "$T/tgz" && echo *)
+rm "$T/tgz/$top/SHA256SUMS"
+tar -czf "$D/$tgz" -C "$T/tgz" "$top" && rm -rf "$T/tgz" && resum
+fails "a tarball without the SHA256SUMS install.sh --local needs" "$tgz has no SHA256SUMS, so install.sh --local refuses it"
+
+copy
+tgz=$(cd "$D" && echo openvibe-link_*_darwin_amd64.tar.gz)
+mkdir "$T/tgz" && tar -xzf "$D/$tgz" -C "$T/tgz"
+top=$(cd "$T/tgz" && echo *)
+grep -v ' openvibe-link-plugins.tar.gz$' "$T/tgz/$top/SHA256SUMS" >"$T/sums" && mv "$T/sums" "$T/tgz/$top/SHA256SUMS"
+tar -czf "$D/$tgz" -C "$T/tgz" "$top" && rm -rf "$T/tgz" && resum
+fails "a tarball whose SHA256SUMS lacks the plugin bundle" "$tgz's SHA256SUMS has no single line for openvibe-link-plugins.tar.gz"
+
 copy
 deb=$(cd "$D" && echo openvibe-link_*_amd64.deb)
 grep -v " $deb\$" "$D/SHA256SUMS" >"$T/sums" && mv "$T/sums" "$D/SHA256SUMS"

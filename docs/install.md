@@ -14,8 +14,9 @@ Links for every file are on [openvibe.link](https://openvibe.link/#install); the
 Before a release is published, `scripts/check-release-assets.sh` checks the file the installer downloads on each
 system it supports (Raspberry Pi 32-bit too) and each Windows file. Each one must be in `SHA256SUMS` and built for its
 OS and CPU. Every .deb, .rpm and tarball must be in `SHA256SUMS` under the name openvibe.link links for the tag and
-carry that same program, and the copy built for the runner must run and show the tag's version. CI also installs the
-x64 .deb with apt on every pull request. Pairing after an install is not checked yet.
+carry that same program (each tarball with the `SHA256SUMS` that `install.sh --local` checks it against), and the
+copy built for the runner must run and show the tag's version. CI also installs the x64 .deb with apt on every pull
+request. Pairing after an install is not checked yet.
 
 ## Verify a release (checksums, Sigstore, SBOM and provenance)
 
