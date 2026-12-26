@@ -455,10 +455,22 @@ type StreamConfig struct {
 
 // ScreenConfig is this machine's own choice for the live screen through ov-desk; no network role or command sets it.
 type ScreenConfig struct {
+	// Encoder is ov-desk's H.264 encoder (plan 306): "openh264" (the default, also when empty) or "vaapi", the GPU
+	// through VA-API. ov-desk itself falls back to OpenH264 where VA-API cannot run, and an ov-desk without -encoder
+	// ignores it. `openvibe-link desk check` says whether VA-API works on this machine.
+	Encoder string `json:"encoder,omitempty"`
 	// SkipStill passes -skip-still to `ov-desk stream`/`publish` (plan 306): ov-desk converts only the rows that
 	// changed and encodes a still screen 5 times a second instead of at the full rate. Off (the default), ov-desk
 	// runs as before. An ov-desk without the flag ignores it.
 	SkipStill bool `json:"skip_still,omitempty"`
+}
+
+// EncoderArgs is what screen.encoder adds to `ov-desk stream`/`publish`: -encoder vaapi, or nothing (OpenH264).
+func (s ScreenConfig) EncoderArgs() []string {
+	if s.Encoder == "vaapi" {
+		return []string{"-encoder", "vaapi"}
+	}
+	return nil
 }
 
 // LiveOrigin is the agent-stream API origin, production unless configured.
@@ -587,6 +599,11 @@ func (c *Config) Validate() error {
 	}
 	if c.Video.WHIPURL != "" && !strings.HasPrefix(c.Video.WHIPURL, "https://") && !strings.HasPrefix(c.Video.WHIPURL, "http://") {
 		return errors.New("config: video.whip_url must be an https:// URL")
+	}
+	switch c.Screen.Encoder {
+	case "", "openh264", "vaapi":
+	default:
+		return fmt.Errorf("config: screen.encoder %q is not openh264 or vaapi", c.Screen.Encoder)
 	}
 	if c.Stream.LiveURL != "" && !strings.HasPrefix(c.Stream.LiveURL, "https://") {
 		return errors.New("config: stream.live_url must be an https:// origin")

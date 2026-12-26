@@ -12,6 +12,8 @@
 //	openvibe-link resume          release the local kill switch (and a server stop)
 //	openvibe-link quit            end the running node cleanly: every actuator stops, nothing is latched
 //	openvibe-link plugins         list plugins and their capabilities
+//	openvibe-link desk check      the desk routes this computer can offer, whether VA-API can encode the live screen
+//	                              here, and the screen.encoder setting
 //	openvibe-link memory scan [--tools a,b] [--project DIR …] [--json]
 //	                              read the memory files of the coding tools (read-only, local)
 //	openvibe-link skills sync [--tools a,b] [--project DIR …] [--dry-run]
@@ -91,6 +93,11 @@ Usage:
   openvibe-link panel                print Link's own window's address (loopback, this run's token)
   openvibe-link profile verify community.<name> [--server URL] [--key-id ID]
                     check a community robot profile against the signature Bot made when it was reviewed
+  openvibe-link desk check [--json]
+                    which desk routes this computer can offer an agent (a private workspace, your own screen, the
+                    login screen) and what each still needs, whether the GPU (VA-API) can encode the live screen
+                    here, and which encoder screen.encoder in config.json asks for (openh264 unless set); changes
+                    nothing, before any setup
   openvibe-link desk-sandbox [--memory-mb N] [--cpu-millis N] [--bind PATH]... [--egress public] -- PROGRAM [ARG]...
                     run one desk's browser confined (a desk host that serves other people; the computer plugin
                     calls it, with --remote-debugging-pipe on fds 3 and 4)
@@ -121,8 +128,9 @@ Usage:
                                                     until Ctrl-C (the link is on your Git page)
   openvibe-link mesh preview --domain DOMAIN [--name NAME] [--json]
                                                     what a private network on a domain you own would give this
-                                                    machine: its name and addresses, all unverified;
-                                                    sets nothing up and checks nothing
+                                                    machine: its name and addresses, your other
+                                                    machines and the grants that would connect them,
+                                                    all unverified; sets nothing up and checks nothing
   openvibe-link version
 
 Global flags (before or after the command):
@@ -154,6 +162,11 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 		}
 		fmt.Fprintf(stdout, usage, version)
 		return 0
+	}
+	// The global flags may come before the command ("openvibe-link --home DIR desk check"): desk parses its own flags,
+	// so they move after its name instead of starting the guided first run.
+	if i := leadingGlobals(args); i > 0 && i < len(args) && args[i] == "desk" {
+		args = append(append([]string{args[i]}, args[i+1:]...), args[:i]...)
 	}
 	// A bare `openvibe-link` (or flags with no command) is the guided first run; it needs its own flag set, because
 	// its flags include the pairing ones and there is no command word to hang them on.
@@ -187,6 +200,9 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 	}
 	if cmd == "exchange" { // its own flags: serve, and the seller offer's
 		return cmdExchange(rest, stdout, stderr)
+	}
+	if cmd == "desk" { // its own flags: desk check, read-only
+		return cmdDesk(rest, stdout, stderr)
 	}
 	if cmd == "desk-sandbox" { // its own flags, up to "--": a browser's flags after it are never the Link's
 		return cmdDeskSandbox(rest, stderr)
@@ -372,7 +388,7 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 			fmt.Fprintln(stderr, "usage: openvibe-link mesh preview --domain DOMAIN [--name NAME] [--json]")
 			return 2
 		}
-		err = cmdMeshPreview(*meshDomain, *name, meshLAN(), *asJSON, stdout)
+		err = cmdMeshPreview(*meshDomain, *name, meshLAN(), meshLister(g), *asJSON, stdout)
 	case "version", "--version":
 		fmt.Fprintf(stdout, "openvibe-link %s %s/%s\n", version, runtime.GOOS, runtime.GOARCH)
 	default:
