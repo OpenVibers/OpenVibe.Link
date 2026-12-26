@@ -66,6 +66,14 @@ signed `send` grant, and always waits for the person.
 `state` omits what the Link cannot fill truthfully: `devices` (the paired account's machine list is not read here),
 `gpu` (no GPU detection), and `earnings_today`. `activity` is the Link's own record of what it saw (an approval
 waiting or answered, a pause, a share, a capability), newest first, at most 30.
+Each job handed to this machine adds one assignment receipt: who handed it over (you, another person, or machine
+`lnk_…` through a grant, which may be another person's), this machine's name, the agent and model of a Codes task (or the artifact of any other job),
+and accepted or refused with the reason, e.g. `Job handed over by you · to studio · Claude Code, model opus ·
+accepted`. A resent job frame, or a relayed job sent again with the same id by the machine that sent it, adds none;
+another machine sending an id already in use gets a refused receipt of its own. A job refused because the worker
+was not ready or shutting down is not remembered, so its next frame is decided again and writes its own receipt. The
+prompt, folder and other
+arguments are never repeated there.
 
 `roles` are the machine's roles from the hub (`codes.worker`, `desks.host`, `ai.host`, `bot.robot`), as the owner picked
 them on OpenVibe.Network, each in one of five states with a plain note: `assigned` (nothing for it is set up on this

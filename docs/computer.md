@@ -107,7 +107,7 @@ latch, never this computer.
 | `fs`     | `op` `list` / `stat` / `read` (`offset`, `length`) / `write` (`content_b64`, `mode` `create`, `overwrite` or `append`) / `mkdir`, and an absolute `path` | `entries` (≤ 1000), the stat, `content_b64` (≤ `max_read_bytes`), `written`, `created` |
 | `probe`  | `target`: `http(s)://…` (one GET, no redirect followed) or `tcp://host:port`; `timeout_s` | `status`, `content_type`, `etag`, `last_modified`, `body` (≤ 64 KB), `ms`; or `open`, `ms` |
 | `screen` | `max_width` (default 1280)                                                                    | `format` (`jpeg` with Pillow, else `png` ≤ 300 KB), `width`, `height`, `content_b64`; on a desk also `frame` (`seq`, `changed`, `blank`) |
-| `input`  | `action`: `move`, `click`, `double_click`, `right_click` (`x`, `y`), `scroll` (`dy` clicks, ±20), `type` (`text`, ≤ 2000), `key` (`keys`: one key or chord, `ctrl+s`, `Return`); `width`, `height`: the picture `x`, `y` are measured in; `copilot`: propose it first (see "Copilot") | `done`, `action`, and the real `x`, `y` it used |
+| `input`  | `action`: `move`, `click`, `double_click`, `right_click` (`x`, `y`), `scroll` (`dy` clicks, ±20), `type` (`text`, ≤ 2000), `key` (`keys`: one key or chord, `ctrl+s`, `Return`); `width`, `height`: the picture `x`, `y` are measured in; `seq` (on a desk): the picture's own `frame.seq`, see "What a desk's picture shows"; `copilot`: propose it first (see "Copilot") | `done`, `action`, and the real `x`, `y` it used |
 | `browser` | `action`: `open` (`url`, http or https), `click` (`selector`, or the `text` a button or link shows), `fill` (`selector`, `text` ≤ 2000), `press` (`key`: Enter, Tab, Escape, Backspace, Delete, arrows, PageUp, PageDown, Home, End, Space), `back`, `read`, `screenshot` (`max_width`), `close`; optional `tab` (run only on that tab) | a page: `url`, `title`, `text` (visible text, capped at 20,000 serialized bytes), `truncated`, `links` (up to 60); `screenshot`: `format`, `width`, `height`, `content_b64`; `fill`: `done`, `chars`; each names its `tab` and `front` |
 
 A program runs in its own process group with the Link account's rights, at most 2 at a time, and is killed at
@@ -209,6 +209,51 @@ outline down. The `approval` event carries `copilot: true` and `editable`, and `
   (`box`, in a 960-wide picture's pixels) and a JPEG `crop` of that part. Nothing changed usually means the input
   missed. Needs Pillow.
 
+### Approved routines, replayed without a model (`browser` `routine`, plan item 310)
+
+`{"kind": "browser", "action": "routine", "routine": {...}, "inputs": {"note": "..."}, "resume": "<token>", "confirm": []}`
+replays a routine someone already taught and approved (Actor keeps them) on one tab: the tab it names (`tab`, a handle
+from an earlier answer, as on every page action) or else the tab in front at its first look. Nothing in it opens an
+address: the page must already be on the routine's one exact `https` origin, inside the task's `origins` if it has any.
+
+- **The routine:** `name`, `version`, `origin`, `inputs` (the names it types) and up to 50 `steps`. A step is `id`,
+  `do` (`click`, `fill` or `press` with `key`), `match`, `expect`, and if it wants them `input` (fill), `retries` (0 to
+  2) and `confirm: true`. `match` is up to four candidates, each up to four CSS selectors that must all fit **one**
+  element; the first candidate that fits exactly one is used. Nothing is healed or guessed: no fit, two fits, a
+  disabled or covered element, or a link to another origin holds the routine where it is.
+- **An approved revision never changes:** a revision is the sha256 of the routine's canonical JSON. The first time a
+  revision runs on this machine the person at the machine approves it, at every level (the approval shows its
+  revision, steps and input lengths); after that it runs at the level, except with the owner's `copilot: true`, where
+  every run asks the person at the machine (a routine is many browser steps under one command). The same `name` and
+  `version` with any other step is refused: a change is a new version. Approved revisions are kept while the Link
+  runs; after a restart a routine asks again. What runs is the copy that was checked.
+- **Checked before every effect:** right before each click, fill or key the Link looks again at its stop, the level
+  (an approved run needs `ask`, one that ran at `trusted` or `full` needs that level still), the command's deadline,
+  the page in front (still the routine's tab, of the same browser process) and its origin; the page script checks the
+  origin again as it acts. Every look and every effect is addressed to that tab's own session, so a popup or a person's
+  tab that came to the front gets nothing: the routine holds (`context`). Any of them holds the routine before anything
+  is sent. An effect is not started with less than 5 s left of the deadline: the
+  core stops waiting at the deadline, so the hold (`expired`) is answered while its receipt and `resume` still arrive.
+  Every wait of a routine, the browser's own included (a page that loads slowly after a click, a page script a
+  `confirm()` dialog blocks), ends 1 s before the deadline: the step then holds `uncertain` and is answered in time.
+- **Confirmed, sent or uncertain:** `expect` is `{"text": ...}` the page shows or `{"url": ...}` it starts with, on the
+  routine's origin; every click and press and the last step need one. A step whose `expect` shows is `verified`; a
+  fill with no `expect` is `sent`. A step that acted but whose `expect` did not show, or whose browser failed while it
+  acted, is **uncertain**: the routine holds with `hold: "uncertain"` and `uncertain` naming it. An effect is sent at
+  most once: `retries` only look for the element again, and a resume at an uncertain step only looks for its
+  `expect` (it goes on if it shows, holds again if not) and never sends it again.
+- **Held, then resumed:** the answer is `state` `done` or `held` with `hold` (`confirm`, `uncertain`, `not_found`,
+  `ambiguous`, `disabled`, `covered`, `outside_origin`, `left_origin`, `context`, `stopped`, `level`, `expired`,
+  `lost`), the step `at`, the `checkpoint` (steps before it are verified or sent) and `resume`. The checkpoint is the
+  Link's: only `resume`, a token this Link issued for that revision, those inputs and that desk, resumes it, once,
+  within an hour (`from` is refused).
+- **Confirmation is the person's:** a command whose `confirm` names a step asks the person at the machine first, at
+  every level (`ask`, `trusted` and `full`); observe refuses routines.
+- **Masked receipt:** `steps` lists each done step's `id`, `do`, `tries`, `outcome` (`verified` or `sent`), the
+  candidate used and, for a fill, only `chars`. No input value or page text is in the answer, the approval or the log.
+  A stop does not swallow the receipt: whoever sent the routine learns which step may have happened. Like every page
+  answer it names `tab` (the tab it ran on, with its `focus`) and `front` (the tab in front when it answered).
+
 ### The live screen (`screen_stream`, Link v0.12.0)
 
 You can watch your machine's screen live on openvibe.bot (**Your machines** → **Show screen**), for 30 seconds to
@@ -254,6 +299,16 @@ You can watch your machine's screen live on openvibe.bot (**Your machines** → 
   with Pillow. On a 1280×800 screen at 640 wide, over 3 rounds of 40, CPU went from 165–169 ms to 11 ms a picture
   (−93%) and the wait from 145 ms to 14 ms. The pictures are about a quarter larger (24 KB against 19), since
   Pillow's optimized Huffman tables are not used. An older ov-desk, Wayland or `OPENVIBE_SCREEN_SHOT=0` keep the tool.
+- **One helper for many screenshots (off by default).** With `OPENVIBE_SCREEN_SHOTS_KEEP=1` in the Link's
+  environment, the plugin keeps one `ov-desk shots` running and asks it for each picture over a pipe, so a find or an
+  input's two receipt pictures no longer start a process and open the display each time. The helper belongs to the
+  stop it was started after: a stop or the plugin's exit ends it at once, the plugin ends it after a minute with no
+  picture (and it ends itself then, or when the plugin's pipe closes), and a picture asked for across a stop or past its
+  command's deadline is dropped, with no fallback. Each picture is of the screen as it is now: the helper checks the
+  screen's size before each one and opens the display again after a resolution change. One deadline (15 s, never past
+  the command's) covers the whole picture; an answer that is not exactly the picture asked for ends the helper. An
+  ov-desk without `shots`, a helper that ends or hangs, or a bad answer fall back to `ov-desk shot` once per picture
+  while that deadline lasts.
 - **You are told.** The desktop says when it starts ("Your screen is live on OpenVibe"), and `openvibe-link status`
   shows `Screen: live … until …` while it runs.
 - **It ends** when its time is up, when you press Stop, when capturing fails five times in a row, and at once on
@@ -389,21 +444,30 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   as before.
 - **What a desk's picture shows** (plan item 170). A picture with a size is not yet a picture of anything: in the
   12-13 checks of Computer's live view, the still loaded and stayed white. So every `screen` of a desk (a browser desk,
-  a whole desk, a desktop lent to other people's agents) also answers `frame`: `seq` (how many different pictures this
-  run of the desk has shown; it moves only when the picture changes, and starts again with each run: a stop, the local
-  stop, or a desk that ended on its own and was started again), `changed` (this picture differs from the desk's last
-  one) and, with Pillow, `blank` (every pixel is the same colour, such as an empty white page; a light grey loading bar
-  is not blank). Pixels are compared, not bytes: the same picture at another `max_width`, as PNG or at another JPEG
-  quality is not a new one, and a small change (one character typed) still is, also when two viewers at two widths ask
-  in turn: the last picture at each width is compared exactly. A picture that turns blank or stops being blank is a new
-  one, unless the blank one is smaller and what the other shows (a faint line, a dot) is lost when shrunk and encoded
-  as it was: then two viewers at
-  two widths do not see a fresh picture at every look; when that cannot be told, `changed` is left out and `seq` stays.
-  Without Pillow a picture at another size or format cannot be compared, so `changed` is left out and `seq` stays. A
-  picture taken as its desk stopped, or one that comes back after a picture asked for later was counted (two looks at
-  once), carries no `frame`. A viewer can then say "nothing has
-  loaded yet" rather than paint a white box, and skip a still it already has. Your own screen's `screen` answer is
-  unchanged.
+  a whole desk, a desktop lent to other people's agents) also answers `frame`: `seq` (the picture's number; it moves
+  by one only when the picture changes. A new run of a desk (after a stop, the local stop, or a desk that ended on its
+  own and was started again) goes on above every number handed out before, and a restarted Link starts at a random
+  number, not at 1, so a number of an ended run never names a picture of the next one), `changed` (this picture
+  differs from the desk's last one) and, with Pillow, `blank` (every pixel is the same colour, such as an empty white
+  page; a light grey loading bar is not blank). Pixels are compared, not bytes: the same picture at another
+  `max_width`, as PNG or at another JPEG quality is not a new one, and a small change (one character typed) still is,
+  also when two viewers at two widths ask in turn: the last picture at each width is compared exactly. A picture that
+  turns blank or stops being blank is a new one, unless the blank one is smaller and what the other shows (a faint
+  line, a dot) is lost when shrunk and encoded as it was: then two viewers at two widths do not see a fresh picture at
+  every look; when that cannot be told, `changed` is left out and `seq` stays. Without Pillow a picture at another
+  size or format cannot be compared, so `changed` is left out and `seq` stays. A picture taken as its desk stopped, or
+  one that comes back after a picture asked for later was counted (two looks at once), carries no `frame`. A viewer
+  can then say "nothing has loaded yet" rather than paint a white box, and skip a still it already has. Your own
+  screen's `screen` answer is unchanged.
+- **Input aimed at a picture** (plan item 170). An `input` with `x`, `y` on a desk may name the `seq` of the picture
+  it was aimed at. The Link then maps the point with that picture's own size (it remembers the sizes it answered the
+  picture at, up to four; give `width` and `height` only when it was answered at several), not a size the agent
+  guessed. When the desk has shown another picture since, the input is refused with `expired` ("take a new one")
+  before anything moves, and checked again when it runs, after any wait for approval: a click aimed at an old picture
+  would land on whatever is there now. When a picture could not be compared (`changed` left out, so `seq` stayed), a
+  size the number was answered at before it may have shown another picture: input aimed at that size is refused with
+  `expired`, and input without `width` and `height` must give them. A copilot step acts where its outline was
+  accepted. Without `seq`, input works as before.
 - **Several desks at once** (Link v0.19.0, the Desks plan's step D1). Every `desk` command and every `screen`,
   `screen_stream`, `input` and `browser` command may name a desk: `"desk": "desk-<name>"` (lower-case letters, digits
   and dashes, up to 24 after `desk-`; `private` is the first desk, as before). Each desk is a separate computer for
