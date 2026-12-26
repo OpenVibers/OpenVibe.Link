@@ -42,6 +42,7 @@ import (
 	"github.com/OpenVibers/OpenVibe.Link/internal/config"
 	"github.com/OpenVibers/OpenVibe.Link/internal/connect"
 	"github.com/OpenVibers/OpenVibe.Link/internal/credentials"
+	"github.com/OpenVibers/OpenVibe.Link/internal/egress"
 	"github.com/OpenVibers/OpenVibe.Link/internal/firstrun"
 	"github.com/OpenVibers/OpenVibe.Link/internal/link"
 	"github.com/OpenVibers/OpenVibe.Link/internal/localctl"
@@ -976,6 +977,51 @@ func sharesText(shares []connect.Status) string {
 	return b.String()
 }
 
+// browsingText is what this computer's browsing exit did for its owner's cloud desks since Link started (plan 386):
+// an online machine is not proof, a carried connection is. It names no session or site. Times are in the computer's
+// own zone (now's), with the date when it was not today: Link runs for weeks, and a bare "14:02" from days ago reads
+// as this afternoon.
+func browsingText(b *egress.ActivityStatus, now time.Time) string {
+	if b == nil {
+		return ""
+	}
+	at := func(s string) string {
+		t, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			return "?"
+		}
+		t = t.In(now.Location())
+		if y, m, d := t.Date(); y == now.Year() && m == now.Month() && d == now.Day() {
+			return t.Format("15:04")
+		} else if y == now.Year() {
+			return t.Format("Jan 2 15:04")
+		}
+		return t.Format("Jan 2 2006 15:04")
+	}
+	var w strings.Builder
+	w.WriteString("Browsing: ")
+	switch {
+	case b.State == "ready":
+		w.WriteString("ready for your cloud desks")
+	case b.Problem != "":
+		w.WriteString(b.State + " (" + b.Problem + ")")
+	default:
+		w.WriteString(b.State)
+	}
+	if b.State != "off" {
+		if b.Carried == 0 {
+			w.WriteString(", nothing carried yet")
+		} else {
+			fmt.Fprintf(&w, ", %d carried, last at %s", b.Carried, at(b.LastCarriedAt))
+		}
+		if b.Refused > 0 {
+			fmt.Fprintf(&w, ", %d refused, last at %s: %s", b.Refused, at(b.LastRefusedAt), b.LastRefused)
+		}
+	}
+	w.WriteByte('\n')
+	return w.String()
+}
+
 func cmdStatus(g *globals, asJSON bool, stdout io.Writer) error {
 	resp, err := localctl.Call(g.paths.SocketPath(), localctl.Request{Cmd: localctl.CmdStatus}, 2*time.Second)
 	if err != nil {
@@ -1003,6 +1049,7 @@ func cmdStatus(g *globals, asJSON bool, stdout io.Writer) error {
 	}
 	fmt.Fprintf(stdout, "Link:     %s, %d reconnects\n", link, s.Link.Reconnects)
 	fmt.Fprint(stdout, sharesText(s.Shares))
+	fmt.Fprint(stdout, browsingText(s.Browsing, time.Now()))
 	fmt.Fprintf(stdout, "Stop:     %s\n", latchText(s.Latch))
 	fmt.Fprintf(stdout, "Limits:   speed %.2f, turn %.2f, command deadline ≤ %d ms\n", s.Limits.MaxSpeed, s.Limits.MaxTurn, s.Limits.MaxCommandMS)
 	fmt.Fprintf(stdout, "Video:    %s", s.Video.State)

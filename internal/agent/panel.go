@@ -302,7 +302,12 @@ func (n *Agent) startPanel(ctx context.Context) {
 	// owner's agents were sent through one of his servers, a shared desk host in a data centre, and every page failed
 	// with ERR_TUNNEL_CONNECTION_FAILED; a rented worker would have been offered the same way).
 	if !n.opt.NoShares && !n.sharesDesks() {
-		go egress.Run(ctx, n.opt.Creds, n.opt.Paths.StateDir)
+		if n.opt.Creds.NetworkPaired() {
+			// This Agent's own exit, so its status never shows another one's (or a finished run's) browsing.
+			act := &egress.Activity{}
+			n.browsing.Store(act)
+			go egress.Run(ctx, n.opt.Creds, n.opt.Paths.StateDir, act)
+		}
 	} else if n.sharesDesks() {
 		n.log.Info("browsing through this machine is off: it is a shared desk host")
 	}
