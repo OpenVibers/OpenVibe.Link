@@ -87,15 +87,10 @@ class WalkBudgetTest(unittest.TestCase):
         fake = types.SimpleNamespace(
             STATE_FOCUSED="focused", ROLE_PASSWORD_TEXT="password",
             Registry=types.SimpleNamespace(getDesktop=lambda _i: tree))
-        old = sys.modules.get("pyatspi")
-        sys.modules["pyatspi"] = fake
-        try:
+        # The Linux walk on every runner: on Windows the probe would otherwise ask the runner's own UI Automation,
+        # which answers "no password field" (False) whenever PowerShell replies in time.
+        with mock.patch.dict(sys.modules, {"pyatspi": fake}), mock.patch.object(curtain.sys, "platform", "linux"):
             got = _password_field_focused(budget_s=3600.0, max_nodes=10, clock=lambda: 0.0)
-        finally:
-            if old is None:
-                sys.modules.pop("pyatspi", None)
-            else:
-                sys.modules["pyatspi"] = old
         self.assertIsNone(got, "ran out of budget must be unsure (None), never a false clear")
 
 
