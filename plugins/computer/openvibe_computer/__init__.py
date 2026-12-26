@@ -160,6 +160,9 @@ MAX_ARG_LEN = 4096
 MAX_STDIN = 64 * 1024
 MAX_LIST = 1000
 MAX_RUNNING = 2
+# An approved request that only changes who has the agent's browser (Actor's Take over / Give it back): it runs nothing,
+# so it takes none of the MAX_RUNNING slots, and an agent busy with its own steps cannot hold off the person's yes.
+STATE_CHANGE = "state"
 MAX_WAITING = 8
 # Plan item 310: a routine that held is resumed only by the token the Link answered it with (its checkpoint is the
 # Link's, never the caller's), for an hour, and only a few at a time. The revisions the person at the machine approved
@@ -225,6 +228,9 @@ BROWSER_READS = frozenset({"read", "screenshot", "close", "active_origin"})
 BROWSER_ACTS = frozenset({"open", "page_check", "click", "fill", "press", "back", "routine", "blind_fill", "profile_export", "profile_import", "profile_sign_out"})
 # The browser's steps a copilot proposal covers (blind_fill has its own grant; profiles are a desk's sign-ins, not steps).
 COPILOT_BROWSER = frozenset({"open", "page_check", "click", "fill", "press", "back"})
+# Actor's Take over and Give it back (plan item 22): the same takeover as Link's window, done only when the person says
+# yes on this machine.
+BROWSER_HANDOFF = frozenset({"take", "give"})
 MAX_URL = 2048
 MAX_DESK_PROGRAMS = 16
 PROFILE_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,23}$")
@@ -463,6 +469,7 @@ class Computer(Plugin):
         # it back. Each takeover raises browser_epoch, so a step sent before it never acts, even after the hand back.
         self.browser_held = False
         self.browser_epoch = 0
+        self.takeover_asks = set()   # ids of take/give requests from the network that may still wait for the person
         self.browser_factory = browser_factory or self._new_browser
         # Every agent browser's connections go through the egress guard (Node v0.25.0): a page's own scripts never reach
         # the machine's own network below level full (config browser_egress: "open" turns it off).
@@ -1163,6 +1170,8 @@ class Computer(Plugin):
                 raise Fault("not_allowed", "copilot needs a person at the machine to accept each step: a desk host for other people has none")
         if cmd.kind == "desk":
             return self._desk_op(cmd, v, level)
+        if cmd.kind == "browser" and v.get("action") in BROWSER_HANDOFF:
+            return self._handoff_request(cmd, v, level)
         lent = self._lent_desktop(v) if cmd.kind in ("screen", "input", "browser") else None
         if lent is not None:
             return self._lent_desktop_cmd(cmd, v, level, lent)
@@ -1926,9 +1935,9 @@ class Computer(Plugin):
             self.log("waiting for approval %s: %s", cmd.id, summary)
             raise Deferred()
         self.log("%s %s: %s", cmd.kind, cmd.id, summary)
-        if threaded:
+        if threaded is True:
             return self._start(cmd, run, generation=generation)
-        with self._slot():
+        with (contextlib.nullcontext() if threaded == STATE_CHANGE else self._slot()):
             return self._authorized(run, cmd.deadline, generation, clock=self._deadline_clock())()
 
     def _notify(self, cid, summary):
@@ -2377,6 +2386,56 @@ class Computer(Plugin):
             b.used_at = time.monotonic()   # the idle close counts from the hand back, not from the agent's last step
         self.log("the person %s the agent's browser", "took over" if taken else "gave back")
 
+    def _handoff_state(self):
+        b = self.browser
+        tabs = b.agent_tabs() if b is not None and hasattr(b, "agent_tabs") else 0
+        with self.mu:
+            return {"held": self.browser_held, "tabs": tabs}
+
+    def _handoff_request(self, cmd, v, level):
+        """Take over / Give it back sent from the network (Actor's buttons, through Bot): the same takeover as Link's
+        window (on_takeover), but never done on the network's word. It always waits for the person's yes on this
+        machine, whatever the level, and is checked again at that yes: a request that changes nothing changes nothing."""
+        taken = v["action"] == "take"
+        if v.get("desk", "main") != "main":
+            raise Fault("bad_value", "take and give are for this computer's own browser: take over a desk from its live screen")
+        if (cmd.operator or {}).get("role") == "machine":
+            raise Fault("not_allowed", "another machine cannot take over or give back this computer's browser")
+        if v.get("copilot") is not None:
+            raise Fault("bad_value", "take and give always ask the person on this machine: copilot does not apply")
+        self._refuse_below_ask(level)
+        state = self._handoff_state()
+        if state["held"] == taken:
+            return dict(state, changed=False)
+        if taken and not state["tabs"]:
+            raise Fault("not_ready", "the agent has no browser open on this computer")
+        with self.mu:
+            self.takeover_asks = {c for c in self.takeover_asks if c in self.pending}
+            if self.takeover_asks:
+                raise Fault("not_ready", "a take over or give back already waits for the person on this computer")
+
+        def run():
+            # The person said yes just now; what they said yes to is checked again, as it stands at this moment.
+            now = self._handoff_state()
+            if now["held"] == taken:
+                return dict(now, changed=False)
+            if taken and not now["tabs"]:
+                raise Fault("not_ready", "the agent's browser closed while this waited")
+            self.on_takeover(taken)
+            return dict(self._handoff_state(), changed=True)
+        tabs = "1 tab" if state["tabs"] == 1 else "%d tabs" % state["tabs"]
+        summary = ("Take over the agent's browser on this computer (%s): the agent stops using it until you give it back" % tabs
+                   if taken else "Give the browser back to the agent: it can use its %s again" % tabs)
+        with self.mu:
+            self.takeover_asks.add(cmd.id)
+        try:
+            # "ask": the person's yes, at every level. STATE_CHANGE: the yes needs no running slot, like Link's window.
+            return self._act(cmd, "ask", run, summary, threaded=STATE_CHANGE)
+        except Fault:
+            with self.mu:
+                self.takeover_asks.discard(cmd.id)
+            raise
+
     def _browser_fence(self, epoch):
         """Refuse a step on this machine's own browser while the person has it, or one sent before their takeover."""
         with self.mu:
@@ -2432,14 +2491,14 @@ class Computer(Plugin):
             return
         self.log("approved %s: %s", cid, summary)
         gated = self._authorized(run, expires, generation, deadline=deadline)
-        if threaded:
+        if threaded is True:
             try:
                 self._thread(cid, gated)
             except Fault as f:
                 self.fail(cid, f.code, f.message)
             return
         try:
-            with self._slot():
+            with (contextlib.nullcontext() if threaded == STATE_CHANGE else self._slot()):
                 self.complete(cid, gated())
         except Fault as f:
             self.fail(cid, f.code, f.message)

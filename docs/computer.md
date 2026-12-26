@@ -144,9 +144,25 @@ over** makes those tabs the person's:
   as for every hold).
 
 **Give back** lets new steps run. The window sends the takeover to the plugin as the Node's own `takeover` message,
-never as a command, so nothing from the network can take the browser over or give it back. The plugin's sensors carry
-only the tab count and who has it (`computer_browser_tabs`, `computer_browser_held`). Desks are not affected: a person
-takes a desk over through its live screen.
+never as a command, so nothing from the network can take the browser over or give it back without the person's yes
+on this machine (see From Actor below). The plugin's sensors carry only the tab count and who has it
+(`computer_browser_tabs`, `computer_browser_held`). Desks are not affected: a person takes a desk over through its live
+screen.
+
+**From Actor.** Actor's Take over and Give it back send a `browser` command, `{"action": "take"}` or
+`{"action": "give"}`. It is the same takeover as the window's, but the network cannot make it happen on its own:
+
+- it always waits for the person's yes on this machine (the tray, the notification, Link's window or
+  `openvibe-link approve`), at every level, `trusted` and `full` too; a no answers `not_allowed`, and a yes after the
+  request's time is up answers `expired`;
+- at the yes it is checked again: if the browser already has that owner the answer is `changed: false`, and a take
+  whose browser closed while it waited is refused with `not_ready`;
+- a request that would change nothing answers at once with `changed: false` and asks nothing; a take with no browser
+  open is refused with `not_ready`; only one take or give waits at a time;
+- it is refused at `observe`, from another machine's grant (`not_allowed`), for a desk and with `copilot`
+  (`bad_value`), and while the stop is on.
+
+The answer is `{held, tabs, changed}`: who has the browser now, how many tabs, and whether this request changed it.
 
 ### Copilot: the agent proposes each step, you accept, edit or skip it (Link automations step 2)
 
