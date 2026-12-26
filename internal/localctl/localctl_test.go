@@ -68,3 +68,18 @@ func TestServeCall(t *testing.T) {
 		t.Fatal("socket left behind")
 	}
 }
+
+// An access request waits on OpenVibe.Network for up to AccessTimeout. The socket keeps it open longer than that, and a
+// caller waits longer still, so a valid reply that takes more than the local commands' 5 s still reaches the caller
+// (it used to be cut off at 5 s, and `mesh preview` then told a running Link's owner to start Link).
+func TestAccessRequestOutlivesNetworksBound(t *testing.T) {
+	if d := deadline(CmdAccess); d <= AccessTimeout || d >= AccessCallTimeout {
+		t.Fatalf("access deadline %s: want more than %s and less than %s", d, AccessTimeout, AccessCallTimeout)
+	}
+	if d := deadline(CmdStatus); d != 5*time.Second {
+		t.Fatalf("a local command's deadline changed to %s", d)
+	}
+	if d := deadline(CmdMCP); d != 123*time.Second {
+		t.Fatalf("the MCP deadline changed to %s", d)
+	}
+}
