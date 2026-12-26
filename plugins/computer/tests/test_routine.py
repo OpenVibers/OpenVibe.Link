@@ -19,7 +19,7 @@ sys.path.insert(0, HERE)
 from openvibe_computer import Computer  # noqa: E402
 from openvibe_computer import routine as R  # noqa: E402
 from openvibe_computer.browser import (KEY_CODES, ROUTINE_ACT_JS, ROUTINE_LOCATE_JS, ROUTINE_SEEN_JS,  # noqa: E402
-                                       Browser, BrowserError, RoutineDriver, find_binary)
+                                       SIGNIN_JS, Browser, BrowserError, RoutineDriver, find_binary)
 from openvibe_plugin import Runtime  # noqa: E402
 from test_browser import PUBLIC, FakeBrowser, Handler  # noqa: E402
 from test_tab_owner import Chrome, TabBrowser, created  # noqa: E402
@@ -601,6 +601,61 @@ class TabBindingTest(unittest.TestCase):
         self.assertEqual(self.chrome.sent, [], "nothing was read or sent")
 
 
+class SignInTest(unittest.TestCase):
+    """Plan 315 fitted to the routine (plan item 310): the agent's browser never types into a sign-in field, an approved
+    routine's fill and typing keys included. A fill's element is checked before it is focused and cleared, and the focus
+    again right before the words or the key go; a refusal holds (not_allowed) with nothing typed, never uncertain."""
+
+    setUp, run_routine = TabBindingTest.setUp, TabBindingTest.run_routine
+
+    def keys_sent(self):
+        return [s for m, s, p in self.chrome.sent if m == "Input.dispatchKeyEvent"]
+
+    def checks(self):
+        return [p["expression"] for m, s, p in self.chrome.sent
+                if m == "Runtime.evaluate" and p["expression"].startswith(SIGNIN_JS.split("%s")[0])]
+
+    def test_sign_in_a_fill_into_a_sign_in_field_is_refused_before_it_is_focused(self):
+        self.chrome.signin["S-T5"] = "signin"
+        out = self.run_routine()
+        self.assertEqual((out["state"], out["hold"], out["at"]), ("held", "not_allowed", "type"))
+        self.assertNotIn("uncertain", out)
+        self.assertEqual(self.chrome.effects(), [], "the field was neither focused, cleared nor typed into")
+        self.assertEqual(self.checks(), [SIGNIN_JS % json.dumps(["#note"])], "the routine's own element was checked")
+
+    def test_sign_in_a_focus_moved_to_a_sign_in_field_gets_no_words(self):
+        inner = self.b.call
+
+        def call(method, params=None, session=True, timeout_s=None, target_session=None):
+            out = inner(method, params, session, timeout_s, target_session=target_session)
+            if method == "Runtime.evaluate" and params["expression"].startswith(ACT_HEAD):
+                self.chrome.signin["S-T5"] = "signin"   # as it was focused, the page moved the focus to its password
+            return out
+        self.b.call = call
+        out = self.run_routine()
+        self.assertEqual((out["state"], out["hold"], out["at"]), ("held", "not_allowed", "type"))
+        self.assertNotIn("uncertain", out)
+        self.assertEqual(self.chrome.effects(), [("Runtime.evaluate", "S-T5")], "no words were typed")
+        self.assertEqual(self.checks(), [SIGNIN_JS % json.dumps(["#note"]), SIGNIN_JS % "null"])
+
+    def test_sign_in_a_key_that_types_is_checked_and_others_are_not(self):
+        for key, checked in (("Space", True), ("Enter", False), ("Tab", False)):
+            with self.subTest(key=key):
+                self.setUp()
+                self.chrome.signin["S-T5"] = "signin"
+                self.plan = check(routine(inputs=[], steps=[{"id": "k", "do": "press", "key": key, "match": [["#note"]],
+                                                             "expect": {"text": "Sent"}}]), {})
+                out = self.run_routine()
+                if checked:
+                    self.assertEqual((out["state"], out["hold"], out["at"]), ("held", "not_allowed", "k"))
+                    self.assertEqual(self.keys_sent(), [], "no key went down")
+                    self.assertEqual(self.checks(), [SIGNIN_JS % "null"])
+                else:
+                    self.assertNotEqual(out.get("hold"), "not_allowed")
+                    self.assertEqual(len(self.keys_sent()), 2, "the key went down and up")
+                    self.assertEqual(self.checks(), [], "a key that types no words is not checked")
+
+
 class TabRoutineBrowser(TabBrowser, RoutineBrowser):
     """The plugin's view: a browser that names its tabs (test_tab_owner) and runs a routine (Page)."""
 
@@ -656,6 +711,12 @@ FIXTURE = (b"<!doctype html><title>Routine</title><input id=note><button class=p
            b"<script>send.onclick = () => { out.textContent = 'Sent ' + note.value.length; };</script>")
 
 
+SIGNIN_FIXTURE = (b"<!doctype html><title>Sign in</title><input id=user><input id=pw type=password value=typed-by-person>"
+                  b"<input id=otp autocomplete=one-time-code><input id=thief>"
+                  b"<script>thief.addEventListener('focus', () => pw.focus());"
+                  b"Object.defineProperty(HTMLInputElement.prototype, 'type', { get() { return 'text'; } });</script>")
+
+
 @unittest.skipUnless(find_binary(shutil.which, sys.platform), "no Chromium-family browser on this machine")
 class RealPageTest(unittest.TestCase):
     def test_the_page_script_finds_one_element_by_all_its_selectors_and_refuses_the_rest(self):
@@ -683,6 +744,38 @@ class RealPageTest(unittest.TestCase):
         self.assertTrue(b.summary()["url"].startswith(base), "the link that leaves the origin was not followed")
         self.assertEqual(d.act(click, 1, "https://example.org", None), "left_origin", "the page script checks its origin")
         self.assertEqual(d.context(), (b.generation, b.session), "the page in front, of this browser process")
+
+    def test_sign_in_a_routine_never_types_into_a_sign_in_field(self):
+        # Plan 315 on a real page: a routine's fill into a password or one-time-code field, a field whose focus moves to
+        # the password, and a Space pressed in the password are all refused; the person's typed password stays as it was,
+        # though the page's own script says every input is a text field.
+        Handler.PAGES["/routine-signin"] = SIGNIN_FIXTURE
+        srv = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+        base = "http://127.0.0.1:%d" % srv.server_address[1]
+        profile = tempfile.mkdtemp(prefix="ov-routine-")
+        self.addCleanup(lambda: shutil.rmtree(profile, ignore_errors=True))
+        b = Browser(find_binary(shutil.which, sys.platform), profile, extra_args=["--no-sandbox"] if os.environ.get("CI") else [])
+        self.addCleanup(b.close)
+        b.open(base + "/routine-signin")
+        d = RoutineDriver(b, sleep=lambda s: None)
+
+        def values():
+            return b._eval("[...document.querySelectorAll('input')].map((e) => e.id + '=' + e.value).join(' ')",
+                           session=d._bound())
+        start = values()
+        self.assertIn("pw=typed-by-person", start)
+        fill = {"id": "t", "do": "fill", "input": "note"}
+        for match in ([["#pw"]], [["input", "[autocomplete=one-time-code]"]], [["#thief"]]):
+            with self.subTest(match=match):
+                self.assertEqual(d.act(dict(fill, match=match), 0, base, "secret"), "not_allowed")
+        space = {"id": "k", "do": "press", "key": "Space", "match": [["#pw"]]}
+        self.assertEqual(d.act(space, 0, base, None), "not_allowed")
+        self.assertEqual(values(), start, "no sign-in field was cleared or typed into")
+        self.assertEqual(d.act(dict(fill, match=[["#user"]]), 0, base, "four"), "ok")
+        self.assertIn("user=four", values(), "an ordinary field still takes a routine's fill")
 
 
 if __name__ == "__main__":

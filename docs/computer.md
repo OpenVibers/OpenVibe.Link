@@ -259,10 +259,13 @@ address: the page must already be on the routine's one exact `https` origin, ins
   most once: `retries` only look for the element again, and a resume at an uncertain step only looks for its
   `expect` (it goes on if it shows, holds again if not) and never sends it again.
 - **Held, then resumed:** the answer is `state` `done` or `held` with `hold` (`confirm`, `uncertain`, `not_found`,
-  `ambiguous`, `disabled`, `covered`, `outside_origin`, `left_origin`, `context`, `stopped`, `level`, `expired`,
-  `lost`), the step `at`, the `checkpoint` (steps before it are verified or sent) and `resume`. The checkpoint is the
-  Link's: only `resume`, a token this Link issued for that revision, those inputs and that desk, resumes it, once,
-  within an hour (`from` is refused).
+  `ambiguous`, `disabled`, `covered`, `outside_origin`, `left_origin`, `context`, `not_allowed`, `stopped`, `level`,
+  `expired`, `lost`), the step `at`, the `checkpoint` (steps before it are verified or sent) and `resume`. The
+  checkpoint is the Link's: only `resume`, a token this Link issued for that revision, those inputs and that desk,
+  resumes it, once, within an hour (`from` is refused).
+- **No typing into a sign-in:** a routine's `fill` and a `press` that types (`Space`) get the sign-in check below
+  (plan 315): a fill's element before it is focused and cleared, the focus again right before the words or the key go.
+  A sign-in field, or one the check cannot see, holds the routine (`not_allowed`) with nothing typed.
 - **Confirmation is the person's:** a command whose `confirm` names a step asks the person at the machine first, at
   every level (`ask`, `trusted` and `full`); observe refuses routines.
 - **Masked receipt:** `steps` lists each done step's `id`, `do`, `tries`, `outcome` (`verified` or `sent`), the
@@ -353,6 +356,7 @@ the approval also shows what xdotool is given when it differs ("press cmd+enter 
 - **Its own profile.** It runs in a folder of its own (`browser_profile`, by default `browser` in the [data folder](#the-data-folder)), so the agent never sees the sessions of your own browser unless you point it at one. Sign it in to a site yourself (`browser_headless: false` shows its window) if you want the agent to work there as you.
 - **No port.** The Link starts it on the first command with `--remote-debugging-pipe`: it speaks the DevTools protocol over two file descriptors, so nothing else on the machine can drive it.
 - **Levels.** `read`, `screenshot` and `close` run at every level. `open`, `click`, `fill`, `press` and `back` are acting commands: refused at `observe`, approved one by one at `ask`. The approval says exactly what would happen: "open https://… in the browser", "type 5 characters into #q in the browser: 'hello'".
+- **No typing into a sign-in** (plan 315). The agent never types a password or a one-time code. `fill`, an approved routine's `fill` or `press Space`, a browser desk's `type`, a key that types (`press Space`, `key a`) or pastes (`ctrl+v`, `shift+Insert`) are refused with `not_allowed` when the words would go into a password field, a field marked `current-password`, `new-password` or `one-time-code`, or a field named like one. The check looks into open shadow roots and frames from the same site. A frame from another site, a frame still loading its page, or a closed component (also a closed shadow root in a `div`, a `span` or the body) can't be checked, so typing there is refused too, as is a check that fails. `fill` checks its field before focusing it, so a password you typed is not cleared, and checks the focus again just before typing. The words and keys then go to the page that was checked, even if another page comes to the front meanwhile. The check runs in an isolated world, so the page's own scripts can't answer it. Enter, Tab, Backspace and shortcuts still work. Sign in yourself, or with a blind fill (`blind_fill`) you approve in the Companion. Typing with xdotool or cliclick on a screen or a whole desk is not checked this way.
 - **Downloads.** Below level `full`, the browser is told to deny every download (a page, a click or a redirect cannot put a file anywhere on the machine). At `full` a desk downloads into its own folder, and only when that folder resolves inside `roots` (it is never used from outside them).
 - **Your own network.** Below level `full`, `open` refuses an address on the machine's own network (private, loopback or link-local, checked for every address the name resolves to).
 - **The egress guard** (Link v0.25.0). A page the agent opened could still reach your network with its own scripts: a

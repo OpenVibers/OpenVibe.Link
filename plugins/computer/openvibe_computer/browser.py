@@ -308,6 +308,46 @@ FOCUS_JS = """((selector) => {
   return true;
 })(%s)"""
 
+# Sign-ins are the person's or the Companion's (blind_fill), never the agent's typing (plan 315). With a selector: is
+# that field a sign-in field ('signin', 'ok' or 'none'), asked before it is focused or cleared. With null: where typed
+# words would go now, followed into open shadow roots and same-origin frames; a frame from another site or a closed
+# component cannot be read, so it is 'unknown', as is a frame still loading the page it names (its empty first page
+# would answer, and the page it loads could be a sign-in). A built-in element that can hold a shadow root (a div, a
+# span, the body...) may hold a closed one that script cannot see: that element itself is the answer, and the browser
+# is asked whether it holds one (DOM.describeNode). Run in an isolated world, so the page's own script cannot answer.
+SIGNIN_JS = """((selector) => {
+  const hosts = /^(article|aside|blockquote|body|div|footer|h[1-6]|header|main|nav|p|section|span)$/;
+  const words = /passw(or)?d|passcode|one.?time.?(code|password)|\\botp\\b|verification.?code/i;
+  const signin = (e) => e.localName === 'input' && (e.type === 'password'
+    || /(^|\\s)(current-password|new-password|one-time-code)(\\s|$)/i.test(e.getAttribute('autocomplete') || '')
+    || words.test(['name', 'id', 'placeholder', 'aria-label'].map((a) => e.getAttribute(a) || '').join(' ')));
+  if (selector !== null) {
+    let el = null;
+    try {
+      if (Array.isArray(selector)) {   // a routine's candidate: the one element its selectors all fit
+        const els = [...document.querySelectorAll(selector[0])].filter((e) => selector.every((s) => e.matches(s)));
+        el = els.length === 1 ? els[0] : null;
+      } else el = document.querySelector(selector);
+    } catch (_) {}
+    return !el ? 'none' : signin(el) ? 'signin' : 'ok';
+  }
+  let el = document.activeElement;
+  for (let depth = 0; depth < 16; depth++) {
+    if (!el) return 'ok';
+    if (signin(el)) return 'signin';
+    if (el.shadowRoot) { if (!el.shadowRoot.activeElement) return 'ok'; el = el.shadowRoot.activeElement; continue; }
+    if (el.localName === 'iframe' || el.localName === 'frame') {
+      let doc = null; try { doc = el.contentDocument; } catch (_) {}
+      if (!doc) return 'unknown';
+      if (doc.URL === 'about:blank' && el.src && el.src !== 'about:blank') return 'unknown';   // still loading what it names
+      el = doc.activeElement; continue;
+    }
+    if (el.localName.includes('-') && !el.isContentEditable) return 'unknown';
+    return hosts.test(el.localName) ? el : 'ok';
+  }
+  return 'unknown';
+})(%s)"""
+
 # What a click would follow, read before it is clicked (the origins gate): the same match as CLICK_JS,
 # then the nearest link's address, or null when the target is no link. Read-only: nothing is clicked.
 TARGET_JS = """((selector, text) => {
@@ -457,11 +497,17 @@ class RoutineDriver:
             return "context"   # _on refused: another tab is in front (or none); nothing was sent
         if str(acting) != str(page) or getattr(acting, "gen", None) != page.gen:
             return "context"   # the page in front is not the routine's tab: nothing is sent to either
+        keyed = KEY_CODES[step["key"]][1] if step["do"] == "press" else ""
+        typing = step["do"] == "fill" or (keyed != "" and keyed.isprintable())   # Space types words; Enter and Tab do not
+        if step["do"] == "fill" and pick is not None and not self._may_type(step["match"][pick], acting):
+            return "not_allowed"   # a sign-in field: checked before it is focused and cleared, so nothing was sent
         if pick is not None:
             got = self.b._eval(ROUTINE_ACT_JS % (json.dumps(step["match"][pick]), json.dumps(step["do"]), json.dumps(origin)),
                                gesture=step["do"] == "click", session=acting, timeout_s=self._t(self.b.timeout_s))
             if got != "ok":
                 return got if got in ROUTINE_HOLDS else "not_found"
+        if typing and not self._may_type(None, acting):
+            return "not_allowed"   # the focus is in a sign-in field (or where the check cannot see): nothing is typed
         if step["do"] == "fill":
             self.b.call("Input.insertText", {"text": value}, target_session=acting, timeout_s=self._t(self.b.timeout_s))
         elif step["do"] == "press":
@@ -471,6 +517,17 @@ class RoutineDriver:
             self.b._wait_for(("Page.loadEventFired",), self._t(self.b.timeout_s), acting)
         self.sleep(self._t(0.3))
         return "ok"
+
+    def _may_type(self, candidate, acting):
+        """Browser._signin_guard for a routine (plan 315): the agent's browser never types into a sign-in field, an
+        approved routine's fill or typing key included. candidate: the element about to be focused, else the focus."""
+        try:
+            self.b._signin_guard(candidate, session=acting, timeout_s=self._t(self.b.timeout_s))
+        except BrowserError as e:
+            if e.code == "not_allowed":
+                return False
+            raise
+        return True
 
     def seen(self, expect, tries=5):
         for n in range(tries):   # a page may answer a moment after the action: about two seconds at most
@@ -1330,12 +1387,61 @@ class Browser:
         self._settle(2.0, acting)
         return self._with_receipt(before)
 
+    def _signin_guard(self, selector=None, session=None, timeout_s=None):
+        """Refuse (not_allowed) typing into a sign-in field, or where the check cannot see. A failed check, a missing
+        world or an odd answer refuses too: never read as 'not a sign-in'. session: the page the words then go to; every
+        question goes to that page, so a page that comes to the front meanwhile (a look at a desk follows a popup while
+        this runs) is never the one asked instead. selector: a CSS selector, or a routine's candidate (selectors that
+        must all fit one element). timeout_s bounds each question (a routine's every wait ends before its deadline)."""
+        sid = session or self.session
+        timed = {} if timeout_s is None else {"timeout_s": timeout_s}
+        try:
+            frame_id = self.call("Page.getFrameTree", target_session=sid, **timed).get("frameTree", {}).get("frame", {}).get("id")
+            world = self.call("Page.createIsolatedWorld", {"frameId": frame_id, "grantUniveralAccess": False},
+                              target_session=sid, **timed) if frame_id else {}
+            r = self.call("Runtime.evaluate", {"expression": SIGNIN_JS % json.dumps(selector), "returnByValue": False,
+                                               "contextId": world["executionContextId"], "objectGroup": "ov-signin"},
+                          target_session=sid, **timed)
+            result = r.get("result") or {}
+            if r.get("exceptionDetails"):
+                answer = None
+            elif result.get("type") == "string":
+                answer = result.get("value")
+            elif result.get("subtype") == "node" and result.get("objectId"):
+                # A div, a span or the body has the focus: a closed shadow root in it is where the words would go.
+                node = self.call("DOM.describeNode", {"objectId": result["objectId"], "depth": 0, "pierce": True},
+                                 target_session=sid, **timed)["node"]
+                kinds = [root.get("shadowRootType") for root in node.get("shadowRoots") or []]
+                answer = "unknown" if any(kind != "user-agent" for kind in kinds) else "ok"
+            else:
+                answer = None
+        except (BrowserError, KeyError, AttributeError, TypeError):
+            answer = None
+        try:
+            self.call("Runtime.releaseObjectGroup", {"objectGroup": "ov-signin"}, target_session=sid, **timed)
+        except BrowserError:
+            pass
+        if answer in ("ok", "none"):
+            return
+        if answer == "signin":
+            raise BrowserError("not_allowed", "that is a sign-in field (a password or a one-time code): the agent does "
+                               "not type there. Sign in yourself, or with a blind fill you approve in the Companion")
+        raise BrowserError("not_allowed", "nothing was typed: this cannot check the field the words would go to "
+                           "(a frame from another site, or a closed part of the page)")
+
+    def _type(self, text, acting):
+        """Type text where the focus is, after the sign-in check (the twin of fill's: right before the words go), on the
+        tab the command acts on (_mark), the page that was checked."""
+        self._signin_guard(session=acting)
+        self.call("Input.insertText", {"text": text}, target_session=acting)
+
     def fill(self, selector, text):
         self._need()
         acting = self._mark()
+        self._signin_guard(selector, session=acting)   # before it is focused and cleared: a person's typed password stays
         if not self._eval(FOCUS_JS % json.dumps(selector), session=acting):
             raise BrowserError("bad_value", "nothing on the page matches %s" % selector)
-        self.call("Input.insertText", {"text": text}, target_session=acting)
+        self._type(text, acting)
         # Report dispatch, not whether the page accepted or saved the value. Do not read back even visible content:
         # script on the page may echo the filled value or update the active field with private information.
         return {"done": True, "selector": selector, "chars": len(text), "receipt": {"outcome": "input_sent"}}
@@ -1343,7 +1449,10 @@ class Browser:
     def press(self, key):
         self._need()
         before = self._before()
-        acting = self._mark()
+        acting = self._mark()   # the keys go to this tab, the page that is checked
+        text = KEY_CODES[key][1]
+        if text and text.isprintable():
+            self._signin_guard(session=acting)   # Space types words; Enter and Tab move or send
         self._key(key, session=acting)
         self._settle(2.0, acting)
         return self._with_receipt(before)
@@ -1477,8 +1586,7 @@ class Browser:
     def insert(self, text):
         """Type text where the page's focus is."""
         self.page()
-        acting = self._mark()
-        self.call("Input.insertText", {"text": text}, target_session=acting)
+        self._type(text, self._mark())
         return {"done": True}
 
     def keys(self, chord):
@@ -1486,8 +1594,13 @@ class Browser:
         parts = chord.split("+")
         mods, bits, key = page_chord(chord)
         self.page()
+        name = parts[-1].lower()
+        pastes = (name == "v" and bits & 6) or (name == "insert" and bits & 8)   # ctrl/cmd+v, shift+Insert
         before = self._before()
-        acting = self._mark()
+        acting = self._mark()   # the keys go to this tab, the page that is checked
+        if (key[3] and key[3].isprintable() and not bits & 7) or pastes:
+            # A key that types words, or a paste (words the agent typed and cut elsewhere), checked before any key goes down
+            self._signin_guard(session=acting)
         held = 0
         for bit, (k, code, vk) in mods:
             held |= bit
