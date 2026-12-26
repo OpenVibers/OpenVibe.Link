@@ -180,6 +180,9 @@ ROUTINE_ANSWER_S = 1.0
 # An approval from the desktop (the notification's button or the macOS dialog) is not taken while the agent drives the
 # mouse or keyboard, nor this many seconds after: an approved click must not land on another request's Approve button.
 INPUT_GUARD_S = 2.0
+# The person's last input counts as our own only when it was at most this long after our last input on their screen
+# ended (the display may register our final key a moment after the input tool exits). Anything later is theirs.
+OWN_INPUT_SLACK_MS = 50
 # A desktop surface that cannot show the whole request offers no Approve button on cut text (notify-send's body, a
 # macOS dialog); the owner answers it in full with `openvibe-link approvals`.
 NOTIFY_SUMMARY_MAX = 300
@@ -446,20 +449,77 @@ def _int(v, name, lo, hi, default):
     return int(max(lo, min(hi, v)))
 
 
-def node_data_dir():
-    """Where the plugin keeps what it keeps (the agent's browser profile, the desks' folders). ~/.local/share/openvibe-link
-    on Linux and macOS; on Windows %LOCALAPPDATA%\\openvibe-link, where a Windows program keeps its data (it was the
-    Linux path with mixed separators before 0.31, found by running the tests on Windows). A Windows machine that already
-    has the old folder keeps using it, so a kept sign-in is not lost."""
-    old = os.path.normpath(os.path.expanduser("~/.local/share/openvibe-link"))
-    if os.name != "nt":
-        return old
-    new = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser(os.path.join("~", "AppData", "Local")), "openvibe-link")
-    return old if os.path.isdir(old) and not os.path.isdir(new) else new
+def _holds_plugin_data(folder):
+    """Whether a data folder holds this plugin's own things: the browser profile and its siblings (browser-desk,
+    browser-kept-<name>, …) or the desks' folders. An empty or missing folder holds nothing to keep."""
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return False
+    return any(n == "desks" or n.startswith("browser") for n in names)
+
+
+def node_control_dirs(env):
+    """The Node's own config and state directories, as it passes them to the plugin in its environment, resolved."""
+    dirs = []
+    for key in ("OPENVIBE_LINK_CONFIG", "OPENVIBE_LINK_STATE"):
+        value = env.get(key)
+        if isinstance(value, str) and value.strip():
+            real = os.path.realpath(os.path.expanduser(value.strip()))
+            if real not in dirs:
+                dirs.append(real)
+    return dirs
+
+
+def _in_control_dir(folder, control_dirs):
+    """Whether a folder is one of the Node's control directories or inside one, by the rule _is_control applies: the
+    file API refuses everything there, so a desk's downloads or the profile kept there could not be used."""
+    norm = os.path.normcase(os.path.realpath(folder))
+    for d in control_dirs:
+        control = os.path.normcase(d)
+        if norm == control or norm.startswith(control.rstrip(os.sep) + os.sep):
+            return True
+    return False
+
+
+def node_data_place(platform=None, env=None, home=None):
+    """Where the plugin keeps what it keeps (the agent's browser profile, the desks' folders), and whether that is the
+    platform's own data folder ("platform") or the one older plugins used everywhere, ~/.local/share/openvibe-link
+    ("old"). The platform's: $XDG_DATA_HOME/openvibe-link on Linux (~/.local/share when it is unset or not absolute),
+    ~/Library/Application Support/openvibe-link on macOS (since computer 0.16.0) and %LOCALAPPDATA%\\openvibe-link on
+    Windows (since 0.31). A machine whose old folder holds a profile or desks, while the platform's holds none, keeps
+    the old one, so a kept sign-in is not lost; describe says which is in use, so the old path is retired only once no
+    Link reports it. The platform's folder is never used when it is the Node's own config or state directory (on macOS
+    a Link run in the person's session keeps those in ~/Library/Application Support/openvibe-link too): the file API
+    refuses everything there, so the old folder is kept instead."""
+    platform = platform or sys.platform
+    env = os.environ if env is None else env
+    home = home or os.path.expanduser("~")
+    old = os.path.normpath(os.path.join(home, ".local", "share", "openvibe-link"))
+    if platform == "win32":
+        base = env.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+    elif platform == "darwin":
+        base = os.path.join(home, "Library", "Application Support")
+    else:
+        xdg = env.get("XDG_DATA_HOME") or ""
+        base = xdg if os.path.isabs(xdg) else os.path.join(home, ".local", "share")
+    new = os.path.normpath(os.path.join(base, "openvibe-link"))
+    control = node_control_dirs(env)
+    if new != old and not _in_control_dir(old, control) and (
+            _in_control_dir(new, control) or (_holds_plugin_data(old) and not _holds_plugin_data(new))):
+        return old, "old"
+    return new, "platform"
+
+
+# Stops that end the controller's hold, not the machine's: Bot's halt (the controlling turn ended: a release, a handoff,
+# a timeout, an unbind) and the link to Bot dropping or closing to restart. Work authorized before one belongs to a
+# controller that is gone: it is refused as expired, never run, and never reported as a stop on the machine.
+CONTROLLER_STOPS = ("halt", "link_lost", "link_restart")
+
 
 class Computer(Plugin):
     driver = "computer"
-    version = "0.15.0"
+    version = "0.16.0"
     motion_kinds = frozenset()
     telemetry_interval_s = 2.0
 
@@ -488,6 +548,9 @@ class Computer(Plugin):
         self.tray_until = 0.0  # the Node's tray shows the approvals until then (op "tray")
         self.input_busy = 0
         self.input_ended = None
+        # When our last input on the person's own screen ended (not a desk's or a lent desktop's display: input there
+        # does not touch the person's idle time, so it must never excuse it).
+        self.screen_input_ended = None
         self.approval_timeout_s = 120
         self.pending = {}  # command id -> ((run, threaded), expires_at, summary)
         self.routine_revisions = {}   # (name, version) -> digest of the revision the person at the machine approved
@@ -506,6 +569,8 @@ class Computer(Plugin):
         self._shots = None          # the kept `ov-desk shots` helper (OPENVIBE_SCREEN_SHOTS_KEEP=1), or None
         self._shots_mu = threading.Lock()
         self.generation = 0         # rises on every stop: work authorized before one never starts after it
+        self.machine_generation = 0  # the generation the newest stop on the machine (not the controller's) raised
+        self.controller_stop = None  # the newest controller stop's cause (CONTROLLER_STOPS)
         self._gate = threading.local()   # the generation of the closure this thread is running
         # Every exec'd program carries this in its environment, so a stop can find its descendants even after they
         # leave the process group (and never touches a process this plugin did not start).
@@ -520,6 +585,7 @@ class Computer(Plugin):
         self.allow_browser = True
         self.browser_path = None
         self.browser_profile = None
+        self.data_folder = "platform"   # where browser_profile is: platform, old or configured (node_data_place)
         self.browser_headless = True
         self.headless_shell = "auto"
         self.browser_idle_s = 600
@@ -629,9 +695,12 @@ class Computer(Plugin):
             raise Fault("bad_value", "copilot is true or false")
         self.copilot = copilot is True
         self.desk_profile_max_mb = _int(config.get("desk_profile_max_mb"), "desk_profile_max_mb", 16, 4096, 256)
-        self.desks.base_dir = os.path.normpath(os.path.expanduser(config.get("desk_dir") or os.path.join(node_data_dir(), "desks")))
+        data, self.data_folder = node_data_place(self.platform, self.env)
+        self.desks.base_dir = os.path.normpath(os.path.expanduser(config.get("desk_dir") or os.path.join(data, "desks")))
         self.browser_path = config.get("browser_path") or None
-        self.browser_profile = os.path.normpath(os.path.expanduser(config.get("browser_profile") or os.path.join(node_data_dir(), "browser")))
+        self.browser_profile = os.path.normpath(os.path.expanduser(config.get("browser_profile") or os.path.join(data, "browser")))
+        if config.get("browser_profile"):
+            self.data_folder = "configured"
         self.browser_headless = config.get("browser_headless", True) is not False
         shell = config.get("browser_headless_shell", "auto")
         if shell is False:
@@ -724,7 +793,8 @@ class Computer(Plugin):
         if binary:
             shell = self._headless_binary(binary, True)
             caps["browser"] = {"level": self.level, "browser": os.path.basename(binary), "headless": self.browser_headless,
-                               "egress": self.browser_egress, "headless_shell": shell != binary}
+                               "egress": self.browser_egress, "headless_shell": shell != binary,
+                               "profile_folder": self.data_folder}
         kinds = self._desk_kinds()
         if self.allow_desk_stream and (kinds or tool):
             caps["desk.stream"] = {"capture": capture_kinds(self.platform), "browser": "browser" in kinds,
@@ -798,11 +868,23 @@ class Computer(Plugin):
             return "observe"
         return self.level
 
-    def stop(self):
-        """halt, stop, the local kill switch and an stop: kill what runs, deny what waits."""
+    def on_stop(self, info):
+        """Every stop kills what runs and denies what waits (stop). One that only ends the controller's hold (halt,
+        link_lost, link_restart, never an emergency) is remembered as such, so what it fenced is answered expired."""
+        controller = info.cause if info.cause in CONTROLLER_STOPS and not info.emergency else None
+        self.stop(controller=controller)
+
+    def stop(self, controller=None):
+        """halt, stop, the local kill switch and an stop: kill what runs, deny what waits. controller is the cause when
+        the stop only ends the controller's hold (CONTROLLER_STOPS); None is a stop on the machine."""
         with self.mu:
             # The generation rises before anything is killed: a closure authorized before this stop fails its check.
             self.generation += 1
+            if controller in CONTROLLER_STOPS:
+                self.controller_stop = controller
+            else:
+                self.machine_generation = self.generation
+            fenced = self._fenced(self.generation - 1, "it ran")
             procs = list(self.procs)
             groups = list(self.groups)
             inputs = list(self.inputs)
@@ -841,10 +923,10 @@ class Computer(Plugin):
         for cid in waiting:
             self._close_prompt(cid)
             self.emit_event("approval_done", id=cid, approved=False, reason="stopped")
-            self.fail(cid, "local_stop", "stopped on the machine before it ran")
+            self.fail(cid, fenced.code, fenced.message)
         for cid, _ in proposals:
             if cid not in waiting:   # still being prepared: it was never shown, so only its command is answered
-                self.fail(cid, "local_stop", "stopped on the machine before it ran")
+                self.fail(cid, fenced.code, fenced.message)
         if errors:
             raise Fault("hardware", "; ".join(errors))
 
@@ -978,6 +1060,16 @@ class Computer(Plugin):
         gen = self._gate_generation()
         return gen is not None and gen != self.generation
 
+    def _fenced(self, gen=None, before="it started"):
+        """The refusal for work authorized under generation gen (None: this thread's gate) that a stop has since
+        fenced: local_stop when a stop on the machine came after gen; expired when every stop since was the
+        controller's (its turn ended, its link dropped), since that work belongs to a controller that is gone."""
+        if gen is None:
+            gen = self._gate_generation()
+        if gen is None or self.machine_generation > gen:
+            return Fault("local_stop", "stopped on the machine before " + before)
+        return Fault("expired", "its controller changed before %s (%s): it never ran" % (before, self.controller_stop))
+
     def _deadline_clock(self):
         """The clock a command's deadline is counted on: the runtime's (a deadline is an instant on it, taken from the
         moment its line arrived). The plugin's own clock may be another one (a test's, a host's), and a deadline read
@@ -1003,7 +1095,7 @@ class Computer(Plugin):
             try:
                 with self.mu:
                     if gen != self.generation:
-                        raise Fault("local_stop", "stopped on the machine before it started")
+                        raise self._fenced(gen)
                     if expires is not None and now() >= expires:
                         raise Fault("expired", "its deadline passed before it started")
                 self._check_identity()
@@ -1021,8 +1113,10 @@ class Computer(Plugin):
         it (and kills it) or the spawn sees the newer generation (and does not start). generation: the one the caller
         was started in, when its thread carries none."""
         with self.mu:
-            if self._generation_changed() or (generation is not None and generation != self.generation):
-                raise Fault("local_stop", "stopped on the machine before it started")
+            if self._generation_changed():
+                raise self._fenced()
+            if generation is not None and generation != self.generation:
+                raise self._fenced(generation)
             proc = self.popen(argv, **kwargs)
             self.procs.add(proc)
             pid = getattr(proc, "pid", None)
@@ -1112,14 +1206,7 @@ class Computer(Plugin):
     # ---- paths -----------------------------------------------------------------------------------------------------
     def _node_control_dirs(self):
         """The Node's own config and state directories, as it passes them to the plugin in its environment."""
-        dirs = []
-        for key in ("OPENVIBE_LINK_CONFIG", "OPENVIBE_LINK_STATE"):
-            value = self.env.get(key)
-            if isinstance(value, str) and value.strip():
-                real = os.path.realpath(os.path.expanduser(value.strip()))
-                if real not in dirs:
-                    dirs.append(real)
-        return dirs
+        return node_control_dirs(self.env)
 
     def _node_control_files(self):
         """The control files inside those directories, for the hard-link aliases a path check cannot see."""
@@ -1612,7 +1699,7 @@ class Computer(Plugin):
                         raise Fault("not_ready", "stop this desk before changing its kept profile")
                     with self.mu:
                         if self._generation_changed():
-                            raise Fault("local_stop", "stopped on the machine before the desk started")
+                            raise self._fenced(before="the desk started")
                         claim = (name, self.generation)
                         if profile and self.profile_writers.get(profile, claim) != claim:
                             raise Fault("not_ready", "the kept profile already has a writer; stop that desk first")
@@ -1627,7 +1714,7 @@ class Computer(Plugin):
                         with self.mu:
                             if self._generation_changed():
                                 self.desks.stop(name)
-                                raise Fault("local_stop", "stopped on the machine before the desk started")
+                                raise self._fenced(before="the desk started")
                             if new_claim:
                                 self.desk_profiles[name] = profile
                                 self.desk_restored.discard(name)
@@ -1685,8 +1772,10 @@ class Computer(Plugin):
         with self._desk_lifecycle_lock(desk), self.browser_mu:
             with self.mu:
                 generation = self.generation
-                if self._generation_changed() or (self.runtime is not None and self.runtime.estopped):
+                if self.runtime is not None and self.runtime.estopped:
                     raise Fault("local_stop", "stopped on the machine before the browser started")
+                if self._generation_changed():
+                    raise self._fenced(before="the browser started")
             if not self.desks.status(desk).get("running"):
                 raise Fault("not_ready", "start the desk first")
             self._check_desk_instance(desk, env)
@@ -1723,12 +1812,16 @@ class Computer(Plugin):
                 b.allow_downloads = self.effective_level() == "full" and b.download_dir is not None
             self._set_task_origins(b, origins)
             with self.mu:
-                stopped = generation != self.generation or self._generation_changed()
-                if not stopped:
+                stopped = None
+                if generation != self.generation:
+                    stopped = self._fenced(generation)
+                elif self._generation_changed():
+                    stopped = self._fenced()
+                if stopped is None:
                     self.desk_browsers[desk] = b
-            if stopped:
+            if stopped is not None:
                 self._retire_browser(b)
-                raise Fault("local_stop", "stopped on the machine before it started")
+                raise stopped
             if page:
                 st = self.desks.status(desk)
                 b.window = b.page_size = (st.get("width") or 1280, st.get("height") or 800)
@@ -2180,12 +2273,35 @@ class Computer(Plugin):
             idle = self._person_idle_ms()
             if idle is None:
                 return   # this machine cannot tell: the approval and the tray stay the guard
-            since_ours = (self.clock() - self.input_ended) * 1000 if self.input_ended else None
-            if idle >= self.person_quiet_ms or (since_ours is not None and since_ours <= idle + 250):
+            if not self._person_moved(idle):
                 return
             if self.clock() >= deadline:
                 raise Fault("not_ready", "the person is using the computer right now; try again when they stop")
             time.sleep(0.25)
+
+    def _person_moved(self, idle):
+        """The stillness test _person_first and _person_active_now share: the last input was under person_quiet_ms
+        ago and was not our own. Ours is only our input on the person's screen (screen_input_ended), and only when the
+        last input came no later than OWN_INPUT_SLACK_MS after it ended: a key the person pressed after our input is
+        theirs however recent ours was. The clock is read after idle, so the read's own time counts against ours."""
+        if idle >= self.person_quiet_ms:
+            return False
+        ended = self.screen_input_ended
+        if ended is None:
+            return True
+        since_ours = (self.clock() - ended) * 1000
+        return since_ours > idle + OWN_INPUT_SLACK_MS
+
+    def _person_active_now(self):
+        """Whether the person is using their keyboard or mouse right now, by the same stillness test as
+        _person_first. A machine that cannot tell (or person_quiet_ms off) answers False: the observation's own
+        budget stays the guard there."""
+        if not self.person_quiet_ms:
+            return False
+        idle = self._person_idle_ms()
+        if idle is None:
+            return False
+        return self._person_moved(idle)
 
     def _driving(self, run):
         """An input command, counted while it runs so desktop approvals wait it out (INPUT_GUARD_S)."""
@@ -3140,7 +3256,7 @@ class Computer(Plugin):
                     with self.mu:
                         if self._generation_changed():
                             b.close()
-                            raise Fault("local_stop", "stopped on the machine before it started")
+                            raise self._fenced()
                         self.browser = b
                 self._set_downloads(self.browser)
                 return self.browser
@@ -3424,6 +3540,8 @@ class Computer(Plugin):
                 self._forget(proc, "input")
                 with self.mu:
                     self.input_ended = self.clock()
+                    if not env:
+                        self.screen_input_ended = self.input_ended
             if proc.returncode != 0:
                 raise Fault("hardware", "%s failed: %s" % (tool, (err or b"").decode("utf-8", "replace")[:200]))
             out = {"done": True, "action": action}
@@ -4103,7 +4221,8 @@ class Computer(Plugin):
         wanted = self.desk_stream_detectors or ("password_field", "secret_file", "env_print", "site")
         out = {}
         if "password_field" in wanted:
-            out["password_field"] = PasswordFieldDetector()
+            # The walk stops while the person types (18.1#7): no accessibility reading under their hands.
+            out["password_field"] = PasswordFieldDetector(person_active=self._person_active_now)
         if "secret_file" in wanted:
             out["secret_file"] = SecretFileDetector(window=(lambda: _active_window(env)) if env else None)
         if "env_print" in wanted:

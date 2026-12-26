@@ -190,7 +190,8 @@ and `ai_sharing`, and `ai.uses.own.states` / `ai.uses.sharing.states` give the s
 
 `own.where` says where your prompts may go, from every model server configured for them (the endpoint and every
 `extra_endpoints` server, answering or not: a request for a model not known yet reads them again and goes to the one that
-lists it; no name lookup), and the farthest counts. It is `this machine` (loopback) or `your network` (a private or
+lists it; no name lookup) and the `speech` server below when one is set (it reads your finished answers), and the
+farthest counts. It is `this machine` (loopback) or `your network` (a private or
 link-local address, or a machine pool); a screen must not say "on this machine" unless it says `this machine`. No proxy
 is on the way: the model-server transport ignores `http_proxy`/`https_proxy` and refuses redirects, and a public address
 is refused before contact (below), so `elsewhere` is only the fallback for an address it cannot read. `own.models` are the models known when the plugin started; `sharing.models` are
@@ -283,6 +284,40 @@ as an external fallback. Discovery, chat and embeddings never follow a redirect 
 (a redirect is refused) while model/build downloads keep their separate provisioning transport. The whole config is
 validated before any setting or readiness changes, so a refused config leaves the accepted one in place. Turning on an
 own model never turns on the network offer, and the desktop/browser plugins have separate controls and permissions.
+
+**Read-aloud in your own voice (ai plugin 0.7.0, bot.command@1 1.2.0).** When you choose your own machine's voice
+for read-aloud, the words of one finished answer can be read by a speech server on this machine instead of OpenVibe's.
+It is off until you set it up, in the plugin's config:
+
+```json
+{ "speech": { "endpoint": "http://127.0.0.1:8880", "voices": ["af_heart", "bm_george"] } }
+```
+
+| key | default | meaning |
+|---|---|---|
+| `endpoint` | none (needed) | the speech server's OpenAI-compatible base (`/v1/audio/speech`), such as Kokoro-FastAPI, or Piper behind one; loopback, private or link-local only |
+| `voices` | none (needed) | the voices you offer, 1 to 64 ids the server has |
+| `model` | `kokoro` | the model name the server is asked for |
+| `format` | `mp3` | `mp3`, `wav` or `opus` (sent as `audio/mpeg`, `audio/wav`, `audio/ogg`) |
+| `timeout_s` | `60` | how long one reading may take (5 to 300) |
+
+`describe` then says `ai.speech: true`, lists `ai.voices`, and adds the speech model to `ai.models`. The speech model
+is never offered to the network, and a chat or embedding for it is refused. The speech server counts in
+`ai.uses.own.where`, so a speech server on another machine of your network makes it `your network`. In `ai.local` the
+speech model is never confirmed (`own_server`, like any server you run), so `ai.local.confirmed` is `false` while
+read-aloud is set up.
+
+`ai` `{"model", "input": text, "voice", "speed"?}` → `{model, voice, mime_type, audio}` (base64).
+
+- Only for the machine's owner: a request Bot does not name as from the owner, and any community request, is refused
+  (`not_allowed`).
+- 1 to 1000 characters; `speed` 0.5 to 2 (1 when missing); a voice or model the machine does not list is refused
+  (`bad_value`). Any other field is refused too, so the volume, which stays in the browser, is never sent.
+- It shares the model's slots: while another request runs it is `not_ready`, never queued.
+- More than 360 KB of sound is refused ("send fewer words"), because the answer must fit in the core's 512 KB. A
+  server that fails, or gives no sound, fails the reading and says why. It never answers with an empty reading.
+- If you turn read-aloud off or change it while a reading is being made, that reading is not sent.
+- The machine keeps neither the words nor the sound, listens to nothing, and plays nothing itself.
 
 ## Machine pools (Linux)
 

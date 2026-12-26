@@ -263,6 +263,21 @@ class LocalClaimTest(unittest.TestCase):
         pool = privacy.local_view(["big"], lambda m: ("pool", "http://localhost"), current_review(), VERSION, serve.LLAMA_BUILD)
         self.assertEqual(placed(pool["says"]), [], pool["says"])
 
+    def test_read_aloud_counts_as_a_server_the_person_runs(self):
+        # Main's read-aloud (#321) sends a finished answer's words to the owner's speech server, which it counts in
+        # ai.uses.own.where. That server is one the person runs, so ai.local never confirms its model, and the machine as
+        # a whole is not confirmed while read-aloud is set up; the served chat model keeps its own confirmation.
+        cfg = dict(self.serve_cfg, speech={"endpoint": "http://127.0.0.1:8880", "voices": ["af_heart"]})
+        self.boot(cfg)
+        self.p.review = current_review()
+        ai = self.p.describe(cfg)["ai"]
+        self.assertIn("kokoro", ai["models"])
+        self.assertEqual((ai["local"]["confirmed"], ai["local"]["models"], ai["local"]["not_confirmed"]),
+                         (False, ["tiny"], {"kokoro": "own_server"}), ai["local"])
+        self.assertEqual([u for u in self.opener.asked if ":8880" in u], [], "describe asked the speech server nothing")
+        # Without the speech block the same machine is confirmed again.
+        self.assertTrue(self.local(self.serve_cfg)["confirmed"])
+
     def test_a_pool_is_never_confirmed(self):
         local = privacy.local_view(["big"], lambda m: ("pool", "http://localhost"), current_review(), VERSION, serve.LLAMA_BUILD)
         self.assertEqual((local["confirmed"], local["not_confirmed"]), (False, {"big": "pool"}))
