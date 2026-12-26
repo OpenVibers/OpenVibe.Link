@@ -12,6 +12,7 @@
 //	openvibe-link resume          release the local kill switch (and a server stop)
 //	openvibe-link quit            end the running node cleanly: every actuator stops, nothing is latched
 //	openvibe-link plugins         list plugins and their capabilities
+//	openvibe-link desk check      whether VA-API can encode the live screen here, and the screen.encoder setting
 //	openvibe-link memory scan [--tools a,b] [--project DIR …] [--json]
 //	                              read the memory files of the coding tools (read-only, local)
 //	openvibe-link skills sync [--tools a,b] [--project DIR …] [--dry-run]
@@ -75,6 +76,8 @@ Usage:
   openvibe-link quit        end the running node cleanly: every actuator stops and nothing is latched, so the next
                             start drives as before (stop is the kill switch, and holds until resume)
   openvibe-link plugins [--json]
+  openvibe-link desk check           whether the GPU (VA-API) can encode the live screen here, and which encoder
+                                     screen.encoder in config.json asks for (openh264 unless set)
   openvibe-link approvals [--json]   what the computer plugin waits to be approved (control level "ask")
   openvibe-link mcp                    serve agent and machine tools over MCP stdio
   openvibe-link mcp --print-config claude|codex|muse|opencode
@@ -340,6 +343,12 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 		err = cmdTray(g, *autoArg, stdout)
 	case "panel":
 		err = cmdPanel(g, stdout)
+	case "desk":
+		if len(positional) != 1 || positional[0] != "check" {
+			fmt.Fprintln(stderr, "usage: openvibe-link desk check")
+			return 2
+		}
+		err = cmdDeskCheck(g, stdout)
 	case "profile":
 		if len(positional) != 2 || positional[0] != "verify" {
 			fmt.Fprintln(stderr, "usage: openvibe-link profile verify community.<name> [--server URL] [--key-id ID]")
