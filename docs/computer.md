@@ -407,6 +407,9 @@ the approval also shows what xdotool is given when it differs ("press cmd+enter 
     so is one they cannot use: turned off (disabled, in a disabled fieldset, inert or aria-disabled), the field or the
     label they would press, as a browser click or fill refuses it. Like a click, a field counts as reachable when the
     middle of any of its boxes is on top, so a label that wraps onto a second line is outlined, not called covered.
+    The place is asked again at every frame and every check: when the page points that label at another field (or
+    the button comes to hold another field too), the ring moves to a place that still leads to the outlined field,
+    and with none the guide ends (`gone`), so the person is never sent to another slot.
   - **Readable.** Amber with dark words while waiting, green when ready and red when something is wrong, each at least
     4.5:1; the ring has a dark edge so it shows on light and dark pages.
   - **The checks.** `expect` (`{ "image"?, "aspect"?: "1:1", "min_width"?, "min_height"? }`) is what the slot should

@@ -4,7 +4,9 @@ When an agent hands its person one step on its browser (an image to upload, a fi
 exact field on the page and says why, in the agent's own words. The outline is a ring drawn just outside the field and
 the words sit above or below it, kept on the screen, so nothing inside the field is covered; neither takes a click
 (``pointer-events: none``). A file field that the page hides behind its own button is outlined at that button (its
-label, or the one visible element that holds that file field and no other field), the place the person actually clicks.
+label, or the one visible element that holds that file field and no other field), the place the person actually clicks;
+every frame and every check asks again that the place still leads to that field (a label the page points elsewhere does
+not), finds it again or ends the guide.
 A field the person cannot see (hidden, see-through, off the page or covered) is refused, not outlined somewhere else.
 
 Everything runs in the guide's own isolated world: the page's scripts share the page but not the guide's state, so they
@@ -243,6 +245,11 @@ GUIDE_SHOW_JS = r"""function (field, selector, why, style, deadline) {
     }
     return null;
   };
+  // Does this place still take the person to this field: the field itself, a label that controls it, or the one shown
+  // element that holds it and no other field (placeOf's button)? Asked again at every frame, not only at the start.
+  const leadsTo = (t) => !!t && t.isConnected && (t === field
+    || (t.tagName.toLowerCase() === 'label' ? t.control === field
+        : t.contains(field) && fieldsIn(t).length === 1 && fieldsIn(t)[0] === field));
   // A person reaches it when the pointer reaches the middle of any of its boxes (the browser's click check, PICK_JS and
   // STATE_JS, decides the same way): a label that wraps onto a second line has two boxes, and the middle of both
   // together is often the plain words between them.
@@ -304,11 +311,23 @@ GUIDE_SHOW_JS = r"""function (field, selector, why, style, deadline) {
   g.stop = () => { live = false; host.remove(); if (window.__ovGuide === g) delete window.__ovGuide; };
   // Became a sign-in field: the outline goes, and the next check says so without reading anything of the field.
   const signedIn = () => { if (!holdsSignIn()) return false; if (window.__ovGuide === g) window.__ovGuideSignIn = true; g.stop(); return true; };
+  // The place found again when it no longer leads to the field (leadsTo); false, and the guide ended, when there is none.
+  // Every frame asks, and so does every check: a tab that draws no frames still never keeps a ring on another slot.
+  const replaced = () => {
+    if (leadsTo(g.target)) return true;
+    const t = placeOf(field);
+    if (!t) { g.stop(); return false; }
+    g.target = t;
+    return true;
+  };
   const place = () => {
     if (!live) return;
     if (!field.isConnected) { g.stop(); return; }                     // the page took the field away: so goes the guide
     if (signedIn()) return;
-    if (!g.target.isConnected) { const t = placeOf(field); if (!t) { g.stop(); return; } g.target = t; }
+    // The place must still lead to this field: a label the page pointed at another field since (for="avatar" made
+    // for="cover"), or a button that now holds another field too, would send the person to the wrong slot. The place is
+    // found again; with none the guide ends, as when its label leaves the page, and the next check says the page changed.
+    if (!replaced()) return;
     if (!host.isConnected) (doc.body || html).appendChild(host);
     if (!shown(g.target)) { box.style.display = 'none'; requestAnimationFrame(place); return; }   // never a ring on nothing
     box.style.display = '';
@@ -342,6 +361,7 @@ GUIDE_SHOW_JS = r"""function (field, selector, why, style, deadline) {
     const seq = ++g.seq;
     if (!live || !field.isConnected) { g.stop(); return { found: false }; }
     if (signedIn()) return { found: false, sign_in: true };
+    if (!replaced()) return { found: false };
     if (isFile) {
       for (let round = 0; round < 3; round++) {
         const file = current();
@@ -379,7 +399,7 @@ GUIDE_SHOW_JS = r"""function (field, selector, why, style, deadline) {
   // The words and the colour of a check's state, only while that check is the newest, its file still in the slot and
   // the other file slots as it read them.
   g.say = (seq, state, text) => {
-    if (!live || window.__ovGuide !== g) return 'gone';
+    if (!live || window.__ovGuide !== g || !replaced()) return 'gone';   // its place may have changed while it was read
     if (seq !== g.seq || current() !== g.checked || (isFile && othersFresh() !== g.others)) return 'stale';
     box.className = 'box' + (state === 'ready' ? ' ready' : (state === 'waiting' || state === 'checking' ? '' : ' wrong'));
     say.textContent = text || why;

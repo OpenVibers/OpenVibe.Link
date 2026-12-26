@@ -743,6 +743,61 @@ class RealGuideTest(unittest.TestCase):
         self.assertEqual(self.overlays(), 0)
         self.assertEqual(b.guide_check()["state"], "gone")
 
+    def press_ring(self):
+        """A person's real click (the browser's own pointer) in the middle of the ring; answers the file field it opened."""
+        b = self.b
+        b._eval("window.opened = null; if (!window.watching) { window.watching = true; document.addEventListener('click',"
+                " (e) => { if (e.target.type === 'file') { window.opened = e.target.id; e.preventDefault(); } }, true); }")
+        rl, rt, rr, rb = self.geometry()["ring"]
+        x, y = (rl + rr) / 2, (rt + rb) / 2
+        for kind in ("mousePressed", "mouseReleased"):
+            b.call("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1})
+        return b._eval("window.opened")
+
+    def test_a_label_the_page_points_at_another_slot_takes_the_ring_off_it(self):
+        b = self.open()
+        b.guide("#avatar", "Choose your profile photo", SQUARE)
+        self.assertEqual(self.world("g.target.id"), "pick")
+        self.assertEqual(self.press_ring(), "avatar", "the ring leads the person's pointer to the avatar picker")
+        # The page points the visible label at the cover slot: the ring must not stay there while the check reads avatar.
+        b._eval("document.getElementById('pick').htmlFor = 'cover'")
+        self.assertEqual(b._eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() =>"
+                                 " r(document.querySelectorAll('[data-ov-guide]').length))))"), 0,
+                         "no ring left on a label for another slot, even before anyone checks")
+        self.assertEqual(b.guide_check()["state"], "gone")
+
+        # The page offers another label for the same slot: the ring moves there, and the pointer still opens the avatar.
+        b = self.open()
+        b.guide("#avatar", "Choose your profile photo", SQUARE)
+        b._eval("(() => { const l = document.createElement('label'); l.id = 'pick2'; l.htmlFor = 'avatar';"
+                " l.textContent = 'Choose a photo'; document.getElementById('cover').before(l);"
+                " document.getElementById('pick').htmlFor = 'cover'; })()")
+        self.assertEqual(self.world("g.target.id"), "pick2")
+        self.assertEqual(self.press_ring(), "avatar", "the ring still leads to the outlined slot")
+        self.assertEqual(b.guide_check()["state"], "waiting")
+
+        # Checked before any frame moved the ring (a tab that draws none): the check itself refuses the wrong place.
+        b = self.open()
+        b.guide("#avatar", "Choose your profile photo", SQUARE)
+        self.assertEqual(self.world("(document.getElementById('pick').htmlFor = 'cover', g.check(3000))"), {"found": False})
+        self.assertEqual(self.overlays(), 0)
+
+        # The label switched while a picture was read, before its answer is painted: the answer is not painted there.
+        b = self.open()
+        b.guide("#avatar", "Choose your profile photo", SQUARE)
+        self.put("#avatar", self.files["square"])
+        self.assertEqual(self.world("g.check(3000).then((seen) => { document.getElementById('pick').htmlFor = 'cover';"
+                                    " return g.say(seen.seq, 'ready', 'This picture fits.'); })"), "gone")
+        self.assertEqual(self.overlays(), 0)
+
+        # A file slot's own button that comes to hold another file field too is no longer that slot's button.
+        b = self.open("/hidden")
+        b.guide("#inbtn", "Upload your file")
+        self.assertEqual(self.world("g.target.id"), "drop")
+        b._eval("document.getElementById('drop').append(Object.assign(document.createElement('input'), { type: 'file' }))")
+        self.assertEqual(b.guide_check()["state"], "gone", "the button now opens two slots: the ring goes")
+        self.assertEqual(self.overlays(), 0)
+
     def test_the_page_cannot_read_or_steer_the_guide(self):
         b = self.open()
         b.guide("#avatar", "Choose your profile photo", SQUARE)
