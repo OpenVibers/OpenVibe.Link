@@ -81,6 +81,8 @@ Command kinds and their answers (the ack's ``data``):
   against ``max_desks``. ``describe`` lists the kinds this machine runs (``desk.kinds``). Starting and stopping act
   (refused at observe, approved at ask), ``status`` runs at every level, and the kill switch stops the desk. Whole desks
   need Linux with Xvfb, browser desks a Chromium-family browser; config ``allow_desk: false`` turns both off.
+  Config ``desk_accessibility: true`` (off by default; owner's desks only) gives each whole desk AT-SPI on a bus of
+  its own, so its apps' roles and boxes can be read there (``status.accessibility`` says whether it came up).
 * ``desk.stream`` ``{"action": "start"|"stop"|"status"|"curtain", "desk"?, "allow_sites"?, "up"?, "reason"?}``
   (Agent Streams S1, ``stream.py`` and ``curtain.py``): the agent's own stream on OpenVibe.Live. ``start`` answers
   ``{streaming, sid, capture, curtain, detectors}`` with the capture source the core's ffmpeg should use (x11grab,
@@ -616,7 +618,9 @@ class Computer(Plugin):
         self.desktop_limits = {"memory_mb": 2048, "cpu_millis": 2000, "disk_mb": 1024, "pids": 1024}
         self.sandbox_desktop_factory = sandbox_desktop_factory or self._new_sandbox_desktop
         self.egress = EgressProxy(blocked=self._egress_blocked, log=lambda *a: self.log(*a))
-        self.desk_factory = desk_factory or (lambda: PrivateDesk(which=which, popen=popen))
+        self.desk_accessibility = False   # AT-SPI on a whole desk's own bus (desk.py), read at each desk start
+        self.desk_factory = desk_factory or (lambda: PrivateDesk(which=which, popen=popen,
+                                                                 accessibility=lambda: self.desk_accessibility))
         self.desk = desk or self.desk_factory()   # the desk named private (the first one, as before v0.9.0)
         self.desks = Desks(self.desk_factory, private=self.desk, max_desks=default_max_desks(),
                            browser_factory=lambda: BrowserDesk(clock=time.time, base_env=self.env))
@@ -724,6 +728,12 @@ class Computer(Plugin):
             if self.copilot:
                 raise Fault("bad_value", "copilot needs a person at the machine to accept each step: a desk host for other people has none")
         self.desk_isolation = isolation
+        a11y = config.get("desk_accessibility", False)
+        if a11y is not None and not isinstance(a11y, bool):
+            raise Fault("bad_value", "desk_accessibility is true or false")
+        if a11y is True and isolation == "sandbox":
+            raise Fault("bad_value", "desk_accessibility is for the owner's desks: a desk lent to other people runs no AT-SPI")
+        self.desk_accessibility = a11y is True
         self.desk_limits = {"memory_mb": _int(config.get("desk_memory_mb"), "desk_memory_mb", 256, 16384, 1024),
                             "cpu_millis": _int(config.get("desk_cpu_millis"), "desk_cpu_millis", 100, 16000, 1000),
                             "disk_mb": _int(config.get("desk_disk_mb"), "desk_disk_mb", 64, 16384, 512),
@@ -809,6 +819,9 @@ class Computer(Plugin):
                             "screen": page or (whole and bool(self._x11_tool())),
                             "named": True, "max_desks": self.desks.max_desks, "kinds": kinds,
                             "profiles": self._kept_profiles_supported()}
+            if self.desk_accessibility and whole:
+                # What this machine has for it; each desk's status says whether its own came up.
+                caps["desk"]["accessibility"] = "at-spi" if self.desks.registryd() else "unavailable"
         caps["platform"] = self._platform_support(tool, kinds, caps.get("desk"))
         return caps
 

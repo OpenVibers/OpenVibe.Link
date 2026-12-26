@@ -460,7 +460,7 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   desktop's Wayland, accessibility or audio endpoints. A whole desk uses only the D-Bus socket it started; when
   the bus is unavailable it doesn't look for another. The Linux headless browser desk does not start a bus.
   This keeps ordinary child programs from discovering the signed-in desktop by default. It is not a filesystem
-  or same-user process sandbox, and it does not enable a Wayland or AT-SPI desk.
+  or same-user process sandbox, and it does not enable a Wayland desk.
 - **What stop removes.** Stopping a desk removes its runtime and temp folders. If an app there mounted something in
   them (gvfs puts a FUSE mount at `gvfs` in the runtime folder), stop unmounts it with `fusermount3 -u -z` (or
   `fusermount`). It never deletes through a mount or a symlink, the folder's own name included (a link put in its place
@@ -470,6 +470,16 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   the desk gets `WM_STATE` from it. openbox claims the screen before it reads map requests, and a window opened in
   between stayed unmapped for good (about one fresh desk in six lost its first app's window, 12-26). The wait is at
   most 5 s and never fails the start; a window manager that ends, or a machine without libX11, costs none.
+- **Accessibility on a desk** (`desk_accessibility: true`, off by default; DESK-02). Each whole desk then starts a
+  second bus of its own (`a11y` in its runtime folder) and `at-spi2-registryd` on it. The desk's programs
+  get that bus as `AT_SPI_BUS_ADDRESS`, so a GTK app there publishes its windows' roles, names and boxes. They are
+  published on the desk's bus only, never on the owner's. The desk's `status` says `"accessibility": true` only once
+  the registry answers on that bus. A registry that is missing, does not start or does not answer within 8 s gives a
+  desk without it (`false`), and stopping the desk ends both. `describe` says `desk.accessibility`: `at-spi` or
+  `unavailable` (no `at-spi2-registryd`, `dbus-daemon` or `dbus-send`). A desk host for other people refuses the
+  switch: a lent desktop runs no AT-SPI. Tested on a real Xvfb desk with a GTK window (role `frame`, its exact box
+  and its button):
+  `OPENVIBE_EXPECT_ATSPI=1 python3 plugins/computer/tests/test_desk_accessibility.py -v`.
 - **Using it.** `desk` `{"action": "start", "width"?, "height"?}` (1280×800 by default), `stop` or `status`. Then
   `screen`, `screen_stream`, `input` and `browser` take `"desk": "private"`: screenshots and the live screen of the desk,
   the mouse and keyboard on the desk (points scale to the desk's own size), and the agent's browser shown on the desk

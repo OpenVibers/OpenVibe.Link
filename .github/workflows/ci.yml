@@ -294,6 +294,14 @@ jobs:
           OPENVIBE_EXPECT_X11=1 python -m pytest -q -rs -s plugins/computer/tests/test_native_fixture.py | tee /tmp/native.log
           grep -qE '[0-9]+ passed' /tmp/native.log && ! grep -q skipped /tmp/native.log
           grep -q '"state": "minimized", "status": "measured"' /tmp/native.log
+      # A desk's own AT-SPI (DESK-02): a real Xvfb desk starts at-spi2-registryd on a bus of its own, and a GTK window's
+      # role and box are read there. GTK and Atspi come from the system's python3-gi; a missing tool fails, not skips.
+      - name: computer plugin desk accessibility (Xvfb, AT-SPI)
+        if: matrix.python == '3.11'
+        run: |
+          sudo apt-get install -y -qq xvfb dbus at-spi2-core python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0
+          OPENVIBE_EXPECT_ATSPI=1 python -m pytest -q -rs plugins/computer/tests/test_desk_accessibility.py | tee /tmp/atspi.log
+          grep -qE '[0-9]+ passed' /tmp/atspi.log && ! grep -q skipped /tmp/atspi.log
       - run: python -m pytest -q plugins/voice/tests
       # The machine-pool tests run llama.cpp RPC's stand-ins in their own user and network namespaces.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true

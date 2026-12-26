@@ -28,6 +28,10 @@ from urllib.parse import quote, unquote
 from openvibe_plugin import Fault
 
 WINDOW_MANAGERS = ("metacity", "openbox", "xfwm4", "fluxbox")
+# AT-SPI's registry: not on PATH, in the distribution's libexec folder (Debian/Ubuntu, Fedora, Arch).
+REGISTRYD = ("/usr/libexec/at-spi2-registryd", "/usr/lib/at-spi2-core/at-spi2-registryd",
+             "/usr/lib/at-spi2/at-spi2-registryd")
+REGISTRY_NAME = "org.a11y.atspi.Registry"
 DISPLAYS = range(90, 100)
 START_TIMEOUT_S = 8.0
 # How long a start waits for its window manager to take windows. One mapped before that can be lost: on Ubuntu 24.04
@@ -242,7 +246,7 @@ def _new_runtime():
     return _RuntimeDir(tempfile.mkdtemp(prefix="ov-desk-run-", dir=short_tmp_root("desk-run")))
 
 
-def _session_env(base, runtime=None, display=None, bus=None):
+def _session_env(base, runtime=None, display=None, bus=None, a11y=None):
     blocked = OWNER_SESSION if runtime else BASE_SESSION
     env = {k: v for k, v in base.items() if k not in blocked}
     # An unset D-Bus address can enable platform discovery/autolaunch.
@@ -254,6 +258,10 @@ def _session_env(base, runtime=None, display=None, bus=None):
         env["PULSE_RUNTIME_PATH"] = os.path.join(runtime, "pulse")
         env["PULSE_SERVER"] = "unix:" + os.path.join(runtime, "pulse", "native")
         env["NO_AT_BRIDGE"] = "1"  # AT-SPI needs an explicitly authorized desk-owned bridge, not the host's
+    if runtime and a11y:
+        # The desk's own accessibility bus (desk_accessibility): its toolkits publish their windows there, and only there.
+        del env["NO_AT_BRIDGE"]
+        env["AT_SPI_BUS_ADDRESS"] = a11y
     if display is not None:
         env["DISPLAY"] = ":%d" % display
         env["XDG_SESSION_TYPE"] = "x11"
@@ -319,10 +327,15 @@ class PrivateDesk:
     kind = "desktop"
 
     def __init__(self, which=shutil.which, popen=subprocess.Popen, clock=time.time, sleep=time.sleep,
-                 exists=os.path.exists, base_env=None, displays=DISPLAYS, wm_ready=_wm_ready):
+                 exists=os.path.exists, base_env=None, displays=DISPLAYS, accessibility=False, run=subprocess.run,
+                 wm_ready=_wm_ready):
         self.which = which
         self.wm_ready = wm_ready
         self.popen = popen
+        self.run = run
+        # Whether a start brings up AT-SPI on the desk's own bus: a bool, or a callable read at each start (the
+        # plugin's desk_accessibility, off by default).
+        self.accessibility = accessibility
         self.clock = clock
         self.sleep = sleep
         self.exists = exists
@@ -337,6 +350,10 @@ class PrivateDesk:
         self.bus = None
         self.wm = None
         self.runtime = None
+        self.a11y = None         # the desk's own AT-SPI bus address, once its registry answers there
+        # Set by a stop before it waits for the desk's lock: a start waiting for its registry gives up at once, so the
+        # kill switch never waits out START_TIMEOUT_S for an accessibility registry that does not answer.
+        self.halted = threading.Event()
 
     # ---- what this machine has -------------------------------------------------------------------------------------
     def available(self):
@@ -347,6 +364,12 @@ class PrivateDesk:
             if self.which(name):
                 return name
         return None
+
+    def registryd(self):
+        """AT-SPI's registry on this machine, or None. A desk's accessibility also needs dbus-daemon and dbus-send."""
+        if not (self.which("dbus-daemon") and self.which("dbus-send")):
+            return None
+        return self.which("at-spi2-registryd") or next((p for p in REGISTRYD if self.exists(p)), None)
 
     def running(self):
         with self.mu:
@@ -360,8 +383,7 @@ class PrivateDesk:
         with self.mu:
             if not self._running():
                 return {"running": False, "available": self.available()}
-            return {"running": True, "display": ":%d" % self.display, "width": self.width, "height": self.height,
-                    "window_manager": self.wm, "since": int(self.since)}
+            return self._status_locked()
 
     def start(self, width=1280, height=800):
         with self.mu:
@@ -383,6 +405,9 @@ class PrivateDesk:
                     raise Fault("hardware", "Xvfb ended as it started (display :%d)" % n)
                 self.display, self.width, self.height, self.since = n, width, height, self.clock()
                 self.bus = self._start_bus()
+                wanted = self.accessibility() if callable(self.accessibility) else self.accessibility
+                if wanted is True and self.bus:
+                    self.a11y = self._start_a11y()
                 self.wm = self.window_manager()
                 if self.wm:
                     wm = self.popen([self.wm], env=self._env_locked(), stdin=subprocess.DEVNULL,
@@ -396,10 +421,16 @@ class PrivateDesk:
                 self._end_locked()
                 raise
 
+    def halt(self):
+        """Ask a start in progress to give up its wait for the registry; the stop that follows ends the desk."""
+        self.halted.set()
+
     def stop(self):
+        self.halt()
         with self.mu:
             was = self._running()
             left = self._end_locked()
+            self.halted.clear()
             return dict({"running": False, "stopped": was}, **({"left": left} if left else {}))
 
     def env(self):
@@ -412,10 +443,11 @@ class PrivateDesk:
     # ---- internals ------------------------------------------------------------------------------------------------
     def _status_locked(self):
         return {"running": True, "display": ":%d" % self.display, "width": self.width, "height": self.height,
-                "window_manager": self.wm, "since": int(self.since)}
+                "window_manager": self.wm, "since": int(self.since), "accessibility": bool(self.a11y)}
 
     def _env_locked(self, display=None):
-        return _session_env(self.base_env, self.runtime.name, self.display if display is None else display, self.bus)
+        return _session_env(self.base_env, self.runtime.name, self.display if display is None else display, self.bus,
+                            self.a11y)
 
     def _free_display(self):
         for n in self.displays:
@@ -431,12 +463,12 @@ class PrivateDesk:
             self.sleep(0.05)
         return ready()
 
-    def _start_bus(self):
+    def _start_bus(self, name="bus"):
         """A D-Bus session on this desk's own Unix socket, or None (never autolaunch)."""
         daemon = self.which("dbus-daemon")
         if not daemon:
             return None
-        socket = os.path.join(self.runtime.name, "bus")
+        socket = os.path.join(self.runtime.name, name)
         address = "unix:path=" + quote(socket, safe="/-._")
         proc = self.popen([daemon, "--session", "--address=" + address, "--nofork", "--print-address=1"],
                           env=self._env_locked(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -457,11 +489,46 @@ class PrivateDesk:
         self.procs.pop()
         return None
 
+    def _start_a11y(self):
+        """AT-SPI on a second bus of the desk's own: its registry, started and ended by handle. The address once the
+        registry owns its name there, else None with what it started ended (a desk without it says so in status)."""
+        registryd = self.registryd()
+        if not registryd:
+            return None
+        before = len(self.procs)
+        address = self._start_bus("a11y")
+        try:
+            if address:
+                env = dict(self._env_locked(), AT_SPI_BUS_ADDRESS=address)
+                proc = self.popen([registryd], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, start_new_session=True)
+                self.procs.append(("at-spi2-registryd", proc))
+                if (self._wait_for(lambda: self.halted.is_set() or proc.poll() is not None or self._has_registry(address))
+                        and not self.halted.is_set() and proc.poll() is None):
+                    return address
+        except OSError:
+            pass   # a registry that cannot start is a desk without accessibility, never a failed desk
+        for _, proc in reversed(self.procs[before:]):
+            self._kill(proc)
+        del self.procs[before:]
+        return None
+
+    def _has_registry(self, address):
+        """Whether the registry owns its name on that bus. A failed or unclear answer is no."""
+        try:
+            got = self.run([self.which("dbus-send"), "--bus=" + address, "--print-reply", "--dest=org.freedesktop.DBus",
+                            "/org/freedesktop/DBus", "org.freedesktop.DBus.NameHasOwner", "string:" + REGISTRY_NAME],
+                           env=self._env_locked(), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return got.returncode == 0 and got.stdout.split()[-2:] == ["boolean", "true"]
+
     def _end_locked(self):
         for _, proc in reversed(self.procs):
             self._kill(proc)
         self.procs = []
-        self.display = self.width = self.height = self.since = self.bus = self.wm = None
+        self.display = self.width = self.height = self.since = self.bus = self.wm = self.a11y = None
         if self.runtime:
             runtime, self.runtime = self.runtime, None
             return runtime.cleanup()
@@ -590,6 +657,7 @@ class Desks:
         self.max_desks = max_desks
         self.base_dir = base_dir
         self.mu = threading.Lock()
+        self.halting = threading.Event()   # a stop_all under way: a desk starting now gives up its registry wait
         self.desks = {}
         self.tmpdirs = {}   # desk name -> its own temp folder (short: under the system's temp folder)
         if private is not None:
@@ -620,6 +688,10 @@ class Desks:
         d = self.desks.get("private") or self.factory()
         return d.window_manager()
 
+    def registryd(self):
+        d = self.desks.get("private") or self.factory()
+        return getattr(d, "registryd", lambda: None)()
+
     def running_names(self):
         with self.mu:
             return [n for n, d in self.desks.items() if d.running()]
@@ -636,6 +708,8 @@ class Desks:
                 raise Fault("not_ready", "desk %s already runs as a %s desk: stop it first" % (name, kind_of(d)))
             if d is None or kind_of(d) != kind:
                 d = self.desks[name] = self.factory() if kind == "desktop" else self.browser_factory()
+            if self.halting.is_set():
+                getattr(d, "halt", lambda: None)()
             if not d.running():
                 busy = sorted((n, kind_of(other)) for n, other in self.desks.items() if n != name and other.running())
                 if sum(DESK_COST[k] for _, k in busy) + DESK_COST[kind] > 2 * self.max_desks:
@@ -655,12 +729,20 @@ class Desks:
         return dict(out, left=left) if left else out
 
     def stop_all(self):
-        with self.mu:
-            desks = list(self.desks.items())
-        stopped = [n for n, d in desks if d.stop().get("stopped")]
-        for n, _ in desks:
-            self._drop_tmp(n)
-        return stopped
+        # The kill switch: a desk that is starting holds self.mu while it waits for its registry. Tell every desk first,
+        # without the lock, so that wait ends now (a desk added after this look sees halting in start).
+        self.halting.set()
+        try:
+            for d in list(self.desks.values()):
+                getattr(d, "halt", lambda: None)()
+            with self.mu:
+                desks = list(self.desks.items())
+            stopped = [n for n, d in desks if d.stop().get("stopped")]
+            for n, _ in desks:
+                self._drop_tmp(n)
+            return stopped
+        finally:
+            self.halting.clear()
 
     def status(self, name):
         self.check(name)
