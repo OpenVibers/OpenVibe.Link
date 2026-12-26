@@ -665,6 +665,10 @@ class ComputerTest(unittest.TestCase):
             self.assertLessEqual(fields, oc.KNOWN_FIELDS[kind], kind)
             Computer._known_fields(kind, dict.fromkeys(oc.KNOWN_FIELDS[kind]))
         Computer._known_fields("desk", {"action": "start", "anything": 1})   # kinds outside this slice are unchanged
+        # The tab a browser command is bound to (plan item 22), sent by a caller and by the core's blind fill after it
+        # claimed the single-use grant: refusing it would burn that grant.
+        Computer._known_fields("browser", {"action": "blind_fill", "request_id": "fr_" + "a" * 16, "origin": "https://a.example",
+                                           "username": "u", "password": "p", "submit": False, "tab": "tab-0000abcd-1"})
         r = reply(self.out, self.cmd("fs", {"op": "read", "path": note, "offset": 2, "length": 2}))
         self.assertEqual((r["op"], base64.b64decode(r["data"]["content_b64"])), ("ack", b"pt"))
         cid = self.cmd("input", {"action": "click", "x": 640, "y": 360, "width": 1280, "height": 720, "copilot": False,
@@ -677,9 +681,9 @@ class ComputerTest(unittest.TestCase):
         self.boot_input("trusted")
         r = reply(self.out, self.cmd("input", {"action": "click", "x": 640, "y": 360, "width": 1280, "height": 720}))
         self.assertEqual(r["data"], {"done": True, "action": "click", "x": 1280, "y": 720})
-        self.assertEqual(self.argvs[-1], ["xdotool", "mousemove", "--sync", "1280", "720", "click", "1"])
+        self.assertEqual(self.argvs[-1], ["xdotool", "mousemove", "1280", "720", "click", "1"])
         reply(self.out, self.cmd("input", {"action": "double_click", "x": 5, "y": 5}))
-        self.assertEqual(self.argvs[-1], ["xdotool", "mousemove", "--sync", "5", "5", "click", "--repeat", "2", "1"], "no picture: screen pixels")
+        self.assertEqual(self.argvs[-1], ["xdotool", "mousemove", "5", "5", "click", "--repeat", "2", "1"], "no picture: screen pixels")
         reply(self.out, self.cmd("input", {"action": "scroll", "dy": -3}))
         self.assertEqual(self.argvs[-1], ["xdotool", "click", "--repeat", "3", "4"])
         reply(self.out, self.cmd("input", {"action": "type", "text": "-hello"}))
