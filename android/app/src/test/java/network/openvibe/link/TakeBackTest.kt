@@ -76,6 +76,41 @@ class TakeBackTest {
         assertNull("taken back: nothing more is sent", ledger.begin(id))
     }
 
+    /**
+     * The card left after a take-back claims only what Actor confirmed: the deletion (`revoked_at`) always, the
+     * agent's notice only with `run_told: true`. Taken back with `run_told: false`, or found taken back by the check
+     * (a browser, earlier), it says the notice was not confirmed.
+     */
+    @Test fun unconfirmedNoticeCopy() {
+        val ledger = TakeBackLedger()
+        reply(200, revoked(false))
+        val at = ledger.begin(id)!!
+        val out = TakeBack.revoke(client, base, "tok", photo)
+        assertEquals(TakeBack.Outcome.Done(runTold = false), out)
+        ledger.finish(id, at, out)
+        assertEquals(TakeBack.Status.TakenBack, ledger.status(id))
+        assertFalse(ledger.told(id))
+        val unconfirmed = TakeBack.receipt(ledger.told(id))
+        assertTrue(unconfirmed.contains("It is removed."))
+        assertFalse("no claim the agent was told", unconfirmed.contains("agent was told not") || unconfirmed.contains("agent is told"))
+        assertTrue(unconfirmed.contains("did not confirm that your agent was told"))
+
+        val other = "apr_01J9Z8K4Q7X2M5N8P3R6T0VW2B"
+        ledger.checked(other, ledger.epoch(), TakeBack.Status.TakenBack)
+        assertFalse("taken back in a browser: the notice is not known here", ledger.told(other))
+
+        assertNull("already taken back: nothing is sent", ledger.begin(other))
+        val third = "apr_01J9Z8K4Q7X2M5N8P3R6T0VW3C"
+        reply(200, revoked(true).replace(id, third))
+        val thirdAt = ledger.begin(third)!!
+        ledger.finish(third, thirdAt, TakeBack.revoke(client, base, "tok", photo.copy(id = third)))
+        assertTrue(ledger.told(third))
+        assertEquals("You took this back. It is removed, and your agent was told not to use it.", TakeBack.receipt(ledger.told(third)))
+
+        ledger.clear()
+        assertFalse("signed out: nothing is kept for the next account", ledger.told(third))
+    }
+
     @Test fun aLostAnswerIsNeverTakenBack() {
         actor.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
         val out = TakeBack.revoke(client, base, "tok", photo)

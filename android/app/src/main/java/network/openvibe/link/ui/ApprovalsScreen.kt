@@ -386,7 +386,7 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
                     Text(who, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 if (status == TakeBack.Status.TakenBack) {
-                    Text("You took this back. It is removed, and your agent is told not to use it.",
+                    Text(TakeBack.receipt(ActionsRepo.shares.told(item.id)),
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } else {
                     if (status == TakeBack.Status.Unknown) {

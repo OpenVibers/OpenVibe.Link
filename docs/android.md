@@ -40,7 +40,8 @@ a key the Android Keystore holds, and nothing on the phone is backed up.
   notifications and its **Your agents** channel; otherwise the notice shows in Activity only (`data/NotifyReach.kt`).
   Under **What you shared**, a photo or location you shared once from this phone has **Take it back**
   (`POST /api/v1/me/approvals/:id/revoke` on Actor, the same action as its approvals page): Actor deletes the photo or
-  erases the location and tells the agent.
+  erases the location and tells the agent. The card then says the agent was told only when Actor confirms it
+  (`run_told`); otherwise it says the deletion is done and the notice is not confirmed.
   Actor's Action Center lists a request only while it waits, so the phone keeps the last 10 it answered for as long
   as the app runs and the same account is signed in; one shared in a browser, or before the app restarted, is taken
   back on its page at openvibe.actor. A card shows only after Actor says where it stands, so an Actor without taking

@@ -39,6 +39,15 @@ object TakeBack {
         data class Failed(val message: String) : Outcome
     }
 
+    /**
+     * What a card that was taken back says. Actor's confirmed `revoked_at` is the deletion; that the agent was told is
+     * said only when Actor confirmed it (`run_told: true` on this phone's take-back). One taken back in a browser,
+     * earlier, or with `run_told: false` says the notice was not confirmed instead of claiming it.
+     */
+    fun receipt(runTold: Boolean): String =
+        if (runTold) "You took this back. It is removed, and your agent was told not to use it."
+        else "You took this back. It is removed. Actor did not confirm that your agent was told."
+
     /** An answered photo or location request of Actor's, with an id that can be sent. */
     fun offered(item: ActionItem): Boolean =
         item.service == "actor" && item.isApproval && item.deviceKind != null && item.state == "approved" &&
@@ -132,6 +141,8 @@ object TakeBack {
 class TakeBackLedger(
     private val statuses: MutableMap<String, TakeBack.Status> = HashMap(),
     private val answers: MutableList<ActionItem> = ArrayList(),
+    /** The take-backs Actor confirmed it told the asking run about (`run_told: true`); nothing else counts as told. */
+    private val told: MutableMap<String, Boolean> = HashMap(),
 ) {
     private val sending = HashSet<String>()
     private var epoch = 0
@@ -156,6 +167,9 @@ class TakeBackLedger(
 
     @Synchronized fun sending(id: String): Boolean = id in sending
 
+    /** Whether Actor confirmed the agent was told this one was taken back ([TakeBack.receipt]). */
+    @Synchronized fun told(id: String): Boolean = told[id] == true
+
     /** The epoch to hand back to [checked] or [finish]. */
     @Synchronized fun epoch(): Int = epoch
 
@@ -173,7 +187,10 @@ class TakeBackLedger(
     @Synchronized fun finish(id: String, at: Int, outcome: TakeBack.Outcome) {
         if (at != epoch) return
         sending.remove(id)
-        if (outcome is TakeBack.Outcome.Done) statuses[id] = TakeBack.Status.TakenBack
+        if (outcome is TakeBack.Outcome.Done) {
+            statuses[id] = TakeBack.Status.TakenBack
+            if (outcome.runTold) told[id] = true
+        }
     }
 
     @Synchronized fun clear() {
@@ -181,6 +198,7 @@ class TakeBackLedger(
         sending.clear()
         statuses.clear()
         answers.clear()
+        told.clear()
     }
 
     private companion object {

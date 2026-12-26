@@ -49,7 +49,7 @@ object ActionsRepo {
         get() = doc?.buckets?.values?.flatten()?.filter { it.isApproval && it.isPending }?.sortedByDescending { it.createdAt }.orEmpty()
 
     /** Whether each answered photo or location is still shared, the ones this phone answered, and each take-back. */
-    val shares = TakeBackLedger(mutableStateMapOf(), mutableStateListOf())
+    val shares = TakeBackLedger(mutableStateMapOf(), mutableStateListOf(), mutableStateMapOf())
 
     /**
      * Answered photo and location requests, newest first: what Approvals may offer to take back. The Dock lists only
