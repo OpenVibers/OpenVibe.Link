@@ -227,8 +227,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The oldest and the newest on a change; every version on main and on a release's own change.
-        python: ${{ fromJSON((github.event_name != 'pull_request' || startsWith(github.head_ref, 'release/')) && '["3.9", "3.11", "3.12", "3.13"]' || '["3.9", "3.13"]') }}
+        # The oldest and 3.11 (it carries the browser and desk steps below) on a change; every version on main and on a release's own change.
+        python: ${{ fromJSON((github.event_name != 'pull_request' || startsWith(github.head_ref, 'release/')) && '["3.9", "3.11", "3.12", "3.13"]' || '["3.9", "3.11"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
