@@ -88,6 +88,7 @@ button, input { font: inherit; color: inherit; }
 a.lk-btn { display: inline-flex; align-items: center; text-decoration: none; color: inherit; }
 a.lk-btn.is-primary { color: var(--on-accent); }
 .lk-btn.is-stop { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); }
+@media (pointer: coarse) { .lk-run .lk-btn { min-height: 44px; } }
 
 /* Capabilities: a switch each, and who may use it in one line. */
 .lk-caps { display: grid; gap: 2px; }

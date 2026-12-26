@@ -447,6 +447,12 @@ func (p *Plugin) Tray(on bool, ttlS int) error {
 	return p.send(map[string]any{"op": "tray", "attached": on, "ttl_s": ttlS})
 }
 
+// Takeover tells the plugin that handles computer kinds that the person took over the agent's browser in Link's window
+// (taken), or gave it back. Only the Node sends it: no command from the network does.
+func (p *Plugin) Takeover(taken bool) error {
+	return p.send(map[string]any{"op": "takeover", "taken": taken})
+}
+
 // Command sends a command and waits for the plugin's ack or nack.
 func (p *Plugin) Command(ctx context.Context, id, kind string, value json.RawMessage, deadlineMS int) Reply {
 	return p.Begin(ctx, id, kind, value, deadlineMS)()

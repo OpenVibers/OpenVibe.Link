@@ -59,6 +59,7 @@ describes itself and waits for EOF without opening any hardware.
 | `resume`    | `cause` (`cleared`, 0.17)                                     | accept motion again; never re-arm anything of its own  |
 | `approval`  | `id`, `approved` bool                                         | the owner's answer to an `approval` event it raised    |
 | `tray`      | `attached` bool, `ttl_s`                                      | (computer plugin only) the tray shows its approvals for `ttl_s` s unless told again: its own desktop prompts may stay quiet |
+| `takeover`  | `taken` bool                                                  | (computer plugin only, from Link's window) the person took over the agent's browser, or gave it back: refuse browser steps while taken, and any sent before it ([computer.md](computer.md#taking-over-the-agents-browser-plan-item-22)) |
 | `voice`     | `on` bool, `call_word`                                        | (plugins that describe a `voice` capability) the owner's Vibe by voice setting from Bot's config: listen for `call_word` only while `on` ([voice.md](voice.md)) |
 | `voice_answer` | `id`, `state` (working, answered, refused), `text`, `url`  | (voice plugins) Vibe's answer to a `voice_ask` event the plugin raised: speak and show it |
 

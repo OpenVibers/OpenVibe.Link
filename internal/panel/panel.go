@@ -53,6 +53,9 @@ type Running struct {
 	Title     string    `json:"title"`
 	Detail    string    `json:"detail,omitempty"`
 	StartedAt time.Time `json:"started_at,omitempty"`
+	// Action names the row's button when it is not Stop: "take" (Take over) or "give" (Give back). It posts to the same
+	// running/<id>/stop route.
+	Action string `json:"action,omitempty"`
 }
 
 // Capability is one permission switch: what this computer allows, for whom.
