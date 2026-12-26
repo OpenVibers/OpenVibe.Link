@@ -530,6 +530,35 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   handle, never by name.
 - **Needs** Linux with `Xvfb` (Debian/Ubuntu: `apt install xvfb`), `xdotool` for input and ImageMagick `import` or `scrot`
   for screenshots. Not offered elsewhere; `allow_desk: false` turns it off.
+- **Before setup** (`openvibe-link desk check [--json]`), the Link says which routes this Linux computer can offer. It
+  is read-only: it looks at the session's variables and for programs on PATH (the PATH in the plugin's own `env`
+  entries when it has one, since that is where the plugin looks), and installs and writes nothing; the only program it
+  starts is ffmpeg, for the GPU's one test frame (see *Encoding on the GPU*), which goes nowhere. When the
+  Link runs as a system service (the installer's `--computer`; its unit names the same `--home`, or none), the plugin
+  gets the service's environment, not your terminal's: no `DISPLAY` or `WAYLAND_DISPLAY` unless its `env` names them,
+  and systemd's PATH. The check reads it that way, so your own screen is `unsupported` there until you do.
+  - **The routes.** It names the desktop and its compositor (Cinnamon's Muffin, GNOME's Mutter, KDE's KWin, sway…)
+    and lists three routes, each `ready`, `needs setup`, `unsupported`, `unknown` or `off`. The state is what an agent
+    gets now: the computer's prerequisites (`machine`) and the Link's own config (`policy`) together, and each route
+    also shows both apart. No computer plugin (or a disabled one, or a config the plugin refuses at setup: any field, such
+    as a `copilot` that is not true or false or a `browser_egress` it does not know) offers nothing, so
+    every route is `off` while the computer's own readiness still shows. At level `observe` (the plugin's default) or
+    with a stop latched the screen is `watch only` and the private desk is off (starting one acts); `allow_input: false`
+    makes both `watch only`:
+    - `private`, the private desk: Xvfb, a window manager, `import` or `scrot`, `xdotool`;
+    - `screen`, your own screen: X11 under any window manager, or Wayland only on a wlroots compositor (`grim`, watch
+      only). Cinnamon, GNOME and KDE on Wayland are unsupported; a compositor it does not know, or a session whose
+      variables it cannot verify (`XDG_SESSION_TYPE` with no matching `DISPLAY`/`WAYLAND_DISPLAY`, read with the
+      plugin's own `env` entries over this shell's), is `unknown`;
+    - `greeter`, the login screen: always off. It needs root, and the check gives no recipe for it.
+  - **What comes first.** The private desk is first wherever it can run and is offered, on Cinnamon too, so an agent
+    never shares your windows, mouse or keyboard. When the config offers no route, nothing is first, and the setup line
+    says which route would be.
+  - **What is left.** It ends with the `apt install` line for what is missing, and says when the computer plugin is not
+    configured or `allow_desk` is false. The global `--home` and `--log-level` may come before `desk` too.
+  - **The encoder.** After the routes it says whether VA-API H.264 encoded its test frame on this machine (or why
+    not), and which encoder `screen.encoder` asks for; `--json` gives the same as `vaapi` and `encoder` beside the
+    routes. A config that cannot be read is an error, never the default.
 
 ### Browser desks (`"kind": "browser"`, Link v0.23.0)
 
