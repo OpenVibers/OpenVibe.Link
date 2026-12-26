@@ -7,7 +7,7 @@
 //! conversion, OpenH264, and WebRTC by str0m (sans-IO: one thread and one UDP socket, no async runtime). A viewer's PLI
 //! or FIR makes the next frame an IDR directly, with no signal in between.
 //!
-//!   ov-desk publish -whip <url> [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500] [-audio] [-seconds 0] [-skip-still]
+//!   ov-desk publish -whip <url> [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500] [-audio] [-seconds 0] [-skip-still] [-encoder vaapi]
 //!   ov-desk publish -whip <url> [-audio] -- rpicam-vid -t 0 --codec h264 --inline -o -      (a camera, v0.78)
 //!
 //! With a command after `--`, the frames are that program's H.264 (Annex B on its stdout: a robot's camera), split into
