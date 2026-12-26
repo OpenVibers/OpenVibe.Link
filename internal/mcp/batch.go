@@ -34,7 +34,8 @@ var batchStep = schema(map[string]any{"scope": scopeField, "action": idField, "d
 var batchTool = Tool{BatchTool,
 	"Run up to 8 machine_use steps on one machine in order (for example look, click, look again) and get one combined answer. " +
 		"Each step is checked exactly like machine_use: the grant, the target's switches and level, and approval at ask. " +
-		"The batch stops at the first step that fails, and the steps after it do not run.",
+		"The batch stops at the first step that fails, and the steps after it do not run. " +
+		"Call machine_use_details first for a step's data.",
 	schema(map[string]any{"machine": idField, "steps": map[string]any{"type": "array", "minItems": 1, "maxItems": MaxBatchSteps, "items": batchStep}}, "machine", "steps")}
 
 // listed is the tools/list answer for these options.

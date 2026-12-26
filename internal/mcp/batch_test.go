@@ -328,3 +328,48 @@ func TestCallQueuedBehindABatchIsNotStartedOnceCancelled(t *testing.T) {
 		t.Fatalf("the batch, not cancelled, stopped: %+v", a)
 	}
 }
+
+// With the batch switch on, machine_use_details is still offered and answered by this process alone (no Link), and the
+// batch points an agent to it for a step's data, as machine_use does.
+func TestBatchKeepsMachineUseDetails(t *testing.T) {
+	input := `{"jsonrpc":"2.0","id":1,"method":"tools/list"}` + "\n" +
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"machine_use_details","arguments":{"scope":"screen","action":"screen"}}}` + "\n"
+	var out bytes.Buffer
+	if err := ServeOptions(strings.NewReader(input), &out, nil, Options{Batch: true}); err != nil {
+		t.Fatal(err)
+	}
+	dec := json.NewDecoder(&out)
+	var list struct {
+		Result struct {
+			Tools []Tool `json:"tools"`
+		} `json:"result"`
+	}
+	if err := dec.Decode(&list); err != nil {
+		t.Fatal(err)
+	}
+	names := map[string]Tool{}
+	for _, tool := range list.Result.Tools {
+		names[tool.Name] = tool
+	}
+	if _, ok := names[DetailsTool]; !ok {
+		t.Fatalf("details not listed with the batch on: %v", names)
+	}
+	if !strings.Contains(names[BatchTool].Description, DetailsTool) {
+		t.Fatalf("the batch does not point to %s: %q", DetailsTool, names[BatchTool].Description)
+	}
+	var details struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+		Error any `json:"error"`
+	}
+	if err := dec.Decode(&details); err != nil {
+		t.Fatal(err)
+	}
+	if details.Error != nil || details.Result.IsError || len(details.Result.Content) != 1 || !strings.Contains(details.Result.Content[0].Text, "machine_use_details@") {
+		t.Fatalf("details not answered without a Link: %+v", details)
+	}
+}
