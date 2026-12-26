@@ -118,8 +118,8 @@ request was authorized, the answer stays `nack local_stop`.
 
 `probe`, `fs`, `input`, `screen` and `browser` take only the fields they read: those in the table, `desk` on `screen`,
 `input` and `browser`, plus `find` (`screen`), `target`, `receipt`, `copilot` and `seq` (`input`), and `copilot`,
-`page_check`'s, a routine's (`routine`, `inputs`, `resume`, `confirm`), the saved sign-ins' and the blind fill's fields
-(`browser`). Any other field, a misspelled one too, is refused with
+`page_check`'s, a routine's (`routine`, `inputs`, `resume`, `confirm`), a guide's (`why`, `expect`), the saved sign-ins'
+and the blind fill's fields (`browser`). Any other field, a misspelled one too, is refused with
 `bad_value` naming it, before the owner is asked or anything runs; it is never ignored.
 A computer action used from another machine (`machine_use`, scope `computer`) may still carry `level` in its data: the
 sending Link moves it beside the data, where the target checks it against its own level, and never passes it to the
@@ -397,6 +397,49 @@ the approval also shows what xdotool is given when it differs ("press cmd+enter 
   - **Pictured.** With `shots` (the default), a JPEG of each view: a phone at its width, a desktop at most 900 px wide.
   - **Levels.** It opens a page, so it is an acting command like `open`: refused at `observe`, approved at `ask`. The
     egress guard and task origins apply.
+- **A guided takeover** (`guide`, plan item 24). When an agent hands its person one step on its browser, such as a
+  photo to upload, `{ "action": "guide", "selector", "why", "expect"? }` outlines that one field on the page and shows
+  `why` (one sentence, at most 160 characters) just above or below it.
+  - **Never covers it.** The ring sits just outside the field, the words stay on the screen (at 390 px as at 1280 px,
+    beside a field taller than the screen too), and neither takes a click. A file field the page hides behind its own
+    button is outlined at that button: its label, or the one visible element that holds it and no other field. A field
+    the person cannot see (hidden, see-through, off the page or covered) is refused, not outlined somewhere else.
+  - **Readable.** Amber with dark words while waiting, green when ready and red when something is wrong, each at least
+    4.5:1; the ring has a dark edge so it shows on light and dark pages.
+  - **The checks.** `expect` (`{ "image"?, "aspect"?: "1:1", "min_width"?, "min_height"? }`) is what the slot should
+    hold; a shape within 2 % fits, the boundary included. `guide_check` answers `waiting`, `checking` (a picture is
+    still being read, the person is still changing it, or the page is busy: ask again), `ready`, `wrong_crop` (with the picture's size),
+    `not_image`, `unreadable` (an image file this browser cannot open, so it is never `ready`), `other_slot` (a file
+    went into, or replaced one in, another file field while the outlined slot is empty or still holds what it held
+    when the guide began, so an earlier picture there is never taken for the new one) or `gone` (the page changed). An answer is only shown for the
+    file it was read from: when the person picks another file while one is read, the new one is read. The other file
+    fields are read as they are when the answer is given (after the picture is read) and must still be so when it is
+    shown, so a file put in another slot meanwhile is never painted over with `ready`. When a picture is asked for
+    (any `expect` but `{"image": false}`), a field that shows none (text typed, a box ticked) stays `waiting`, never `ready`.
+  - **Ending it.** `guide_end` takes the outline away. When the field leaves the page the outline goes with it and the
+    check answers `gone`; a refused new `guide` leaves the earlier one as it was; closing the browser ends it, and
+    `guide_check`/`guide_end` never start a browser. A task bound to other `origins` than the browser's is not given its
+    guide: its `guide_check` answers `gone` and its `guide_end` `was_shown: false`, nothing read or ended.
+  - **Its tab.** A `guide` is drawn on the tab its command is bound to (the `tab` it names, else the agent's tab in
+    front). `guide_check` and `guide_end` read that tab's own page, even when a popup came forward meanwhile, and their
+    answer's `tab` names it; one that names another tab is refused with `not_ready` and leaves the guide as it was.
+  - **What it reads.** Only facts: whether a file is there, whether it is a picture, and its pixel size. Never a file
+    name, the file's contents or a typed value. It runs in its own isolated world, so the page's scripts can neither
+    read the agent's words nor change what the check reports.
+  - **What it refuses.** Password and one-time-code fields, also named by their label or by what holds them (their
+    form, a shadow root, closed ones too, or a frame: read from the browser's own tree, which the page cannot hide from),
+    and anything holding a frame from another site, which cannot be looked into: sign-ins are handed over whole, not
+    guided. That holds for the whole guide: when the page later turns the outlined field into one (a reused input) or
+    puts one under it, the outline goes at once and the next check answers `gone` ("The page made this a sign-in or
+    code field") without reading whether anything was typed there. When the browser's tree of the field cannot be read
+    at a check, the field is not known to be clean: the guide ends the same way (`gone`). A box to tick is `ready` only once it is ticked.
+  - **A busy page.** A `guide` the page holds past the wait is answered `expired` ("guide again") and is never drawn
+    later: the guide shown before stays as it was. So is one that waited behind another browser command past its own
+    deadline: what its command has left bounds the drawing, not a fresh wait.
+  - **What is drawn is what was checked.** The outline goes on the very element whose tree was checked for a sign-in;
+    a page that swapped it since (a rerender) is answered `not_ready` ("guide again") and the guide shown stays.
+  - **Levels.** Guiding draws but does not act on the site, so it runs at every level without an approval. The core
+    still refuses it while the stop is latched.
 - **Receipts.** `click`, `press` and `back` answer with a `receipt` of what they changed: `url_changed`, the first lines
   that `appeared` (up to 8) and how many lines are `gone`. An agent knows at once whether its click did anything,
   without another read.

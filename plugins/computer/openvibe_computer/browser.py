@@ -28,6 +28,9 @@ import threading
 import time
 
 from openvibe_computer.fence import cap_text, fence as fence_text, parse_fenced
+from openvibe_computer.guide import (CHECKING as GUIDE_CHECKING, DECODE_S as GUIDE_DECODE_S, GUIDE_CHECK_JS, GUIDE_END_JS,
+                                    GUIDE_FIELD_JS, GUIDE_FIND_JS, GUIDE_SAY_JS, GUIDE_SHOW_JS, STYLE as GUIDE_STYLE,
+                                    holds_sign_in, verdict as guide_verdict)
 from openvibe_computer.origins import origin_of, split_origin
 from openvibe_computer.watching import page as _watching_page
 
@@ -1365,6 +1368,185 @@ class Browser:
         self._settle(2.0, acting)
         return self._with_receipt(before)
 
+    # ---- a person's takeover, guided to one field (plan item 24, guide.py) ------------------------------------------
+    GUIDE_REFUSALS = {
+        "sign-in field": ("not_allowed", "a sign-in or code field is not guided here: hand the whole sign-in to the person"),
+        "other-site frame": ("not_allowed", "that holds a frame from another site, which cannot be checked for a sign-in "
+                                            "field: guide the one field itself"),
+        "hidden field": ("bad_value", "the person cannot see that field (hidden, see-through or off the page): guide the one they use"),
+        "covered field": ("bad_value", "something on the page covers that field: have it closed first"),
+        "page changed": ("not_ready", "the page changed while that field was checked: guide again"),
+    }
+    guide_decode_s = GUIDE_DECODE_S
+    guide_show_share = 0.8   # a show still runs only within this share of the wait, so it is answered before the wait ends
+    _guide = None   # {session, world, expect} of the one guide shown, or None
+    GUIDE_BUSY = object()   # the page did not answer in time: it is busy, not gone
+
+    def _guide_eval(self, expression, where):
+        """Run in the guide's own isolated world on its own page; None when that page or world is gone, GUIDE_BUSY when
+        the page did not answer in time (its scripts hold it: the field and the guide are still there)."""
+        try:
+            r = self.call("Runtime.evaluate", {"expression": expression, "returnByValue": True, "awaitPromise": True,
+                                               "contextId": where["world"]}, target_session=where["session"])
+        except BrowserError as e:
+            return self.GUIDE_BUSY if e.code == "expired" else None
+        if r.get("exceptionDetails"):
+            return None
+        return r.get("result", {}).get("value")
+
+    def _guide_world(self, session):
+        """A fresh isolated world on that page (the tab the command is bound to, _on): the page's scripts can neither read
+        nor change the guide."""
+        frame_id = self.call("Page.getFrameTree", target_session=session).get("frameTree", {}).get("frame", {}).get("id")
+        world = self.call("Page.createIsolatedWorld", {"frameId": frame_id, "worldName": "openvibe-guide",
+                                                        "grantUniveralAccess": False}, target_session=session) if frame_id else {}
+        if not world.get("executionContextId"):
+            raise BrowserError("bad_value", "the browser refused the page script")
+        return {"session": session, "world": world["executionContextId"]}
+
+    def _guide_tab(self, g):
+        """A later command's check or end of guide g (plan item 22): it runs on the guide's own tab, by the session the
+        guide was drawn on (refused once that browser process ended), never on the page in front. A command naming another
+        tab is refused with not_ready; the answer names the guide's tab as the tab read."""
+        cmd = self._command()
+        pin, on = getattr(cmd, "pin", None), g.get("on")
+        if pin is not None and (on is None or (pin[0], pin[1]) != (on["gen"], on["target"])):
+            raise BrowserError("not_ready", "%s does not show this guide%s: nothing was done"
+                               % (pin[3], " (%s does)" % on["tab"]["id"] if on and on.get("tab") else ""))
+        if on is not None and getattr(cmd, "on", False):
+            cmd.read = dict(on)
+
+    def _guide_sign_in(self, selector, where, expression=None, then=None):
+        """holds_sign_in for the one element the selector names (or the expression answers), read from the browser's own
+        tree (closed shadow roots and frames included); "" when the expression answers no element, the lookup's reason
+        when the selector names none or more, None when the page or world is gone, GUIDE_BUSY when the page did not
+        answer in time. then(handle), when given, runs on that very element once its tree is found clean, before the
+        handle is let go, and its answer is the answer: what is shown is what was checked, never a later lookup."""
+        group = {"objectGroup": "openvibe-guide"}
+        try:
+            r = self.call("Runtime.evaluate", dict(group, expression=expression or GUIDE_FIND_JS % json.dumps(selector),
+                                                   contextId=where["world"]), target_session=where["session"])
+            if r.get("exceptionDetails"):
+                return None
+            result = r.get("result", {})
+            handle = result.get("objectId")
+            if not handle:
+                reason = result.get("value")
+                return reason if isinstance(reason, str) else ""
+            node = self.call("DOM.describeNode", {"objectId": handle, "depth": -1, "pierce": True},
+                             target_session=where["session"]).get("node")
+            held = holds_sign_in(node) if isinstance(node, dict) else "sign-in field"   # an unread tree is not a clean one
+            out = held if held or then is None else then(handle)
+        except BrowserError as e:
+            return self.GUIDE_BUSY if e.code == "expired" else None
+        if out is not self.GUIDE_BUSY:   # a page that holds the show would hold this too: the next lookup lets it go
+            try:
+                self.call("Runtime.releaseObjectGroup", group, target_session=where["session"])
+            except BrowserError:
+                pass   # the page went: the handle went with it, the answer stands
+        return out
+
+    def _guide_show(self, selector, why, where, end=None):
+        """Check the named element for a sign-in anywhere under it, then show the guide on that same element in where's
+        world; the page's reason, "" when shown, None when the page or world is gone, GUIDE_BUSY when the page did not
+        answer in time. end: when its command's time is up (time.time(); it may have waited for the browser behind other
+        commands): the show draws nothing after that, nor after its share of the browser's wait."""
+        def show(handle):
+            at = time.time() + self.timeout_s * self.guide_show_share
+            deadline = int((at if end is None else min(at, end)) * 1000)
+            try:
+                r = self.call("Runtime.callFunctionOn", {
+                    "functionDeclaration": GUIDE_SHOW_JS, "objectId": handle, "returnByValue": True, "awaitPromise": True,
+                    "arguments": [{"objectId": handle}, {"value": selector}, {"value": why}, {"value": GUIDE_STYLE},
+                                  {"value": deadline}]}, target_session=where["session"])
+            except BrowserError as e:
+                return self.GUIDE_BUSY if e.code == "expired" else None
+            if r.get("exceptionDetails"):
+                return None
+            shown = r.get("result", {}).get("value")
+            return self.GUIDE_BUSY if shown == "late" else shown
+        return self._guide_sign_in(selector, where, then=show)
+
+    def _guide_drop(self, g):
+        """Take a guide's outline away (if its page is still there) and forget it."""
+        if self._guide is g:
+            self._guide = None
+        return self._guide_eval(GUIDE_END_JS, g) is True
+
+    def guide(self, selector, why, expect=None, left=None):
+        """Outline one field for the person and say why; answers its state at once (guide_check). A refused field leaves
+        an earlier guide as it was. left: the seconds its command still has, past which nothing is drawn."""
+        end = None if left is None else time.time() + left
+        self._need()
+        session = self._on()   # the tab this command is bound to: the field is looked up, checked and outlined there
+        on = getattr(self._command(), "read", None)
+        old = self._guide
+        here = reason = None
+        if old is not None and old["session"] == session and getattr(old["session"], "gen", None) == getattr(session, "gen", None):
+            here = old   # the same page: the new guide replaces the old one in its world, once it is accepted
+            reason = self._guide_show(selector, why, here, end)
+        if reason is None:   # no guide on this page yet, or its world went with a navigation
+            here = self._guide_world(session)
+            reason = self._guide_show(selector, why, here, end)
+            if reason is None:
+                raise BrowserError("bad_value", "the browser refused the page script")
+        if reason is self.GUIDE_BUSY:
+            raise BrowserError("expired", "the page is busy and did not answer in time: guide again")
+        if reason:
+            code, message = self.GUIDE_REFUSALS.get(reason, ("bad_value", "%s: %s" % (reason, selector)))
+            raise BrowserError(code, message)
+        if old is not None and (old["session"], old["world"]) != (here["session"], here["world"]):
+            self._guide_drop(old)   # one guide at a time: the one on another page or world goes
+        self._guide = {"session": here["session"], "world": here["world"], "expect": expect,
+                       "on": dict(on) if isinstance(on, dict) and on.get("tab") else None}
+        return dict(self.guide_check(), selector=selector)
+
+    def guide_check(self):
+        """How far the person got in the outlined field; the words on the page follow the state. An answer that a newer
+        check or a newer file overtook is read again; the page changing ends the guide."""
+        g = self._guide
+        if g is None:
+            return guide_verdict(None, None)
+        self._guide_tab(g)
+        # The page may have made the outlined field a sign-in since (a reused input, or one added under it in a closed
+        # shadow root or a frame): the guide ends before anything of the field is read (the check asks again itself).
+        held = self._guide_sign_in(None, g, GUIDE_FIELD_JS)
+        if held is self.GUIDE_BUSY:
+            return {"state": "checking", "say": GUIDE_CHECKING}
+        if held is None:   # the tree could not be read: an unchecked field is never read, the guide ends
+            self._guide_drop(g)
+            return guide_verdict(None, None)
+        if held:
+            self._guide_drop(g)
+            return guide_verdict({"sign_in": True}, None)
+        for _ in range(3):
+            seen = self._guide_eval(GUIDE_CHECK_JS % int(self.guide_decode_s * 1000), g)
+            if seen is self.GUIDE_BUSY:   # a busy page is not a changed one: the guide stays, ask again
+                return {"state": "checking", "say": GUIDE_CHECKING}
+            out = guide_verdict(seen, g["expect"])
+            if out["state"] == "gone":
+                self._guide_drop(g)
+                return out
+            seq = seen.get("seq")
+            painted = self._guide_eval(GUIDE_SAY_JS % (seq if isinstance(seq, int) and not isinstance(seq, bool) else -1,
+                                                       json.dumps(out["state"]), json.dumps(out["say"])), g)
+            if painted == "ok":
+                return out
+            if painted is self.GUIDE_BUSY:
+                return {"state": "checking", "say": GUIDE_CHECKING}
+            if painted != "stale":
+                self._guide_drop(g)
+                return guide_verdict(None, None)
+        return {"state": "checking", "say": GUIDE_CHECKING}
+
+    def guide_end(self):
+        """Take the outline away (the person handed back, or the agent moves on)."""
+        g = self._guide
+        if g is not None:
+            self._guide_tab(g)   # a command for another tab leaves this guide as it is
+        self._guide = None
+        return {"done": True, "was_shown": g is not None and self._guide_eval(GUIDE_END_JS, g) is True}
+
     def page_check(self, url, widths=(390, 1280), themes=("dark", "light"), shots=True):
         """A page as a phone and a desktop draw it, dark and light (plan §AD.25, Design's eyes): for each view its measured
         faults (PAGE_CHECK_JS) and, with shots, a JPEG (a phone at its width, a desktop at most 900 px wide). The page is
@@ -1772,6 +1954,7 @@ class Browser:
                 proc = self.proc
                 self.session, self.target, self.behind, self.tabs, self.tab_events = None, None, [], {}, []
                 self.generation += 1   # what was reserved, or pinned by a command, in that process names nothing now
+                self._guide = None   # its outline went with the page
                 files = (self.out, self.inp)
                 self.out = self.inp = None
             for f in files:
