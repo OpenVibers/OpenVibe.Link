@@ -129,6 +129,9 @@ type Config struct {
 	// FileSend lets an agent send one file from this computer to another of the owner's own machines (fs send,
 	// through Link Send). Off unless the owner sets it here.
 	FileSend bool `json:"file_send,omitempty"`
+	// MCPBatch offers the local MCP tool machine_use_batch: a few machine_use steps on one machine in one call, each
+	// checked exactly like a single machine_use. The owner must turn it on explicitly; the default is false.
+	MCPBatch bool `json:"mcp_batch,omitempty"`
 	// Analytics sends one Link desktop page event when the local panel window opens. Off (the default) until
 	// enabled; the bearer token is read from the environment variable TokenEnv, never from the config file.
 	Analytics AnalyticsConfig `json:"analytics,omitzero"`
