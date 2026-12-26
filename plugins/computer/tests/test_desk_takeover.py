@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 
 from openvibe_computer import Computer  # noqa: E402
+from openvibe_computer.link_egress import LinkComputer  # noqa: E402
 from openvibe_plugin import Fault, Runtime  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
 from test_desk import FakeDesk, FakePageBrowser  # noqa: E402
@@ -39,11 +40,13 @@ class Gate:
 
 
 class DeskTakeoverTest(unittest.TestCase):
+    plugin_class = Computer
+
     def setUp(self):
         self.out = Out()
         self.desk_dir = tempfile.mkdtemp(prefix="ov-desks-")
         self.addCleanup(lambda: shutil.rmtree(self.desk_dir, ignore_errors=True))
-        self.plugin = Computer(env={"DISPLAY": ":0"}, platform="linux", desk=FakeDesk(), desk_factory=FakeDesk,
+        self.plugin = self.plugin_class(env={"DISPLAY": ":0"}, platform="linux", desk=FakeDesk(), desk_factory=FakeDesk,
                                resolve=lambda host: ["93.184.216.34"], which=lambda n: "/usr/bin/" + n,
                                screen_size=lambda tool: (2000, 1000))
         self.made = []
@@ -204,6 +207,12 @@ class DeskTakeoverTest(unittest.TestCase):
         self.assertEqual((r["op"], r.get("fault_code")), ("nack", "not_ready"), r)
         self.assertIn("after this step was sent", r["message"])
         self.assertIn("desk-a", self.plugin.desks.running_names())
+
+
+class LinkDeskTakeoverTest(DeskTakeoverTest):
+    """The same takeover through the class the plugin runs as (__main__: LinkComputer). Its _desk_browser override must
+    pass the browser command's fence on: without it every browser step on a desk failed with a TypeError."""
+    plugin_class = LinkComputer
 
 
 if __name__ == "__main__":
