@@ -26,6 +26,8 @@ mod pixels;
 mod publish;
 #[cfg(unix)]
 mod serve;
+#[cfg(unix)]
+mod shots;
 mod stream;
 mod yuv;
 
@@ -37,7 +39,7 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 const USAGE: &str = "usage: ov-desk stream [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500] [-seconds 0] [-skip-still]\n";
 #[cfg(unix)]
-const USAGE: &str = "usage: ov-desk desk-display WIDTH HEIGHT APPS_JSON\n       ov-desk stream [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500] [-seconds 0] [-skip-still]\n       ov-desk bench [-display :0] [-seconds 10] [-fps 30] [-width 0] [-moves 2000]\n";
+const USAGE: &str = "usage: ov-desk desk-display WIDTH HEIGHT APPS_JSON\n       ov-desk stream [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500] [-seconds 0] [-skip-still]\n       ov-desk shots [-display :0] [-idle-seconds 60]\n       ov-desk bench [-display :0] [-seconds 10] [-fps 30] [-width 0] [-moves 2000]\n";
 
 #[cfg(unix)]
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -162,6 +164,8 @@ fn main() {
         Some("bench") => bench(&args[2..]),
         #[cfg(unix)]
         Some("shot") => shot(&args[2..]),
+        #[cfg(unix)]
+        Some("shots") => shots::run(&args[2..]),
         Some("stream") => match stream::run(&stream::Options::parse(&args[2..])) { Ok(()) => 0, Err(e) => { eprintln!("ov-desk stream: {e}"); 1 } },
         #[cfg(unix)]
         Some("browser") => browser::run(&args[2..]),

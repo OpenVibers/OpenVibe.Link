@@ -121,6 +121,13 @@ impl Display {
         Ok(Shm { seg, addr: addr as *mut u8, size })
     }
 
+    /// The screen's size now, asked of the X server (one round trip): `width`/`height` are the size at open, and a
+    /// resolution change since then makes them stale. An error when the server is gone.
+    pub fn size_now(&self) -> Result<(usize, usize), String> {
+        let g = self.conn.get_geometry(self.root).map_err(|e| e.to_string())?.reply().map_err(|e| format!("the screen's size: {e}"))?;
+        Ok((g.width as usize, g.height as usize))
+    }
+
     /// How pictures are made here: the screen read ("shm" or "socket") and the encoder ("libjpeg-turbo" or "rust").
     pub fn paths(&self) -> (&'static str, &'static str) {
         (if self.shm.is_some() { "shm" } else { "socket" }, if self.turbo.is_some() { "libjpeg-turbo" } else { "rust" })
