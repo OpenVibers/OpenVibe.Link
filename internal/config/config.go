@@ -126,6 +126,9 @@ type Config struct {
 	// AgentsTalk lets this machine register its local CLIs and receive agent tasks.
 	// The owner must turn it on explicitly; the default is false.
 	AgentsTalk bool `json:"agents_talk,omitempty"`
+	// MCPBatch offers the local MCP tool machine_use_batch: a few machine_use steps on one machine in one call, each
+	// checked exactly like a single machine_use. The owner must turn it on explicitly; the default is false.
+	MCPBatch bool `json:"mcp_batch,omitempty"`
 	// Analytics sends one Link desktop page event when the local panel window opens. Off (the default) until
 	// enabled; the bearer token is read from the environment variable TokenEnv, never from the config file.
 	Analytics AnalyticsConfig `json:"analytics,omitzero"`
