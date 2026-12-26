@@ -57,7 +57,8 @@ characters, `x-max-bytes` and every `*_bytes` count UTF-8 bytes) and gives, for 
 - `policy`: what the target checks, per operation and per action inside it. `screen_stream` and `desk.stream` start
   with no level check (they run at `observe` without asking the owner); `screen_stream` streams the target's main
   screen, or the running desk its `desk` names (a desk that does not run is refused, never shown as the main screen;
-  `take` and `give` are refused from a grant), publishes to the `whip_url` in `data` and replaces any running screen stream; `desk.stream` opens a stream on OpenVibe.Live with the visibility in
+  `take` and `give` are refused from a grant), publishes to the `whip_url` in `data` and replaces any running screen stream, except one the person took a desk
+  over from (then a grant's start and stop are refused, `not_allowed`); `desk.stream` opens a stream on OpenVibe.Live with the visibility in
   `data` (`private` unless it says `unlisted` or `public`);
 - `limits` and the scope's `transport`, each saying what it counts: the call's JSON-RPC line at most 1,048,576 bytes,
   data's JSON at most 1,048,576 bytes, the request sent to the target at most 262,144 bytes of JSON, the answer's data

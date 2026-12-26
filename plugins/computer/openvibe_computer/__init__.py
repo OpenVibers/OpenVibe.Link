@@ -38,7 +38,9 @@ Command kinds and their answers (the ack's ``data``):
   on stop, and at once on the local kill switch or an stop. Config ``allow_screen_stream: false`` turns it off.
   ``{"action": "take"|"give", "desk"}``: the person takes over the desk their live screen shows, or gives it back. While
   they have it, the agent's ``browser`` steps and ``desk stop`` on that desk are refused (``not_ready``), and a step sent
-  before the takeover never acts, even after the hand back. It lasts until they give it back or that live screen ends.
+  before the takeover never acts, even after the hand back; a routine running there holds (``taken_over``) before its
+  next effect. It lasts until they give it back or that live screen ends, and a start or stop the core marks as another
+  machine's grant (``"by": "machine"``) is refused (``not_allowed``) while a desk is held from it.
 * ``input`` ``{"action", "x"?, "y"?, "width"?, "height"?, "dy"?, "text"?, "keys"?}`` → ``{done, action, x?, y?}``: move,
   click, double_click or right_click at a point, scroll by ``dy`` clicks, type ``text`` into whatever has focus, or press
   one key or chord (``keys``, for example ``ctrl+s``). ``x``/``y`` are in the space of a screen picture ``width`` ×
@@ -1387,6 +1389,16 @@ class Computer(Plugin):
                 raise Fault("unsupported", "no input tool on this machine (xdotool on X11, cliclick on macOS)")
             copilot = self._copilot_wanted(v)
             run, summary = self._input_op(tool, v, env=desk_env, desk=desk_name)   # every check, before any proposal
+            if desk_name and (cmd.operator or {}).get("role") == "machine":
+                # Bot holds an agent's input off a desk the person took over; another machine's grant comes through the
+                # access relay, not Bot, so it is held here: refused now, and checked again once its approval came.
+                epoch = self._desk_epoch(desk_name)
+                self._desk_fence(desk_name, epoch)
+                unfenced = run
+
+                def run():
+                    self._desk_fence(desk_name, epoch)
+                    return unfenced()
             if copilot:
                 return self._propose(cmd, level, self._input_plan(tool, v, desk_env, desk_name))
             return self._act(cmd, level, self._driving(run), summary, threaded=True)
@@ -1765,10 +1777,10 @@ class Computer(Plugin):
             if was:
                 self.log("the person gave desk %s back", name)
             return {"held": False, "desk": name, "given": was}
-        stream = self.stream
-        if stream is None or stream.get("desk") != name or stream["stop"].is_set():
-            raise Fault("not_ready", "show this desk's live screen first: a desk is taken over from its live screen")
-        with self.mu:
+        with self.mu:   # the live screen is looked at under the lock a grant's start or stop ends it under
+            stream = self.stream
+            if stream is None or stream.get("desk") != name or stream["stop"].is_set():
+                raise Fault("not_ready", "show this desk's live screen first: a desk is taken over from its live screen")
             if self.desks_held.get(name) != stream["sid"]:
                 self.desk_epochs[name] = self.desk_epochs.get(name, 0) + 1
             self.desks_held[name] = stream["sid"]
@@ -3437,6 +3449,11 @@ class Computer(Plugin):
             def guard():   # asked before every effect, not once per command
                 if self._generation_changed() or getattr(b, "retired", False):
                     return "stopped"
+                if env:   # the person took this desk over mid-replay: not one more click or fill on their page
+                    try:
+                        fence()
+                    except Fault:
+                        return "taken_over"
                 now = self.effective_level()
                 if now == "observe":
                     return "stopped"
@@ -4374,9 +4391,11 @@ class Computer(Plugin):
     def _screen_stream(self, v, env=None, desk=None, page=False):
         action = v.get("action")
         if action == "stop":
-            return {"streaming": False, "stopped": self._end_stream("stopped by its owner")}
+            return {"streaming": False, "stopped": self._end_stream_for(v, "stopped by its owner")}
         if action != "start":
             raise Fault("bad_value", "action is start or stop")
+        with self.mu:   # refused before anything is prepared; checked again as it ends the old one
+            self._grant_spares_held(v)
         if not self.allow_screen_stream:
             raise Fault("unsupported", "this machine does not show its screen live (allow_screen_stream is off)")
         if self.runtime is not None and self.runtime.estopped:
@@ -4391,7 +4410,7 @@ class Computer(Plugin):
                 raise Fault("unsupported", "%s only writes PNG: install Pillow (pip install pillow) to show the screen live" % tool[0])
         seconds = _int(v.get("seconds"), "seconds", 30, 1800, 600)
         fps = _int(v.get("fps"), "fps", 1, 5, 2)
-        self._end_stream("replaced")
+        self._end_stream_for(v, "replaced")
         if native:
             # ov-desk shows the screen itself (Link v0.75): the core runs `ov-desk stream` (MIT-SHM and H.264 in one
             # process, 15 a second) and this plugin only keeps the stream's time and its ending.
@@ -4447,6 +4466,33 @@ class Computer(Plugin):
                 if self.stream is stream:
                     self.stream = None
             self.emit_event("screen_stream_ended", sid=stream["sid"], reason=stream.get("reason") or reason, frames=0)
+
+    def _grant_spares_held(self, v):
+        """A start or stop another machine's grant sent (the core says so: by machine) never ends a live screen the
+        person took a desk over from: the hold ends with that live screen, and the desk would be the agents' again.
+        Called holding self.mu."""
+        if v.get("by") != "machine":
+            return
+        stream = self.stream
+        if stream is not None and not stream["stop"].is_set() and stream["sid"] in self.desks_held.values():
+            raise Fault("not_allowed", "the person took over a desk from this live screen: another machine's grant "
+                                       "does not end or replace it")
+
+    def _end_stream_for(self, v, reason):
+        """_end_stream for a screen_stream start or stop. From another machine's grant the check that no desk is held
+        from it and the ending are one step under self.mu, which a take holds too: a take either lands first (refused
+        here) or finds the live screen ended."""
+        if v.get("by") != "machine":
+            return self._end_stream(reason)
+        with self.mu:
+            self._grant_spares_held(v)
+            with self.stream_mu:
+                stream = self.stream
+            ended = self._end_stream(reason, join=False)
+        thread = stream.get("thread") if ended and stream is not None else None
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+            thread.join(CAPTURE_JOIN_S)
+        return ended
 
     def _end_stream(self, reason, desk=None, join=True):
         """End the matching live screen, if one runs; do not join a page capture while holding its lifecycle lock."""

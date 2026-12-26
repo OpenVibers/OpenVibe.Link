@@ -179,6 +179,34 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 		}()
 		return
 	case "stop":
+		if c.Operator != nil && c.Operator.Role == "machine" && p != nil {
+			// Another machine's grant: the plugin first says no desk is held from this live screen (and ends its
+			// capture in the same step), then the core stops publishing. Its refusal, or no answer, stops nothing: the
+			// person's hold ends with that live screen. It ends only the live screen that ran when it came: one the
+			// person started while the plugin answered is not its to end.
+			n.screen.mu.Lock()
+			was := n.screen.cur
+			n.screen.mu.Unlock()
+			wait := p.Begin(n.ctx, c.ID, protocol.KindScreenStream, json.RawMessage(`{"action":"stop","by":"machine"}`), 5000)
+			go func() {
+				r := wait()
+				var msg protocol.Message = protocol.Nack{ID: c.ID, FaultCode: r.FaultCode, Message: r.Message}
+				if r.OK {
+					stopped := false
+					if was != nil {
+						n.screen.mu.Lock()
+						stopped = n.screen.cur == was
+						n.screen.mu.Unlock()
+						n.endScreen(was, "stopped")
+					}
+					data, _ := json.Marshal(map[string]any{"streaming": false, "stopped": stopped})
+					msg = protocol.AckData{ID: c.ID, LatencyMS: mono.Since(received).Milliseconds(), Data: data}
+				}
+				n.dedup.Complete(entry, msg)
+				n.send(msg)
+			}()
+			return
+		}
 		stopped := n.stopScreen("stopped")
 		if p != nil {
 			// Best effort: the plugin stops capturing (its answer does not change the core's).
@@ -228,6 +256,9 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 	start := map[string]any{"action": "start", "seconds": seconds, "fps": fps}
 	if v.Desk != "" && v.Desk != "main" {
 		start["desk"] = v.Desk
+	}
+	if c.Operator != nil && c.Operator.Role == "machine" {
+		start["by"] = "machine" // it never replaces a live screen the person took a desk over from
 	}
 	toPlugin, _ := json.Marshal(start)
 	wait := p.Begin(n.ctx, c.ID, protocol.KindScreenStream, toPlugin, 15000)

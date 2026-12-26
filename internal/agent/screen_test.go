@@ -9,6 +9,7 @@ import (
 	"image/jpeg"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -221,6 +222,84 @@ func TestScreenStreamShowsTheDeskItNamesAndTakesItOver(t *testing.T) {
 	}
 	if r, err := e.conn.Reply("d9", 10*time.Second); err != nil || nackCode(r) != protocol.FaultNotAllowed {
 		t.Fatalf("another machine gave a desk back: %#v %v", r, err)
+	}
+}
+
+// Another machine's grant never ends or replaces a live screen the person took a desk over from (plan item 22): the
+// hold ends with that live screen, and the desk would be the grant's agent's again. The core marks a grant's start and
+// stop for the plugin (by machine), which alone knows the hold, and stops publishing only once the plugin agreed. Here
+// a stand-in plugin answers as the computer plugin does while a desk is held; the person's own stop still ends it.
+func TestScreenStreamFromAGrantNeverEndsALiveScreenADeskIsHeldFrom(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	root, _ := filepath.Abs("../..")
+	record := filepath.Join(t.TempDir(), "screen.jsonl")
+	e := startWithPlugin(t, nil, true, &config.PluginConfig{Name: "screenheld",
+		Command: []string{py, filepath.Join(root, "internal/agent/testdata/screen_held_plugin.py")},
+		Config:  map[string]any{"record": record}})
+	_, url := screenWHIP(t)
+	send := func(id string, v map[string]any, op *protocol.Operator) protocol.Message {
+		t.Helper()
+		b, _ := json.Marshal(v)
+		if err := e.conn.Command(protocol.Command{ID: id, Kind: protocol.KindScreenStream, Value: b, Operator: op}, 20000); err != nil {
+			t.Fatal(err)
+		}
+		r, err := e.conn.Reply(id, 10*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	start := map[string]any{"action": "start", "whip_url": url, "publish_key": "ork_screen_test_key", "seconds": 60, "desk": "desk-a"}
+	if d := dataOf(t, send("g1", start, nil)); d["streaming"] != true {
+		t.Fatalf("the person's own start: %+v", d)
+	}
+	running := func() *screenStream {
+		e.node.screen.mu.Lock()
+		defer e.node.screen.mu.Unlock()
+		return e.node.screen.cur
+	}
+	person := running()
+	if person == nil {
+		t.Fatal("the person's live screen does not run")
+	}
+	machine := &protocol.Operator{Subject: "lnk_peer", Role: "machine"}
+	for i, v := range []map[string]any{{"action": "stop"}, start} {
+		r := send("g"+string(rune('2'+i)), v, machine)
+		if n, ok := r.(protocol.Nack); !ok || n.FaultCode != protocol.FaultNotAllowed {
+			t.Fatalf("a grant's %v of a live screen a desk is held from: %#v", v["action"], r)
+		}
+		if running() != person {
+			t.Fatalf("a grant's refused %v ended or replaced the person's live screen", v["action"])
+		}
+	}
+	if d := dataOf(t, send("g4", map[string]any{"action": "stop"}, nil)); d["stopped"] != true {
+		t.Fatalf("the person's own stop: %+v", d)
+	}
+	if running() != nil {
+		t.Fatal("the person's own stop left the live screen running")
+	}
+	b, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var by []string
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		var got struct {
+			ID    string `json:"id"`
+			Value struct {
+				By string `json:"by"`
+			} `json:"value"`
+		}
+		if json.Unmarshal([]byte(line), &got) == nil {
+			by = append(by, got.ID+":"+got.Value.By)
+		}
+	}
+	// The person's own stop reaches the plugin after its answer (best effort): only the first three are certain here.
+	if len(by) < 3 || strings.Join(by[:3], " ") != "g1: g2:machine g3:machine" {
+		t.Fatalf("the plugin was not told which start and stop came from a grant: %q", by)
 	}
 }
 
