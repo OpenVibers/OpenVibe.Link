@@ -79,6 +79,11 @@ jobs:
           desk/target/release/ov-desk stream -display :93 -seconds 2 > /tmp/screen.h264
           test "$(head -c 4 /tmp/screen.h264 | od -An -tx1 | tr -d ' ')" = 00000001
           test "$(stat -c %s /tmp/screen.h264)" -gt 1000
+          # VA-API asked for where there is none (plan 306): OpenH264 carries the stream and says so; the encoder bench runs.
+          desk/target/release/ov-desk stream -display :93 -seconds 2 -encoder vaapi -vaapi-device /nonexistent 2>/tmp/fallback.log > /tmp/fallback.h264
+          grep -q 'VA-API unavailable' /tmp/fallback.log && test "$(stat -c %s /tmp/fallback.h264)" -gt 1000
+          desk/target/release/ov-desk bench-h264 -display :93 -seconds 2 -encoder vaapi -vaapi-device /nonexistent | tee /tmp/h264.json
+          grep -q '"encoder":"openh264"' /tmp/h264.json
           # Many screenshots from one process: two requests on one pipe, two pictures back.
           printf '{"id":1,"max_width":640}\n{"id":2,"max_width":320}\n' | desk/target/release/ov-desk shots -display :93 > /tmp/shots.json
           grep -q '"ready":true' /tmp/shots.json && test "$(grep -c '"ok":true' /tmp/shots.json)" = 2
@@ -141,7 +146,7 @@ jobs:
           go-version-file: go.mod
       # The packages are built on every run so a broken .deb/.rpm is caught before a tag: dpkg-deb ships with Ubuntu,
       # rpm (rpmbuild) does not.
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq rpm gcc-aarch64-linux-gnu g++-aarch64-linux-gnu nasm
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq rpm rpm2cpio cpio gcc-aarch64-linux-gnu g++-aarch64-linux-gnu nasm
       # ov-desk for Linux amd64 and arm64 (Rust): the arm64 one through the cross linker.
       - run: rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
       - run: OV_DESK_REQUIRED=1 scripts/dist.sh ci
@@ -180,6 +185,16 @@ jobs:
             grep -q '/install.sh$' /tmp/pkg.txt
             grep -q '/README.md$' /tmp/pkg.txt
           done
+      # Plan 54: each download installs and runs on its platform, not only exists: install.sh's own names, checksums,
+      # each program's OS and CPU, the same program in every .deb/.rpm/tarball, and the version it says; then the
+      # check's own faults (a missing armv7, a swapped CPU, a stale checksum, a repacked .deb or tarball) must fail it.
+      - run: OV_DESK_REQUIRED=1 sh scripts/test-release-assets.sh dist ci
+      # The .deb the way docs/install.md says (apt resolves its Depends), then the program it put on PATH.
+      - name: the x64 .deb installs with apt and runs
+        run: |
+          sudo apt-get install -y -qq "./$(ls dist/openvibe-link_*_amd64.deb)"
+          test "$(/usr/local/bin/openvibe-link version)" = "openvibe-link ci linux/amd64"
+          sudo apt-get remove -y -qq openvibe-link
       - run: ls -l dist && cat dist/SHA256SUMS
 
   go-other-os:
@@ -262,6 +277,13 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq xvfb x11-utils xdotool
           OPENVIBE_EXPECT_X11=1 python -m pytest -q -rs plugins/computer/tests/test_copilot_x11.py plugins/computer/tests/test_desk_input_x11.py | tee /tmp/x11.log
           grep -qE '[0-9]+ passed' /tmp/x11.log && ! grep -q skipped /tmp/x11.log
+      # A real gvfs FUSE mount in a real desk's runtime folder (DESK-02): stop unmounts it, or keeps it and says so.
+      - name: computer plugin desk stop with a gvfs mount (Xvfb, gvfsd-fuse)
+        if: matrix.python == '3.11'
+        run: |
+          sudo apt-get install -y -qq xvfb dbus gvfs-fuse
+          OPENVIBE_EXPECT_GVFS=1 python -m pytest -q -rs plugins/computer/tests/test_desk_mounts.py | tee /tmp/gvfs.log
+          grep -qE '[0-9]+ passed' /tmp/gvfs.log && ! grep -q skipped /tmp/gvfs.log
       # A native window on a real private desk (DESK-02): foreground, covered and minimized, each its own record with
       # first paint and the first click; openbox minimizes it, ImageMagick takes the frames.
       - name: computer plugin native desk fixture (Xvfb)
@@ -313,7 +335,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: shellcheck -s sh install/install.sh scripts/dist.sh scripts/test-install-stock-server.sh scripts/test-install-pair-args.sh scripts/test-install-worker-config.sh scripts/test-install-computer-config.sh scripts/test-install-plan-logins.sh scripts/test-install-claim.sh scripts/test-install-plugins-installed.sh scripts/test-install-update.sh scripts/test-install-keeps-roles.sh scripts/test-install-local.sh scripts/package.sh
+      - run: shellcheck -s sh install/install.sh scripts/dist.sh scripts/test-install-stock-server.sh scripts/test-install-pair-args.sh scripts/test-install-worker-config.sh scripts/test-install-computer-config.sh scripts/test-install-plan-logins.sh scripts/test-install-claim.sh scripts/test-install-plugins-installed.sh scripts/test-install-update.sh scripts/test-install-keeps-roles.sh scripts/test-install-local.sh scripts/package.sh scripts/check-release-assets.sh scripts/test-release-assets.sh
       - run: sh scripts/test-install-stock-server.sh
       - run: sh scripts/test-install-update.sh
       - run: sh scripts/test-install-local.sh

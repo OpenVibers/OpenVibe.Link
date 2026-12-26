@@ -124,8 +124,9 @@ Usage:
                                                     until Ctrl-C (the link is on your Git page)
   openvibe-link mesh preview --domain DOMAIN [--name NAME] [--json]
                                                     what a private network on a domain you own would give this
-                                                    machine: its name and addresses, all unverified;
-                                                    sets nothing up and checks nothing
+                                                    machine: its name and addresses, your other
+                                                    machines and the grants that would connect them,
+                                                    all unverified; sets nothing up and checks nothing
   openvibe-link version
 
 Global flags (before or after the command):
@@ -381,7 +382,7 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 			fmt.Fprintln(stderr, "usage: openvibe-link mesh preview --domain DOMAIN [--name NAME] [--json]")
 			return 2
 		}
-		err = cmdMeshPreview(*meshDomain, *name, meshLAN(), *asJSON, stdout)
+		err = cmdMeshPreview(*meshDomain, *name, meshLAN(), meshLister(g), *asJSON, stdout)
 	case "version", "--version":
 		fmt.Fprintf(stdout, "openvibe-link %s %s/%s\n", version, runtime.GOOS, runtime.GOARCH)
 	default:
