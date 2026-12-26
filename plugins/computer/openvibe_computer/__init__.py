@@ -38,7 +38,9 @@ Command kinds and their answers (the ack's ``data``):
 * ``input`` ``{"action", "x"?, "y"?, "width"?, "height"?, "dy"?, "text"?, "keys"?}`` → ``{done, action, x?, y?}``: move,
   click, double_click or right_click at a point, scroll by ``dy`` clicks, type ``text`` into whatever has focus, or press
   one key or chord (``keys``, for example ``ctrl+s``). ``x``/``y`` are in the space of a screen picture ``width`` ×
-  ``height`` (the ``screen`` answer) and are scaled to the real screen. An acting command: refused at observe, approved
+  ``height`` (the ``screen`` answer) and are scaled to the real screen. On a desk, ``seq`` names the picture they were
+  aimed at (its ``frame.seq``): its own size is used, and the input is refused (``expired``) once the desk shows
+  another picture. An acting command: refused at observe, approved
   one by one at ask. xdotool on X11, cliclick on macOS (no scroll there); none on Wayland yet. Config
   ``allow_input: false`` turns it off.
 * **Copilot** (``copilot.py``): with config ``copilot: true``, or ``"copilot": true`` on one ``input`` or browser step
@@ -110,11 +112,13 @@ import contextlib
 import ctypes
 import getpass
 import hashlib
+import hmac
 import json
 import http.client
 import ipaddress
 import os
 import re
+import secrets
 import socket
 import ssl
 import shlex
@@ -133,7 +137,7 @@ from openvibe_plugin import Deferred, Fault, Plugin
 
 from . import support, watching
 from .guide import GuideError, clean_expect, clean_why, verdict as guide_verdict
-from .browser import PROFILE_MAX_BYTES, KEY_CODES, TAB_HANDLE, Browser, BrowserError, find_binary, find_headless_shell, profile_bytes
+from .browser import EXACT_HTTPS_ORIGIN, PROFILE_MAX_BYTES, KEY_CODES, TAB_HANDLE, Browser, BrowserError, find_binary, find_headless_shell, profile_bytes
 from .origins import OriginError, allowed as origins_allow, parse_origins
 from .curtain import (Curtain, EnvPrintDetector, Hotkey, PasswordFieldDetector, SecretFileDetector, SiteDetector,
                       _active_window, install_sigusr1)
@@ -143,7 +147,9 @@ from .egress import EgressProxy, not_public
 from .stream import PageScreencast, capture_kinds, desktop_capture
 from .files import Files, Handles
 from .frames import Frames
+from . import frames as _frames
 from . import copilot as _copilot
+from . import routine as _routine
 from . import ocr as _ocr
 
 # The desk stream's curtain heartbeat: the core declares the curtain lost if it hears nothing for two seconds, so this
@@ -159,6 +165,20 @@ MAX_STDIN = 64 * 1024
 MAX_LIST = 1000
 MAX_RUNNING = 2
 MAX_WAITING = 8
+# Plan item 310: a routine that held is resumed only by the token the Link answered it with (its checkpoint is the
+# Link's, never the caller's), for an hour, and only a few at a time. The revisions the person at the machine approved
+# are kept for this run of the Link: after a restart a routine asks again.
+ROUTINE_HOLD_S = 3600
+MAX_ROUTINE_HELD = 32
+MAX_ROUTINE_REVISIONS = 256
+ROUTINE_RESUME = re.compile(r"[A-Za-z0-9_-]{22,64}")
+# A routine's effect is not started with less than this left of the command's deadline: the effect, its settle and the
+# look for its expect take a few seconds on an ordinary page, and the core stops waiting at the deadline (it answers
+# plugin_timeout and stops the plugin). A hold answered after that reaches nobody: its receipt and resume token are lost.
+ROUTINE_STEP_S = 5.0
+# And every wait of a routine (the browser's own: a slow page's load, a page script a confirm() dialog blocks) ends this
+# long before the deadline, so its answer, a hold with its receipt and resume token, still reaches the core.
+ROUTINE_ANSWER_S = 1.0
 # An approval from the desktop (the notification's button or the macOS dialog) is not taken while the agent drives the
 # mouse or keyboard, nor this many seconds after: an approved click must not land on another request's Approve button.
 INPUT_GUARD_S = 2.0
@@ -206,7 +226,7 @@ INPUT_ACTIONS = frozenset({"move", "click", "double_click", "right_click", "scro
 BROWSER_READS = frozenset({"read", "screenshot", "close", "active_origin", "guide", "guide_check", "guide_end"})
 # page_check (plan §AD.25): opens a page like open does (so it is an act at level ask) and answers it as a phone and a
 # desktop draw it, dark and light, with measured faults and pictures.
-BROWSER_ACTS = frozenset({"open", "page_check", "click", "fill", "press", "back", "blind_fill", "profile_export", "profile_import", "profile_sign_out"})
+BROWSER_ACTS = frozenset({"open", "page_check", "click", "fill", "press", "back", "routine", "blind_fill", "profile_export", "profile_import", "profile_sign_out"})
 # The browser's steps a copilot proposal covers (blind_fill has its own grant; profiles are a desk's sign-ins, not steps).
 COPILOT_BROWSER = frozenset({"open", "page_check", "click", "fill", "press", "back"})
 MAX_URL = 2048
@@ -396,6 +416,9 @@ class Computer(Plugin):
         self.input_ended = None
         self.approval_timeout_s = 120
         self.pending = {}  # command id -> ((run, threaded), expires_at, summary)
+        self.routine_revisions = {}   # (name, version) -> digest of the revision the person at the machine approved
+        self.routine_held = {}        # resume token -> where a held routine stands (digest, inputs, checkpoint, desk)
+        self._routine_key = secrets.token_bytes(32)   # keys the held runs' input fingerprints; never leaves this process
         # Copilot (Link automations step 2): every input and browser step is a proposal the person accepts, edits or
         # skips (config copilot: true), or the steps a command asks for (its copilot: true). Never above the level.
         self.copilot = False
@@ -731,7 +754,7 @@ class Computer(Plugin):
         errors.extend(self._close_desk_browsers())
         self._end_desk_programs()
         self.desks.stop_all()
-        self.desk_frames.forget_all()   # every desk's count starts again with its next run
+        self.desk_frames.forget_all()   # every desk's next run is a new count, above every number handed out
         self._drop_desk_profiles()
         self._kill_exec_descendants()
         self._retire_kept_shots()   # its display connection goes with this stop, and so does a plugin exit (stop first)
@@ -1196,7 +1219,8 @@ class Computer(Plugin):
             return self._act(cmd, level, self._driving(run), summary, threaded=True)
         if cmd.kind == "browser":
             copilot = self._copilot_wanted(v)
-            run, summary, acting = self._browser_op(v, level, env=desk_env, desk=desk_name)
+            run, summary, acting = self._browser_op(v, level, env=desk_env, desk=desk_name,
+                                                    deadline=(cmd.deadline, self._deadline_clock()))
             action = v.get("action")
             if acting and action not in COPILOT_BROWSER and v.get("copilot") is True:
                 raise Fault("bad_value", "copilot proposes the browser's %s steps; %s keeps its own approval"
@@ -1209,6 +1233,10 @@ class Computer(Plugin):
                 return self._act(cmd, "trusted", run, summary, threaded=True)
             if acting and copilot and action in COPILOT_BROWSER:
                 return self._propose(cmd, level, self._browser_plan(v, run, desk_env, desk_name))
+            if action == "routine" and getattr(run, "person_first", False) and RANK[level] >= RANK["ask"]:
+                # A revision new on this machine, and a step that asks to be confirmed, are the person's at the machine,
+                # at every level (ask, trusted and full).
+                return self._act(cmd, "ask", run, summary, threaded=True)
             if acting:
                 return self._act(cmd, level, run, summary, threaded=True)
             return self._start(cmd, run)
@@ -1506,7 +1534,7 @@ class Computer(Plugin):
                     try:
                         st = self.desks.start(name, width, height, kind)
                         if not active:
-                            # A new run of the desk (also after one that ended on its own): its count starts again.
+                            # A new run of the desk (also after one that ended on its own): a new count, above the old numbers.
                             self.desk_frames.forget(name)
                         with self.mu:
                             if self._generation_changed():
@@ -1804,13 +1832,13 @@ class Computer(Plugin):
             end()
 
     @staticmethod
-    def _tab_receipt(b, out, action=None):
+    def _tab_receipt(b, out, action=None, timeout_s=None):
         """Name on a browser answer the tab it acted on or read (`tab`, with what happened to that window's focus) and the
         tab whose page the answer shows (`front`): see Browser.tab_receipt. Not on saved sign-ins, which belong to the
-        profile."""
+        profile. timeout_s bounds the focus reading (a routine answers before its deadline)."""
         receipt = getattr(b, "tab_receipt", None)
         if isinstance(out, dict) and receipt is not None and not (action or "").startswith("profile_"):
-            tabs = receipt()
+            tabs = receipt() if timeout_s is None else receipt(timeout_s=timeout_s)
             if tabs:
                 out["tab"], out["front"] = tabs.get("tab"), tabs.get("front")
         return out
@@ -2212,13 +2240,17 @@ class Computer(Plugin):
             elif v.get("x") is not None:
                 point = (_int(v.get("x"), "x", 0, 16384, None), _int(v.get("y"), "y", 0, 16384, None),
                          _int(v.get("width"), "width", 1, 16384, None), _int(v.get("height"), "height", 1, 16384, None))
+                if v.get("seq") is not None:   # the size of the picture it was aimed at (checked by _input_op)
+                    point = point[:2] + self._aimed(desk, v["seq"], point[2], point[3])
+                    step["width"], step["height"] = point[2:]
                 if page:   # a browser desk's page scales the point itself when the step runs
                     at = point[:2]
                 else:
                     at = self._real_point(tool, point, env, desk)
                     box = _copilot.point_box(*at)
             if box is not None:
-                for k in ("target", "width", "height"):
+                # The person accepts the outlined place on the real screen: the step acts there, as accepted.
+                for k in ("target", "width", "height", "seq"):
                     step.pop(k, None)
                 step["x"], step["y"] = at
             run, _ = self._input_op(tool, step, env=env, desk=desk)
@@ -2842,8 +2874,44 @@ class Computer(Plugin):
             raise Fault("not_allowed", "%s is outside the task's origins" % u.hostname)
         return raw
 
-    def _browser_op(self, v, level, env=None, desk=None):
-        """(run, summary, acting) for one browser action; nothing is opened or clicked before run()."""
+    def _routine_known(self, plan, revision):
+        """Whether the person at the machine approved this exact revision of the routine. A name and version approved
+        with other steps is refused: an approved revision never changes, a change is a new version."""
+        with self.mu:
+            known = self.routine_revisions.get((plan["name"], plan["version"]))
+        if known is not None and not hmac.compare_digest(known, revision):
+            raise Fault("not_allowed", "routine %r version %d was approved on this machine with other steps: a change "
+                        "is a new version" % (_plain(plan["name"])[:80], plan["version"]))
+        return known is not None
+
+    def _routine_approved(self, plan, revision):
+        """Keep the revision the person just approved (at the moment it runs, after the approval)."""
+        key = (plan["name"], plan["version"])
+        with self.mu:
+            known = self.routine_revisions.get(key)
+            if known is not None and not hmac.compare_digest(known, revision):
+                raise Fault("not_allowed", "routine %r version %d was approved on this machine with other steps"
+                            % (_plain(plan["name"])[:80], plan["version"]))
+            self.routine_revisions.pop(key, None)
+            self.routine_revisions[key] = revision
+            while len(self.routine_revisions) > MAX_ROUTINE_REVISIONS:
+                self.routine_revisions.pop(next(iter(self.routine_revisions)))
+
+    def _routine_hold(self, held):
+        """A resume token for where a routine held. Only this Link issues one, and each is used once."""
+        token = secrets.token_urlsafe(24)
+        with self.mu:
+            now = self.clock()
+            for t in [t for t, h in self.routine_held.items() if h["expires"] <= now]:
+                del self.routine_held[t]
+            while len(self.routine_held) >= MAX_ROUTINE_HELD:
+                del self.routine_held[min(self.routine_held, key=lambda t: self.routine_held[t]["expires"])]
+            self.routine_held[token] = dict(held, expires=now + ROUTINE_HOLD_S)
+        return token
+
+    def _browser_op(self, v, level, env=None, desk=None, deadline=None):
+        """(run, summary, acting) for one browser action; nothing is opened or clicked before run(). deadline is the
+        command's (instant, clock): a routine looks at it again before each effect."""
         binary = self._browser_binary()
         if not binary:
             raise Fault("unsupported", "no browser on this machine (Chromium, Chrome, Edge or Brave), or this machine does not allow it")
@@ -2857,7 +2925,7 @@ class Computer(Plugin):
                 raise Fault("bad_value", "Invalid saved sign-ins")
             if action == "profile_sign_out" and (not isinstance(v.get("site"), str) or not re.fullmatch(r"[a-z0-9.-]{1,253}", v["site"])):
                 raise Fault("bad_value", "Invalid site")
-        selector, text, key, url = v.get("selector"), v.get("text"), v.get("key"), None
+        selector, text, key, url, plan = v.get("selector"), v.get("text"), v.get("key"), None, None
         # The task's origins, when it names them: navigation outside is refused (open and link clicks up
         # front; anything else that lands outside is flagged on the result). Absent means legacy unrestricted.
         if "origins" in v and v["origins"] is None:
@@ -2902,6 +2970,34 @@ class Computer(Plugin):
                 why, expect = clean_why(v.get("why")), clean_expect(v.get("expect"))
             except GuideError as e:
                 raise Fault("bad_value", str(e))
+        resume, held, revision, fingerprint, person_first = None, None, None, None, False
+        if action == "routine":   # plan item 310: an approved routine, replayed on the page in front without a model
+            def origin_ok(o):
+                return bool(EXACT_HTTPS_ORIGIN.fullmatch(o)) and origins_allow(o + "/", origins)
+            if "from" in v:
+                raise Fault("bad_value", "a routine resumes only where it held: send the resume token it answered")
+            resume = v.get("resume")
+            if resume is not None:
+                if not isinstance(resume, str) or not ROUTINE_RESUME.fullmatch(resume):
+                    raise Fault("bad_value", "resume is the token a held routine answered")
+                with self.mu:
+                    held = self.routine_held.get(resume)
+                if held is None or held["expires"] <= self.clock():
+                    raise Fault("not_allowed", "no routine waits here under that resume token (it resumed already, "
+                                "it expired or the Link restarted): start it again")
+            try:
+                plan = _routine.check(v.get("routine"), v.get("inputs", {}), origin_ok, KEY_CODES, MAX_TYPE,
+                                      held["start"] if held else 0, v.get("confirm"))
+            except _routine.RoutineError as e:
+                raise Fault("bad_value", str(e))
+            revision = _routine.digest(plan)
+            fingerprint = hmac.new(self._routine_key, _routine.canonical(v.get("inputs", {})), hashlib.sha256).hexdigest()
+            if held is not None and not (hmac.compare_digest(held["revision"], revision) and hmac.compare_digest(
+                    held["inputs"], fingerprint) and held["desk"] == (desk if env else "main")):
+                raise Fault("not_allowed", "the held routine was another revision, other inputs or another desk")
+            # The owner's copilot (config copilot: true) puts a person's yes in front of every browser step: a routine
+            # (many steps under one command) then asks the person at the machine every time, a known revision too.
+            person_first = bool(v.get("confirm")) or not self._routine_known(plan, revision) or self.copilot
         width = _int(v.get("max_width"), "max_width", 320, 2560, 1280)
         # tab: the handle of the tab this command is meant for (an earlier answer's "front" or "tab"); it runs only while
         # that tab, of this browser process, is the one in front, so a popup that came forward, a restarted browser or
@@ -3003,6 +3099,8 @@ class Computer(Plugin):
                         out = b.fill(selector, text)
                     elif action == "press":
                         out = b.press(key)
+                    elif action == "routine":
+                        return routine_run(b)
                     else:
                         out = b.back()
                     self._browser_result(b, out)
@@ -3019,6 +3117,39 @@ class Computer(Plugin):
                     return out
             except BrowserError as e:
                 raise Fault(e.code, e.message)
+
+        def routine_run(b):
+            """Replay under the browser's lock. The receipt carries no page content, so even a browser a stop retired
+            answers it: whoever sent the routine learns which step may have happened."""
+            if held is not None:
+                with self.mu:   # used once: a second resume of the same hold finds nothing
+                    if self.routine_held.pop(resume, None) is not held:
+                        raise Fault("not_allowed", "this held routine resumed already: start it again")
+            if level == "ask" or person_first:   # the person at the machine approved this revision just now
+                self._routine_approved(plan, revision)
+            authorized = RANK["ask"] if (level == "ask" or person_first) else RANK[level]
+
+            def guard():   # asked before every effect, not once per command
+                if self._generation_changed() or getattr(b, "retired", False):
+                    return "stopped"
+                now = self.effective_level()
+                if now == "observe":
+                    return "stopped"
+                if RANK[now] < authorized:
+                    return "level"
+                if deadline is not None and deadline[1]() >= deadline[0] - ROUTINE_STEP_S:
+                    return "expired"   # held while its answer can still reach the core, never after the deadline
+                return None
+
+            left = None if deadline is None else (lambda: deadline[0] - ROUTINE_ANSWER_S - deadline[1]())
+            out = _routine.replay(plan, v.get("inputs", {}), b.routine_driver(left=left), held["start"] if held else 0,
+                                  v.get("confirm") or [], guard=guard, uncertain=bool(held and held["uncertain"]))
+            if out["state"] == "held":
+                out["resume"] = self._routine_hold({"revision": revision, "inputs": fingerprint, "start": out["checkpoint"],
+                                                    "uncertain": "uncertain" in out, "desk": lock_key})
+            # The tab it ran on and the tab in front now, as on every browser answer (plan item 22): handles, no page
+            # content. Its focus reading ends in time too, so the hold and its resume token still reach the core.
+            return self._tab_receipt(b, out, action, timeout_s=None if left is None else max(0.0, left()))
 
         where = "" if not env else (" on the private desk" if desk == "private" else " on desk %s" % desk)
         if action == "open":
@@ -3040,8 +3171,21 @@ class Computer(Plugin):
             summary = "go back in the browser%s" % where
         elif action == "guide":
             summary = "outline %s for the person in the browser%s: %s" % (_plain(selector)[:200], where, why)
+        elif action == "routine":
+            start, steps = held["start"] if held else 0, plan["steps"]
+            typed = ", ".join("%s (%d characters)" % (n, len(t)) for n, t in sorted(v.get("inputs", {}).items()))
+            new = "" if not person_first or self._routine_known(plan, revision) else (
+                ", new on this machine: %s" % ", ".join("%s (%s%s)" % (s["id"], s["do"], ", confirm" if s.get("confirm") else "")
+                                                     for s in steps)[:400])
+            again = ("; step %s may have happened: it is looked at again, never sent again" % steps[start]["id"]
+                     if held and held["uncertain"] else "")
+            summary = "run the routine %r version %d (revision %s%s) on %s in the browser%s: steps %d to %d of %d%s%s%s" % (
+                _plain(plan["name"])[:80], plan["version"], revision[:16], _plain(new), plan["origin"], where,
+                start + 1, len(steps), len(steps), again,
+                "; types " + typed if typed else "", "; confirms " + ", ".join(v["confirm"]) if v.get("confirm") else "")
         else:
             summary = "%s the browser%s" % (action, where)
+        run.person_first = person_first
         return run, summary, action in BROWSER_ACTS
 
     def _input_tool(self):
@@ -3084,6 +3228,16 @@ class Computer(Plugin):
             if (w is None) != (h is None):
                 raise Fault("bad_value", "width and height come together")
             point = (x, y, w, h)
+        seq = v.get("seq")
+        if seq is not None:
+            # Aimed at a picture of the desk (plan item 170): mapped with that picture's own size, refused when old.
+            if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
+                raise Fault("bad_value", "seq is the number of a desk's picture (its frame's seq), 1 or more")
+            if point is None:
+                raise Fault("bad_value", "seq is for a point given by x and y")
+            if not desk:
+                raise Fault("bad_value", "seq names a picture of a desk (screen with desk answers it in frame)")
+            point = point[:2] + self._aimed(desk, seq, point[2], point[3])
         if action == "scroll":
             dy = _int(v.get("dy"), "dy", -20, 20, None)
             if not dy:
@@ -3102,6 +3256,8 @@ class Computer(Plugin):
         def run():
             nonlocal point
             self._check_identity()
+            if seq is not None:
+                self._aimed(desk, seq, *point[2:])   # still the desk's picture now (after any wait for approval)?
             if tool == "page":
                 return self._on_page(desk, lambda b: self._page_input(b, action, point, v), env=env)
             if lent is None and (target is not None or receipt):
@@ -3187,6 +3343,15 @@ class Computer(Plugin):
         if receipt:
             summary += ", with a receipt"
         return run, summary
+
+    def _aimed(self, desk, seq, width, height):
+        """The size of picture seq of a desk, or a Fault: expired when the desk shows another picture now."""
+        try:
+            return self.desk_frames.aimed(desk, seq, width, height)
+        except _frames.Stale as e:
+            raise Fault("expired", str(e))
+        except ValueError as e:
+            raise Fault("bad_value", str(e))
 
     def _desk_scale(self, point, desk="private"):
         """A point in a picture of the desk, on the desk's own display (the desk the command names, at its size)."""
