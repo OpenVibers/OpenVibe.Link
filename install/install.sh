@@ -74,8 +74,8 @@
 #   --no-claim       with no robot and no code: install without pairing (no code is asked for on openvibe.bot).
 #   --setup KEY      the osk_… setup key from card files made on openvibe.bot/setup/sd-card (or OPENVIBE_SETUP_KEY):
 #                    the claim is approved by the key, with no code to enter. Used on its own.
-#   --local DIR      install from DIR (openvibe-link-<os>-<arch> and openvibe-link-plugins.tar.gz) instead of
-#                    downloading.
+#   --local DIR      install from DIR (openvibe-link-<os>-<arch>, openvibe-link-plugins.tar.gz and their SHA256SUMS)
+#                    instead of downloading.
 #   --version TAG    release to download (default: latest).
 # Environment:
 #   OPENVIBE_LINK_BASE   download base URL (default: GitHub releases of OpenVibers/OpenVibe.Link).
@@ -1666,10 +1666,27 @@ if [ "$MANAGED" != 1 ]; then
 fi
 
 # ---- download ----
+# Downloaded or from --local DIR (offline: an unpacked tarball, or the release files copied over), every file is checked
+# against the release's SHA256SUMS before anything here changes. A file with no line there counts as unchecked, not good
+# (12-23, plan 313: --local installed whatever it found, and a SHA256SUMS without the plugin bundle's line passed).
 BIN_NAME="openvibe-link-$OS-$ARCH"
+# sums_ok FILE...: each FILE in $TMP has its own line in $TMP/SHA256SUMS and matches it.
+sums_ok() {
+	( cd "$TMP" || exit 1
+	  : > sums
+	  for f in "$@"; do
+		line="$(awk -v f="$f" '$2 == f || $2 == "*" f { print; exit }' SHA256SUMS)"
+		[ -n "$line" ] || exit 1
+		printf '%s\n' "$line" >> sums
+	  done
+	  if command -v sha256sum >/dev/null 2>&1; then sha256sum -c sums >/dev/null 2>&1
+	  else shasum -a 256 -c sums >/dev/null 2>&1; fi )
+}
 if [ -n "$LOCAL" ]; then
 	cp "$LOCAL/$BIN_NAME" "$TMP/$BIN_NAME" || die "$LOCAL/$BIN_NAME not found"
 	cp "$LOCAL/openvibe-link-plugins.tar.gz" "$TMP/" || die "$LOCAL/openvibe-link-plugins.tar.gz not found"
+	cp "$LOCAL/SHA256SUMS" "$TMP/SHA256SUMS" || die "$LOCAL/SHA256SUMS not found: an offline install needs the release's SHA256SUMS beside its files"
+	sums_ok "$BIN_NAME" openvibe-link-plugins.tar.gz || die "$LOCAL: $BIN_NAME or the plugin bundle is missing from SHA256SUMS or does not match it: refusing to install"
 else
 	if [ "$TAG" = latest ]; then
 		BASE="${OPENVIBE_LINK_BASE:-$REPO_URL/releases/latest/download}"
@@ -1685,10 +1702,7 @@ else
 	fetch "$BASE/$BIN_NAME" "$TMP/$BIN_NAME" || die "download failed: $BASE/$BIN_NAME"
 	fetch "$BASE/openvibe-link-plugins.tar.gz" "$TMP/openvibe-link-plugins.tar.gz" || die "download failed: plugin bundle"
 	fetch "$BASE/SHA256SUMS" "$TMP/SHA256SUMS" || die "download failed: SHA256SUMS"
-	( cd "$TMP"
-	  grep -E " ($BIN_NAME|openvibe-link-plugins\.tar\.gz)\$" SHA256SUMS > sums || die "no checksums for $BIN_NAME"
-	  if command -v sha256sum >/dev/null 2>&1; then sha256sum -c sums >/dev/null
-	  else shasum -a 256 -c sums >/dev/null; fi ) || die "checksum mismatch: refusing to install"
+	sums_ok "$BIN_NAME" openvibe-link-plugins.tar.gz || die "checksum missing or mismatched for $BIN_NAME or the plugin bundle: refusing to install"
 fi
 
 # ---- binary ----
@@ -1701,11 +1715,13 @@ if [ "$OS" = linux ] && { [ "$ARCH" = amd64 ] || [ "$ARCH" = arm64 ]; }; then
 	DESK_NAME="ov-desk-linux-$ARCH"
 	desk_ok=""
 	if [ -n "$LOCAL" ]; then
-		[ -s "$LOCAL/$DESK_NAME" ] && cp "$LOCAL/$DESK_NAME" "$TMP/$DESK_NAME" && desk_ok=1
-	elif fetch "$BASE/$DESK_NAME" "$TMP/$DESK_NAME" 2>/dev/null; then
-		( cd "$TMP"
-		  grep -E " $DESK_NAME\$" SHA256SUMS > desk-sums &&
-		  if command -v sha256sum >/dev/null 2>&1; then sha256sum -c desk-sums >/dev/null; else shasum -a 256 -c desk-sums >/dev/null; fi ) && desk_ok=1
+		[ -s "$LOCAL/$DESK_NAME" ] && cp "$LOCAL/$DESK_NAME" "$TMP/$DESK_NAME"
+	else
+		fetch "$BASE/$DESK_NAME" "$TMP/$DESK_NAME" 2>/dev/null || rm -f "$TMP/$DESK_NAME"
+	fi
+	if [ -s "$TMP/$DESK_NAME" ]; then
+		if sums_ok "$DESK_NAME"; then desk_ok=1
+		else say "warning: $DESK_NAME is missing from SHA256SUMS or does not match it: not installed (the Go helper stays)"; fi
 	fi
 	if [ -n "$desk_ok" ]; then
 		$SUDO install -m 0755 "$TMP/$DESK_NAME" "$BIN_DIR/ov-desk"
