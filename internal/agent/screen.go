@@ -168,6 +168,13 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 		n.dedup.Complete(entry, r)
 		n.send(r)
 		return
+	case "features":
+		// The caller's Link asks this before a start that names a desk (screenDeskSupported): this target streams the
+		// desk named. An older one answers "action is start or stop" and drops the desk, so it is never sent one.
+		r := protocol.AckData{ID: c.ID, LatencyMS: mono.Since(received).Milliseconds(), Data: json.RawMessage(`{"features":["desk"]}`)}
+		n.dedup.Complete(entry, r)
+		n.send(r)
+		return
 	case "start":
 	default:
 		nack(protocol.FaultBadValue, "action is start or stop")

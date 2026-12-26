@@ -166,6 +166,64 @@ func TestScreenStreamShowsTheDeskItNamesAsTheDetailsSay(t *testing.T) {
 	dataOf(t, e.computerCmd("d4", protocol.KindScreenStream, map[string]any{"action": "stop"}, 10*time.Second))
 }
 
+// An older target drops a screen_stream's desk and streams its owner's own screen (origin/main before plan item 13), so
+// the caller's Link sends a start that names a desk only after the target said it streams the desk named. This target
+// says so; an older one answers the question with "action is start or stop" and is never sent the start.
+func TestScreenStreamNamedDeskStartNeedsTheTargetsYes(t *testing.T) {
+	e := startScreenNode(t, "observe")
+	answered := e.computerCmd("f1", protocol.KindScreenStream, map[string]any{"action": "features"}, 10*time.Second)
+	if d := dataOf(t, answered); !strings.Contains(string(mustJSON(d["features"])), `"desk"`) {
+		t.Fatalf("this target does not say it streams the desk named: %+v", d)
+	}
+	// What the caller's machine_use gets back through the relay from this target (relayAnswerBody, then relayUse).
+	body, err := relayAnswerBody("mrl_probe", answered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reply relayReply
+	if err := json.Unmarshal(body, &reply); err != nil || !reply.OK {
+		t.Fatalf("relay reply: %s %v", body, err)
+	}
+	current := responseJSON(map[string]any{"id": "mrl_probe", "machine": "lnk_target", "scope": "screen", "result": publicJSON(reply.Data)})
+	older := localctl.Response{Error: "action is start or stop"} // origin/main's screenCommand for any action but start or stop
+
+	private := json.RawMessage(`{"action":"start","desk":"private","whip_url":"https://live.example/whip","publish_key":"k"}`)
+	for _, c := range []struct {
+		name   string
+		data   json.RawMessage
+		target localctl.Response
+		asked  bool
+		ok     bool
+	}{
+		{"a current target", private, current, true, true},
+		{"an older target", private, older, true, false},
+		{"a target that answers without saying so", private, responseJSON(map[string]any{"result": map[string]any{"data": map[string]any{}}}), true, false},
+		{"a desk in another letter case to an older target", json.RawMessage(`{"action":"start","Desk":"desk-a","whip_url":"https://live.example/whip","publish_key":"k"}`), older, true, false},
+		{"a desk that is no string", json.RawMessage(`{"action":"start","desk":7}`), older, true, false},
+		{"no desk", json.RawMessage(`{"action":"start","whip_url":"https://live.example/whip","publish_key":"k"}`), older, false, true},
+		{"desk main", json.RawMessage(`{"action":"start","desk":"main","whip_url":"https://live.example/whip","publish_key":"k"}`), older, false, true},
+		{"a stop", json.RawMessage(`{"action":"stop"}`), older, false, true},
+	} {
+		var asked []string
+		err := screenDeskSupported(c.data, func(data json.RawMessage) localctl.Response {
+			asked = append(asked, string(data))
+			return c.target
+		})
+		if (err == nil) != c.ok {
+			t.Fatalf("%s: %v, want ok %v", c.name, err, c.ok)
+		}
+		if c.asked != (len(asked) == 1) || len(asked) > 1 || (c.asked && asked[0] != string(screenStreamProbe)) {
+			t.Fatalf("%s: asked %q; only the question may reach the target, never the start", c.name, asked)
+		}
+		if err != nil && !strings.Contains(err.Error(), "nothing was started") {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+	}
+	if st := e.node.Status().Screen.State; st != video.StateOff {
+		t.Fatalf("the question put the screen live: %q", st)
+	}
+}
+
 // A screen_stream or desk.stream start that arrives after its deadline is refused as expired before the plugin or
 // OpenVibe.Live sees it (plan item 13): it used to be handed on before the deadline was looked at, so a start Bot had
 // given up on still put the screen live. What only ends or hides a stream still runs late: a stop, a curtain raised.

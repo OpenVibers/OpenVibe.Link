@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -427,6 +428,72 @@ func (n *Agent) machineUse(raw json.RawMessage) localctl.Response {
 			return localctl.Response{Error: err.Error()}
 		}
 	}
+	if args.Scope == "screen" && args.Action == protocol.KindScreenStream {
+		probe := func(data json.RawMessage) localctl.Response {
+			return n.relayUse(args.Machine, args.Scope, args.Action, data, level)
+		}
+		if err := screenDeskSupported(args.Data, probe); err != nil {
+			return localctl.Response{Error: err.Error()}
+		}
+	}
+	return n.relayUse(args.Machine, args.Scope, args.Action, args.Data, level)
+}
+
+// screenStreamProbe is what the caller asks the target before a screen_stream that names a desk: a target that streams
+// the desk named answers {"features":["desk"]}. A Link from before that answers "action is start or stop" (or has no
+// screen_stream at all), so the answer is a positive yes, never a silence read as one.
+var screenStreamProbe = json.RawMessage(`{"action":"features"}`)
+
+// screenDeskSupported refuses a screen_stream that names a desk other than main unless the target says first that it
+// streams the desk named. A Link from before plan item 13 drops the desk and streams its owner's own screen instead:
+// the caller asked for a private desk and would publish the person's screen. Nothing is asked for data that names no
+// desk (main, the person's own screen, is what every target streams). desk is matched in any letter case, as an older
+// target's encoding/json would match "action" in any case; this target refuses a "Desk" itself (unknownFields).
+func screenDeskSupported(data json.RawMessage, ask func(json.RawMessage) localctl.Response) error {
+	if !screenStreamNamesDesk(data) {
+		return nil
+	}
+	answer := ask(screenStreamProbe)
+	if !answer.OK {
+		return fmt.Errorf("the target did not confirm it streams the desk named (%s); nothing was started: update the target's Link", answer.Error)
+	}
+	var got struct {
+		Result struct {
+			Data struct {
+				Features []string `json:"features"`
+			} `json:"data"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(answer.Data, &got) == nil && slices.Contains(got.Result.Data.Features, "desk") {
+		return nil
+	}
+	return errors.New("the target did not confirm it streams the desk named; nothing was started: update the target's Link")
+}
+
+// screenStreamNamesDesk: the data carries a desk (in any letter case) other than main, the person's own screen.
+func screenStreamNamesDesk(data json.RawMessage) bool {
+	var object map[string]json.RawMessage
+	if json.Unmarshal(data, &object) != nil {
+		return false
+	}
+	for key, value := range object {
+		if !strings.EqualFold(key, "desk") {
+			continue
+		}
+		var desk string
+		if json.Unmarshal(value, &desk) != nil || (desk != "" && desk != "main") {
+			return true
+		}
+	}
+	return false
+}
+
+// relayUse runs one operation on another machine through Bot's relay, under this machine's grant for the scope.
+func (n *Agent) relayUse(machine, scope, action string, data json.RawMessage, level string) localctl.Response {
+	args := struct {
+		Machine, Scope, Action string
+		Data                   json.RawMessage
+	}{machine, scope, action, data}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	grants, err := n.accessClient.Grants(ctx)
 	cancel()
@@ -841,10 +908,11 @@ func (n *Agent) dispatchRelay(session *machineRelay, scope string, request relay
 			return true, nil, errors.New("invalid command data")
 		}
 		value := request.Data
-		if scope == "computer" || scope == "desk" {
+		if scope == "computer" || (scope == "desk" && request.Action == protocol.KindDesk) {
 			// A Link from before plan item 13 also leaves the level in the data; the plugin would refuse it there. The
-			// desk scope's details offered a level too (machine_use_details@4) that nothing checked: a desk start that
-			// followed them must still be asked for, not refused for a field the caller was told to send.
+			// desk action's details offered a level too (machine_use_details@4) that nothing checked: a desk start that
+			// followed them must still be asked for, not refused for a field the caller was told to send. desk.stream
+			// was never offered a level: a level in it is refused relayed as it is sent directly (unknownFields).
 			value = withoutRelayLevel(value)
 		}
 		n.mu.Lock()

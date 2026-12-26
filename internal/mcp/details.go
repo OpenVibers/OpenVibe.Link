@@ -442,6 +442,7 @@ var details = map[string]map[string]Detail{
 				"the target's screen switch must be on, for stop too",
 				"start: the target's live screen (allow_screen_stream) must be on and a capture tool present; " + stopPolicy,
 				"start streams the desk named: main (the default) is the target's own screen, its owner's; private or desk-<name> is that desk only, never the owner's screen, and needs the target's desks (allow_desk) and the desk running: a desk that does not run is refused (not_ready)",
+				"start that names a desk other than main: the caller's Link first asks the target whether it streams the desk named and sends the start only on its yes; a target that does not say so (an older Link drops the desk and would stream its owner's own screen) is refused before anything starts",
 				"start has no level check: it runs at every level, observe included, without asking the target's owner; the target shows a desktop notice that its screen is live when its notices are on",
 				"start publishes to whip_url, which must be https: the target does not check whose endpoint it is",
 				"one screen stream at a time: a start replaces the one running, the owner's own included",
