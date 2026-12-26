@@ -9,6 +9,7 @@ import (
 	"image/jpeg"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -23,8 +24,9 @@ import (
 )
 
 // startScreenNode runs the real computer plugin with a fake `grim` (a Wayland session) that copies a real JPEG to the
-// file it is given, so the screen stream has frames without a display; video may use loopback.
-func startScreenNode(t *testing.T, level string) *env {
+// file it is given, so the screen stream has frames without a display; video may use loopback. more changes the
+// plugin's configuration after that.
+func startScreenNode(t *testing.T, level string, more ...func(*config.PluginConfig)) *env {
 	t.Helper()
 	bin := t.TempDir()
 	pic := filepath.Join(bin, "screen.jpg")
@@ -52,6 +54,9 @@ func startScreenNode(t *testing.T, level string) *env {
 		pc.Env["WAYLAND_DISPLAY"] = "wayland-test"
 		pc.Config["notify"] = false
 		o.VideoLoopback = true
+		for _, f := range more {
+			f(pc)
+		}
 	})
 	return e
 }
@@ -229,6 +234,51 @@ func TestScreenStreamNamedDeskStartNeedsTheTargetsYes(t *testing.T) {
 	if st := e.node.Status().Screen.State; st != video.StateOff {
 		t.Fatalf("the question put the screen live: %q", st)
 	}
+}
+
+// olderScreenPlugin is the computer plugin's screen_stream as it was before plan item 13 (cca8109, installed on its
+// own beside a current Link): it drops the desk, captures the person's own screen and says nothing of a desk.
+const olderScreenPlugin = `import sys
+import openvibe_computer as oc
+from openvibe_computer.link_egress import LinkComputer
+from openvibe_plugin import run
+current = oc.Computer._screen_stream
+def older(self, v, env=None, desk=None, page=False):
+    out = current(self, v)
+    if isinstance(out, dict):
+        out.pop("desk", None)
+    return out
+oc.Computer._screen_stream = older
+oc.Computer._desk_env = lambda self, v: None
+sys.exit(run(LinkComputer()))
+`
+
+// The target says it streams the desk named whatever plugin it runs, so the core publishes a desk's live screen only
+// once the plugin's answer names that desk (plan item 13). An older plugin answers a private desk's start with the
+// person's own screen: it is refused before anything reaches OpenVibe.Live, and the plugin is told to stop.
+func TestScreenStreamPublishesADeskOnlyWhenThePluginNamesIt(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	e := startScreenNode(t, "observe", func(pc *config.PluginConfig) {
+		pc.Command = []string{py, "-c", olderScreenPlugin}
+	})
+	whip, url := screenWHIP(t)
+	for _, desk := range []string{"private", "desk-a"} {
+		r := e.computerCmd("older-"+desk, protocol.KindScreenStream, map[string]any{"action": "start", "desk": desk, "whip_url": url, "publish_key": "ork_screen_test_key", "seconds": 30}, 20*time.Second)
+		if n := nackOf(t, r); n.FaultCode != protocol.FaultUnsupported || !strings.Contains(n.Message, "nothing was published") || !strings.Contains(n.Message, desk) {
+			t.Fatalf("an older plugin's answer to a %s start: %+v", desk, n)
+		}
+		if st := e.node.Status().Screen.State; st != video.StateOff || whip.Packets.Load() != 0 {
+			t.Fatalf("the person's own screen went live for desk %s: %q, %d packets", desk, st, whip.Packets.Load())
+		}
+	}
+	// The same plugin still streams the person's own screen when that is what was asked for.
+	if d := dataOf(t, e.computerCmd("older-main", protocol.KindScreenStream, map[string]any{"action": "start", "whip_url": url, "publish_key": "ork_screen_test_key", "seconds": 30}, 20*time.Second)); d["streaming"] != true {
+		t.Fatalf("main: %+v", d)
+	}
+	dataOf(t, e.computerCmd("older-stop", protocol.KindScreenStream, map[string]any{"action": "stop"}, 10*time.Second))
 }
 
 // A screen_stream or desk.stream start that arrives after its deadline is refused as expired before the plugin or

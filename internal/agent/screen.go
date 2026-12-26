@@ -172,7 +172,9 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 		return
 	case "features":
 		// The caller's Link asks this before a start that names a desk (screenDeskSupported): this target streams the
-		// desk named. An older one answers "action is start or stop" and drops the desk, so it is never sent one.
+		// desk named. An older one answers "action is start or stop" and drops the desk, so it is never sent one. The
+		// yes holds whatever computer plugin runs here: a start is published only once the plugin's answer names the
+		// desk asked for (an older plugin drops it and captures the person's own screen), else it is refused.
 		r := protocol.AckData{ID: c.ID, LatencyMS: mono.Since(received).Milliseconds(), Data: json.RawMessage(`{"features":["desk"]}`)}
 		n.dedup.Complete(entry, r)
 		n.send(r)
@@ -222,12 +224,24 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 	go func() {
 		r := wait()
 		var msg protocol.Message
+		var got struct {
+			SID    string        `json:"sid"`
+			Native *screenNative `json:"native"`
+			Desk   string        `json:"desk"`
+		}
 		if r.OK {
-			var got struct {
-				SID    string        `json:"sid"`
-				Native *screenNative `json:"native"`
-			}
 			_ = json.Unmarshal(r.Data, &got)
+		}
+		if desk, ok := start["desk"].(string); r.OK && ok && got.Desk != desk {
+			// A computer plugin from before plan item 13 (installed on its own) drops the desk and captures the
+			// person's own screen: it is published only when the plugin says it captures the desk asked for. The
+			// plugin is told to stop the capture it began; nothing reached OpenVibe.Live.
+			stop := p.Begin(n.ctx, c.ID+":stop", protocol.KindScreenStream, json.RawMessage(`{"action":"stop"}`), 5000)
+			go stop()
+			r = plugins.Reply{FaultCode: protocol.FaultUnsupported, Message: "the computer plugin on this machine did not say it streams " + desk +
+				" (an older plugin streams the person's own screen instead); nothing was published: update the computer plugin"}
+		}
+		if r.OK {
 			var src video.Source
 			var native *video.NativePublisher
 			if argv, env, err := got.Native.command(ScreenNativeFPS, n.opt.Config.Screen); err == nil {

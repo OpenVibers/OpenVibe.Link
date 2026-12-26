@@ -23,8 +23,14 @@ func (s socketMCP) Call(name string, args json.RawMessage) (json.RawMessage, err
 	if name == "agent_ask" || name == "machine_use" {
 		timeout = 125 * time.Second
 	}
-	r, err := localctl.Call(s.path, localctl.Request{Cmd: localctl.CmdMCP, ID: name, Agent: s.agent, Data: args}, timeout)
+	// A screen_stream start that names a desk goes under a name a running Link from before plan item 13 refuses: that
+	// Link would relay it without asking the target, and an older target streams its owner's own screen instead.
+	tool := mcp.SocketTool(name, args)
+	r, err := localctl.Call(s.path, localctl.Request{Cmd: localctl.CmdMCP, ID: tool, Agent: s.agent, Data: args}, timeout)
 	if err != nil {
+		if tool == mcp.MachineUseDesk && err.Error() == "unknown MCP tool" {
+			return nil, errors.New("the running Link on this machine is older than this command and cannot ask the target whether it streams the desk named; nothing was started: restart the running Link so it runs this version")
+		}
 		return nil, err
 	}
 	if len(r.Data) == 0 {

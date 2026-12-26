@@ -18,6 +18,7 @@ import (
 	"github.com/OpenVibers/OpenVibe.Link/internal/fakenetwork"
 	"github.com/OpenVibers/OpenVibe.Link/internal/link"
 	"github.com/OpenVibers/OpenVibe.Link/internal/localctl"
+	"github.com/OpenVibers/OpenVibe.Link/internal/mcp"
 	"github.com/OpenVibers/OpenVibe.Link/internal/plugins"
 	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
 	"github.com/OpenVibers/OpenVibe.Link/internal/video"
@@ -250,6 +251,24 @@ func TestComputerRelayLevelNeverReachesThePlugin(t *testing.T) {
 	}
 	if len(screenSent) != 2 || string(screenSent[0].Data) != string(screenStreamProbe) || !strings.Contains(string(screenSent[1].Data), `"desk":"private"`) {
 		t.Fatalf("screen relay frames %+v, want the question and then the start", screenSent)
+	}
+	// The MCP process sends that start as machine_use_desk, a name a running Link from before plan item 13 refuses
+	// (it would relay the start without the question). This Link runs it as machine_use: the question goes first.
+	if result, err := call(ap, localctl.Request{Cmd: localctl.CmdMCP, ID: mcp.MachineUseDesk, Data: deskStart}); err == nil || strings.Contains(err.Error(), "unknown MCP tool") {
+		t.Fatalf("machine_use_desk: %s %v", result, err)
+	}
+	screenSent = nil
+	for _, f := range aconn.Frames() {
+		if frame, ok := f.Msg.(protocol.RelayFrame); ok && frame.Scope == "screen" {
+			var body relayRequest
+			if json.Unmarshal(frame.Body, &body) != nil {
+				t.Fatalf("relay body: %s", frame.Body)
+			}
+			screenSent = append(screenSent, body)
+		}
+	}
+	if len(screenSent) != 4 || string(screenSent[2].Data) != string(screenStreamProbe) || !strings.Contains(string(screenSent[3].Data), `"desk":"private"`) {
+		t.Fatalf("screen relay frames for machine_use_desk %+v, want the question and then the start", screenSent[2:])
 	}
 	if st := b.Status().Screen.State; st != video.StateOff {
 		t.Fatalf("the target's own screen went live: %q", st)
