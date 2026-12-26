@@ -178,7 +178,7 @@ type Agent struct {
 	panelFirst      *panelFirstRun
 	panelClipboard  bool
 	panelAutoAccept bool
-	activity        []panel.Activity
+	activity        []activityLine
 	// codes is what the Codes worker ran here today; codesAgents caches the coding-agent CLIs the window shows.
 	codes       *codesTaskState
 	codesAgents codesAgentsCache

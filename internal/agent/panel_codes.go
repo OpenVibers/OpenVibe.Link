@@ -309,16 +309,12 @@ func (s *codesTaskState) accepted(j protocol.Job) {
 		return
 	}
 	var args struct {
-		TaskID string `json:"task_id"`
 		Prompt string `json:"prompt"`
 		Folder string `json:"folder"`
 		Agent  string `json:"agent"`
 	}
 	_ = json.Unmarshal(j.Args, &args)
-	id := j.ID
-	if codesContractTaskID.MatchString(args.TaskID) {
-		id = args.TaskID
-	}
+	id := codesTaskOf(j)
 	now := time.Now().UTC()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -391,12 +387,33 @@ func (s *codesTaskState) list() []panel.CodesTask {
 	for _, t := range s.tasks {
 		ct := panel.CodesTask{ID: t.ID, Title: t.Title, Folder: shortHome(t.Folder, s.home), Agent: t.Agent,
 			State: t.State, StartedAt: t.StartedAt}
-		if strings.HasPrefix(t.ID, "tsk_") {
-			ct.URL = codesURL + url.PathEscape(t.ID)
-		}
+		ct.URL = codesTaskPage(t.ID)
 		out = append(out, ct)
 	}
 	return out
+}
+
+// codesTaskOf is the task a Codes job runs: the task Codes named, or the job's own id; "" for a job that is not Codes'.
+func codesTaskOf(j protocol.Job) string {
+	if !codesJob(j) {
+		return ""
+	}
+	var args struct {
+		TaskID string `json:"task_id"`
+	}
+	_ = json.Unmarshal(j.Args, &args)
+	if codesContractTaskID.MatchString(args.TaskID) {
+		return args.TaskID
+	}
+	return j.ID
+}
+
+// codesTaskPage is a task's page on OpenVibe.Codes; only a task Codes named (tsk_…) has one.
+func codesTaskPage(id string) string {
+	if strings.HasPrefix(id, "tsk_") {
+		return codesURL + url.PathEscape(id)
+	}
+	return ""
 }
 
 func (s *codesTaskState) findLocked(id string) *codesTaskRecord {

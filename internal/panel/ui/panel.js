@@ -163,7 +163,20 @@
 
         var act = Array.isArray(s.activity) ? s.activity.slice(0, 30) : [];
         $('[data-lk-activity]').replaceChildren.apply($('[data-lk-activity]'), act.map(function (a) {
-            var li = el('li'); var t = el('time', '', hhmm(a.at)); t.setAttribute('datetime', a.at || ''); li.append(t, el('span', '', a.text || '')); return li;
+            var li = el('li'); var t = el('time', '', hhmm(a.at)); t.setAttribute('datetime', a.at || ''); li.append(t, el('span', '', a.text || ''));
+            // An accepted job's receipt: Watch opens its Codes task, Stop (while it runs) is the Running list's stop.
+            var acts = el('span', 'lk-act-links');
+            if (a.watch && /^https:\/\/openvibe\.codes\//.test(a.watch)) {
+                var w = el('a', 'lk-btn', 'Watch'); w.href = a.watch; w.target = '_blank'; w.rel = 'noopener'; w.setAttribute('aria-label', 'Watch this job');
+                acts.append(w);
+            }
+            if (a.stop) {
+                var stop = el('button', 'lk-btn is-stop', 'Stop'); stop.type = 'button'; stop.setAttribute('aria-label', 'Stop this job');
+                stop.addEventListener('click', function () { stop.disabled = true; send('running/' + encodeURIComponent(a.stop) + '/stop').catch(function () { stop.disabled = false; }); });
+                acts.append(stop);
+            }
+            if (acts.childNodes.length) li.append(acts);
+            return li;
         }));
         $('[data-lk-activity-none]').hidden = act.length > 0;
 
