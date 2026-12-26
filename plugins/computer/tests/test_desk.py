@@ -69,7 +69,8 @@ class FakeProc:
 
 
 class DeskModuleTest(unittest.TestCase):
-    def make(self, have=("Xvfb", "dbus-daemon", "metacity"), displays=range(90, 100), bus_address=None, break_wm=False):
+    def make(self, have=("Xvfb", "dbus-daemon", "metacity"), displays=range(90, 100), bus_address=None, break_wm=False,
+             **kw):
         self.started = []
         sockets = set()
 
@@ -85,7 +86,8 @@ class DeskModuleTest(unittest.TestCase):
                 p.stdout = io.StringIO(bus_address(address) + "\n")
             return p
         desk = PrivateDesk(which=lambda n: "/usr/bin/" + n if n in have else None, popen=popen, sleep=lambda s: None,
-                           exists=lambda path: path in sockets, base_env=HOST_SESSION, displays=displays)
+                           exists=lambda path: path in sockets, base_env=HOST_SESSION, displays=displays,
+                           **{"wm_ready": lambda n: True, **kw})
         desk._kill = lambda proc: setattr(proc, "code", -15)
         self.addCleanup(desk.stop)
         return desk
@@ -126,6 +128,46 @@ class DeskModuleTest(unittest.TestCase):
         st = desk.start()
         self.assertIsNone(st["window_manager"])
         self.assertEqual(desk.env()["DBUS_SESSION_BUS_ADDRESS"], "disabled:", "no host discovery when the desk has no bus")
+
+    def test_a_start_returns_once_its_window_manager_takes_windows(self):
+        # A desk handed out before its window manager read events: openbox (Ubuntu 24.04) never managed about one in
+        # four windows mapped in its first milliseconds, and the native fixture's covered run never drew. The start now
+        # waits until the window manager takes windows.
+        asked = []
+
+        def wm_ready(n):
+            asked.append((n, [os.path.basename(p.argv[0]) for p in self.started]))
+            return len(asked) == 3
+        st = self.make(wm_ready=wm_ready).start()
+        self.assertEqual(st["window_manager"], "metacity")
+        self.assertEqual(asked, [(90, ["Xvfb", "dbus-daemon", "metacity"])] * 3,
+                         "asked about its own display, after the window manager started, until it said so")
+
+    def test_a_window_manager_that_never_says_so_costs_a_bounded_wait_not_the_start(self):
+        from openvibe_computer import desk as desk_module
+        now = [0.0]
+        never = self.make(wm_ready=lambda n: False, clock=lambda: now[0])
+        never.sleep = lambda s: now.__setitem__(0, now[0] + s)
+        self.assertTrue(never.start()["running"])
+        self.assertGreaterEqual(now[0], desk_module.WM_READY_S)
+        self.assertLess(now[0], desk_module.WM_READY_S + 1)
+        never.stop()
+        asked = []
+        ended = self.make(wm_ready=lambda n: asked.append(n) or False)
+        real_popen = ended.popen
+
+        def popen(argv, **kw):
+            p = real_popen(argv, **kw)
+            if argv[0] == "metacity":
+                p.code = 1   # the window manager ended as it started
+            return p
+        ended.popen = popen
+        self.assertTrue(ended.start()["running"])
+        self.assertEqual(asked, [], "a window manager that ended is not waited for")
+        ended.stop()
+        self.make(have=("Xvfb", "dbus-daemon"), wm_ready=lambda n: self.fail("no window manager: nothing to wait for")).start()
+        with mock.patch("ctypes.CDLL", side_effect=OSError("no libX11")):
+            self.assertTrue(desk_module._wm_ready(90), "nothing to ask with: never a wait")
 
     def test_rejects_foreign_bus_and_cleans_up_start_failure(self):
         for publish in (lambda _: "tcp:host=fixture-only.invalid", lambda _: "unix:path=/fixture/host/bus",
@@ -406,16 +448,29 @@ class DeskPluginTest(unittest.TestCase):
         r = reply(self.out, self.cmd("input", {"action": "click", "x": 50, "y": 50, "width": 100, "height": 100, "desk": "private"}))
         self.assertEqual(r["op"], "ack")
         argv, env = self.calls[-1]
-        self.assertEqual(argv, ["xdotool", "mousemove", "--sync", "500", "250", "click", "1"], "scaled to the desk's own 1000×500")
+        self.assertEqual(argv, ["xdotool", "mousemove", "500", "250", "click", "1"], "scaled to the desk's own 1000×500")
         self.assertEqual(env["DISPLAY"], ":91", "on the desk, never the owner's :0")
         r = reply(self.out, self.cmd("input", {"action": "click", "x": 50, "y": 50, "width": 100, "height": 100}))
         argv, env = self.calls[-1]
-        self.assertEqual(argv[3:5], ["1000", "500"], "desk main is the owner's 2000×1000 screen")
+        self.assertEqual(argv[2:4], ["1000", "500"], "desk main is the owner's 2000×1000 screen")
         self.assertIsNone(env)
         r = reply(self.out, self.cmd("screen", {"desk": "neighbour"}))
         self.assertEqual(r["fault_code"], "bad_value")
         r = reply(self.out, self.cmd("desk", {"action": "stop"}))
         self.assertEqual(r["data"], {"running": False, "stopped": True, "desk": "private"})
+
+    def test_a_running_desk_comes_back_only_at_its_own_size(self):
+        self.boot("trusted")
+        r = reply(self.out, self.cmd("desk", {"action": "start", "width": 1000, "height": 500}))
+        self.assertEqual((r["op"], r["data"]["width"]), ("ack", 1000))
+        r = reply(self.out, self.cmd("desk", {"action": "start", "width": 1000, "height": 500}))
+        self.assertEqual(r["op"], "ack", "the same size takes the running desk")
+        r = reply(self.out, self.cmd("desk", {"action": "start"}))
+        self.assertEqual((r["op"], r["data"]["height"]), ("ack", 500), "no size takes the desk as it runs")
+        r = reply(self.out, self.cmd("desk", {"action": "start", "height": 800}))
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_ready"))
+        self.assertIn("already runs at 1000x500", r["message"])
+        self.assertTrue(self.desk.on, "the running desk is left as it was")
 
     @unittest.skipIf(os.name == "nt", "Unix socket paths: desks run on Linux and macOS")
     def test_a_desk_temp_folder_fits_chromes_socket(self):
@@ -594,12 +649,42 @@ class DeskPluginTest(unittest.TestCase):
         self.plugin.stop()
         self.assertFalse(made[1].alive())
 
+    def test_a_browser_desk_refuses_an_unknown_key_before_approval(self):
+        # A page presses only the keys it has. A name it has not ("Hello", "12", F20, hyper+s) is refused before the
+        # owner is asked, as on X11 and macOS, never approved and then refused; a key it has still asks first.
+        self.boot("ask", max_desks=1)
+        made = []
+
+        def factory(binary, profile, headless, env=None):
+            b = FakePageBrowser(binary, profile, headless, env)
+            made.append(b)
+            return b
+        self.plugin.browser_factory = factory
+        approvals = lambda: [m for m in self.out.msgs() if m.get("op") == "event" and m.get("name") == "approval"]
+        cid = self.cmd("desk", {"action": "start", "desk": "desk-a", "kind": "browser", "width": 1000, "height": 500})
+        if approvals():
+            self.plugin.on_approval(cid, True)
+        self.assertEqual(reply(self.out, cid)["op"], "ack")
+        asked = len(approvals())
+        for keys, code in [("Hello", "unsupported"), ("12", "unsupported"), ("F20", "unsupported"), ("hyper+s", "bad_value"),
+                           ("alt+alt+w", "bad_value"), ("cmd+meta+a", "bad_value")]:
+            r = reply(self.out, self.cmd("input", {"action": "key", "keys": keys, "desk": "desk-a"}))
+            self.assertEqual((r["op"], r["fault_code"]), ("nack", code), keys)
+        self.assertEqual(len(approvals()), asked, "refused before any approval")
+        self.assertEqual([c for b in made for c in b.calls if c[0] == "keys"], [], "nothing pressed")
+        cid = self.cmd("input", {"action": "key", "keys": "ctrl+Return", "desk": "desk-a"})
+        ev = self.out.wait_for(lambda m: m.get("op") == "event" and m.get("name") == "approval" and m.get("id") == cid)
+        self.assertIn("press ctrl+Return", ev["summary"])
+        self.plugin.on_approval(cid, True)
+        self.assertEqual(reply(self.out, cid)["op"], "ack")
+        self.assertEqual([c for b in made for c in b.calls if c[0] == "keys"], [("keys", "ctrl+Return")])
+
     def test_a_named_desk_scales_points_to_its_own_size(self):
         # A click on desk-a scales to desk-a's size, not to the private desk's (which may not even run).
         self.boot("trusted", max_desks=2)
         reply(self.out, self.cmd("desk", {"action": "start", "desk": "desk-a", "width": 1000, "height": 500}))
         reply(self.out, self.cmd("input", {"action": "click", "x": 50, "y": 50, "width": 100, "height": 100, "desk": "desk-a"}))
-        self.assertEqual(self.calls[-1][0][3:5], ["500", "250"])
+        self.assertEqual(self.calls[-1][0][2:4], ["500", "250"])
 
     def test_a_mac_runs_browser_desks(self):
         out = Out()

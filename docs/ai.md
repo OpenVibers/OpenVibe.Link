@@ -48,7 +48,7 @@ computer's models** for the machine on openvibe.link/machines.
 
 | key | default | meaning |
 |---|---|---|
-| `endpoint` | the first that answers above | the model server's OpenAI-compatible base, without `/v1` |
+| `endpoint` | the first that answers above | the model server's OpenAI-compatible base, without `/v1`; loopback, private or link-local only (a public host is refused before any connection) |
 | `models` | everything the server lists | the models you offer (a list) |
 | `max_tokens` | `2048` | the most one reply may be (at most 32768) |
 | `timeout_s` | `180` | how long one reply may take (at most 900) |
@@ -87,6 +87,31 @@ to the shared node and to people's own machines). Name them in the plugin's `ser
   Bot passes them on to OpenVibe.AI with the rest of the machine's status.
 - **Routing:** the `ai` command routes by model alias to that model's server; `models` narrows which of the ready ones
   are offered.
+- **You keep working (AW-03):** each `llama-server` starts under `nice -n 10`, so it and every thread it makes run
+  below the programs it shares a CPU group with, and its session group is lowered too (Linux's autogroup, where it is
+  on). There a model that answers while you work answers more slowly; your programs get the CPU first. A nice value
+  counts only inside its CPU group: with the cgroup cpu controller on (as systemd sets it up on the machine measured),
+  the installed service runs in `system.slice` and your desktop in `user.slice`, each slice gets an equal share, and
+  the model is **not** below your programs (measured below). Each running entry of `ai.serving` carries `nice`, the
+  value read from the system while it runs (never the one asked for), and `nice_scope`: `machine` when no CPU group
+  holds the server apart, so the nice counts against every program here, or `cgroup` when it counts only inside the
+  server's own group. This is the priority only: a model's memory and disk use are what **Fit** measures.
+
+  Measured by `plugins/ai/tests/test_attended.py`: a throwaway local model server (127.0.0.1 only) keeps 4 busy
+  workers while it answers your own request, and your own CPU work shares one core with them. Someone at the keyboard
+  pauses community requests, never your own; the answer carries a word only that run's local server knows; nothing
+  beyond loopback is asked.
+
+  | Platform | Where | You got, beside one model worker | Without this change |
+  |---|---|---|---|
+  | Linux x86_64 (Intel i7-10750H, 12 threads, kernel 7.0), 2026-12-22 | a test run already at nice 15 beside other work (the model held at 19) | 37% of the shared core vs 16% (2.4×) | 20% vs 20% (1.0×) |
+  | Linux x86_64 (Intel i7-10750H, 12 threads, kernel 7.0), 2026-12-23 | the plugin's `Served` and the person in two sibling cgroups (cpu controller on, both at nice 15, the model held at 19), as the installed service and your desktop are | 49% of the shared core, the model the rest (1.0×) | the same: a nice value does not cross CPU groups |
+
+  The test shares one CPU group between the person and the model; the second row is why that matters. Only the
+  platform above was measured. At nice 0 against 10 the scheduler's weights give about 9× inside one group; that is
+  arithmetic, not a measurement. `serve` runs llama.cpp's Linux builds only, so macOS and Windows have no served
+  model to measure; Linux arm64 was not measured. A model server you start yourself (`endpoint`) runs at the priority
+  you give it.
 
 ## Offer to the network
 
@@ -196,7 +221,12 @@ says `ai.embed: true`. OpenVibe.AI uses it to run embeddings on the shared node 
 `{"image": base64}` (a data URL is fine; at most 2 MB, 8 images per request) for a model that embeds images, such as CLIP.
 `extra_endpoints` (at most 4 bases) names more OpenAI-compatible servers on the machine, each answering the models it
 lists: Vision's CLIP server (`npm run clip-server` in OpenVibe.Vision, `http://127.0.0.1:7997`) beside Ollama gives
-`clip-vit-b-32`, and its requests go to it even while Ollama is down.
+`clip-vit-b-32`, and its requests go to it even while Ollama is down. Both `endpoint` and `extra_endpoints` must be on
+this machine's own network (loopback, private or link-local); a public address is refused before contact, never tried
+as an external fallback. Discovery, chat and embeddings never follow a redirect or proxy off an approved local server
+(a redirect is refused) while model/build downloads keep their separate provisioning transport. The whole config is
+validated before any setting or readiness changes, so a refused config leaves the accepted one in place. Turning on an
+own model never turns on the network offer, and the desktop/browser plugins have separate controls and permissions.
 
 ## Machine pools (Linux)
 
