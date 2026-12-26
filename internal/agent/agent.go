@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/access"
+	linkanalytics "github.com/OpenVibers/OpenVibe.Link/internal/analytics"
 	"github.com/OpenVibers/OpenVibe.Link/internal/codesrunner"
 	"github.com/OpenVibers/OpenVibe.Link/internal/config"
 	"github.com/OpenVibers/OpenVibe.Link/internal/connect"
@@ -77,12 +78,13 @@ type Options struct {
 
 // Agent is a running device agent.
 type Agent struct {
-	opt   Options
-	mic   *video.MicSource // the camera stream's microphone (video.audio), or nil
-	log   *slog.Logger
-	latch *safety.Latch
-	dedup *safety.Dedup
-	jobs  *jobs
+	opt       Options
+	mic       *video.MicSource // the camera stream's microphone (video.audio), or nil
+	log       *slog.Logger
+	analytics *linkanalytics.Reporter
+	latch     *safety.Latch
+	dedup     *safety.Dedup
+	jobs      *jobs
 	// worker runs function jobs; nil unless config.worker is enabled on Linux and its boot-time probe passed.
 	worker *worker.Worker
 	// fleet is what this machine's coding agents have left (Codes C9c): the Codes runner's own logins probe, sent
@@ -128,6 +130,11 @@ type Agent struct {
 	haltEpochs map[string]int64
 	allowed    map[string]bool
 	telemetry  map[string]map[string]any // per plugin, latest
+	// telemDown: plugins whose process is not running now (starting, down, stopped). Their last frame is kept for local
+	// checks (computerLevel) but is no longer sent or shown: it was measured by a process that is gone (AW-03).
+	// telemClear: how many more empty frames to send so Bot replaces the frame it holds when nothing else is left.
+	telemDown  map[string]bool
+	telemClear int
 	events     []protocol.Event
 	// Vibe by voice (contracts 0.214.0): the owner's setting from Bot's config, and which plugin asked each voice_ask
 	// still waiting for its answer.
@@ -194,6 +201,14 @@ type Agent struct {
 // ErrQuit is what Run returns after `openvibe-link quit`: every actuator stopped, nothing latched, the process may exit.
 var ErrQuit = errors.New("quit by its owner")
 
+// The command answer cache (dedup): every command's answer, its data included, is kept in memory so a resent id gets
+// the same answer and never runs twice. An answer older than commandAnswerTTL, or past the newest commandAnswersKept,
+// is dropped when the next command arrives.
+const (
+	commandAnswersKept = 4096
+	commandAnswerTTL   = 10 * time.Minute
+)
+
 // InputGuard is how long after an input command `approve` stays refused.
 const InputGuard = 2 * time.Second
 
@@ -245,9 +260,16 @@ func New(opt Options) (*Agent, error) {
 	if err != nil {
 		opt.Log.Error("latch", "err", err)
 	}
+	var reporter *linkanalytics.Reporter
+	if opt.Config != nil && opt.Config.Analytics.Enabled {
+		reporter, err = linkanalytics.NewReporter(opt.Config.Analytics, os.Getenv, opt.Log)
+		if err != nil {
+			opt.Log.Warn("analytics off: invalid configuration", "err", err)
+		}
+	}
 	panelOff, panelFirst := loadPanel(opt.Paths.StateDir, opt.Creds != nil)
 	panelClipboard, panelAutoAccept := loadPanelSettings(opt.Paths.StateDir)
-	n := &Agent{opt: opt, log: opt.Log, latch: latch, dedup: safety.NewDedup(4096, 10*time.Minute),
+	n := &Agent{opt: opt, log: opt.Log, analytics: reporter, latch: latch, dedup: safety.NewDedup(commandAnswersKept, commandAnswerTTL),
 		jobs: newJobs(nil), telemetry: map[string]map[string]any{}, telemMS: 500, approvals: map[string]Approval{}, inputs: map[string]bool{},
 		panelOff: panelOff, panelFirst: panelFirst, panelClipboard: panelClipboard, panelAutoAccept: panelAutoAccept, localAgents: loadLocalAgents(opt.Paths.StateDir), relayWaiting: map[string]chan relayReply{}, relayOpening: map[string]chan relayOpened{}, relaySessions: map[string]*machineRelay{}, relaySources: map[string]relaySource{}, agentResults: map[string]chan string{}, remoteJobs: map[string]string{}}
 	home, _ := os.UserHomeDir()
@@ -595,7 +617,10 @@ func (n *Agent) applyConfig(c protocol.Config) {
 		}
 	}
 	first := !n.configured
+	// The roles change with the flag that says they are this connection's: the window never shows the last
+	// connection's roles as current while the first status and the stop state go out.
 	n.configured = true
+	n.roles = append([]string(nil), c.Roles...)
 	n.mu.Unlock()
 	if first {
 		n.sendStatus()
@@ -615,7 +640,6 @@ func (n *Agent) applyConfig(c protocol.Config) {
 		"allowed", c.AllowedCommands, "estop_latched", c.EstopLatched)
 	n.mu.Lock()
 	n.voiceOn, n.callWord = c.Voice, c.CallWord
-	n.roles = append([]string(nil), c.Roles...)
 	n.mu.Unlock()
 	n.tellVoice(nil)
 	n.applyRoles(c.Roles)
@@ -1363,7 +1387,11 @@ func (n *Agent) output(o plugins.Output) {
 	switch o.Kind {
 	case plugins.OutTelemetry:
 		n.mu.Lock()
+		if n.telemetry == nil {
+			n.telemetry = map[string]map[string]any{}
+		}
 		n.telemetry[o.Plugin] = o.Data
+		delete(n.telemDown, o.Plugin)
 		n.mu.Unlock()
 	case plugins.OutEvent:
 		name, _ := o.Data["name"].(string)
@@ -1432,6 +1460,7 @@ func (n *Agent) output(o plugins.Output) {
 			n.log.Error("a plugin latched the local stop, but the latch could not be saved", "plugin", o.Plugin, "err", err)
 		}
 	case plugins.OutState:
+		n.retireTelemetry(o)
 		n.deskPluginState(o)
 		n.sendStatus()
 	case plugins.OutFault:
@@ -1440,30 +1469,82 @@ func (n *Agent) output(o plugins.Output) {
 	}
 }
 
+// telemClearFrames is how many empty frames follow a retired frame when no other plugin reports anything: Bot keeps a
+// machine's last frame until a new one comes and drops a sample that arrives inside its 2 Hz window, so one empty
+// frame could be lost and leave the retired sensors (an AI speed, a battery) shown as current.
+const telemClearFrames = 3
+
+// retireTelemetry: a plugin whose process is not running (starting again, down, stopped) no longer reports; the frame
+// its last process sent is not sent again or shown in status until the new process reports (AW-03: a speed measured
+// by a process that is gone is not the machine's current speed). Faulted is a running process and keeps its frame.
+func (n *Agent) retireTelemetry(o plugins.Output) {
+	state, _ := o.Data["state"].(string)
+	if state == plugins.StateReady || state == plugins.StateFaulted {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if _, had := n.telemetry[o.Plugin]; !had || n.telemDown[o.Plugin] {
+		return
+	}
+	if n.telemDown == nil {
+		n.telemDown = map[string]bool{}
+	}
+	n.telemDown[o.Plugin] = true
+	n.telemClear = telemClearFrames
+}
+
+// liveTelemetry is the latest frame of each plugin whose process is running; call with n.mu held.
+func (n *Agent) liveTelemetry() map[string]map[string]any {
+	if len(n.telemDown) == 0 {
+		return n.telemetry
+	}
+	live := make(map[string]map[string]any, len(n.telemetry))
+	for name, d := range n.telemetry {
+		if !n.telemDown[name] {
+			live[name] = d
+		}
+	}
+	return live
+}
+
 // flushTelemetry sends at most one telemetry frame per telemetry interval (≥ 500 ms: ≤ 2 Hz). Events go out at the
 // next 100 ms tick even inside the interval, so a cliff is not held back by the rate limit of sensor data.
 func (n *Agent) flushTelemetry(eventsOnly bool) {
+	if t, ok := n.telemetryFrame(eventsOnly); ok {
+		n.send(t)
+	}
+}
+
+// telemetryFrame is the frame flushTelemetry sends now, if any. A frame with no sensor data is sent only for events, or
+// right after a plugin's frame was retired (telemClear), so Bot replaces what it holds.
+func (n *Agent) telemetryFrame(eventsOnly bool) (protocol.Telemetry, bool) {
 	n.mu.Lock()
+	defer n.mu.Unlock()
 	due := time.Since(n.lastTelem) >= time.Duration(n.telemMS)*time.Millisecond
 	if !due && len(n.events) == 0 {
-		n.mu.Unlock()
-		return
+		return protocol.Telemetry{}, false
 	}
 	if eventsOnly && !due && time.Since(n.lastTelem) < 100*time.Millisecond {
-		n.mu.Unlock()
-		return
+		return protocol.Telemetry{}, false
 	}
 	t := protocol.Telemetry{Events: n.events}
 	n.events = nil
+	clear := false
 	if due {
-		t = mergeTelemetry(n.telemetry, t.Events)
+		t = mergeTelemetry(n.liveTelemetry(), t.Events)
 		n.lastTelem = time.Now()
+		if t.Battery != nil || t.Voltage != nil || len(t.Sensors) > 0 || t.RSSI != nil {
+			n.telemClear = 0
+		} else if n.telemClear > 0 {
+			n.telemClear--
+			clear = true
+		}
 	}
-	n.mu.Unlock()
-	if t.Battery == nil && t.Voltage == nil && len(t.Sensors) == 0 && t.RSSI == nil && len(t.Events) == 0 {
-		return
+	if !clear && t.Battery == nil && t.Voltage == nil && len(t.Sensors) == 0 && t.RSSI == nil && len(t.Events) == 0 {
+		return protocol.Telemetry{}, false
 	}
-	n.send(t)
+	return t, true
 }
 
 func mergeTelemetry(per map[string]map[string]any, events []protocol.Event) protocol.Telemetry {
@@ -1721,7 +1802,7 @@ func (n *Agent) Status() Status {
 	n.mu.Lock()
 	s.Limits = n.limits
 	s.Video.Source = n.videoSrc
-	s.Telemetry = mergeTelemetry(n.telemetry, nil)
+	s.Telemetry = mergeTelemetry(n.liveTelemetry(), nil)
 	s.Roles = append([]string(nil), n.roles...)
 	n.mu.Unlock()
 	if n.link != nil {

@@ -55,6 +55,7 @@ switch on any machine pause the whole pool; leaving the pool drops the link and 
 """
 
 import datetime
+import ipaddress
 import json
 import os
 import re
@@ -64,6 +65,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from openvibe_plugin import Deferred, Fault, Plugin
@@ -71,9 +73,12 @@ from openvibe_plugin import Deferred, Fault, Plugin
 from openvibe_ai import serve as served_models
 
 VERSION = "0.6.0"
+_LOCAL_NETWORKS = tuple(ipaddress.ip_network(n) for n in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10"))
 DEFAULT_ENDPOINTS = ("http://127.0.0.1:11434", "http://127.0.0.1:1234", "http://127.0.0.1:8080")
 MAX_REPLY_CHARS = 200 * 1024     # well inside the core's answer limit (512 KB)
 MAX_MESSAGES = 200
+# A speed is current for 15 minutes after the answer that measured it; older, it is no longer shown (AW-03).
+SPEED_FRESH_S = 15 * 60
 MAX_EMBED_INPUTS = 64         # bot.command@1 1.1.0 (contracts 0.448.0): an embedding request's texts
 MAX_EMBED_CHARS = 8192
 MAX_EMBED_IMAGES = 8          # plan 3.3b: an embedding item may be {"image": base64} (CLIP), at most 8 per request
@@ -173,6 +178,75 @@ def _int(v, name, lo, hi, default):
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         raise Fault("bad_value", "%s must be a number" % name)
     return int(max(lo, min(hi, v)))
+
+
+def _local_base(value, name):
+    """A model-server base URL on this machine's own network (loopback, private or link-local).
+
+    Own local inference is local-only: a public endpoint is refused before any connection, so a prompt
+    is never sent to a remote substitute. Hostnames other than localhost are refused here rather than
+    resolved (a DNS lookup could itself reach out); IP literals are checked directly.
+    """
+    if not isinstance(value, str) or len(value) > 2048 or not value.startswith(("http://", "https://")):
+        raise Fault("bad_value", "%s is the model server's http(s) base, for example http://127.0.0.1:11434" % name)
+    try:
+        host = urllib.parse.urlsplit(value).hostname
+    except ValueError:
+        host = None
+    if not host:
+        raise Fault("bad_value", "%s is the model server's http(s) base, for example http://127.0.0.1:11434" % name)
+    local = host.lower() == "localhost"
+    if not local:
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            ip = None
+        if ip is not None:
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+                ip = ip.ipv4_mapped
+            local = any(ip.version == net.version and ip in net for net in _LOCAL_NETWORKS)
+    if not local:
+        raise Fault("not_allowed", "%s must be on this machine's own network (loopback, private or link-local addresses); %s is never contacted" % (name, host))
+    return value.rstrip("/")
+
+
+def _local_request_url(req):
+    """The request URL must stay on an approved local address at the point of contact too."""
+    url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+    try:
+        _local_base(url, "model server request")
+    except Fault as e:
+        raise OSError(e.message)
+
+
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """A local model server answers its own request; a redirect is never followed to another (or remote) host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code,
+                                     "the model server answered a redirect; local transport refuses redirects", headers, fp)
+
+
+class _DefaultLocalOpener:
+    """The default model-server transport: no proxy environment, no redirects, a checked local URL on every call."""
+
+    def __init__(self):
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _RefuseRedirects())
+
+    def __call__(self, req, timeout=None):
+        _local_request_url(req)
+        return self._opener.open(req, timeout=timeout)
+
+
+class _LocalOnlyOpener:
+    """Wrap an injected opener for inference, still refusing any request that leaves the local network."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def __call__(self, req, timeout=None):
+        _local_request_url(req)
+        return self._inner(req, timeout=timeout)
 
 
 def _amount(v, name):
@@ -359,8 +433,11 @@ class Ai(Plugin):
     motion_kinds = frozenset()   # it moves nothing
 
     def __init__(self, opener=None, clock=time.monotonic, now=None, busy_probe=None):
-        self.opener = opener or urllib.request.urlopen
-        self.default_opener = self.opener
+        # Provisioning downloads use the raw opener (a model or llama.cpp build can be fetched from its public URL);
+        # inference never uses it: model-server discovery, chat and embeddings go through local-only transport.
+        self.default_opener = opener or urllib.request.urlopen
+        self.local_opener = _DefaultLocalOpener() if opener is None or opener is urllib.request.urlopen else _LocalOnlyOpener(opener)
+        self.opener = self.local_opener
         self.clock = clock
         self.now = now or (lambda: datetime.datetime.now(datetime.timezone.utc))
         # Injected in tests: returns (busy, reason). In production this reads GPU use, heavy processes and input idle.
@@ -380,9 +457,18 @@ class Ai(Plugin):
         self.cfg = {}
         self.reachable = False
         # How fast each model answers here, in tokens a second of its reply (an average that favours the latest
-        # answers), and the model that answered last: the telemetry Bot shows beside the machine's models.
+        # answers), when it was last measured (self.clock), the server that answered it, and the model that answered
+        # last: the telemetry Bot shows beside the machine's models. Only current observations are shown: a speed goes
+        # when it is older than SPEED_FRESH_S, when its model is no longer offered, its server stops answering or another
+        # server answers it now, and an answer that started before the server or the offered models changed is not
+        # counted (speed_generation). Answers are ordered by when they began (speed_seq): one that began before the
+        # model's last counted answer or failure is late and changes nothing (speed_seen).
         self.speed = {}
         self.last_model = None
+        self.speed_generation = 0
+        self.speed_state = None
+        self.speed_seq = 0
+        self.speed_seen = {}
         # What this machine served to the network, as sensors and for the /sell view: tokens counted by the local
         # server's usage, never the prompt or the answer.
         self.community = {"requests": 0, "tokens_in": 0, "tokens_out": 0}
@@ -399,13 +485,21 @@ class Ai(Plugin):
         # running, and what each one is doing while it is fetched and started (for describe).
         self.served = {}
         self.serve_state = {}
+        # What was measured of each model's fit (plan 243): alias → (the numbers, whether it fits), for describe.
+        self.serve_fit = {}
         self.serve_specs = ()
         self.serve_lock = threading.Lock()
+        # How room is measured (the disk, the memory free now, a server's resident memory); tests set their own.
+        self.disk_free, self.memory_free, self.resident = served_models.disk_free, served_models.memory_free, served_models.resident
 
     # ---- the model server -----------------------------------------------------------------------------------------
+    def _open(self, req, timeout):
+        _local_request_url(req)
+        return self.opener(req, timeout=timeout)
+
     def _get(self, url, timeout):
         req = urllib.request.Request(url, headers={"Accept": "application/json"})
-        with self.opener(req, timeout=timeout) as r:
+        with self._open(req, timeout=timeout) as r:
             return json.loads(r.read(1024 * 1024).decode("utf-8"))
 
     def _list_models(self, endpoint, timeout=3.0):
@@ -419,55 +513,151 @@ class Ai(Plugin):
             return None
         return [str(m.get("id")) for m in data if isinstance(m, dict) and m.get("id")][:100]
 
-    def _configure(self, config):
-        cfg = config or {}
-        self.cfg = cfg
-        self.max_tokens = _int(cfg.get("max_tokens"), "max_tokens", 1, 32768, 2048)
-        self.timeout_s = _int(cfg.get("timeout_s"), "timeout_s", 5, 900, 180)
-        if cfg.get("pool_directory"):
-            self._configure_pool(cfg)
-            return
-        if cfg.get("serve") is not None:
-            self._configure_serve(cfg)
-            return
-        endpoint = cfg.get("endpoint")
-        if endpoint is not None and (not isinstance(endpoint, str) or not endpoint.startswith(("http://", "https://"))):
-            raise Fault("bad_value", "endpoint is the model server's http(s) base, for example http://127.0.0.1:11434")
-        listed = None
-        self.reachable = False
-        for candidate in ([endpoint] if endpoint else DEFAULT_ENDPOINTS):
-            listed = self._list_models(candidate)
-            if listed is not None:
-                self.endpoint = candidate.rstrip("/")
-                self.reachable = True
-                break
+    def _configure(self, config, start=None, force_serve=False):
+        self._configure_mode(config, start=start, force_serve=force_serve)
+        self._settle_speed()
+
+    def _settle_speed(self):
+        """After a (re)configure: a change of server, reachability, offered models or the server any model is answered
+        by starts a new generation (an answer begun before it is late and not measured), and speeds of models that are
+        not answerable now, or were measured on another server than the one that answers them now, go."""
+        extra = getattr(self, "extra", {})
+        sources = {m: self._source_for(m) for m in self.models}
+        live = {m for m in self.models if self.reachable or m in extra}
+        state = (self.endpoint, self.reachable, tuple(sorted(sources.items())))
+        with self.lock:
+            if state != self.speed_state:
+                self.speed_state = state
+                self.speed_generation += 1
+            self.speed = {m: v for m, v in self.speed.items() if m in live and v[2] == sources[m]}
+            self.speed_seen = {m: n for m, n in self.speed_seen.items() if m in sources}
+            if self.last_model not in self.speed:
+                self.last_model = None
+
+    def _source_for(self, model):
+        """The server that answers this model now: a model this machine runs itself (its file and port), a pool's head,
+        or an http(s) server's base. A speed belongs to the server that measured it."""
+        running = self.served.get(model)
+        if running is not None and running.ready:
+            return ("served", str(running.spec.get("sha256")), str(running.endpoint))
+        if self.cfg.get("pool_directory"):
+            runtime = self.pool_runtime
+            return ("pool", str(runtime.doc.get("id")) if runtime else "", str(runtime.doc.get("head")) if runtime else "")
+        return ("server", str(self._endpoint_for(model) or ""))
+
+    def _begin_answer(self, model):
+        """What an answer is measured against: the generation, the server answering the model and the answer's place in
+        the order answers began."""
+        source = self._source_for(model)
+        with self.lock:
+            self.speed_seq += 1
+            return {"generation": self.speed_generation, "source": source, "seq": self.speed_seq}
+
+    def _current_speed(self):
+        """{model: tokens a second} measured within SPEED_FRESH_S; call with self.lock held."""
+        if not self.speed:
+            return {}
+        now = self.clock()
+        return {m: v[0] for m, v in self.speed.items() if 0 <= now - v[1] <= SPEED_FRESH_S}
+
+    def _configure_mode(self, config, start=None, force_serve=False):
+        if config is None:
+            cfg = {}
+        elif isinstance(config, dict):
+            cfg = config
         else:
-            self.endpoint = endpoint.rstrip("/") if endpoint else None
+            raise Fault("bad_value", "config is an object")
+        if start is None:
+            start = bool(self.pool_allow_start)
+        max_tokens = _int(cfg.get("max_tokens"), "max_tokens", 1, 32768, 2048)
+        timeout_s = _int(cfg.get("timeout_s"), "timeout_s", 5, 900, 180)
         wanted = cfg.get("models")
         if wanted is not None and (not isinstance(wanted, list) or not all(isinstance(m, str) and m for m in wanted)):
             raise Fault("bad_value", "models is a list of model names")
-        self.models = [m for m in (listed or []) if wanted is None or m in wanted] if listed is not None else list(wanted or [])
-        # More servers on this machine, each answering what it lists (plan 3.3b: CLIP beside Ollama).
+        # Validate the offer's complete shape before contacting a model server or touching provisioning.
+        _offer_config(cfg, [])
+        before = self.offer.get("idle_only")
+        if cfg.get("pool_directory"):
+            cand = self._pool_candidate(cfg)
+            self.cfg = cfg
+            self.max_tokens = max_tokens
+            self.timeout_s = timeout_s
+            self.models = cand["models"]
+            self.offer = cand["offer"]
+            self.endpoint = cand["endpoint"]
+            self.reachable = cand["reachable"]
+            self.extra = {}
+            self.serve_specs = ()
+            self.pool_cfg = cand["pool_cfg"]
+            if before is None or before != self.offer["idle_only"]:
+                self.quiet_since = None
+                self._busy_cache = (0.0, False, None)
+            if start and not self.pool_thread and not self.pool_stopped.is_set():
+                self.pool_thread = threading.Thread(target=self._pool_loop, name="ai-pool", daemon=True)
+                self.pool_thread.start()
+            return
+        if cfg.get("serve") is not None:
+            cand = self._serve_candidate(cfg, wanted)
+            changed = cand["specs"] != self.serve_specs
+            self.cfg = cfg
+            self.max_tokens = max_tokens
+            self.timeout_s = timeout_s
+            self.serve_specs = cand["specs"]
+            self.models = cand["models"]
+            self.reachable = cand["reachable"]
+            self.endpoint = None
+            self.extra = {}
+            self.offer = cand["offer"]
+            if before is None or before != self.offer["idle_only"]:
+                self.quiet_since = None
+                self._busy_cache = (0.0, False, None)
+            if start and (changed or force_serve):
+                self._apply_serve(cand["specs"])
+            return
+        endpoint = cfg.get("endpoint")
+        if endpoint is not None:
+            endpoint = _local_base(endpoint, "endpoint")
         extra = cfg.get("extra_endpoints")
-        if extra is not None and (not isinstance(extra, list) or len(extra) > 4 or not all(isinstance(e, str) and e.startswith(("http://", "https://")) for e in extra)):
+        if extra is not None and (not isinstance(extra, list) or len(extra) > 4):
             raise Fault("bad_value", "extra_endpoints is a list of at most 4 http(s) bases, for example http://127.0.0.1:7997")
-        self.extra = {}
+        if extra is not None:
+            extra = [_local_base(e, "extra_endpoints") for e in extra]
+        listed = None
+        chosen = None
+        reachable = False
+        for candidate in ([endpoint] if endpoint else DEFAULT_ENDPOINTS):
+            listed = self._list_models(candidate)
+            if listed is not None:
+                chosen = candidate.rstrip("/")
+                reachable = True
+                break
+        if not reachable:
+            chosen = endpoint.rstrip("/") if endpoint else None
+        models = [m for m in (listed or []) if wanted is None or m in wanted] if listed is not None else list(wanted or [])
+        extra_map = {}
         for e in extra or []:
             for m in self._list_models(e) or []:
-                if (wanted is None or m in wanted) and m not in self.models and m not in self.extra:
-                    self.extra[m] = e.rstrip("/")
-        self.models = self.models + list(self.extra)
-        before = self.offer.get("idle_only")
-        self.offer = _offer_config(cfg, self.models)
+                if (wanted is None or m in wanted) and m not in models and m not in extra_map:
+                    extra_map[m] = e.rstrip("/")
+        models = models + list(extra_map)
+        offer = _offer_config(cfg, models)
+        self.cfg = cfg
+        self.max_tokens = max_tokens
+        self.timeout_s = timeout_s
+        self.endpoint = chosen
+        self.reachable = reachable
+        self.models = models
+        self.extra = extra_map
+        self.serve_specs = ()
+        self.offer = offer
         if before is None or before != self.offer["idle_only"]:
             self.quiet_since = None
             self._busy_cache = (0.0, False, None)
 
-    # ---- models this machine runs itself (plugin 0.5.0) -------------------------------------------------------------
     def _serve_root(self):
         return self.cfg.get("models_dir") or os.path.join(os.environ.get("OPENVIBE_LINK_STATE") or os.path.expanduser("~/.local/state/openvibe-link"), "ai-models")
 
-    def _configure_serve(self, cfg):
+    def _serve_candidate(self, cfg, wanted):
         raw = cfg.get("serve")
         if not isinstance(raw, list) or len(raw) > 8:
             raise Fault("bad_value", "serve is a list of up to 8 models: {model} from the catalog, or {alias, url, sha256}")
@@ -477,21 +667,9 @@ class Ai(Plugin):
             raise Fault("bad_value", str(e))
         if len({s["alias"] for s in specs}) != len(specs):
             raise Fault("bad_value", "two served models share an alias")
-        with self.serve_lock:
-            changed = specs != self.serve_specs
-            self.serve_specs = specs
-        if changed and self.pool_allow_start:
-            self._apply_serve(specs)
         ready = [a for a, s in self.served.items() if s.ready]
-        wanted = cfg.get("models")
-        self.models = [a for a in ready if not wanted or a in wanted]
-        self.reachable = bool(ready)
-        self.endpoint = None
-        before = self.offer.get("idle_only")
-        self.offer = _offer_config(cfg, self.models)
-        if before is None or before != self.offer["idle_only"]:
-            self.quiet_since = None
-            self._busy_cache = (0.0, False, None)
+        models = [a for a in ready if not wanted or a in wanted]
+        return {"specs": specs, "models": models, "reachable": bool(ready), "offer": _offer_config(cfg, models)}
 
     def _apply_serve(self, specs):
         """Stops the models no longer listed and fetches and starts the new ones, each on a thread of its own (a model
@@ -501,6 +679,7 @@ class Ai(Plugin):
             if alias not in keep or self.served[alias].spec != keep[alias]:
                 self.served.pop(alias).stop()
                 self.serve_state.pop(alias, None)
+                self.serve_fit.pop(alias, None)
         for s in specs:
             if s["alias"] in self.served or self.serve_state.get(s["alias"], {}).get("state") in ("fetching", "starting"):
                 continue
@@ -513,13 +692,19 @@ class Ai(Plugin):
             root = self._serve_root()
             binary = served_models.llama_server(root, opener=self.default_opener, log=self.log)
             model = served_models.fetch_checked(spec["url"], spec["sha256"], os.path.join(root, "models", spec["sha256"] + ".gguf"),
-                                                opener=self.default_opener, log=self.log)
+                                                opener=self.default_opener, log=self.log, size=spec.get("size"),
+                                                free=self.disk_free)
+            measured = served_models.check_memory(alias, model, free=self.memory_free)
+            measured["disk_free_mb"] = round(self.disk_free(model) / served_models.MB)
             with self.serve_lock:
                 if spec not in self.serve_specs:
                     return
                 self.serve_state[alias] = {"state": "starting"}
+                self.serve_fit[alias] = (measured, True)
                 self.served[alias] = served_models.Served(spec, binary, model, log=self.log).start()
         except (served_models.ServeError, OSError, ValueError) as e:
+            if getattr(e, "fit", None):
+                self.serve_fit[alias] = (e.fit, False)
             self.serve_state[alias] = {"state": "problem", "problem": str(e)[:200]}
             self.log("could not serve %s: %s" % (alias, e))
 
@@ -531,7 +716,9 @@ class Ai(Plugin):
                 state = {"state": "ready" if running.ready else "starting", **({"problem": running.problem} if running.problem else {})}
             else:
                 state = self.serve_state.get(s["alias"]) or {"state": "waiting"}
-            out.append({"model": s["alias"], "embedding": s["embedding"], **state})
+            measured, fits = self.serve_fit.get(s["alias"], (None, False))
+            fit = served_models.fit_view(measured, fits, running, rss=self.resident)
+            out.append({"model": s["alias"], "embedding": s["embedding"], **state, **({"fit": fit} if fit else {})})
         return out
 
     def _endpoint_for(self, model):
@@ -630,7 +817,7 @@ class Ai(Plugin):
         return view
 
     # ---- a machine pool (pool.py, pool_runtime.py, pool_registry.py) ---------------------------------------------
-    def _configure_pool(self, cfg):
+    def _pool_candidate(self, cfg):
         """Pool mode (``pool_directory`` set): this machine serves one model together with the other machines of its
         pool. The model server is the pool's own ``llama-server`` on the head, reached through a private Unix socket;
         the offer's settings apply to the whole pool. Nothing starts before setup, and nothing runs until every machine
@@ -639,22 +826,20 @@ class Ai(Plugin):
         if sys.platform != "linux":
             raise Fault("unsupported", "machine pools run on Linux only: the RPC engine must be isolated in its own network namespace")
         engine = _pool_engine(cfg.get("pool_engine"))
-        directory = Path(cfg["pool_directory"])
+        raw_directory = cfg.get("pool_directory")
+        if not isinstance(raw_directory, str) or not raw_directory:
+            raise Fault("bad_value", "pool_directory is an absolute path on this machine")
+        directory = Path(raw_directory)
         if not directory.is_absolute():
             raise Fault("bad_value", "pool_directory is an absolute path on this machine")
         address = cfg.get("pool_address")
         if address is not None and not isinstance(address, str):
             raise Fault("bad_value", "pool_address is this machine's private address and prefix, such as 192.168.1.2/24")
-        self.pool_cfg = {"directory": directory, "engine": engine, "address": address,
-                         "port": _int(cfg.get("pool_port"), "pool_port", 1024, 65535, 50053)}
-        self.models = [engine["model"]["model"]]
-        self.offer = _offer_config(cfg, self.models)
-        self.endpoint = "http://localhost"   # the head's llama-server, through the pool's private Unix socket
-        self.reachable = self._pool_serving()
-        if not self.pool_allow_start or self.pool_thread or self.pool_stopped.is_set():
-            return
-        self.pool_thread = threading.Thread(target=self._pool_loop, name="ai-pool", daemon=True)
-        self.pool_thread.start()
+        port = _int(cfg.get("pool_port"), "pool_port", 1024, 65535, 50053)
+        models = [engine["model"]["model"]]
+        return {"pool_cfg": {"directory": directory, "engine": engine, "address": address, "port": port},
+                "models": models, "offer": _offer_config(cfg, models),
+                "endpoint": "http://localhost", "reachable": self._pool_serving()}
 
     def _pool_serving(self):
         """This machine is the head of a running, unpaused pool."""
@@ -731,7 +916,7 @@ class Ai(Plugin):
                     return
                 # The runtime left the pool (its key is deleted): forget it and announce again.
                 self.pool_runtime = None
-                self.opener = self.default_opener
+                self.opener = self.local_opener
                 approval_file.unlink(missing_ok=True)
             except (OSError, KeyError, ValueError, TypeError) as error:
                 self.pool_error = "%s: %s" % (type(error).__name__, str(error)[:200])
@@ -768,12 +953,12 @@ class Ai(Plugin):
 
     def describe(self, config):
         try:
-            self._configure(config)
+            self._configure(config, start=False)
         except Fault:
             return {}
         out = {"ai": {"models": self.models, "ready": self.reachable and bool(self.models),
                       "max_tokens": self.max_tokens, "tools": True, "embed": True,
-                      "speed": {m: round(r, 1) for m, r in self.speed.items()},
+                      "speed": {m: round(r, 1) for m, r in self._speed_view().items()},
                       "offer": self._offer_view()}}
         if self.serve_specs:
             out["ai"]["serving"] = self._serve_view()
@@ -787,9 +972,8 @@ class Ai(Plugin):
         return out
 
     def setup(self, config):
+        self._configure(config, start=True, force_serve=True)
         self.pool_allow_start = True
-        self.serve_specs = ()
-        self._configure(config)
         if self.endpoint is None and not (config or {}).get("serve"):
             self.log("no model server answers yet (Ollama, LM Studio or llama.cpp's server, or the endpoint in config)")
 
@@ -896,7 +1080,7 @@ class Ai(Plugin):
             req = urllib.request.Request((self._endpoint_for(body.get("model")) or "") + "/v1/embeddings", data=json.dumps(body).encode("utf-8"),
                                          headers={"Content-Type": "application/json", "Accept": "application/json"})
             started = self.clock()
-            with self.opener(req, timeout=self.timeout_s) as r:
+            with self._open(req, timeout=self.timeout_s) as r:
                 doc = json.loads(r.read(16 * 1024 * 1024).decode("utf-8"))
             rows = doc.get("data") if isinstance(doc, dict) else None
             if not isinstance(rows, list) or len(rows) != len(body["input"]):
@@ -927,15 +1111,45 @@ class Ai(Plugin):
         finally:
             self._release()
 
-    def _measure(self, model, tokens, ms):
+    def _speed_view(self):
+        with self.lock:
+            return self._current_speed()
+
+    def _current_answer(self, model, answer):
+        """Whether an answer's result may change the model's speed; call with self.lock held. Not when it began before
+        the server or the offered models changed, when another server answers the model now, or when an answer that
+        began after it was already counted or failed (it is late: the newer observation stands)."""
+        return (answer["generation"] == self.speed_generation and model in self.models
+                and answer["source"] == self._source_for(model) and answer["seq"] > self.speed_seen.get(model, 0))
+
+    def _measure(self, model, tokens, ms, at, answer):
         """Keeps how fast this model answered: the reply's tokens over the whole answer's time (reading the prompt
-        included, so it is what a person waits), averaged with the earlier answers, the latest counting most."""
+        included, so it is what a person waits), averaged with the earlier current answers of the same server, the
+        latest counting most. A late answer (see _current_answer) is not counted."""
         if not isinstance(tokens, int) or tokens < 1 or not ms or ms < 1:
             return
         rate = tokens / (ms / 1000.0)
-        before = self.speed.get(model)
-        self.speed[model] = rate if before is None else before * 0.7 + rate * 0.3
-        self.last_model = model
+        with self.lock:
+            if not self._current_answer(model, answer):
+                return
+            self.speed_seen[model] = answer["seq"]
+            before = self.speed.get(model)
+            if before is not None and (before[2] != answer["source"] or at - before[1] > SPEED_FRESH_S):
+                before = None   # an old average, or another server's, is not mixed into a new observation
+            self.speed[model] = (rate if before is None else before[0] * 0.7 + rate * 0.3,
+                                 at if before is None else max(at, before[1]), answer["source"])
+            self.last_model = model
+
+    def _forget_speed(self, model, answer):
+        """The model's answer failed: its earlier speed is no longer what this machine does now, unless the failure is
+        late (see _current_answer): an answer begun after it, or on the server that answers now, stands."""
+        with self.lock:
+            if not self._current_answer(model, answer):
+                return
+            self.speed_seen[model] = answer["seq"]
+            self.speed.pop(model, None)
+            if self.last_model == model:
+                self.last_model = None
 
     def _release(self):
         with self.lock:
@@ -947,10 +1161,12 @@ class Ai(Plugin):
         with self.lock:
             busy = 1 if self.active else 0
             served = dict(self.community)
+            current = self._current_speed()
+            last = self.last_model
         sensors = {"ai_busy": busy}
-        if self.last_model is not None and self.last_model in self.speed:
-            sensors["ai_model"] = self.last_model[:120]
-            sensors["ai_tokens_per_s"] = round(self.speed[self.last_model], 1)
+        if last is not None and last in current:
+            sensors["ai_model"] = last[:120]
+            sensors["ai_tokens_per_s"] = round(current[last], 1)
         if served["requests"]:
             sensors["ai_community_requests"] = served["requests"]
             sensors["ai_community_tokens_in"] = served["tokens_in"]
@@ -964,11 +1180,12 @@ class Ai(Plugin):
             pass
 
     def _reply(self, cid, body, community=False):
+        answer = self._begin_answer(body["model"])
         try:
             req = urllib.request.Request((self._endpoint_for(body.get("model")) or "") + "/v1/chat/completions", data=json.dumps(body).encode("utf-8"),
                                          headers={"Content-Type": "application/json", "Accept": "application/json"})
             started = self.clock()
-            with self.opener(req, timeout=self.timeout_s) as r:
+            with self._open(req, timeout=self.timeout_s) as r:
                 doc = json.loads(r.read(4 * 1024 * 1024).decode("utf-8"))
             choice = (doc.get("choices") or [{}])[0] if isinstance(doc, dict) else {}
             msg = choice.get("message") if isinstance(choice, dict) else None
@@ -982,11 +1199,13 @@ class Ai(Plugin):
                         calls.append(made)
             if not isinstance(content, str):
                 if not calls:
+                    self._forget_speed(body["model"], answer)
                     return self.fail(cid, "hardware", "the model server gave no reply")
                 content = ""
+            ended = self.clock()
             out = {"model": str(doc.get("model") or body["model"]),
                    "message": {"role": "assistant", "content": content[:MAX_REPLY_CHARS]},
-                   "ms": int((self.clock() - started) * 1000)}
+                   "ms": int((ended - started) * 1000)}
             if calls:
                 out["message"]["tool_calls"] = calls
             if isinstance(choice.get("finish_reason"), str):
@@ -995,7 +1214,7 @@ class Ai(Plugin):
             if isinstance(usage, dict):
                 out["usage"] = {k: int(usage[k]) for k in ("prompt_tokens", "completion_tokens", "total_tokens")
                                 if isinstance(usage.get(k), (int, float))}
-            self._measure(body["model"], (out.get("usage") or {}).get("completion_tokens"), out["ms"])
+            self._measure(body["model"], (out.get("usage") or {}).get("completion_tokens"), out["ms"], ended, answer)
             if community:
                 usage = out.get("usage") or {}
                 with self.lock:
@@ -1005,8 +1224,10 @@ class Ai(Plugin):
                 out["community"] = True
             self.complete(cid, out)
         except urllib.error.HTTPError as e:
+            self._forget_speed(body["model"], answer)
             self.fail(cid, "hardware", "the model server answered %d" % e.code)
         except (OSError, ValueError, urllib.error.URLError) as e:
+            self._forget_speed(body["model"], answer)
             self.fail(cid, "hardware", "the model server did not answer: %s" % (getattr(e, "reason", None) or e))
         finally:
             self._release()
