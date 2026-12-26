@@ -110,7 +110,7 @@ request was authorized, the answer stays `nack local_stop`.
 | kind     | value                                                                                         | answer (`ack.data`) |
 |----------|-----------------------------------------------------------------------------------------------|---------------------|
 | `exec`   | `argv` (a program and its arguments, 1 to 64 non-empty strings of at most 4096 characters: never a shell line), `cwd` (an absolute folder as written: no `~`, no relative name), `timeout_s` (a whole number, 1 to 600), `stdin` (at most 64 KB: 65,536 bytes once encoded as UTF-8), `desk` (`main`, `private` or `desk-<name>`), `detach` (true or false) (Link v0.26.0: see "Programs on a desk"). These are `bot.command@1`'s fields, checked as OpenVibe.Bot checks them, each one before an approval is asked; a wrong one, a null, or any other field (`timeout` too) is refused with `bad_value`, never ignored. Link refuses beyond the contract only what no program can take: a NUL byte or a lone surrogate (a JSON `\ud800`, not UTF-8 text) in `argv` or `cwd`, a `cwd` not absolute as written, and `stdin` over 65,536 bytes (the contract counts characters, so accented text or emoji reaches the limit sooner) | `exit_code`, `stdout`, `stderr` (each cut at `max_output_bytes`), `truncated`, `timed_out`, `duration_ms`; detached: `started`, `pid`, `desk` |
-| `fs`     | `op` `list` / `stat` / `read` (`offset`, `length`) / `write` (`content_b64`, `mode` `create`, `overwrite` or `append`) / `mkdir`, and an absolute `path` | `entries` (≤ 1000), the stat, `content_b64` (≤ `max_read_bytes`), `written`, `created` |
+| `fs`     | `op` `list` / `stat` / `read` (`offset`, `length`) / `write` (`content_b64`, `mode` `create`, `overwrite` or `append`) / `mkdir`, and an absolute `path`; `send` (`path`, `to`: see "Sending a file to your other machine") | `entries` (≤ 1000), the stat, `content_b64` (≤ `max_read_bytes`), `written`, `created`; `send`: `item`, `to`, `name`, `bytes` |
 | `probe`  | `target`: `http(s)://…` (one GET, no redirect followed) or `tcp://host:port`; `timeout_s` | `status`, `content_type`, `etag`, `last_modified`, `body` (≤ 64 KB), `ms`; or `open`, `ms` |
 | `screen` | `max_width` (default 1280)                                                                    | `format` (`jpeg` with Pillow, else `png` ≤ 300 KB), `width`, `height`, `content_b64`; on a desk also `frame` (`seq`, `changed`, `blank`) |
 | `input`  | `action`: `move`, `click`, `double_click`, `right_click` (`x`, `y`), `scroll` (`dy` clicks, ±20), `type` (`text`, ≤ 2000), `key` (`keys`: one key or chord, `ctrl+s`, `Return`); `width`, `height`: the picture `x`, `y` are measured in; `seq` (on a desk): the picture's own `frame.seq`, see "What a desk's picture shows"; `copilot`: propose it first (see "Copilot") | `done`, `action`, and the real `x`, `y` it used |
@@ -129,6 +129,17 @@ A program runs in its own process group with the Link account's rights, at most 
 `timeout_s` (the owner's `timeout_s` is the cap). A write with `overwrite` replaces the file atomically. Screens come
 from `screencapture` (macOS), `grim` (Wayland) or `import`, `scrot` or `gnome-screenshot` (X11), so the Link must run in
 your graphical session for `screen`; without one the plugin simply does not offer it.
+
+### Sending a file to your other machine
+
+`{"op": "send", "path", "to"}` hands one file to another of your own machines through Link Send. It is off until you
+set `"file_send": true` in Link's config on this computer. `to` is a machine id (`lnk_…`) or the one machine with that
+name on your account; any other machine, this one, or a list that could not be read is refused and nothing is sent. The
+file is read like an `fs` `read` (your folders and level apply, whole files of at most `max_read_bytes` only), the
+machine list is read again right before sending, and the item is sealed for that machine's key, as the window's Send
+does: it arrives in that machine's Send inbox (or Downloads, when it saves your own machines' items by itself). It
+counts as acting, so a stop refuses it and a stop during the upload ends it. A machine using an access grant cannot send
+your files on. The answer names the `item`, the machine it went `to`, the file's `name` and its `bytes`.
 
 ### The person always wins (Link automations step 2)
 

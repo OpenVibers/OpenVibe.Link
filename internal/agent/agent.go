@@ -74,6 +74,8 @@ type Options struct {
 	LatchPoll         time.Duration
 	// CodesAgents replaces the probe of this machine's coding-agent CLIs (for tests).
 	CodesAgents func() []panel.CodesAgent
+	// FileSendRelay replaces this machine's Link Send client for fs send (for tests).
+	FileSendRelay FileSendRelay
 }
 
 // Agent is a running device agent.
@@ -165,6 +167,8 @@ type Agent struct {
 	// the mouse or keyboard and for InputGuard after, so an approved click cannot press another request's Approve.
 	inputs     map[string]bool
 	inputEnded time.Time
+	// fileSendStops ends each fs send upload in flight the moment a stop is latched (onLatch), not on a later poll.
+	fileSendStops map[*fileSendStop]bool
 	// headlightAt: the last accepted headlight instants on this machine (at most HeadlightPerSecond), for the shared
 	// 2 requests/second budget. It is one budget for Bot's commands and the owner's local controls.
 	headlightAt []mono.Instant
@@ -1141,17 +1145,8 @@ func (n *Agent) computer(c protocol.Command, entry *safety.Entry, sentMS int64, 
 		return
 	}
 	if protocol.ComputerActs(c.Kind, c.Value) {
-		st := n.latch.State()
-		if st.Local {
-			nack(protocol.FaultLocalStop, "stopped on the machine with `openvibe-link stop`: observe only")
-			return
-		}
-		if st.Computer {
-			nack(protocol.FaultLocalStop, "the stop on this computer needs a local `openvibe-link resume`: observe only")
-			return
-		}
-		if st.Remote {
-			nack(protocol.FaultEstopped, st.RemoteReason)
+		if code, msg := n.actingStopped(); code != "" {
+			nack(code, msg)
 			return
 		}
 	}
@@ -1167,6 +1162,10 @@ func (n *Agent) computer(c protocol.Command, entry *safety.Entry, sentMS int64, 
 	p := n.mgr.Route(c.Kind, c.Target, "")
 	if p == nil {
 		nack(protocol.FaultUnsupported, "no driver on this device handles "+c.Kind+" (the computer plugin is off)")
+		return
+	}
+	if c.Kind == protocol.KindFS && fsOp(c.Value) == "send" {
+		n.fileSend(c, entry, p, int(window), nack)
 		return
 	}
 	if c.Kind == protocol.KindInput {
@@ -1211,6 +1210,24 @@ func (n *Agent) computer(c protocol.Command, entry *safety.Entry, sentMS int64, 
 		n.dedup.Complete(entry, msg)
 		n.send(msg)
 	}()
+}
+
+// actingStopped is the fault a computer command that changes the machine gets while a stop is latched ("" when none).
+func (n *Agent) actingStopped() (code, msg string) {
+	return actingStopFault(n.latch.State())
+}
+
+// actingStopFault is actingStopped for one latch state.
+func actingStopFault(st safety.LatchState) (code, msg string) {
+	switch {
+	case st.Local:
+		return protocol.FaultLocalStop, "stopped on the machine with `openvibe-link stop`: observe only"
+	case st.Computer:
+		return protocol.FaultLocalStop, "the stop on this computer needs a local `openvibe-link resume`: observe only"
+	case st.Remote:
+		return protocol.FaultEstopped, st.RemoteReason
+	}
+	return "", ""
 }
 
 // skippedStep: the answer to an input is a copilot proposal the person skipped, so nothing touched the mouse or keyboard
@@ -1348,6 +1365,7 @@ func (n *Agent) onLatch(st safety.LatchState) {
 		n.stopDeskStream(true) // Revoke before the plugin's ordinary capture-ended event can arrive.
 	}
 	n.applyPluginLatch(st, true)
+	n.endFileSends(st)
 	n.tellVoice(nil) // a stop closes the voice plugins' microphone; a resume reopens it only while the owner's switch is on
 
 	n.sendEstopState()
