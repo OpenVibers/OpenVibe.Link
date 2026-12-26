@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 import shlex  # noqa: E402
 
 from native_fixture import HEIGHT, STATES, LentDesktop, measure, measure_all  # noqa: E402
+from openvibe_computer.desk import WINDOW_MANAGERS  # noqa: E402
 
 
 def _pillow():
@@ -448,30 +449,35 @@ def _missing():
         ([] if sys.platform.startswith("linux") else ["Linux"])
 
 
+def _real_plugin(test):
+    """The computer plugin on this machine, trusted in a fresh folder: (its folder, its desks, command(kind, value))."""
+    from openvibe_computer import Computer
+    from openvibe_plugin import Runtime
+    from test_computer import Out
+    test.assertFalse(_missing(), "OPENVIBE_EXPECT_X11=1 needs %s" % _missing())
+    work = tempfile.mkdtemp(prefix="ov-native-fixture-")
+    test.addCleanup(shutil.rmtree, work, True)
+    out = Out()
+    plugin = Computer(platform="linux")
+    rt = Runtime(plugin, infile=io.StringIO(""), outfile=out)
+    rt.dispatch({"op": "hello", "config": {"level": "trusted", "roots": [work], "notify": False}})
+    test.addCleanup(plugin.desks.stop_all)
+    n = [0]
+
+    def command(kind, value):
+        n[0] += 1
+        cid = "f%d" % n[0]
+        rt.dispatch({"op": "command", "id": cid, "kind": kind, "value": value, "deadline_ms": 30000})
+        r = out.wait_for(lambda m: m.get("id") == cid and m.get("op") in ("ack", "nack"), timeout=30)
+        test.assertEqual(r["op"], "ack", r)
+        return r.get("data") or {}
+    return work, plugin.desks, command
+
+
 @unittest.skipIf(_missing() and not EXPECT, "needs %s" % _missing())
 class RealNativeFixtureTest(unittest.TestCase):
     def test_each_state_on_a_real_desk(self):
-        from openvibe_computer import Computer
-        from openvibe_plugin import Runtime
-        from test_computer import Out
-        self.assertFalse(_missing(), "OPENVIBE_EXPECT_X11=1 needs %s" % _missing())
-        work = tempfile.mkdtemp(prefix="ov-native-fixture-")
-        self.addCleanup(shutil.rmtree, work, True)
-        out = Out()
-        plugin = Computer(platform="linux")
-        rt = Runtime(plugin, infile=io.StringIO(""), outfile=out)
-        rt.dispatch({"op": "hello", "config": {"level": "trusted", "roots": [work], "notify": False}})
-        self.addCleanup(plugin.desks.stop_all)
-        n = [0]
-
-        def command(kind, value):
-            n[0] += 1
-            cid = "f%d" % n[0]
-            rt.dispatch({"op": "command", "id": cid, "kind": kind, "value": value, "deadline_ms": 30000})
-            r = out.wait_for(lambda m: m.get("id") == cid and m.get("op") in ("ack", "nack"), timeout=30)
-            self.assertEqual(r["op"], "ack", r)
-            return r.get("data") or {}
-
+        work, _, command = _real_plugin(self)
         records = measure_all(command, work, python=sys.executable)
         for record in records.values():
             print(json.dumps(record, sort_keys=True))
@@ -528,6 +534,25 @@ class RealLentNativeFixtureTest(unittest.TestCase):
         self.assertEqual((cov["status"], cov["visible"], cov["landed_on"]), ("measured", False, "cover"), cov)
         self.assertIn(mini["status"], ("measured", "unsupported"), mini)
         self.assertNotEqual(mini["landed_on"], "fixture", mini)
+
+
+@unittest.skipIf(_missing() and not EXPECT, "needs %s" % _missing())
+class RealFreshDeskTest(unittest.TestCase):
+    ROUNDS = 20
+
+    def test_the_first_window_on_each_fresh_desk_is_shown(self):
+        """A program opened as soon as desk start answers gets its window. A desk handed back while its window manager
+        was still starting lost that window about one start in six (openbox on Ubuntu 24.04: the fixture's covered and
+        minimized desks, CI 12-26), so twenty fresh desks in a row all but always met it without the wait."""
+        work, desks, command = _real_plugin(self)
+        if desks.window_manager() is None:
+            self.assertFalse(EXPECT, "OPENVIBE_EXPECT_X11=1 needs a window manager (%s)" % ", ".join(WINDOW_MANAGERS))
+            self.skipTest("needs a window manager (%s)" % ", ".join(WINDOW_MANAGERS))
+        for i in range(self.ROUNDS):
+            for name in os.listdir(work):   # each round its own log: an earlier round's drawing is not this one's
+                os.unlink(os.path.join(work, name))
+            record = measure("foreground", command, work, python=sys.executable)
+            self.assertEqual((record["status"], record["landed_on"]), ("measured", "fixture"), (i, record))
 
 
 if __name__ == "__main__":

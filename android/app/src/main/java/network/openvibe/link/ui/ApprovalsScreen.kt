@@ -1,6 +1,9 @@
 package network.openvibe.link.ui
 
 import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -61,6 +64,7 @@ import network.openvibe.link.data.DeviceLocation
 import network.openvibe.link.data.LinkController
 import network.openvibe.link.data.LocationGrant
 import network.openvibe.link.data.NotifyReach
+import network.openvibe.link.data.PhoneStop
 import network.openvibe.link.data.Store
 import network.openvibe.link.service.StayConnectedService
 
@@ -139,7 +143,11 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
             ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
         val fine = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        if (!coarse || (precise && !fine)) {
+        if (Store.agentsStopped) {
+            // Stopped while Android's prompt was out: nothing is read, and the ticket goes back like any other refusal.
+            LocationGrant.finish(ticket)
+            Messages.show(listOfNotNull(PhoneStop.REFUSED, stillAllowed).joinToString(" "))
+        } else if (!coarse || (precise && !fine)) {
             LocationGrant.finish(ticket)
             Messages.show(listOfNotNull(
                 if (precise) "Precise location was not allowed. You can choose approximate sharing." else "Location was not allowed.",
@@ -282,12 +290,16 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
                         Text(reach.line, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-                if (deviceKind != null && preview == null && !LinkController.connected) {
-                    Text("This phone is offline. Connect it before answering; you can use the approval page in a browser.",
+                val offline = deviceKind != null && preview == null && !LinkController.connected
+                if (deviceKind != null && Store.agentsStopped) {
+                    Text(PhoneStop.REFUSED, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                } else if (offline) {
+                    Text("This phone is offline. Connect it before answering, or answer in a browser.",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                 }
+                val canShare = working == null && !Store.agentsStopped && (preview != null || LinkController.connected)
                 if (deviceKind == "camera") {
-                    Button(enabled = working == null && (preview != null || LinkController.connected),
+                    Button(enabled = canShare,
                         onClick = {
                             val folder = File(context.cacheDir, LinkApplication.DEVICE_PHOTOS).apply { mkdirs() }
                             val file = File(folder, "${UUID.randomUUID()}.jpg")
@@ -298,12 +310,22 @@ fun ApprovalsScreen(preview: List<ActionItem>? = null) {
                 } else if (deviceKind == "location") {
                     Text("Shared once, about 1 km wide unless you choose precise.",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Button(enabled = working == null && (preview != null || LinkController.connected),
+                    Button(enabled = canShare,
                         onClick = { askLocation(item, false) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Share where I am once") }
                     if (item.preciseRequested) {
-                        OutlinedButton(enabled = working == null && (preview != null || LinkController.connected),
+                        OutlinedButton(enabled = canShare,
                             onClick = { askLocation(item, true) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Share precise location once") }
                     }
+                }
+                val page = PhoneStop.browserPage(item)
+                if (page != null && (Store.agentsStopped || offline)) {
+                    OutlinedButton(onClick = {
+                        try {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(page)))
+                        } catch (_: ActivityNotFoundException) {
+                            Messages.show("No browser answered. Install one and try again.")
+                        }
+                    }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Answer in a browser") }
                 }
                 if (deviceKind != null) {
                     OutlinedButton(enabled = working == null, onClick = {
