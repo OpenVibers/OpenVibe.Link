@@ -453,10 +453,19 @@ var screenStreamProbe = json.RawMessage(`{"action":"features"}`)
 // the caller asked for a private desk and would publish the person's screen. Nothing is asked for data that names no
 // desk (main, the person's own screen, is what every target streams). desk is matched in any letter case, as an older
 // target's encoding/json would match "action" in any case; this target refuses a "Desk" itself (unknownFields).
+// Data that gives desk more than once is refused (mcp.ErrDeskTwice) before anything is asked or sent.
 // A stop is never asked about: it starts nothing on any target (an older one drops the desk and stops), and a stop
 // held back for the question would leave the owner's live screen streaming.
 func screenDeskSupported(data json.RawMessage, ask func(json.RawMessage) localctl.Response) error {
-	if mcp.ScreenStreamStop(data) || !mcp.ScreenStreamNamesDesk(data) {
+	if mcp.ScreenStreamStop(data) {
+		return nil
+	}
+	if mcp.ScreenStreamDeskTwice(data) {
+		// The MCP process refuses it too, but one from before plan item 13 sends it as machine_use: a map reads the
+		// last desk (a null: main) where the target's struct keeps the first, and an older target streams the owner.
+		return mcp.ErrDeskTwice
+	}
+	if !mcp.ScreenStreamNamesDesk(data) {
 		return nil
 	}
 	answer := ask(screenStreamProbe)

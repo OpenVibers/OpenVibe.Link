@@ -215,6 +215,12 @@ func TestScreenStreamNamedDeskStartNeedsTheTargetsYes(t *testing.T) {
 		{"a start after a stop key", json.RawMessage(`{"action":"stop","ACTION":"start","desk":"private"}`), older, true, false},
 		{"a stop after a start key", json.RawMessage(`{"action":"start","Action":"stop","desk":"private"}`), older, false, true},
 		{"an action that is no string", json.RawMessage(`{"action":["stop"],"desk":"private"}`), older, true, false},
+		// A desk given twice: a map keeps the null (main), the target's struct keeps "private", an older target streams
+		// its owner. It is refused before the target is asked anything, to a current target too.
+		{"a desk then a null desk", json.RawMessage(`{"action":"start","desk":"private","desk":null,"whip_url":"https://live.example/whip","publish_key":"k"}`), older, false, false},
+		{"a desk then a null desk to a current target", json.RawMessage(`{"action":"start","desk":"private","desk":null,"whip_url":"https://live.example/whip","publish_key":"k"}`), current, false, false},
+		{"a desk then a null in a folded letter case", json.RawMessage(`{"action":"start","desk":"private","de\u017fk":null}`), older, false, false},
+		{"a stop that gives desk twice", json.RawMessage(`{"action":"stop","desk":"private","desk":null}`), older, false, true},
 	} {
 		var asked []string
 		err := screenDeskSupported(c.data, func(data json.RawMessage) localctl.Response {
@@ -401,6 +407,16 @@ func TestScreenAndDeskStreamRefuseUnknownFieldsAndShowTheDeskTheyName(t *testing
 	}
 	if c := nackCode(e.computerCmd("d2", protocol.KindScreenStream, start(map[string]any{"desk": "Desk A"}), 10*time.Second)); c != protocol.FaultBadValue {
 		t.Fatalf("a desk name that is none: %q", c)
+	}
+	// A desk given twice is refused before the plugin is asked: which one counts differs by decoder (this target's
+	// struct keeps desk-gone, a caller's map the null, an older target neither).
+	twice := json.RawMessage(`{"action":"start","desk":"desk-gone","desk":null,"whip_url":"` + url + `","publish_key":"ork_screen_test_key"}`)
+	if r := e.computerCmd("d3", protocol.KindScreenStream, twice, 10*time.Second); nackCode(r) != protocol.FaultBadValue || !strings.Contains(r.(protocol.Nack).Message, "desk is given more than once") {
+		b, _ := json.Marshal(r)
+		t.Fatalf("a desk given twice: %s", b)
+	}
+	if st := e.node.Status().Screen.State; st != video.StateOff || whip.Packets.Load() != 0 {
+		t.Fatalf("a desk given twice streamed: %q, %d packets", st, whip.Packets.Load())
 	}
 	// Every field Bot sends still gets through: desk main is the person's own screen.
 	d := dataOf(t, e.computerCmd("ok", protocol.KindScreenStream, start(map[string]any{"seconds": 60, "fps": 2, "desk": "main"}), 20*time.Second))

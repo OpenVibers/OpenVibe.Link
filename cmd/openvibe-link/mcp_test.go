@@ -143,6 +143,24 @@ func TestMCPDeskStreamStartNeedsALinkThatAsksTheTarget(t *testing.T) {
 	if got := calls(); got != "machine_use_desk" {
 		t.Fatalf("a batch's desk start reached the older running Link as %q", got)
 	}
+	// A desk given twice (a map reads the null last, main; the target's struct keeps private) is refused before a
+	// socket name is chosen: nothing reaches the running Link, alone or in a batch.
+	twice := `{"action":"start","desk":"private","desk":null,"whip_url":"https://live.example/whip","publish_key":"k"}`
+	for _, data := range []string{twice, `{"action":"start","desk":"private","DESK":null}`, `{"action":"start","desk":"private","de\u017fk":null}`} {
+		if got := serve("machine_use", use(data)); !strings.Contains(got, `"isError":true`) || !strings.Contains(got, "gives desk more than once") {
+			t.Fatalf("%s through an older running Link: %s", data, got)
+		}
+		if got := calls(); got != "" {
+			t.Fatalf("%s reached the running Link as %q", data, got)
+		}
+	}
+	batch = `{"machine":"lnk_01J8Z4M2Q0R7T9YV3K6N8P1W2Z","steps":[{"scope":"screen","action":"screen_stream","data":` + twice + `}]}`
+	if got := serve("machine_use_batch", batch); !strings.Contains(got, "gives desk more than once") {
+		t.Fatalf("a batch's desk given twice: %s", got)
+	}
+	if got := calls(); got != "" {
+		t.Fatalf("a batch's desk given twice reached the running Link as %q", got)
+	}
 	// The person's own screen, and any stop, go as before: every running Link takes them.
 	for _, data := range []string{`{"action":"start","whip_url":"https://live.example/whip","publish_key":"k"}`,
 		`{"action":"start","desk":"main","whip_url":"https://live.example/whip","publish_key":"k"}`,

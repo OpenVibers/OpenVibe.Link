@@ -25,7 +25,10 @@ func (s socketMCP) Call(name string, args json.RawMessage) (json.RawMessage, err
 	}
 	// A screen_stream start that names a desk goes under a name a running Link from before plan item 13 refuses: that
 	// Link would relay it without asking the target, and an older target streams its owner's own screen instead.
-	tool := mcp.SocketTool(name, args)
+	tool, err := mcp.SocketTool(name, args)
+	if err != nil {
+		return nil, err
+	}
 	r, err := localctl.Call(s.path, localctl.Request{Cmd: localctl.CmdMCP, ID: tool, Agent: s.agent, Data: args}, timeout)
 	if err != nil {
 		if tool == mcp.MachineUseDesk && err.Error() == "unknown MCP tool" {

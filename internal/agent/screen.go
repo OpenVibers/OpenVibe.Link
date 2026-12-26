@@ -15,6 +15,7 @@ import (
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/config"
 	"github.com/OpenVibers/OpenVibe.Link/internal/credentials"
+	"github.com/OpenVibers/OpenVibe.Link/internal/mcp"
 	"github.com/OpenVibers/OpenVibe.Link/internal/mono"
 	"github.com/OpenVibers/OpenVibe.Link/internal/plugins"
 	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
@@ -150,6 +151,12 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 	}
 	if msg := unknownFields(protocol.KindScreenStream, c.Value, screenFields...); msg != "" {
 		nack(protocol.FaultBadValue, msg)
+		return
+	}
+	if v.Action != "stop" && mcp.ScreenStreamDeskTwice(c.Value) {
+		// Which desk counts differs by decoder (a null after "private" leaves this struct at private, a map at main):
+		// the caller's Link refuses it before asking, and so does this target (a stop still runs).
+		nack(protocol.FaultBadValue, "desk is given more than once")
 		return
 	}
 	if v.Desk != "" && !screenDesk.MatchString(v.Desk) {
