@@ -26,7 +26,9 @@ can neither read the agent's words nor change what the check reports. The words 
   slot is empty or still holds the file it held then;
 * ``gone``       the field (or the guide) is no longer on the page: the page changed; the outline is taken away. So
   too when the page turns the outlined field into a password or one-time-code field (or puts one under it) after the
-  guide began: the outline is taken away before anything about the field is read.
+  guide began: the outline is taken away before anything about the field is read. And so when the page turns the field
+  (or the label or button the person would press) off after the guide began, as a field turned off at the start is
+  refused: no ring is left on a field the person cannot use.
 
 An answer is only shown for the file it was read from: a check that a newer check or a newer file overtook is read again.
 
@@ -146,12 +148,15 @@ def _pixels(v):
 GONE = "The page changed: the field is not there any more."
 SIGN_IN = "The page made this a sign-in or code field: that is not guided here, so the outline is gone."
 CHECKING = "Still reading this picture. A moment."
+OFF = "The page turned this field off: it cannot be used now, so the outline is gone."
 
 
 def verdict(seen, expect):
     """The state and the words for the person, from what the page reported (the guide's check) and what was asked."""
     if isinstance(seen, dict) and seen.get("sign_in"):
         return {"state": "gone", "say": SIGN_IN}
+    if isinstance(seen, dict) and seen.get("off"):
+        return {"state": "gone", "say": OFF}
     if not isinstance(seen, dict) or not seen.get("found"):
         return {"state": "gone", "say": GONE}
     if seen.get("changing") or seen.get("slow"):
@@ -292,6 +297,7 @@ GUIDE_SHOW_JS = r"""function (field, selector, why, style, deadline) {
   }
   if (old) old.stop();
   delete window.__ovGuideSignIn;
+  delete window.__ovGuideOff;
   const files = Array.from(doc.querySelectorAll('input[type=file]'));
   const base = new Map(files.map((f) => [f, Array.from(f.files || [])]));
   const host = doc.createElement('div');
@@ -306,20 +312,27 @@ GUIDE_SHOW_JS = r"""function (field, selector, why, style, deadline) {
   say.textContent = why;
   box.append(ring, say); root.append(css, box);
   (doc.body || html).appendChild(host);
-  let live = true;
+  let live = true, turnedOff = false;
   const g = { field, target, base, why, seq: 0, checked: null, box, ring, words: say };
   g.stop = () => { live = false; host.remove(); if (window.__ovGuide === g) delete window.__ovGuide; };
   // Became a sign-in field: the outline goes, and the next check says so without reading anything of the field.
   const signedIn = () => { if (!holdsSignIn()) return false; if (window.__ovGuide === g) window.__ovGuideSignIn = true; g.stop(); return true; };
-  // The place found again when it no longer leads to the field (leadsTo); false, and the guide ended, when there is none.
-  // Every frame asks, and so does every check: a tab that draws no frames still never keeps a ring on another slot.
+  // The page turned the field, or the place the person would press, off since the guide began: the guide ends, as such
+  // a field is refused at the start, and the next check says so.
+  const turnOff = () => { turnedOff = true; if (window.__ovGuide === g) window.__ovGuideOff = true; g.stop(); return false; };
+  // The place found again when it no longer leads to the field (leadsTo); false, and the guide ended, when there is none
+  // or the field (or that place) is turned off. Every frame asks, and so does every check: a tab that draws no frames
+  // still never keeps a ring on another slot or on a field the person cannot use.
   const replaced = () => {
-    if (leadsTo(g.target)) return true;
+    if (off(field)) return turnOff();
+    if (leadsTo(g.target)) return off(g.target) ? turnOff() : true;
     const t = placeOf(field);
     if (!t) { g.stop(); return false; }
+    if (off(t)) return turnOff();
     g.target = t;
     return true;
   };
+  const lost = () => (turnedOff ? { found: false, off: true } : { found: false });
   const place = () => {
     if (!live) return;
     if (!field.isConnected) { g.stop(); return; }                     // the page took the field away: so goes the guide
@@ -361,7 +374,7 @@ GUIDE_SHOW_JS = r"""function (field, selector, why, style, deadline) {
     const seq = ++g.seq;
     if (!live || !field.isConnected) { g.stop(); return { found: false }; }
     if (signedIn()) return { found: false, sign_in: true };
-    if (!replaced()) return { found: false };
+    if (!replaced()) return lost();
     if (isFile) {
       for (let round = 0; round < 3; round++) {
         const file = current();
@@ -373,8 +386,9 @@ GUIDE_SHOW_JS = r"""function (field, selector, why, style, deadline) {
         if (!file) return Object.assign(slot(), { has_file: false });
         if (!/^image\//.test(file.type || '')) return Object.assign(slot(), { has_file: true, is_image: false });
         const s = await size(file, ms);
-        if (!live || window.__ovGuide !== g || !field.isConnected) return { found: false };
+        if (!live || window.__ovGuide !== g || !field.isConnected) return lost();
         if (signedIn()) return { found: false, sign_in: true };
+        if (!replaced()) return lost();   // turned off, or its place changed, while the picture was read
         if (current() !== file) continue;   // the person chose another file while this one was read: read that one
         return Object.assign(slot(), { has_file: true, is_image: true }, s);
       }
@@ -399,7 +413,7 @@ GUIDE_SHOW_JS = r"""function (field, selector, why, style, deadline) {
   // The words and the colour of a check's state, only while that check is the newest, its file still in the slot and
   // the other file slots as it read them.
   g.say = (seq, state, text) => {
-    if (!live || window.__ovGuide !== g || !replaced()) return 'gone';   // its place may have changed while it was read
+    if (!live || window.__ovGuide !== g || !replaced()) return turnedOff ? 'off' : 'gone';   // its place may have changed, or been turned off, while it was read
     if (seq !== g.seq || current() !== g.checked || (isFile && othersFresh() !== g.others)) return 'stale';
     box.className = 'box' + (state === 'ready' ? ' ready' : (state === 'waiting' || state === 'checking' ? '' : ' wrong'));
     say.textContent = text || why;
@@ -417,7 +431,8 @@ GUIDE_FIND_JS = r"""(() => { let all; try { all = document.querySelectorAll(%s);
                                                   : 'nothing on the page matches'); })()"""
 
 GUIDE_CHECK_JS = r"""(() => { const g = window.__ovGuide; if (g) return g.check(%d);
-  const signIn = !!window.__ovGuideSignIn; delete window.__ovGuideSignIn; return { found: false, sign_in: signIn }; })()"""
+  const signIn = !!window.__ovGuideSignIn, off = !!window.__ovGuideOff; delete window.__ovGuideSignIn; delete window.__ovGuideOff;
+  return { found: false, sign_in: signIn, off }; })()"""
 
 # The shown guide's own field, as a handle for its DevTools tree: checked again for a sign-in at every check (a closed
 # shadow root or a frame the page added under it since); null when there is no guide.

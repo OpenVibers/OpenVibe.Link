@@ -21,7 +21,7 @@ sys.path.insert(0, HERE)
 from openvibe_computer import Computer  # noqa: E402
 from openvibe_computer.browser import Browser, BrowserError, find_binary  # noqa: E402
 from openvibe_computer.guide import (COLOURS, EDGE, GUIDE_CHECK_JS, GUIDE_END_JS, GUIDE_FIELD_JS, GUIDE_FIND_JS,  # noqa: E402
-                                     GUIDE_SAY_JS, GUIDE_SHOW_JS, SIGN_IN, STYLE, GuideError, clean_expect, clean_why,
+                                     GUIDE_SAY_JS, GUIDE_SHOW_JS, OFF, SIGN_IN, STYLE, GuideError, clean_expect, clean_why,
                                      contrast, holds_sign_in, verdict)
 from openvibe_plugin import Runtime  # noqa: E402
 from test_browser import PUBLIC, FakeBrowser  # noqa: E402
@@ -72,6 +72,11 @@ class VerdictTest(unittest.TestCase):
 
     def test_a_field_made_a_sign_in_says_so(self):
         self.assertEqual(verdict({"found": False, "sign_in": True}, SQUARE), {"state": "gone", "say": SIGN_IN})
+
+    def test_a_field_turned_off_says_so(self):
+        self.assertEqual(verdict({"found": False, "off": True}, SQUARE), {"state": "gone", "say": OFF})
+        self.assertEqual(verdict({"found": False, "sign_in": True, "off": True}, SQUARE)["say"], SIGN_IN,
+                         "a sign-in is named first: nothing of it is read either way")
 
     def test_the_words_name_the_size_and_the_shape_asked(self):
         out = verdict({"found": True, "kind": "file", "has_file": True, "is_image": True, "width": 1600, "height": 900}, SQUARE)
@@ -159,6 +164,11 @@ class StaleAnswerTest(unittest.TestCase):
         self.assertIsNone(b._guide)
         b = self.browser([dict(VerdictTest.picture(600, 600), seq=1), "gone", False])
         self.assertEqual(b.guide_check()["state"], "gone", "the guide went between the check and the words")
+        self.assertIsNone(b._guide)
+
+    def test_a_field_turned_off_while_it_was_read_is_never_painted(self):
+        b = self.browser([dict(VerdictTest.picture(600, 600), seq=1), "off", False])
+        self.assertEqual(b.guide_check(), {"state": "gone", "say": OFF}, "turned off before the words: never ready")
         self.assertIsNone(b._guide)
 
     def busy(self, answers):
@@ -993,6 +1003,58 @@ class RealGuideTest(unittest.TestCase):
         self.assertEqual(b.guide("#wrapfile", "Choose your photo", SQUARE)["state"], "waiting",
                          "a wrapped label is reached at one of its boxes, as a click reaches it")
         self.assertEqual(self.world("g.target.id"), "wrap")
+        self.assertEqual(b.guide("#on", "Your name")["state"], "waiting")
+
+    def test_a_field_turned_off_after_the_guide_began_ends_it(self):
+        # Usable when the guide began, then turned off by the page in each way a click or fill refuses: the ring goes
+        # (before anyone checks, too) and the check says it is gone, as such a field is refused at the start.
+        offs = {"disabled": "on.disabled = true",
+                "fieldset": "on.closest('fieldset').disabled = true",
+                "inert": "on.parentElement.inert = true",
+                "aria-disabled": "on.setAttribute('aria-disabled', 'true')"}
+        for name, make in offs.items():
+            b = self.open("/off")
+            if name == "fieldset":   # a fieldset around the field, turned on until after the guide began
+                b._eval("(() => { const on = document.getElementById('on'), fs = document.createElement('fieldset');"
+                        " on.before(fs); fs.append(on); return true; })()")
+            self.assertEqual(b.guide("#on", "Your name")["state"], "waiting", name)
+            self.assertTrue(self.geometry()["shown"], name)
+            b._eval("(() => { const on = document.getElementById('on'); %s; return true; })()" % make)
+            self.assertEqual(b._eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() =>"
+                                     " r(document.querySelectorAll('[data-ov-guide]').length))))"), 0,
+                             "%s: no ring left on a field the person cannot use, even before anyone checks" % name)
+            self.assertEqual(b.guide_check(), {"state": "gone", "say": OFF}, name)
+            self.assertIsNone(b._guide, name)
+            self.assertEqual(b.guide_check()["state"], "gone", name)
+
+        # Checked before any frame ran (a tab that draws none): the check itself ends the guide, reads nothing more.
+        b = self.open("/off")
+        b.guide("#on", "Your name")
+        b._eval("document.getElementById('on').value = 'typed'")
+        self.assertEqual(self.world("(document.getElementById('on').disabled = true, g.check(3000))"),
+                         {"found": False, "off": True})
+        self.assertEqual(self.overlays(), 0)
+
+        # A file slot outlined at its label: the hidden field turned off, or the label the person presses.
+        for make in ("wrapfile.disabled = true", "wrap.setAttribute('aria-disabled', 'true')",
+                     "wrap.parentElement.inert = true"):
+            b = self.open("/off")
+            b.guide("#wrapfile", "Choose your photo", SQUARE)
+            self.assertEqual(self.world("g.target.id"), "wrap", make)
+            self.assertEqual(self.world("(%s, g.check(3000))" % make), {"found": False, "off": True}, make)
+            self.assertEqual(self.overlays(), 0, make)
+
+        # Turned off while a picture was read, before its answer is painted: never painted ready on it.
+        b = self.open("/off")
+        b.guide("#wrapfile", "Choose your photo", SQUARE)
+        self.put("#wrapfile", self.files["square"])
+        self.assertEqual(self.world("g.check(3000).then((seen) => { wrapfile.disabled = true;"
+                                    " return g.say(seen.seq, 'ready', 'This picture fits.'); })"), "off")
+        self.assertEqual(self.overlays(), 0)
+
+        # A field turned back on is guided again from the start, as any usable field is.
+        b = self.open("/off")
+        b._eval("(() => { const on = document.getElementById('on'); on.disabled = true; on.disabled = false; return true; })()")
         self.assertEqual(b.guide("#on", "Your name")["state"], "waiting")
 
     def test_a_box_to_tick_is_ready_only_once_ticked(self):
