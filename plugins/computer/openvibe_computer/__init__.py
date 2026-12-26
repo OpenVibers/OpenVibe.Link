@@ -186,6 +186,12 @@ except (OSError, AttributeError):
 MAX_OUTPUT_CAP = 192 * 1024
 MAX_READ_CAP = 256 * 1024
 SCREEN_MAX_BYTES = 300 * 1024
+# An ov-desk picture (`shot`, or the kept `shots` helper with OPENVIBE_SCREEN_SHOTS_KEEP=1): one deadline for all of it
+# (starting the helper, its hello, the request, one restart and the `shot` fallback), never past the command's own; the
+# kept helper is retired after this long without a picture; a reply line longer than this is not a picture of ours.
+SHOT_DEADLINE_S = 15.0
+SHOTS_IDLE_S = 60
+SHOTS_LINE_MAX = 4 << 20
 # The live screen: frame width (Pillow resizes larger screens) and JPEG quality; the stream ends after this many
 # capture failures in a row.
 STREAM_WIDTH = 1600
@@ -400,6 +406,8 @@ class Computer(Plugin):
         self.inputs = set()         # input tool processes (xdotool/cliclick), killed by stop and counted by the guard
         self.captures = set()       # screen capture processes, killed by stop
         self.children = set()       # pids of programs this plugin started (never reaped from under Popen)
+        self._shots = None          # the kept `ov-desk shots` helper (OPENVIBE_SCREEN_SHOTS_KEEP=1), or None
+        self._shots_mu = threading.Lock()
         self.generation = 0         # rises on every stop: work authorized before one never starts after it
         self._gate = threading.local()   # the generation of the closure this thread is running
         # Every exec'd program carries this in its environment, so a stop can find its descendants even after they
@@ -726,6 +734,7 @@ class Computer(Plugin):
         self.desk_frames.forget_all()   # every desk's count starts again with its next run
         self._drop_desk_profiles()
         self._kill_exec_descendants()
+        self._retire_kept_shots()   # its display connection goes with this stop, and so does a plugin exit (stop first)
         self._reap_orphans()
         with self.mu:   # nothing this stop killed is tracked any more: a pid reused later is never killed by it
             self.procs.clear()
@@ -880,16 +889,20 @@ class Computer(Plugin):
         rt = getattr(self, "runtime", None)
         return getattr(rt, "clock", None) or self.clock
 
-    def _authorized(self, run, expires=None, generation=None, clock=None):
+    def _authorized(self, run, expires=None, generation=None, clock=None, deadline=None):
         """Wrap work that was authorized now or by an approval: at the moment it starts it checks, under the lock that
         a stop takes to raise the generation, that no stop happened and its deadline has not passed. The deadline is
         read on the clock it was counted on (clock): a command's deadline on the runtime's, an approval's on the
-        plugin's own."""
+        plugin's own. deadline: the command's own deadline (on the runtime's clock) when expires is an approval's,
+        which only says by when the work may start; a picture taken inside waits until the command's deadline."""
         gen = self.generation if generation is None else generation
         now = clock or self.clock
+        # What a picture taken inside may still wait for: its command's deadline, never an approval's window.
+        until, until_clock = (expires, now) if deadline is None else (deadline, self._deadline_clock())
 
         def go():
             self._gate.generation = gen
+            self._gate.expires, self._gate.clock = until, until_clock
             try:
                 with self.mu:
                     if gen != self.generation:
@@ -899,17 +912,19 @@ class Computer(Plugin):
                 self._check_identity()
                 return run()
             finally:
-                try:
-                    del self._gate.generation
-                except AttributeError:
-                    pass
+                for name in ("generation", "expires", "clock"):
+                    try:
+                        delattr(self._gate, name)
+                    except AttributeError:
+                        pass
         return go
 
-    def _spawn(self, argv, kind=None, **kwargs):
+    def _spawn(self, argv, kind=None, generation=None, **kwargs):
         """Start a program, registered in the same critical section as the stop generation check: a stop either sees
-        it (and kills it) or the spawn sees the newer generation (and does not start)."""
+        it (and kills it) or the spawn sees the newer generation (and does not start). generation: the one the caller
+        was started in, when its thread carries none."""
         with self.mu:
-            if self._generation_changed():
+            if self._generation_changed() or (generation is not None and generation != self.generation):
                 raise Fault("local_stop", "stopped on the machine before it started")
             proc = self.popen(argv, **kwargs)
             self.procs.add(proc)
@@ -951,6 +966,7 @@ class Computer(Plugin):
         b = self.browser
         if b is not None and b.alive() and b.used_at and time.monotonic() - b.used_at > self.browser_idle_s:
             self._close_browser()
+        self._retire_kept_shots(idle=True)   # its idle time is up here too, not only by its own clock
         # A desk no command used for desk_idle_s is stopped: an agent that crashed or restarted mid-task never ran its
         # own stop, and a desk left running would hold its share of the machine and its browser's sessions.
         for name in self.desks.running_names():
@@ -1869,7 +1885,7 @@ class Computer(Plugin):
                     raise Fault("not_ready", "an approval with id %s already waits on the machine" % _plain(cmd.id))
                 if len(set(self.pending) | set(self.proposals)) >= MAX_WAITING:
                     raise Fault("not_ready", "%d requests already wait for approval on the machine" % MAX_WAITING)
-                self.pending[cmd.id] = ((run, threaded), expires, summary)
+                self.pending[cmd.id] = ((run, threaded, cmd.deadline), expires, summary)
             self.emit_event("approval", id=cmd.id, kind=cmd.kind, summary=summary,
                             expires_s=max(1, min(self.approval_timeout_s, int(round(expires - self.clock())))))
             self._notify(cmd.id, summary)
@@ -2096,11 +2112,11 @@ class Computer(Plugin):
             if len(set(self.pending) | set(self.proposals)) >= MAX_WAITING:
                 raise Fault("not_ready", "%d requests already wait for approval on the machine" % MAX_WAITING)
             self.proposals[cmd.id] = prop
-        threading.Thread(target=self._prepare_proposal, args=(cmd.id, cmd.kind, prop, prepare, expires, generation),
+        threading.Thread(target=self._prepare_proposal, args=(cmd.id, cmd.kind, prop, prepare, expires, generation, cmd.deadline),
                          name="computer-propose-%s" % cmd.id, daemon=True).start()
         raise Deferred()
 
-    def _prepare_proposal(self, cid, kind, prop, prepare, expires, generation):
+    def _prepare_proposal(self, cid, kind, prop, prepare, expires, generation, deadline=None):
         self._gate.generation = generation   # a stop meanwhile stops anything the preparing would start
         try:
             plan = prepare()
@@ -2124,7 +2140,7 @@ class Computer(Plugin):
             if ours:
                 prop.plan = plan
                 prop.set_outline(outline, note)
-                self.pending[cid] = ((plan.run, True), expires, say)
+                self.pending[cid] = ((plan.run, True, deadline), expires, say)
         if not ours:   # stopped while it was prepared: the stop answered it
             if outline is not None:
                 outline.remove()
@@ -2239,7 +2255,7 @@ class Computer(Plugin):
         """Accept (the step as proposed, its normal answer), Skip (not an error: the agent may go on) or Edit (the
         person's text instead, its answer marked edited). The outline goes before anything runs."""
         prop.take_down()
-        _, expires, say = item
+        (_, _, deadline), expires, say = item
         edited = text is not None
         note = prop.note
 
@@ -2284,7 +2300,7 @@ class Computer(Plugin):
             return noted(out)
         self.log("%s %s: %s", "edited and accepted" if edited else "accepted", cid, say)
         try:
-            self._thread(cid, self._authorized(step, expires, generation))
+            self._thread(cid, self._authorized(step, expires, generation, deadline=deadline))
         except Fault as f:
             self.fail(cid, f.code, f.message)
 
@@ -2326,7 +2342,7 @@ class Computer(Plugin):
             self._answer_proposal(cid, item, prop, generation, approved)
             return
         (work, expires, summary) = item
-        run, threaded = work
+        run, threaded, deadline = work
         self.emit_event("approval_done", id=cid, approved=bool(approved))
         if not approved:
             self.log("denied %s: %s", cid, summary)
@@ -2352,7 +2368,7 @@ class Computer(Plugin):
             self.fail(cid, "not_ready", "the agent is driving the mouse or keyboard right now")
             return
         self.log("approved %s: %s", cid, summary)
-        gated = self._authorized(run, expires, generation)
+        gated = self._authorized(run, expires, generation, deadline=deadline)
         if threaded:
             try:
                 self._thread(cid, gated)
@@ -3371,18 +3387,30 @@ class Computer(Plugin):
                 os.unlink(out)
 
     def _native_shot(self, tool, max_width, env=None):
-        """The screen as ov-desk takes it, or None (not X11, no ov-desk, OPENVIBE_SCREEN_SHOT=0, or it failed)."""
+        """The screen as ov-desk takes it, or None (not X11, no ov-desk, OPENVIBE_SCREEN_SHOT=0, or it failed). Raises
+        local_stop or expired when a stop came or the command's deadline passed meanwhile: then no picture at all, not
+        one from a fallback."""
         if tool is None or tool[0] not in ("import", "scrot", "gnome-screenshot") or self.env.get("OPENVIBE_SCREEN_SHOT") == "0":
             return None
         exe = self._native_display()
         if not exe or not os.path.basename(exe).startswith("ov-desk") or getattr(self, "_shot_unsupported", False):
             return None
         e = env or self.env
+        life = self._shot_life()
+        if self.env.get("OPENVIBE_SCREEN_SHOTS_KEEP") == "1":
+            kept = self._kept_shot(exe, e, max_width, life)
+            if kept is not None:
+                return kept
+            self._shot_current(life)
+        left = life["end"] - time.monotonic()
+        if left <= 0:
+            return None   # the one deadline went to the kept helper: the tool takes it, as when `shot` fails
         argv = [exe, "shot", "-display", e.get("DISPLAY", ":0"), "-max-width", str(int(max_width)), "-max-bytes", str(SCREEN_MAX_BYTES)]
         try:
-            out = subprocess.run(argv, capture_output=True, timeout=15, env=dict(e))
+            out = subprocess.run(argv, capture_output=True, timeout=left, env=dict(e))
         except (OSError, subprocess.SubprocessError):
             return None
+        self._shot_current(life)   # taken across a stop or past the deadline: dropped
         if out.returncode == 2:
             self._shot_unsupported = True   # an ov-desk older than v0.78
             return None
@@ -3392,9 +3420,206 @@ class Computer(Plugin):
             doc = json.loads(out.stdout)
         except ValueError:
             return None
-        if doc.get("format") != "jpeg" or not doc.get("content_b64"):
+        return self._shot_picture(doc, max_width)
+
+    def _shot_life(self):
+        """What a picture belongs to: the stop generation its command runs in, the command's deadline (on the
+        monotonic clock) and the one deadline of the whole picture (SHOT_DEADLINE_S, never past the command's)."""
+        gen = self._gate_generation()
+        if gen is None:
+            with self.mu:
+                gen = self.generation
+        now = time.monotonic()
+        expires, clock = getattr(self._gate, "expires", None), getattr(self._gate, "clock", None)
+        cmd_end = None
+        if expires is not None and clock is not None:
+            try:
+                cmd_end = now + (expires - clock())
+            except TypeError:
+                cmd_end = None
+        end = now + SHOT_DEADLINE_S if cmd_end is None else min(now + SHOT_DEADLINE_S, cmd_end)
+        return {"gen": gen, "cmd_end": cmd_end, "end": end}
+
+    def _shot_current(self, life):
+        """Raise when the picture's lifecycle is over: a stop since it began, or its command's deadline passed."""
+        with self.mu:
+            if life["gen"] != self.generation:
+                raise Fault("local_stop", "stopped on the machine while the screen was taken")
+        if life["cmd_end"] is not None and time.monotonic() >= life["cmd_end"]:
+            raise Fault("expired", "its deadline passed while the screen was taken")
+
+    @staticmethod
+    def _shot_picture(doc, max_width, rid=None):
+        """An ov-desk answer as a picture, or None unless it is one: (for the kept helper) the answer to request rid,
+        ok, a JPEG of a sane size no wider than asked, in base64 that decodes to a JPEG."""
+        if not isinstance(doc, dict):
             return None
-        return {"format": "jpeg", "width": int(doc["width"]), "height": int(doc["height"]), "content_b64": doc["content_b64"]}
+        if rid is not None and (type(doc.get("id")) is not int or doc["id"] != rid or doc.get("ok") is not True):
+            return None
+        w, h, b64 = doc.get("width"), doc.get("height"), doc.get("content_b64")
+        if doc.get("format") != "jpeg" or type(w) is not int or type(h) is not int or not isinstance(b64, str):
+            return None
+        if not (0 < w <= max(64, int(max_width)) and 0 < h <= 32768) or not b64:
+            return None
+        try:
+            pic = base64.b64decode(b64, validate=True)
+        except ValueError:
+            return None
+        if not pic.startswith(b"\xff\xd8"):
+            return None
+        return {"format": "jpeg", "width": w, "height": h, "content_b64": b64}
+
+    def _kept_shot(self, exe, env, max_width, life):
+        """The screen from one kept `ov-desk shots` helper, or None (then `ov-desk shot` runs once, as before). Off
+        unless OPENVIBE_SCREEN_SHOTS_KEEP=1. A find or an input's two receipt pictures then start no process each: the
+        helper keeps the display open and answers a JSON line per picture. The helper belongs to the stop generation it
+        was started in: a stop, a plugin exit (which stops first) or SHOTS_IDLE_S without a picture retires it, and a
+        helper from before a stop is never asked again. Everything here keeps to life's one deadline; an answer that is
+        not exactly this request's picture retires the helper (its pipe can no longer be trusted)."""
+        if getattr(self, "_shots_unsupported", False) or not hasattr(os, "read"):
+            return None
+        key = (exe, env.get("DISPLAY", ":0"), env.get("XAUTHORITY", ""))
+        # Another picture may hold the helper (and wait for it up to its own deadline): this one waits only within its own.
+        if not self._shots_mu.acquire(timeout=max(0.0, life["end"] - time.monotonic())):
+            self._shot_current(life)
+            return None
+        try:
+            return self._kept_shot_locked(exe, env, key, max_width, life)
+        except Fault:
+            with self.mu:
+                stopped = self._shots is not None and self._shots["gen"] != self.generation
+            if stopped:   # the stop could not tidy up while this picture held the lock: it is done here
+                self._end_kept_shots_locked()
+            raise
+        finally:
+            self._shots_mu.release()
+
+    def _kept_shot_locked(self, exe, env, key, max_width, life):
+        for _ in range(2):   # a helper that ended while idle is started once more
+            self._shot_current(life)
+            srv = self._shots
+            if srv is not None and (srv["key"] != key or srv["gen"] != life["gen"] or srv["proc"].poll() is not None
+                                    or time.monotonic() - srv["used"] >= SHOTS_IDLE_S):
+                self._end_kept_shots_locked()
+                srv = None
+            if srv is None:
+                srv = self._start_kept_shots(exe, env, key, life)
+                if srv is None:
+                    return None
+            srv["id"] += 1
+            rid, srv["used"] = srv["id"], time.monotonic()
+            line = json.dumps({"id": rid, "max_width": int(max_width), "max_bytes": SCREEN_MAX_BYTES})
+            try:
+                srv["proc"].stdin.write((line + "\n").encode())
+                srv["proc"].stdin.flush()
+            except (OSError, ValueError):
+                self._end_kept_shots_locked()
+                continue
+            doc = self._kept_line(srv, life["end"])
+            if doc is None or srv["buf"]:
+                self._end_kept_shots_locked()   # it ended, hung, said more than one line or something not JSON
+                if doc is None and time.monotonic() < life["end"]:
+                    continue
+                self._shot_current(life)
+                return None
+            pic = self._shot_picture(doc, max_width, rid)
+            if pic is None:
+                self._end_kept_shots_locked()
+                self._shot_current(life)
+                return None
+            srv["used"] = time.monotonic()
+            self._shot_current(life)   # a picture taken across a stop or past the deadline is dropped
+            return pic
+        return None
+
+    def _start_kept_shots(self, exe, env, key, life):
+        argv = [exe, "shots", "-display", key[1], "-idle-seconds", str(SHOTS_IDLE_S)]
+        try:
+            proc = self._spawn(argv, kind="capture", generation=life["gen"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, start_new_session=True, env=dict(env))
+        except OSError:
+            return None
+        srv = {"key": key, "proc": proc, "buf": b"", "id": 0, "gen": life["gen"], "used": time.monotonic()}
+        self._shots = srv
+        hello = self._kept_line(srv, min(life["end"], time.monotonic() + 5))
+        if not isinstance(hello, dict) or hello.get("ready") is not True or hello.get("helper") != "ov-desk" or srv["buf"]:
+            if hello is None:   # it closed its output: let an ov-desk without `shots` say so (exit 2) before the kill
+                try:
+                    proc.wait(timeout=max(0.0, min(1.0, life["end"] - time.monotonic())))
+                except subprocess.TimeoutExpired:
+                    pass
+            self._end_kept_shots_locked()
+            if proc.returncode == 2:
+                self._shots_unsupported = True   # an ov-desk without `shots`: `shot` once per picture, as before
+            return None
+        return srv
+
+    @staticmethod
+    def _kept_line(srv, end):
+        """The helper's next JSON line before the monotonic instant end, or None (it ended, hung, sent a line too long
+        to be a picture, or something else)."""
+        import select
+        fd = srv["proc"].stdout.fileno()
+        while b"\n" not in srv["buf"]:
+            left = end - time.monotonic()
+            if left <= 0 or len(srv["buf"]) > SHOTS_LINE_MAX or not select.select([fd], [], [], left)[0]:
+                return None
+            chunk = os.read(fd, 1 << 16)
+            if not chunk:
+                return None
+            srv["buf"] += chunk
+        line, srv["buf"] = srv["buf"].split(b"\n", 1)
+        if len(line) > SHOTS_LINE_MAX:
+            return None
+        try:
+            doc = json.loads(line)
+        except ValueError:
+            return None
+        return doc if isinstance(doc, dict) else None
+
+    def _retire_kept_shots(self, idle=False):
+        """A stop or a plugin exit (which stops first) ends the kept helper now: the kill comes first and needs no
+        lock, so a picture being asked for sees the pipe close at once and its thread tidies up (it holds the lock).
+        idle (poll): only a helper no picture is using and none asked of for SHOTS_IDLE_S."""
+        if idle:
+            if not self._shots_mu.acquire(blocking=False):
+                return   # a picture is being taken: it is not idle
+            try:
+                srv = self._shots
+                if srv is not None and time.monotonic() - srv["used"] >= SHOTS_IDLE_S:
+                    self._end_kept_shots_locked()
+            finally:
+                self._shots_mu.release()
+            return
+        srv = self._shots
+        if srv is None:
+            return
+        if srv["proc"].poll() is None:
+            self._kill(srv["proc"])
+        if self._shots_mu.acquire(blocking=False):
+            try:
+                if self._shots is srv:
+                    self._end_kept_shots_locked()
+            finally:
+                self._shots_mu.release()
+
+    def _end_kept_shots_locked(self):
+        srv, self._shots = self._shots, None
+        if srv is None:
+            return
+        proc = srv["proc"]
+        if proc.poll() is None:
+            self._kill(proc)
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        for f in (proc.stdin, proc.stdout):
+            try:
+                f.close()
+            except OSError:
+                pass
+        self._forget(proc, "capture")
 
     # ---- the live screen --------------------------------------------------------------------------------------------
     @staticmethod
