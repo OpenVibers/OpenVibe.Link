@@ -201,6 +201,14 @@ type Agent struct {
 // ErrQuit is what Run returns after `openvibe-link quit`: every actuator stopped, nothing latched, the process may exit.
 var ErrQuit = errors.New("quit by its owner")
 
+// The command answer cache (dedup): every command's answer, its data included, is kept in memory so a resent id gets
+// the same answer and never runs twice. An answer older than commandAnswerTTL, or past the newest commandAnswersKept,
+// is dropped when the next command arrives.
+const (
+	commandAnswersKept = 4096
+	commandAnswerTTL   = 10 * time.Minute
+)
+
 // InputGuard is how long after an input command `approve` stays refused.
 const InputGuard = 2 * time.Second
 
@@ -261,7 +269,7 @@ func New(opt Options) (*Agent, error) {
 	}
 	panelOff, panelFirst := loadPanel(opt.Paths.StateDir, opt.Creds != nil)
 	panelClipboard, panelAutoAccept := loadPanelSettings(opt.Paths.StateDir)
-	n := &Agent{opt: opt, log: opt.Log, analytics: reporter, latch: latch, dedup: safety.NewDedup(4096, 10*time.Minute),
+	n := &Agent{opt: opt, log: opt.Log, analytics: reporter, latch: latch, dedup: safety.NewDedup(commandAnswersKept, commandAnswerTTL),
 		jobs: newJobs(nil), telemetry: map[string]map[string]any{}, telemMS: 500, approvals: map[string]Approval{}, inputs: map[string]bool{},
 		panelOff: panelOff, panelFirst: panelFirst, panelClipboard: panelClipboard, panelAutoAccept: panelAutoAccept, localAgents: loadLocalAgents(opt.Paths.StateDir), relayWaiting: map[string]chan relayReply{}, relayOpening: map[string]chan relayOpened{}, relaySessions: map[string]*machineRelay{}, relaySources: map[string]relaySource{}, agentResults: map[string]chan string{}, remoteJobs: map[string]string{}}
 	home, _ := os.UserHomeDir()
@@ -609,7 +617,10 @@ func (n *Agent) applyConfig(c protocol.Config) {
 		}
 	}
 	first := !n.configured
+	// The roles change with the flag that says they are this connection's: the window never shows the last
+	// connection's roles as current while the first status and the stop state go out.
 	n.configured = true
+	n.roles = append([]string(nil), c.Roles...)
 	n.mu.Unlock()
 	if first {
 		n.sendStatus()
@@ -629,7 +640,6 @@ func (n *Agent) applyConfig(c protocol.Config) {
 		"allowed", c.AllowedCommands, "estop_latched", c.EstopLatched)
 	n.mu.Lock()
 	n.voiceOn, n.callWord = c.Voice, c.CallWord
-	n.roles = append([]string(nil), c.Roles...)
 	n.mu.Unlock()
 	n.tellVoice(nil)
 	n.applyRoles(c.Roles)
@@ -759,10 +769,27 @@ func (n *Agent) hasAIHost() bool {
 	return false
 }
 
-// tellVoice gives the voice plugins (or just p) the owner's voice setting: they listen for the call word only while on.
-func (n *Agent) tellVoice(only *plugins.Plugin) {
+// voiceAllowed is whether Vibe may hear this machine now: the owner's switch is on and no stop is latched (the local
+// `openvibe-link stop` or the owner's remote one). It is asked again right before a question leaves and before an
+// answer is spoken, so a switch turned off or a stop pressed while a question waited is never overtaken.
+func (n *Agent) voiceAllowed() bool {
 	n.mu.Lock()
-	on, word := n.voiceOn, n.callWord
+	on := n.voiceOn
+	n.mu.Unlock()
+	return on && !n.latch.State().Stopped()
+}
+
+// tellVoice gives the voice plugins (or just p) the owner's voice setting: they listen for the call word only while on
+// and while nothing is stopped; a stop closes the microphone and a resume opens it again only if the switch is still on.
+func (n *Agent) tellVoice(only *plugins.Plugin) {
+	on := n.voiceAllowed()
+	n.mu.Lock()
+	word := n.callWord
+	if !on {
+		// The questions still waiting were asked before the stop or the switch: their answers stay in the person's chat
+		// and are never spoken here, not even after a resume or the switch turned on again.
+		n.voiceAskedBy = nil
+	}
 	n.mu.Unlock()
 	for _, p := range n.mgr.Plugins() {
 		if (only == nil || p == only) && p.HasCapability("voice") {
@@ -783,7 +810,13 @@ func (n *Agent) voiceAsk(pluginName string, data map[string]any) {
 		n.log.Warn("voice_ask from a plugin without id or text, or too long: dropped", "plugin", pluginName)
 		return
 	}
+	// Decided and remembered under one lock, so a stop or a switch turned off at the same moment forgets it (tellVoice).
 	n.mu.Lock()
+	if !n.voiceOn || n.latch.State().Stopped() {
+		n.mu.Unlock()
+		n.log.Info("voice question dropped: voice is off or the machine is stopped", "plugin", pluginName, "id", id)
+		return
+	}
 	if n.voiceAskedBy == nil {
 		n.voiceAskedBy = map[string]string{}
 	}
@@ -807,6 +840,11 @@ func (n *Agent) voiceAnswer(a protocol.VoiceAnswer) {
 	p := n.mgr.Get(name)
 	if name == "" || p == nil {
 		n.log.Debug("voice_answer for no waiting question", "id", a.ID)
+		return
+	}
+	if !n.voiceAllowed() {
+		// Turned off or stopped since the question: the machine stays quiet (the answer is still in the person's chat).
+		n.log.Info("voice answer not spoken: voice is off or the machine is stopped", "id", a.ID)
 		return
 	}
 	if err := p.VoiceAnswer(a.ID, a.State, a.Text, a.URL); err != nil {
@@ -1310,6 +1348,7 @@ func (n *Agent) onLatch(st safety.LatchState) {
 		n.stopDeskStream(true) // Revoke before the plugin's ordinary capture-ended event can arrive.
 	}
 	n.applyPluginLatch(st, true)
+	n.tellVoice(nil) // a stop closes the voice plugins' microphone; a resume reopens it only while the owner's switch is on
 
 	n.sendEstopState()
 	n.sendStatus()
