@@ -446,11 +446,10 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   the bus is unavailable it doesn't look for another. The Linux headless browser desk does not start a bus.
   This keeps ordinary child programs from discovering the signed-in desktop by default. It is not a filesystem
   or same-user process sandbox, and it does not enable a Wayland or AT-SPI desk.
-- **Ready means ready for windows.** `start` answers once the window manager takes windows: a 1×1 window, asked from
-  a child process, is put in a frame and shown. openbox claims the screen before it reads map requests, and a window
-  opened in between stayed unmapped for good (about one fresh desk in six lost its first app's window, 12-26). A window
-  manager that exits as it starts leaves a desk without one (`window_manager: null`); one that takes no window in 8 s
-  fails the start (`hardware`) and the desk is ended.
+- **Ready means ready for windows.** `start` answers once the window manager takes windows: a 1×1 window mapped on
+  the desk gets `WM_STATE` from it. openbox claims the screen before it reads map requests, and a window opened in
+  between stayed unmapped for good (about one fresh desk in six lost its first app's window, 12-26). The wait is at
+  most 5 s and never fails the start; a window manager that ends, or a machine without libX11, costs none.
 - **Using it.** `desk` `{"action": "start", "width"?, "height"?}` (1280×800 by default), `stop` or `status`. Then
   `screen`, `screen_stream`, `input` and `browser` take `"desk": "private"`: screenshots and the live screen of the desk,
   the mouse and keyboard on the desk (points scale to the desk's own size), and the agent's browser shown on the desk

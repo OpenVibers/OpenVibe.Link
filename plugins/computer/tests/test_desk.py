@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 
 from openvibe_computer import Computer  # noqa: E402
 from openvibe_computer.browser import BrowserError  # noqa: E402
-from openvibe_computer.desk import BrowserDesk, Desks, PrivateDesk, default_max_desks, window_manager_ready  # noqa: E402
+from openvibe_computer.desk import BrowserDesk, Desks, PrivateDesk, default_max_desks  # noqa: E402
 from openvibe_plugin import Fault, Runtime  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
 
@@ -70,7 +70,7 @@ class FakeProc:
 
 class DeskModuleTest(unittest.TestCase):
     def make(self, have=("Xvfb", "dbus-daemon", "metacity"), displays=range(90, 100), bus_address=None, break_wm=False,
-             wm_ready=None):
+             **kw):
         self.started = []
         sockets = set()
 
@@ -87,49 +87,10 @@ class DeskModuleTest(unittest.TestCase):
             return p
         desk = PrivateDesk(which=lambda n: "/usr/bin/" + n if n in have else None, popen=popen, sleep=lambda s: None,
                            exists=lambda path: path in sockets, base_env=HOST_SESSION, displays=displays,
-                           wm_ready=wm_ready)
+                           **{"wm_ready": lambda n: True, **kw})
         desk._kill = lambda proc: setattr(proc, "code", -15)
         self.addCleanup(desk.stop)
         return desk
-
-    # A desk is handed back only once its window manager takes windows: openbox claims the screen before it reads map
-    # requests, and a window mapped in between was never shown (the native fixture's desks, about one start in six).
-
-    def test_start_waits_until_the_window_manager_takes_windows(self):
-        asked = []
-
-        def ready(env, wm):
-            asked.append((env["DISPLAY"], wm.argv, [os.path.basename(p.argv[0]) for p in self.started]))
-            return "ready"
-        st = self.make(wm_ready=ready).start()
-        self.assertEqual(asked, [(":90", ["metacity"], ["Xvfb", "dbus-daemon", "metacity"])],
-                         "asked once, on the desk's display, after its window manager started")
-        self.assertEqual(st["window_manager"], "metacity")
-
-    def test_a_window_manager_that_never_takes_windows_fails_the_start(self):
-        desk = self.make(wm_ready=lambda env, wm: "timeout")
-        with self.assertRaises(Fault) as e:
-            desk.start()
-        self.assertEqual(e.exception.code, "hardware")
-        self.assertIn("metacity", e.exception.message)
-        self.assertTrue(all(p.code is not None for p in self.started), "nothing it started is left running")
-        self.assertFalse(os.path.exists(self.started[0].kw["env"]["XDG_RUNTIME_DIR"]))
-        self.assertFalse(desk.running())
-
-    def test_a_window_manager_that_ended_leaves_a_desk_without_one(self):
-        desk = self.make(wm_ready=lambda env, wm: "ended")
-        st = desk.start()
-        self.assertIsNone(st["window_manager"], "the desk says it has none rather than naming one that is gone")
-        self.assertTrue(desk.running())
-        self.assertEqual([name for name, _ in desk.procs], ["Xvfb", "dbus-daemon"])
-
-    def test_nothing_to_ask_with_starts_the_desk_as_before(self):
-        st = self.make(wm_ready=lambda env, wm: None).start()
-        self.assertEqual(st["window_manager"], "metacity")
-
-    def test_only_a_real_popen_gets_the_real_probe(self):
-        self.assertIs(PrivateDesk().wm_ready, window_manager_ready)
-        self.assertIsNone(PrivateDesk(popen=lambda argv, **kw: None).wm_ready, "a stand-in starts no window manager")
 
     def test_start_status_env_stop(self):
         desk = self.make()
@@ -167,6 +128,46 @@ class DeskModuleTest(unittest.TestCase):
         st = desk.start()
         self.assertIsNone(st["window_manager"])
         self.assertEqual(desk.env()["DBUS_SESSION_BUS_ADDRESS"], "disabled:", "no host discovery when the desk has no bus")
+
+    def test_a_start_returns_once_its_window_manager_takes_windows(self):
+        # A desk handed out before its window manager read events: openbox (Ubuntu 24.04) never managed about one in
+        # four windows mapped in its first milliseconds, and the native fixture's covered run never drew. The start now
+        # waits until the window manager takes windows.
+        asked = []
+
+        def wm_ready(n):
+            asked.append((n, [os.path.basename(p.argv[0]) for p in self.started]))
+            return len(asked) == 3
+        st = self.make(wm_ready=wm_ready).start()
+        self.assertEqual(st["window_manager"], "metacity")
+        self.assertEqual(asked, [(90, ["Xvfb", "dbus-daemon", "metacity"])] * 3,
+                         "asked about its own display, after the window manager started, until it said so")
+
+    def test_a_window_manager_that_never_says_so_costs_a_bounded_wait_not_the_start(self):
+        from openvibe_computer import desk as desk_module
+        now = [0.0]
+        never = self.make(wm_ready=lambda n: False, clock=lambda: now[0])
+        never.sleep = lambda s: now.__setitem__(0, now[0] + s)
+        self.assertTrue(never.start()["running"])
+        self.assertGreaterEqual(now[0], desk_module.WM_READY_S)
+        self.assertLess(now[0], desk_module.WM_READY_S + 1)
+        never.stop()
+        asked = []
+        ended = self.make(wm_ready=lambda n: asked.append(n) or False)
+        real_popen = ended.popen
+
+        def popen(argv, **kw):
+            p = real_popen(argv, **kw)
+            if argv[0] == "metacity":
+                p.code = 1   # the window manager ended as it started
+            return p
+        ended.popen = popen
+        self.assertTrue(ended.start()["running"])
+        self.assertEqual(asked, [], "a window manager that ended is not waited for")
+        ended.stop()
+        self.make(have=("Xvfb", "dbus-daemon"), wm_ready=lambda n: self.fail("no window manager: nothing to wait for")).start()
+        with mock.patch("ctypes.CDLL", side_effect=OSError("no libX11")):
+            self.assertTrue(desk_module._wm_ready(90), "nothing to ask with: never a wait")
 
     def test_rejects_foreign_bus_and_cleans_up_start_failure(self):
         for publish in (lambda _: "tcp:host=fixture-only.invalid", lambda _: "unix:path=/fixture/host/bus",
