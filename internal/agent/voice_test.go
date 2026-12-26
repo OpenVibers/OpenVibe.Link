@@ -239,7 +239,13 @@ func startVoice(t *testing.T) (*env, func(string), string) {
 		t.Skip("python3 not installed")
 	}
 	root, _ := filepath.Abs("../..")
-	home := t.TempDir()
+	// Short, not t.TempDir(): that path carries the test's name, and on macOS the control socket in it would pass the
+	// 104-byte limit, so the Agent could not start and never connected.
+	home, err := os.MkdirTemp("", "ovv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(home) })
 	heard := filepath.Join(home, "heard.txt")
 	said := filepath.Join(home, "said.txt")
 	paths := config.HomePaths(home)
