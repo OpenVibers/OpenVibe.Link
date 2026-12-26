@@ -52,7 +52,7 @@ type Route struct {
 type Grant struct {
 	Session string `json:"session_id"`
 	Link    string `json:"link_id"`
-	// Node is the name Network's open reply has always used; Link is accepted for older replies.
+	// Node is the name Network's open reply uses (server/link/egress.js open); Link is kept for older replies.
 	Node       string      `json:"node_id"`
 	Expires    int64       `json:"expires_at"`
 	Cap        int64       `json:"monthly_bytes"`
@@ -67,7 +67,9 @@ type SiteRoute struct {
 	Via  string `json:"via"`
 }
 
-// Device returns the exit node this grant was opened for, under either reply spelling.
+// Device is the exit the grant was opened for, under either spelling. 12-13: only link_id was read, Network's reply
+// says node_id, so every session was refused on the person's computer and every desk page failed with
+// ERR_TUNNEL_CONNECTION_FAILED.
 func (g Grant) Device() string {
 	if g.Node != "" {
 		return g.Node
