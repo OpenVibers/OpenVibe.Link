@@ -113,6 +113,8 @@ type Config struct {
 	Video      VideoConfig    `json:"video"`
 	Stream     StreamConfig   `json:"stream,omitzero"`
 	Voice      VoiceConfig    `json:"voice,omitempty"`
+	// Screen tunes the live screen ov-desk captures (screen_stream). Every switch in it is off unless set here.
+	Screen ScreenConfig `json:"screen,omitzero"`
 	// Limits are the local owner's caps, applied on top of the server's (the stricter value wins).
 	Limits LocalLimits `json:"limits"`
 	// Python is the interpreter for plugins without an explicit command (default: <state>/venv/bin/python, then python3).
@@ -126,6 +128,49 @@ type Config struct {
 	// AgentsTalk lets this machine register its local CLIs and receive agent tasks.
 	// The owner must turn it on explicitly; the default is false.
 	AgentsTalk bool `json:"agents_talk,omitempty"`
+	// MCPBatch offers the local MCP tool machine_use_batch: a few machine_use steps on one machine in one call, each
+	// checked exactly like a single machine_use. The owner must turn it on explicitly; the default is false.
+	MCPBatch bool `json:"mcp_batch,omitempty"`
+	// Analytics sends one Link desktop page event when the local panel window opens. Off (the default) until
+	// enabled; the bearer token is read from the environment variable TokenEnv, never from the config file.
+	Analytics AnalyticsConfig `json:"analytics,omitzero"`
+}
+
+// AnalyticsConfig is the gated Link desktop analytics reporter (plan-analytics P2). It is off unless the owner
+// enables it here and sets the token environment variable; the token never appears in config.json.
+type AnalyticsConfig struct {
+	Enabled  bool   `json:"enabled,omitempty"`
+	Endpoint string `json:"endpoint,omitempty"`  // default DefaultAnalyticsEndpoint; https only
+	TokenEnv string `json:"token_env,omitempty"` // default DefaultAnalyticsTokenEnv
+}
+
+const (
+	DefaultAnalyticsEndpoint = "https://openvibe.network/api/v1/analytics/ingest"
+	DefaultAnalyticsTokenEnv = "OPENVIBE_ANALYTICS_TOKEN"
+)
+
+// WithDefaults fills the endpoint and token environment variable name.
+func (a AnalyticsConfig) WithDefaults() AnalyticsConfig {
+	if a.Endpoint == "" {
+		a.Endpoint = DefaultAnalyticsEndpoint
+	}
+	if a.TokenEnv == "" {
+		a.TokenEnv = DefaultAnalyticsTokenEnv
+	}
+	return a
+}
+
+func (a AnalyticsConfig) validate() error {
+	if a.Endpoint != "" {
+		u, err := url.Parse(a.Endpoint)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path == "" || u.Path == "/" {
+			return errors.New("config: analytics.endpoint must be an https:// URL with a path and no credentials, query or fragment")
+		}
+	}
+	if a.TokenEnv != "" && !envNameRe.MatchString(a.TokenEnv) {
+		return fmt.Errorf("config: analytics.token_env %q is not an environment variable name", a.TokenEnv)
+	}
+	return nil
 }
 
 // PartyPoolConfig is this machine's part in OpenVibe's own computer pool: the Link asks Chat, as this machine, what
@@ -408,6 +453,14 @@ type StreamConfig struct {
 	LiveURL string `json:"live_url,omitempty"`
 }
 
+// ScreenConfig is this machine's own choice for the live screen through ov-desk; no network role or command sets it.
+type ScreenConfig struct {
+	// SkipStill passes -skip-still to `ov-desk stream`/`publish` (plan 306): ov-desk converts only the rows that
+	// changed and encodes a still screen 5 times a second instead of at the full rate. Off (the default), ov-desk
+	// runs as before. An ov-desk without the flag ignores it.
+	SkipStill bool `json:"skip_still,omitempty"`
+}
+
 // LiveOrigin is the agent-stream API origin, production unless configured.
 func (c StreamConfig) LiveOrigin() string {
 	if c.LiveURL != "" {
@@ -549,6 +602,9 @@ func (c *Config) Validate() error {
 		if l != nil && (*l < 0 || *l > 1) {
 			return errors.New("config: limits must be between 0 and 1")
 		}
+	}
+	if err := c.Analytics.validate(); err != nil {
+		return err
 	}
 	return c.Worker.validate()
 }

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/OpenVibers/OpenVibe.Link/internal/egress"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -83,6 +84,9 @@ type panelSend struct {
 	accept   func(string) (string, error)
 	decline  func(string) error
 	complete func(string) error
+	hold     func() (string, error)
+	renew    func(string) bool
+	release  func(string) bool
 }
 
 func (n *Agent) panelSendOptions(ctx context.Context) panelSend {
@@ -206,6 +210,9 @@ func (n *Agent) panelSendOptions(ctx context.Context) panelSend {
 			}
 			return client.Complete(ctx, id)
 		},
+		hold:    service.HoldClipboard,
+		renew:   service.RenewClipboard,
+		release: service.ReleaseClipboard,
 	}
 }
 
@@ -325,7 +332,12 @@ func (n *Agent) startPanel(ctx context.Context) {
 		SendAccept:    transfer.accept,
 		SendDecline:   transfer.decline,
 		SendComplete:  transfer.complete,
+		OnPageView:    n.notePanelView,
 		Log:           n.log,
+		// A Link that is not paired for Send has no service: the window then says sync is not available.
+		SendClipboardHold:    transfer.hold,
+		SendClipboardRenew:   transfer.renew,
+		SendClipboardRelease: transfer.release,
 	})
 	if err != nil {
 		n.log.Warn("Link's window off: cannot listen on 127.0.0.1", "err", err)
@@ -371,6 +383,7 @@ func (n *Agent) panelState() panel.State {
 		},
 		Running:      n.panelRunning(st),
 		Capabilities: n.panelCapabilities(st),
+		Roles:        n.panelRoles(st),
 		Shares:       n.panelShares(st),
 		Codes:        n.panelCodes(),
 	}
@@ -440,6 +453,146 @@ func (n *Agent) panelShares(st Status) []panel.Share {
 	}
 	return out
 }
+
+// panelRoles says, for each role the owner picked on the hub, what this machine does about it, as one of five states
+// that never blur into each other (panel.RoleAssigned … panel.RoleUnknown), and in plain words why when it is not on.
+// "on" is only said for what is verified ready here right now: the job worker started, a ready plugin that offers the
+// desk or a ready model server, a ready robot driver. A paused computer does nothing, so nothing it was set up for is
+// on. Roles are the hub's: when the link to it is down (or its config has not come since the last connect) the list
+// is the last one it sent, and each role says unknown rather than a state the hub may since have changed. It reads the
+// same facts applyRoles acts on and changes nothing (a role never turns on a feature the local configuration has off).
+func (n *Agent) panelRoles(st Status) []panel.Role {
+	n.mu.Lock()
+	roles := append([]string(nil), n.roles...)
+	current, working := n.configured, n.worker != nil
+	off := make(map[string]bool, len(n.panelOff))
+	for id := range n.panelOff {
+		off[id] = true
+	}
+	n.mu.Unlock()
+	out := []panel.Role{}
+	for _, id := range roles {
+		r := n.panelRole(id, st, working, off)
+		switch {
+		case r.State == panel.RoleUnknown:
+		case !current:
+			r.State, r.LastKnown = panel.RoleUnknown, true
+			r.Note = "Not connected to OpenVibe.Network: this is the last role list it sent"
+		case st.Latch.Local && (r.State == panel.RoleOn || r.State == panel.RoleConfigured):
+			r.State, r.Note = panel.RoleOff, "Paused on this computer: nothing runs until you resume"
+		case st.Latch.Stopped() && (r.State == panel.RoleOn || r.State == panel.RoleConfigured):
+			r.State, r.Note = panel.RoleOff, "Stopped from OpenVibe.Bot: nothing runs until it is cleared there"
+		}
+		r.On = r.State == panel.RoleOn
+		out = append(out, r)
+	}
+	return out
+}
+
+// panelRole is one role's state from this machine's own facts alone (the hub link and the pause are panelRoles').
+// off are the window's switches turned off here: a switch that refuses every command of a role keeps it off, and so
+// does level observe for desks (starting a desk acts, and observe refuses it), whatever the plugin offers.
+func (n *Agent) panelRole(id string, st Status, working bool, off map[string]bool) panel.Role {
+	ready := func(match func(PluginStatus) bool) (configured, on bool, why string) {
+		for _, p := range st.Plugins {
+			if !match(p) {
+				continue
+			}
+			configured = true
+			if p.State == plugins.StateReady {
+				return true, true, ""
+			}
+			if why == "" {
+				why = p.State
+			}
+		}
+		return configured, false, why
+	}
+	r := panel.Role{ID: id, Name: id, State: panel.RoleUnknown, Note: "This version of Link does not know this role"}
+	switch id {
+	case RoleCodesWorker:
+		r.Name = "Runs your coding jobs"
+		switch {
+		case working:
+			r.State, r.Note = panel.RoleOn, "On here"
+		case !n.opt.Config.Worker.Enabled:
+			r.State, r.Note = panel.RoleOff, "Off in this computer's settings"
+		default:
+			r.State, r.Note = panel.RoleConfigured, "Set up here, but jobs cannot run safely in a sandbox here"
+		}
+	case RoleDesksHost:
+		r.Name = "Hosts desks for your agents"
+		if !n.hasDeskHost() {
+			r.State, r.Note = panel.RoleAssigned, "No desk host is set up on this computer"
+			break
+		}
+		_, on, why := ready(func(p PluginStatus) bool {
+			_, desk := p.Capabilities["desk"]
+			return isPlugin(p.Name, "computer") && (desk || p.State != plugins.StateReady)
+		})
+		r.State, r.Note = panelRoleReady(on, why, "the desk host is not ready")
+		if level, _ := st.Telemetry.Sensors["computer_level"].(string); off["desk"] {
+			r.State, r.Note = panel.RoleOff, "Off in this computer's settings: the desk switch is off here"
+		} else if level == "observe" {
+			r.State, r.Note = panel.RoleOff, "Off here: this computer is at level observe, so no desk can start"
+		} else if level == "" && r.State == panel.RoleOn {
+			// Ready, but its level is not known yet (a restarted plugin before its first telemetry): it may be at
+			// observe, and the desk switch (panelCapabilities) shows off until it says, so the role is not on either.
+			r.State, r.Note = panel.RoleConfigured, "Set up here, but the computer has not said its level yet"
+		}
+	case RoleAIHost:
+		r.Name = "Serves your own AI models"
+		if !n.hasAIHost() {
+			r.State, r.Note = panel.RoleAssigned, "No model server is set up on this computer"
+			break
+		}
+		_, on, why := ready(func(p PluginStatus) bool {
+			ai, _ := p.Capabilities["ai"].(map[string]any)
+			up, _ := ai["ready"].(bool)
+			return isPlugin(p.Name, "ai") && (up || p.State != plugins.StateReady)
+		})
+		r.State, r.Note = panelRoleReady(on, why, "the model server has no model ready")
+		if off["ai"] {
+			r.State, r.Note = panel.RoleOff, "Off in this computer's settings: the AI models switch is off here"
+		}
+	case RoleBotRobot:
+		r.Name = "Drives its robot"
+		configured, on, why := ready(func(p PluginStatus) bool {
+			if isPlugin(p.Name, "computer") || isPlugin(p.Name, "ai") || isPlugin(p.Name, "voice") {
+				return false
+			}
+			if p.State != plugins.StateReady {
+				return true // not described yet (or down): it may be the robot's driver
+			}
+			for _, k := range []string{"drive", "ptz", "actuator"} {
+				if _, ok := p.Capabilities[k]; ok {
+					return true
+				}
+			}
+			return false
+		})
+		if !configured {
+			r.State, r.Note = panel.RoleAssigned, "No robot driver is set up on this computer"
+			break
+		}
+		r.State, r.Note = panelRoleReady(on, why, "no robot driver is ready")
+	}
+	return r
+}
+
+// panelRoleReady is a set-up role's state: on when a ready plugin does it, else configured, saying the plugin's state.
+func panelRoleReady(on bool, why, otherwise string) (string, string) {
+	if on {
+		return panel.RoleOn, "On here"
+	}
+	if why != "" {
+		otherwise = "the driver is " + why
+	}
+	return panel.RoleConfigured, "Set up here, but " + otherwise
+}
+
+// isPlugin says whether a configured plugin name is the bundled one (as "name" or its "name.py" entry point).
+func isPlugin(name, bundled string) bool { return name == bundled || name == bundled+".py" }
 
 // panelCapabilities maps the daemon's permission switches to the window's list. A capability is on when a plugin
 // offers it, the computer is not at level observe, and the person has not turned it off here.
@@ -651,7 +804,10 @@ func sensorInt(v any) int {
 	return 0
 }
 
-// addActivity records one line for "What happened here"; the newest 30 are kept.
+// activityKept is how many activity lines the Link keeps, in memory, newest first.
+const activityKept = 30
+
+// addActivity records one line for "What happened here"; the newest activityKept are kept.
 func (n *Agent) addActivity(text string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -664,8 +820,8 @@ func (n *Agent) appendActivityLocked(text string) {
 		return
 	}
 	n.activity = append([]panel.Activity{{At: time.Now().UTC(), Text: text}}, n.activity...)
-	if len(n.activity) > 30 {
-		n.activity = n.activity[:30]
+	if len(n.activity) > activityKept {
+		n.activity = n.activity[:activityKept]
 	}
 }
 
@@ -821,4 +977,20 @@ func (n *Agent) answer(nonce string, approved bool, edit *string) error {
 	}
 	n.addActivity(fmt.Sprintf("You %s: %s", verb, strings.TrimSpace(a.Summary)))
 	return nil
+}
+
+// notePanelView reports one desktop app page view when Link's own window opens, only if analytics is enabled and
+// configured. It never blocks or fails the panel.
+func (n *Agent) notePanelView(method, path string, status int, bytes int64, duration time.Duration) {
+	if n.analytics == nil || method != http.MethodGet || path != "/panel" || status != http.StatusOK {
+		return
+	}
+	at := time.Now()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := n.analytics.PageView(ctx, "openvibe.link", "/panel", http.MethodGet, status, bytes, duration, at); err != nil {
+			n.log.Warn("analytics page view not sent", "err", err)
+		}
+	}()
 }

@@ -16,6 +16,10 @@ import (
 	"time"
 )
 
+// Proto is the desk-display protocol this helper speaks, said in its ready message. The computer plugin drives only a
+// helper of its own protocol (plugins/computer sandbox_desk.PROTO); a helper that says none speaks 1.
+const Proto = 1
+
 // App is one program a desktop opens after its display, as [name, argv] in the plugin's apps JSON.
 type App struct {
 	Name string
@@ -132,7 +136,10 @@ func Serve(width, height int, apps []App, in io.Reader, out io.Writer) error {
 		}
 	}
 	capture, encoder := d.Paths()
-	write(map[string]any{"ready": true, "apps": started, "native": true, "capture": capture, "encoder": encoder})
+	// proto is the desk-display protocol (the plugin's sandbox_desk.PROTO); width and height are the screen X gave us,
+	// which the plugin checks against the size it asked for.
+	write(map[string]any{"ready": true, "apps": started, "native": true, "capture": capture, "encoder": encoder,
+		"proto": Proto, "width": d.width, "height": d.height})
 
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 64*1024), 1<<20)
