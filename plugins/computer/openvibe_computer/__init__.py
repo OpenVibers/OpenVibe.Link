@@ -38,7 +38,9 @@ Command kinds and their answers (the ack's ``data``):
 * ``input`` ``{"action", "x"?, "y"?, "width"?, "height"?, "dy"?, "text"?, "keys"?}`` → ``{done, action, x?, y?}``: move,
   click, double_click or right_click at a point, scroll by ``dy`` clicks, type ``text`` into whatever has focus, or press
   one key or chord (``keys``, for example ``ctrl+s``). ``x``/``y`` are in the space of a screen picture ``width`` ×
-  ``height`` (the ``screen`` answer) and are scaled to the real screen. An acting command: refused at observe, approved
+  ``height`` (the ``screen`` answer) and are scaled to the real screen. On a desk, ``seq`` names the picture they were
+  aimed at (its ``frame.seq``): its own size is used, and the input is refused (``expired``) once the desk shows
+  another picture. An acting command: refused at observe, approved
   one by one at ask. xdotool on X11, cliclick on macOS (no scroll there); none on Wayland yet. Config
   ``allow_input: false`` turns it off.
 * **Copilot** (``copilot.py``): with config ``copilot: true``, or ``"copilot": true`` on one ``input`` or browser step
@@ -107,11 +109,13 @@ import contextlib
 import ctypes
 import getpass
 import hashlib
+import hmac
 import json
 import http.client
 import ipaddress
 import os
 import re
+import secrets
 import socket
 import ssl
 import shlex
@@ -129,7 +133,7 @@ import urllib.parse
 from openvibe_plugin import Deferred, Fault, Plugin
 
 from . import support, watching
-from .browser import PROFILE_MAX_BYTES, KEY_CODES, TAB_HANDLE, Browser, BrowserError, find_binary, find_headless_shell, profile_bytes
+from .browser import EXACT_HTTPS_ORIGIN, PROFILE_MAX_BYTES, KEY_CODES, TAB_HANDLE, Browser, BrowserError, find_binary, find_headless_shell, profile_bytes
 from .origins import OriginError, allowed as origins_allow, parse_origins
 from .curtain import (Curtain, EnvPrintDetector, Hotkey, PasswordFieldDetector, SecretFileDetector, SiteDetector,
                       _active_window, install_sigusr1)
@@ -139,7 +143,9 @@ from .egress import EgressProxy, not_public
 from .stream import PageScreencast, capture_kinds, desktop_capture
 from .files import Files, Handles
 from .frames import Frames
+from . import frames as _frames
 from . import copilot as _copilot
+from . import routine as _routine
 from . import ocr as _ocr
 
 # The desk stream's curtain heartbeat: the core declares the curtain lost if it hears nothing for two seconds, so this
@@ -155,6 +161,20 @@ MAX_STDIN = 64 * 1024
 MAX_LIST = 1000
 MAX_RUNNING = 2
 MAX_WAITING = 8
+# Plan item 310: a routine that held is resumed only by the token the Link answered it with (its checkpoint is the
+# Link's, never the caller's), for an hour, and only a few at a time. The revisions the person at the machine approved
+# are kept for this run of the Link: after a restart a routine asks again.
+ROUTINE_HOLD_S = 3600
+MAX_ROUTINE_HELD = 32
+MAX_ROUTINE_REVISIONS = 256
+ROUTINE_RESUME = re.compile(r"[A-Za-z0-9_-]{22,64}")
+# A routine's effect is not started with less than this left of the command's deadline: the effect, its settle and the
+# look for its expect take a few seconds on an ordinary page, and the core stops waiting at the deadline (it answers
+# plugin_timeout and stops the plugin). A hold answered after that reaches nobody: its receipt and resume token are lost.
+ROUTINE_STEP_S = 5.0
+# And every wait of a routine (the browser's own: a slow page's load, a page script a confirm() dialog blocks) ends this
+# long before the deadline, so its answer, a hold with its receipt and resume token, still reaches the core.
+ROUTINE_ANSWER_S = 1.0
 # An approval from the desktop (the notification's button or the macOS dialog) is not taken while the agent drives the
 # mouse or keyboard, nor this many seconds after: an approved click must not land on another request's Approve button.
 INPUT_GUARD_S = 2.0
@@ -182,6 +202,12 @@ except (OSError, AttributeError):
 MAX_OUTPUT_CAP = 192 * 1024
 MAX_READ_CAP = 256 * 1024
 SCREEN_MAX_BYTES = 300 * 1024
+# An ov-desk picture (`shot`, or the kept `shots` helper with OPENVIBE_SCREEN_SHOTS_KEEP=1): one deadline for all of it
+# (starting the helper, its hello, the request, one restart and the `shot` fallback), never past the command's own; the
+# kept helper is retired after this long without a picture; a reply line longer than this is not a picture of ours.
+SHOT_DEADLINE_S = 15.0
+SHOTS_IDLE_S = 60
+SHOTS_LINE_MAX = 4 << 20
 # The live screen: frame width (Pillow resizes larger screens) and JPEG quality; the stream ends after this many
 # capture failures in a row.
 STREAM_WIDTH = 1600
@@ -196,7 +222,7 @@ INPUT_ACTIONS = frozenset({"move", "click", "double_click", "right_click", "scro
 BROWSER_READS = frozenset({"read", "screenshot", "close", "active_origin"})
 # page_check (plan §AD.25): opens a page like open does (so it is an act at level ask) and answers it as a phone and a
 # desktop draw it, dark and light, with measured faults and pictures.
-BROWSER_ACTS = frozenset({"open", "page_check", "click", "fill", "press", "back", "blind_fill", "profile_export", "profile_import", "profile_sign_out"})
+BROWSER_ACTS = frozenset({"open", "page_check", "click", "fill", "press", "back", "routine", "blind_fill", "profile_export", "profile_import", "profile_sign_out"})
 # The browser's steps a copilot proposal covers (blind_fill has its own grant; profiles are a desk's sign-ins, not steps).
 COPILOT_BROWSER = frozenset({"open", "page_check", "click", "fill", "press", "back"})
 MAX_URL = 2048
@@ -386,6 +412,9 @@ class Computer(Plugin):
         self.input_ended = None
         self.approval_timeout_s = 120
         self.pending = {}  # command id -> ((run, threaded), expires_at, summary)
+        self.routine_revisions = {}   # (name, version) -> digest of the revision the person at the machine approved
+        self.routine_held = {}        # resume token -> where a held routine stands (digest, inputs, checkpoint, desk)
+        self._routine_key = secrets.token_bytes(32)   # keys the held runs' input fingerprints; never leaves this process
         # Copilot (Link automations step 2): every input and browser step is a proposal the person accepts, edits or
         # skips (config copilot: true), or the steps a command asks for (its copilot: true). Never above the level.
         self.copilot = False
@@ -396,6 +425,8 @@ class Computer(Plugin):
         self.inputs = set()         # input tool processes (xdotool/cliclick), killed by stop and counted by the guard
         self.captures = set()       # screen capture processes, killed by stop
         self.children = set()       # pids of programs this plugin started (never reaped from under Popen)
+        self._shots = None          # the kept `ov-desk shots` helper (OPENVIBE_SCREEN_SHOTS_KEEP=1), or None
+        self._shots_mu = threading.Lock()
         self.generation = 0         # rises on every stop: work authorized before one never starts after it
         self._gate = threading.local()   # the generation of the closure this thread is running
         # Every exec'd program carries this in its environment, so a stop can find its descendants even after they
@@ -719,9 +750,10 @@ class Computer(Plugin):
         errors.extend(self._close_desk_browsers())
         self._end_desk_programs()
         self.desks.stop_all()
-        self.desk_frames.forget_all()   # every desk's count starts again with its next run
+        self.desk_frames.forget_all()   # every desk's next run is a new count, above every number handed out
         self._drop_desk_profiles()
         self._kill_exec_descendants()
+        self._retire_kept_shots()   # its display connection goes with this stop, and so does a plugin exit (stop first)
         self._reap_orphans()
         with self.mu:   # nothing this stop killed is tracked any more: a pid reused later is never killed by it
             self.procs.clear()
@@ -876,16 +908,20 @@ class Computer(Plugin):
         rt = getattr(self, "runtime", None)
         return getattr(rt, "clock", None) or self.clock
 
-    def _authorized(self, run, expires=None, generation=None, clock=None):
+    def _authorized(self, run, expires=None, generation=None, clock=None, deadline=None):
         """Wrap work that was authorized now or by an approval: at the moment it starts it checks, under the lock that
         a stop takes to raise the generation, that no stop happened and its deadline has not passed. The deadline is
         read on the clock it was counted on (clock): a command's deadline on the runtime's, an approval's on the
-        plugin's own."""
+        plugin's own. deadline: the command's own deadline (on the runtime's clock) when expires is an approval's,
+        which only says by when the work may start; a picture taken inside waits until the command's deadline."""
         gen = self.generation if generation is None else generation
         now = clock or self.clock
+        # What a picture taken inside may still wait for: its command's deadline, never an approval's window.
+        until, until_clock = (expires, now) if deadline is None else (deadline, self._deadline_clock())
 
         def go():
             self._gate.generation = gen
+            self._gate.expires, self._gate.clock = until, until_clock
             try:
                 with self.mu:
                     if gen != self.generation:
@@ -895,17 +931,19 @@ class Computer(Plugin):
                 self._check_identity()
                 return run()
             finally:
-                try:
-                    del self._gate.generation
-                except AttributeError:
-                    pass
+                for name in ("generation", "expires", "clock"):
+                    try:
+                        delattr(self._gate, name)
+                    except AttributeError:
+                        pass
         return go
 
-    def _spawn(self, argv, kind=None, **kwargs):
+    def _spawn(self, argv, kind=None, generation=None, **kwargs):
         """Start a program, registered in the same critical section as the stop generation check: a stop either sees
-        it (and kills it) or the spawn sees the newer generation (and does not start)."""
+        it (and kills it) or the spawn sees the newer generation (and does not start). generation: the one the caller
+        was started in, when its thread carries none."""
         with self.mu:
-            if self._generation_changed():
+            if self._generation_changed() or (generation is not None and generation != self.generation):
                 raise Fault("local_stop", "stopped on the machine before it started")
             proc = self.popen(argv, **kwargs)
             self.procs.add(proc)
@@ -947,6 +985,7 @@ class Computer(Plugin):
         b = self.browser
         if b is not None and b.alive() and b.used_at and time.monotonic() - b.used_at > self.browser_idle_s:
             self._close_browser()
+        self._retire_kept_shots(idle=True)   # its idle time is up here too, not only by its own clock
         # A desk no command used for desk_idle_s is stopped: an agent that crashed or restarted mid-task never ran its
         # own stop, and a desk left running would hold its share of the machine and its browser's sessions.
         for name in self.desks.running_names():
@@ -1176,7 +1215,8 @@ class Computer(Plugin):
             return self._act(cmd, level, self._driving(run), summary, threaded=True)
         if cmd.kind == "browser":
             copilot = self._copilot_wanted(v)
-            run, summary, acting = self._browser_op(v, level, env=desk_env, desk=desk_name)
+            run, summary, acting = self._browser_op(v, level, env=desk_env, desk=desk_name,
+                                                    deadline=(cmd.deadline, self._deadline_clock()))
             action = v.get("action")
             if acting and action not in COPILOT_BROWSER and v.get("copilot") is True:
                 raise Fault("bad_value", "copilot proposes the browser's %s steps; %s keeps its own approval"
@@ -1189,6 +1229,10 @@ class Computer(Plugin):
                 return self._act(cmd, "trusted", run, summary, threaded=True)
             if acting and copilot and action in COPILOT_BROWSER:
                 return self._propose(cmd, level, self._browser_plan(v, run, desk_env, desk_name))
+            if action == "routine" and getattr(run, "person_first", False) and RANK[level] >= RANK["ask"]:
+                # A revision new on this machine, and a step that asks to be confirmed, are the person's at the machine,
+                # at every level (ask, trusted and full).
+                return self._act(cmd, "ask", run, summary, threaded=True)
             if acting:
                 return self._act(cmd, level, run, summary, threaded=True)
             return self._start(cmd, run)
@@ -1486,7 +1530,7 @@ class Computer(Plugin):
                     try:
                         st = self.desks.start(name, width, height, kind)
                         if not active:
-                            # A new run of the desk (also after one that ended on its own): its count starts again.
+                            # A new run of the desk (also after one that ended on its own): a new count, above the old numbers.
                             self.desk_frames.forget(name)
                         with self.mu:
                             if self._generation_changed():
@@ -1784,13 +1828,13 @@ class Computer(Plugin):
             end()
 
     @staticmethod
-    def _tab_receipt(b, out, action=None):
+    def _tab_receipt(b, out, action=None, timeout_s=None):
         """Name on a browser answer the tab it acted on or read (`tab`, with what happened to that window's focus) and the
         tab whose page the answer shows (`front`): see Browser.tab_receipt. Not on saved sign-ins, which belong to the
-        profile."""
+        profile. timeout_s bounds the focus reading (a routine answers before its deadline)."""
         receipt = getattr(b, "tab_receipt", None)
         if isinstance(out, dict) and receipt is not None and not (action or "").startswith("profile_"):
-            tabs = receipt()
+            tabs = receipt() if timeout_s is None else receipt(timeout_s=timeout_s)
             if tabs:
                 out["tab"], out["front"] = tabs.get("tab"), tabs.get("front")
         return out
@@ -1865,7 +1909,7 @@ class Computer(Plugin):
                     raise Fault("not_ready", "an approval with id %s already waits on the machine" % _plain(cmd.id))
                 if len(set(self.pending) | set(self.proposals)) >= MAX_WAITING:
                     raise Fault("not_ready", "%d requests already wait for approval on the machine" % MAX_WAITING)
-                self.pending[cmd.id] = ((run, threaded), expires, summary)
+                self.pending[cmd.id] = ((run, threaded, cmd.deadline), expires, summary)
             self.emit_event("approval", id=cmd.id, kind=cmd.kind, summary=summary,
                             expires_s=max(1, min(self.approval_timeout_s, int(round(expires - self.clock())))))
             self._notify(cmd.id, summary)
@@ -2092,11 +2136,11 @@ class Computer(Plugin):
             if len(set(self.pending) | set(self.proposals)) >= MAX_WAITING:
                 raise Fault("not_ready", "%d requests already wait for approval on the machine" % MAX_WAITING)
             self.proposals[cmd.id] = prop
-        threading.Thread(target=self._prepare_proposal, args=(cmd.id, cmd.kind, prop, prepare, expires, generation),
+        threading.Thread(target=self._prepare_proposal, args=(cmd.id, cmd.kind, prop, prepare, expires, generation, cmd.deadline),
                          name="computer-propose-%s" % cmd.id, daemon=True).start()
         raise Deferred()
 
-    def _prepare_proposal(self, cid, kind, prop, prepare, expires, generation):
+    def _prepare_proposal(self, cid, kind, prop, prepare, expires, generation, deadline=None):
         self._gate.generation = generation   # a stop meanwhile stops anything the preparing would start
         try:
             plan = prepare()
@@ -2120,7 +2164,7 @@ class Computer(Plugin):
             if ours:
                 prop.plan = plan
                 prop.set_outline(outline, note)
-                self.pending[cid] = ((plan.run, True), expires, say)
+                self.pending[cid] = ((plan.run, True, deadline), expires, say)
         if not ours:   # stopped while it was prepared: the stop answered it
             if outline is not None:
                 outline.remove()
@@ -2192,13 +2236,17 @@ class Computer(Plugin):
             elif v.get("x") is not None:
                 point = (_int(v.get("x"), "x", 0, 16384, None), _int(v.get("y"), "y", 0, 16384, None),
                          _int(v.get("width"), "width", 1, 16384, None), _int(v.get("height"), "height", 1, 16384, None))
+                if v.get("seq") is not None:   # the size of the picture it was aimed at (checked by _input_op)
+                    point = point[:2] + self._aimed(desk, v["seq"], point[2], point[3])
+                    step["width"], step["height"] = point[2:]
                 if page:   # a browser desk's page scales the point itself when the step runs
                     at = point[:2]
                 else:
                     at = self._real_point(tool, point, env, desk)
                     box = _copilot.point_box(*at)
             if box is not None:
-                for k in ("target", "width", "height"):
+                # The person accepts the outlined place on the real screen: the step acts there, as accepted.
+                for k in ("target", "width", "height", "seq"):
                     step.pop(k, None)
                 step["x"], step["y"] = at
             run, _ = self._input_op(tool, step, env=env, desk=desk)
@@ -2235,7 +2283,7 @@ class Computer(Plugin):
         """Accept (the step as proposed, its normal answer), Skip (not an error: the agent may go on) or Edit (the
         person's text instead, its answer marked edited). The outline goes before anything runs."""
         prop.take_down()
-        _, expires, say = item
+        (_, _, deadline), expires, say = item
         edited = text is not None
         note = prop.note
 
@@ -2280,7 +2328,7 @@ class Computer(Plugin):
             return noted(out)
         self.log("%s %s: %s", "edited and accepted" if edited else "accepted", cid, say)
         try:
-            self._thread(cid, self._authorized(step, expires, generation))
+            self._thread(cid, self._authorized(step, expires, generation, deadline=deadline))
         except Fault as f:
             self.fail(cid, f.code, f.message)
 
@@ -2322,7 +2370,7 @@ class Computer(Plugin):
             self._answer_proposal(cid, item, prop, generation, approved)
             return
         (work, expires, summary) = item
-        run, threaded = work
+        run, threaded, deadline = work
         self.emit_event("approval_done", id=cid, approved=bool(approved))
         if not approved:
             self.log("denied %s: %s", cid, summary)
@@ -2348,7 +2396,7 @@ class Computer(Plugin):
             self.fail(cid, "not_ready", "the agent is driving the mouse or keyboard right now")
             return
         self.log("approved %s: %s", cid, summary)
-        gated = self._authorized(run, expires, generation)
+        gated = self._authorized(run, expires, generation, deadline=deadline)
         if threaded:
             try:
                 self._thread(cid, gated)
@@ -2822,8 +2870,44 @@ class Computer(Plugin):
             raise Fault("not_allowed", "%s is outside the task's origins" % u.hostname)
         return raw
 
-    def _browser_op(self, v, level, env=None, desk=None):
-        """(run, summary, acting) for one browser action; nothing is opened or clicked before run()."""
+    def _routine_known(self, plan, revision):
+        """Whether the person at the machine approved this exact revision of the routine. A name and version approved
+        with other steps is refused: an approved revision never changes, a change is a new version."""
+        with self.mu:
+            known = self.routine_revisions.get((plan["name"], plan["version"]))
+        if known is not None and not hmac.compare_digest(known, revision):
+            raise Fault("not_allowed", "routine %r version %d was approved on this machine with other steps: a change "
+                        "is a new version" % (_plain(plan["name"])[:80], plan["version"]))
+        return known is not None
+
+    def _routine_approved(self, plan, revision):
+        """Keep the revision the person just approved (at the moment it runs, after the approval)."""
+        key = (plan["name"], plan["version"])
+        with self.mu:
+            known = self.routine_revisions.get(key)
+            if known is not None and not hmac.compare_digest(known, revision):
+                raise Fault("not_allowed", "routine %r version %d was approved on this machine with other steps"
+                            % (_plain(plan["name"])[:80], plan["version"]))
+            self.routine_revisions.pop(key, None)
+            self.routine_revisions[key] = revision
+            while len(self.routine_revisions) > MAX_ROUTINE_REVISIONS:
+                self.routine_revisions.pop(next(iter(self.routine_revisions)))
+
+    def _routine_hold(self, held):
+        """A resume token for where a routine held. Only this Link issues one, and each is used once."""
+        token = secrets.token_urlsafe(24)
+        with self.mu:
+            now = self.clock()
+            for t in [t for t, h in self.routine_held.items() if h["expires"] <= now]:
+                del self.routine_held[t]
+            while len(self.routine_held) >= MAX_ROUTINE_HELD:
+                del self.routine_held[min(self.routine_held, key=lambda t: self.routine_held[t]["expires"])]
+            self.routine_held[token] = dict(held, expires=now + ROUTINE_HOLD_S)
+        return token
+
+    def _browser_op(self, v, level, env=None, desk=None, deadline=None):
+        """(run, summary, acting) for one browser action; nothing is opened or clicked before run(). deadline is the
+        command's (instant, clock): a routine looks at it again before each effect."""
         binary = self._browser_binary()
         if not binary:
             raise Fault("unsupported", "no browser on this machine (Chromium, Chrome, Edge or Brave), or this machine does not allow it")
@@ -2837,7 +2921,7 @@ class Computer(Plugin):
                 raise Fault("bad_value", "Invalid saved sign-ins")
             if action == "profile_sign_out" and (not isinstance(v.get("site"), str) or not re.fullmatch(r"[a-z0-9.-]{1,253}", v["site"])):
                 raise Fault("bad_value", "Invalid site")
-        selector, text, key, url = v.get("selector"), v.get("text"), v.get("key"), None
+        selector, text, key, url, plan = v.get("selector"), v.get("text"), v.get("key"), None, None
         # The task's origins, when it names them: navigation outside is refused (open and link clicks up
         # front; anything else that lands outside is flagged on the result). Absent means legacy unrestricted.
         if "origins" in v and v["origins"] is None:
@@ -2874,6 +2958,34 @@ class Computer(Plugin):
                 raise Fault("bad_value", "blind fill grant is invalid")
         if action == "press" and key not in KEY_CODES:
             raise Fault("bad_value", "key is one of %s" % ", ".join(sorted(KEY_CODES)))
+        resume, held, revision, fingerprint, person_first = None, None, None, None, False
+        if action == "routine":   # plan item 310: an approved routine, replayed on the page in front without a model
+            def origin_ok(o):
+                return bool(EXACT_HTTPS_ORIGIN.fullmatch(o)) and origins_allow(o + "/", origins)
+            if "from" in v:
+                raise Fault("bad_value", "a routine resumes only where it held: send the resume token it answered")
+            resume = v.get("resume")
+            if resume is not None:
+                if not isinstance(resume, str) or not ROUTINE_RESUME.fullmatch(resume):
+                    raise Fault("bad_value", "resume is the token a held routine answered")
+                with self.mu:
+                    held = self.routine_held.get(resume)
+                if held is None or held["expires"] <= self.clock():
+                    raise Fault("not_allowed", "no routine waits here under that resume token (it resumed already, "
+                                "it expired or the Link restarted): start it again")
+            try:
+                plan = _routine.check(v.get("routine"), v.get("inputs", {}), origin_ok, KEY_CODES, MAX_TYPE,
+                                      held["start"] if held else 0, v.get("confirm"))
+            except _routine.RoutineError as e:
+                raise Fault("bad_value", str(e))
+            revision = _routine.digest(plan)
+            fingerprint = hmac.new(self._routine_key, _routine.canonical(v.get("inputs", {})), hashlib.sha256).hexdigest()
+            if held is not None and not (hmac.compare_digest(held["revision"], revision) and hmac.compare_digest(
+                    held["inputs"], fingerprint) and held["desk"] == (desk if env else "main")):
+                raise Fault("not_allowed", "the held routine was another revision, other inputs or another desk")
+            # The owner's copilot (config copilot: true) puts a person's yes in front of every browser step: a routine
+            # (many steps under one command) then asks the person at the machine every time, a known revision too.
+            person_first = bool(v.get("confirm")) or not self._routine_known(plan, revision) or self.copilot
         width = _int(v.get("max_width"), "max_width", 320, 2560, 1280)
         # tab: the handle of the tab this command is meant for (an earlier answer's "front" or "tab"); it runs only while
         # that tab, of this browser process, is the one in front, so a popup that came forward, a restarted browser or
@@ -2962,6 +3074,8 @@ class Computer(Plugin):
                         out = b.fill(selector, text)
                     elif action == "press":
                         out = b.press(key)
+                    elif action == "routine":
+                        return routine_run(b)
                     else:
                         out = b.back()
                     self._browser_result(b, out)
@@ -2978,6 +3092,39 @@ class Computer(Plugin):
                     return out
             except BrowserError as e:
                 raise Fault(e.code, e.message)
+
+        def routine_run(b):
+            """Replay under the browser's lock. The receipt carries no page content, so even a browser a stop retired
+            answers it: whoever sent the routine learns which step may have happened."""
+            if held is not None:
+                with self.mu:   # used once: a second resume of the same hold finds nothing
+                    if self.routine_held.pop(resume, None) is not held:
+                        raise Fault("not_allowed", "this held routine resumed already: start it again")
+            if level == "ask" or person_first:   # the person at the machine approved this revision just now
+                self._routine_approved(plan, revision)
+            authorized = RANK["ask"] if (level == "ask" or person_first) else RANK[level]
+
+            def guard():   # asked before every effect, not once per command
+                if self._generation_changed() or getattr(b, "retired", False):
+                    return "stopped"
+                now = self.effective_level()
+                if now == "observe":
+                    return "stopped"
+                if RANK[now] < authorized:
+                    return "level"
+                if deadline is not None and deadline[1]() >= deadline[0] - ROUTINE_STEP_S:
+                    return "expired"   # held while its answer can still reach the core, never after the deadline
+                return None
+
+            left = None if deadline is None else (lambda: deadline[0] - ROUTINE_ANSWER_S - deadline[1]())
+            out = _routine.replay(plan, v.get("inputs", {}), b.routine_driver(left=left), held["start"] if held else 0,
+                                  v.get("confirm") or [], guard=guard, uncertain=bool(held and held["uncertain"]))
+            if out["state"] == "held":
+                out["resume"] = self._routine_hold({"revision": revision, "inputs": fingerprint, "start": out["checkpoint"],
+                                                    "uncertain": "uncertain" in out, "desk": lock_key})
+            # The tab it ran on and the tab in front now, as on every browser answer (plan item 22): handles, no page
+            # content. Its focus reading ends in time too, so the hold and its resume token still reach the core.
+            return self._tab_receipt(b, out, action, timeout_s=None if left is None else max(0.0, left()))
 
         where = "" if not env else (" on the private desk" if desk == "private" else " on desk %s" % desk)
         if action == "open":
@@ -2997,8 +3144,21 @@ class Computer(Plugin):
             summary = "press %s in the browser%s" % (_plain(key), where)
         elif action == "back":
             summary = "go back in the browser%s" % where
+        elif action == "routine":
+            start, steps = held["start"] if held else 0, plan["steps"]
+            typed = ", ".join("%s (%d characters)" % (n, len(t)) for n, t in sorted(v.get("inputs", {}).items()))
+            new = "" if not person_first or self._routine_known(plan, revision) else (
+                ", new on this machine: %s" % ", ".join("%s (%s%s)" % (s["id"], s["do"], ", confirm" if s.get("confirm") else "")
+                                                     for s in steps)[:400])
+            again = ("; step %s may have happened: it is looked at again, never sent again" % steps[start]["id"]
+                     if held and held["uncertain"] else "")
+            summary = "run the routine %r version %d (revision %s%s) on %s in the browser%s: steps %d to %d of %d%s%s%s" % (
+                _plain(plan["name"])[:80], plan["version"], revision[:16], _plain(new), plan["origin"], where,
+                start + 1, len(steps), len(steps), again,
+                "; types " + typed if typed else "", "; confirms " + ", ".join(v["confirm"]) if v.get("confirm") else "")
         else:
             summary = "%s the browser%s" % (action, where)
+        run.person_first = person_first
         return run, summary, action in BROWSER_ACTS
 
     def _input_tool(self):
@@ -3041,6 +3201,16 @@ class Computer(Plugin):
             if (w is None) != (h is None):
                 raise Fault("bad_value", "width and height come together")
             point = (x, y, w, h)
+        seq = v.get("seq")
+        if seq is not None:
+            # Aimed at a picture of the desk (plan item 170): mapped with that picture's own size, refused when old.
+            if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
+                raise Fault("bad_value", "seq is the number of a desk's picture (its frame's seq), 1 or more")
+            if point is None:
+                raise Fault("bad_value", "seq is for a point given by x and y")
+            if not desk:
+                raise Fault("bad_value", "seq names a picture of a desk (screen with desk answers it in frame)")
+            point = point[:2] + self._aimed(desk, seq, point[2], point[3])
         if action == "scroll":
             dy = _int(v.get("dy"), "dy", -20, 20, None)
             if not dy:
@@ -3059,6 +3229,8 @@ class Computer(Plugin):
         def run():
             nonlocal point
             self._check_identity()
+            if seq is not None:
+                self._aimed(desk, seq, *point[2:])   # still the desk's picture now (after any wait for approval)?
             if tool == "page":
                 return self._on_page(desk, lambda b: self._page_input(b, action, point, v), env=env)
             if lent is None and (target is not None or receipt):
@@ -3144,6 +3316,15 @@ class Computer(Plugin):
         if receipt:
             summary += ", with a receipt"
         return run, summary
+
+    def _aimed(self, desk, seq, width, height):
+        """The size of picture seq of a desk, or a Fault: expired when the desk shows another picture now."""
+        try:
+            return self.desk_frames.aimed(desk, seq, width, height)
+        except _frames.Stale as e:
+            raise Fault("expired", str(e))
+        except ValueError as e:
+            raise Fault("bad_value", str(e))
 
     def _desk_scale(self, point, desk="private"):
         """A point in a picture of the desk, on the desk's own display (the desk the command names, at its size)."""
@@ -3344,18 +3525,30 @@ class Computer(Plugin):
                 os.unlink(out)
 
     def _native_shot(self, tool, max_width, env=None):
-        """The screen as ov-desk takes it, or None (not X11, no ov-desk, OPENVIBE_SCREEN_SHOT=0, or it failed)."""
+        """The screen as ov-desk takes it, or None (not X11, no ov-desk, OPENVIBE_SCREEN_SHOT=0, or it failed). Raises
+        local_stop or expired when a stop came or the command's deadline passed meanwhile: then no picture at all, not
+        one from a fallback."""
         if tool is None or tool[0] not in ("import", "scrot", "gnome-screenshot") or self.env.get("OPENVIBE_SCREEN_SHOT") == "0":
             return None
         exe = self._native_display()
         if not exe or not os.path.basename(exe).startswith("ov-desk") or getattr(self, "_shot_unsupported", False):
             return None
         e = env or self.env
+        life = self._shot_life()
+        if self.env.get("OPENVIBE_SCREEN_SHOTS_KEEP") == "1":
+            kept = self._kept_shot(exe, e, max_width, life)
+            if kept is not None:
+                return kept
+            self._shot_current(life)
+        left = life["end"] - time.monotonic()
+        if left <= 0:
+            return None   # the one deadline went to the kept helper: the tool takes it, as when `shot` fails
         argv = [exe, "shot", "-display", e.get("DISPLAY", ":0"), "-max-width", str(int(max_width)), "-max-bytes", str(SCREEN_MAX_BYTES)]
         try:
-            out = subprocess.run(argv, capture_output=True, timeout=15, env=dict(e))
+            out = subprocess.run(argv, capture_output=True, timeout=left, env=dict(e))
         except (OSError, subprocess.SubprocessError):
             return None
+        self._shot_current(life)   # taken across a stop or past the deadline: dropped
         if out.returncode == 2:
             self._shot_unsupported = True   # an ov-desk older than v0.78
             return None
@@ -3365,9 +3558,206 @@ class Computer(Plugin):
             doc = json.loads(out.stdout)
         except ValueError:
             return None
-        if doc.get("format") != "jpeg" or not doc.get("content_b64"):
+        return self._shot_picture(doc, max_width)
+
+    def _shot_life(self):
+        """What a picture belongs to: the stop generation its command runs in, the command's deadline (on the
+        monotonic clock) and the one deadline of the whole picture (SHOT_DEADLINE_S, never past the command's)."""
+        gen = self._gate_generation()
+        if gen is None:
+            with self.mu:
+                gen = self.generation
+        now = time.monotonic()
+        expires, clock = getattr(self._gate, "expires", None), getattr(self._gate, "clock", None)
+        cmd_end = None
+        if expires is not None and clock is not None:
+            try:
+                cmd_end = now + (expires - clock())
+            except TypeError:
+                cmd_end = None
+        end = now + SHOT_DEADLINE_S if cmd_end is None else min(now + SHOT_DEADLINE_S, cmd_end)
+        return {"gen": gen, "cmd_end": cmd_end, "end": end}
+
+    def _shot_current(self, life):
+        """Raise when the picture's lifecycle is over: a stop since it began, or its command's deadline passed."""
+        with self.mu:
+            if life["gen"] != self.generation:
+                raise Fault("local_stop", "stopped on the machine while the screen was taken")
+        if life["cmd_end"] is not None and time.monotonic() >= life["cmd_end"]:
+            raise Fault("expired", "its deadline passed while the screen was taken")
+
+    @staticmethod
+    def _shot_picture(doc, max_width, rid=None):
+        """An ov-desk answer as a picture, or None unless it is one: (for the kept helper) the answer to request rid,
+        ok, a JPEG of a sane size no wider than asked, in base64 that decodes to a JPEG."""
+        if not isinstance(doc, dict):
             return None
-        return {"format": "jpeg", "width": int(doc["width"]), "height": int(doc["height"]), "content_b64": doc["content_b64"]}
+        if rid is not None and (type(doc.get("id")) is not int or doc["id"] != rid or doc.get("ok") is not True):
+            return None
+        w, h, b64 = doc.get("width"), doc.get("height"), doc.get("content_b64")
+        if doc.get("format") != "jpeg" or type(w) is not int or type(h) is not int or not isinstance(b64, str):
+            return None
+        if not (0 < w <= max(64, int(max_width)) and 0 < h <= 32768) or not b64:
+            return None
+        try:
+            pic = base64.b64decode(b64, validate=True)
+        except ValueError:
+            return None
+        if not pic.startswith(b"\xff\xd8"):
+            return None
+        return {"format": "jpeg", "width": w, "height": h, "content_b64": b64}
+
+    def _kept_shot(self, exe, env, max_width, life):
+        """The screen from one kept `ov-desk shots` helper, or None (then `ov-desk shot` runs once, as before). Off
+        unless OPENVIBE_SCREEN_SHOTS_KEEP=1. A find or an input's two receipt pictures then start no process each: the
+        helper keeps the display open and answers a JSON line per picture. The helper belongs to the stop generation it
+        was started in: a stop, a plugin exit (which stops first) or SHOTS_IDLE_S without a picture retires it, and a
+        helper from before a stop is never asked again. Everything here keeps to life's one deadline; an answer that is
+        not exactly this request's picture retires the helper (its pipe can no longer be trusted)."""
+        if getattr(self, "_shots_unsupported", False) or not hasattr(os, "read"):
+            return None
+        key = (exe, env.get("DISPLAY", ":0"), env.get("XAUTHORITY", ""))
+        # Another picture may hold the helper (and wait for it up to its own deadline): this one waits only within its own.
+        if not self._shots_mu.acquire(timeout=max(0.0, life["end"] - time.monotonic())):
+            self._shot_current(life)
+            return None
+        try:
+            return self._kept_shot_locked(exe, env, key, max_width, life)
+        except Fault:
+            with self.mu:
+                stopped = self._shots is not None and self._shots["gen"] != self.generation
+            if stopped:   # the stop could not tidy up while this picture held the lock: it is done here
+                self._end_kept_shots_locked()
+            raise
+        finally:
+            self._shots_mu.release()
+
+    def _kept_shot_locked(self, exe, env, key, max_width, life):
+        for _ in range(2):   # a helper that ended while idle is started once more
+            self._shot_current(life)
+            srv = self._shots
+            if srv is not None and (srv["key"] != key or srv["gen"] != life["gen"] or srv["proc"].poll() is not None
+                                    or time.monotonic() - srv["used"] >= SHOTS_IDLE_S):
+                self._end_kept_shots_locked()
+                srv = None
+            if srv is None:
+                srv = self._start_kept_shots(exe, env, key, life)
+                if srv is None:
+                    return None
+            srv["id"] += 1
+            rid, srv["used"] = srv["id"], time.monotonic()
+            line = json.dumps({"id": rid, "max_width": int(max_width), "max_bytes": SCREEN_MAX_BYTES})
+            try:
+                srv["proc"].stdin.write((line + "\n").encode())
+                srv["proc"].stdin.flush()
+            except (OSError, ValueError):
+                self._end_kept_shots_locked()
+                continue
+            doc = self._kept_line(srv, life["end"])
+            if doc is None or srv["buf"]:
+                self._end_kept_shots_locked()   # it ended, hung, said more than one line or something not JSON
+                if doc is None and time.monotonic() < life["end"]:
+                    continue
+                self._shot_current(life)
+                return None
+            pic = self._shot_picture(doc, max_width, rid)
+            if pic is None:
+                self._end_kept_shots_locked()
+                self._shot_current(life)
+                return None
+            srv["used"] = time.monotonic()
+            self._shot_current(life)   # a picture taken across a stop or past the deadline is dropped
+            return pic
+        return None
+
+    def _start_kept_shots(self, exe, env, key, life):
+        argv = [exe, "shots", "-display", key[1], "-idle-seconds", str(SHOTS_IDLE_S)]
+        try:
+            proc = self._spawn(argv, kind="capture", generation=life["gen"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, start_new_session=True, env=dict(env))
+        except OSError:
+            return None
+        srv = {"key": key, "proc": proc, "buf": b"", "id": 0, "gen": life["gen"], "used": time.monotonic()}
+        self._shots = srv
+        hello = self._kept_line(srv, min(life["end"], time.monotonic() + 5))
+        if not isinstance(hello, dict) or hello.get("ready") is not True or hello.get("helper") != "ov-desk" or srv["buf"]:
+            if hello is None:   # it closed its output: let an ov-desk without `shots` say so (exit 2) before the kill
+                try:
+                    proc.wait(timeout=max(0.0, min(1.0, life["end"] - time.monotonic())))
+                except subprocess.TimeoutExpired:
+                    pass
+            self._end_kept_shots_locked()
+            if proc.returncode == 2:
+                self._shots_unsupported = True   # an ov-desk without `shots`: `shot` once per picture, as before
+            return None
+        return srv
+
+    @staticmethod
+    def _kept_line(srv, end):
+        """The helper's next JSON line before the monotonic instant end, or None (it ended, hung, sent a line too long
+        to be a picture, or something else)."""
+        import select
+        fd = srv["proc"].stdout.fileno()
+        while b"\n" not in srv["buf"]:
+            left = end - time.monotonic()
+            if left <= 0 or len(srv["buf"]) > SHOTS_LINE_MAX or not select.select([fd], [], [], left)[0]:
+                return None
+            chunk = os.read(fd, 1 << 16)
+            if not chunk:
+                return None
+            srv["buf"] += chunk
+        line, srv["buf"] = srv["buf"].split(b"\n", 1)
+        if len(line) > SHOTS_LINE_MAX:
+            return None
+        try:
+            doc = json.loads(line)
+        except ValueError:
+            return None
+        return doc if isinstance(doc, dict) else None
+
+    def _retire_kept_shots(self, idle=False):
+        """A stop or a plugin exit (which stops first) ends the kept helper now: the kill comes first and needs no
+        lock, so a picture being asked for sees the pipe close at once and its thread tidies up (it holds the lock).
+        idle (poll): only a helper no picture is using and none asked of for SHOTS_IDLE_S."""
+        if idle:
+            if not self._shots_mu.acquire(blocking=False):
+                return   # a picture is being taken: it is not idle
+            try:
+                srv = self._shots
+                if srv is not None and time.monotonic() - srv["used"] >= SHOTS_IDLE_S:
+                    self._end_kept_shots_locked()
+            finally:
+                self._shots_mu.release()
+            return
+        srv = self._shots
+        if srv is None:
+            return
+        if srv["proc"].poll() is None:
+            self._kill(srv["proc"])
+        if self._shots_mu.acquire(blocking=False):
+            try:
+                if self._shots is srv:
+                    self._end_kept_shots_locked()
+            finally:
+                self._shots_mu.release()
+
+    def _end_kept_shots_locked(self):
+        srv, self._shots = self._shots, None
+        if srv is None:
+            return
+        proc = srv["proc"]
+        if proc.poll() is None:
+            self._kill(proc)
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        for f in (proc.stdin, proc.stdout):
+            try:
+                f.close()
+            except OSError:
+                pass
+        self._forget(proc, "capture")
 
     # ---- the live screen --------------------------------------------------------------------------------------------
     @staticmethod
