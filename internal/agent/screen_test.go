@@ -10,11 +10,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/config"
 	"github.com/OpenVibers/OpenVibe.Link/internal/localctl"
+	"github.com/OpenVibers/OpenVibe.Link/internal/mcp"
 	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
 	"github.com/OpenVibers/OpenVibe.Link/internal/video"
 )
@@ -120,6 +122,37 @@ func TestScreenStreamEndsOnTheKillSwitchAndIsRefusedWhileLatched(t *testing.T) {
 	if c := nackCode(e.computerCmd("k2", protocol.KindScreenStream, start, 10*time.Second)); c != protocol.FaultLocalStop {
 		t.Fatalf("start while latched: %q", c)
 	}
+}
+
+// screen_stream takes no desk: the core passes the plugin only action, seconds and fps, so a start that names a desk
+// streams the target's main screen. machine_use_details says so and does not offer desk for it, as it does for screen,
+// where the plugin does act on the desk named.
+func TestScreenStreamAlwaysStreamsTheMainScreenAsTheDetailsSay(t *testing.T) {
+	d, err := mcp.Describe("screen", "screen_stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	props, _ := d.Actions[0].Data["properties"].(map[string]any)
+	if _, ok := props["desk"]; ok {
+		t.Fatalf("the screen_stream details offer a desk the target does not take: %v", props["desk"])
+	}
+	if !strings.Contains(strings.Join(d.Actions[0].Policy, " "), "always streams the target's main screen") {
+		t.Fatalf("the screen_stream details do not say it streams the main screen: %v", d.Actions[0].Policy)
+	}
+
+	e := startScreenNode(t, "observe")
+	_, url := screenWHIP(t)
+	// The private desk is not running: the plugin refuses a picture of it ...
+	if c := nackCode(e.computerCmd("d1", protocol.KindScreen, map[string]any{"desk": "private"}, 10*time.Second)); c != protocol.FaultNotReady {
+		t.Fatalf("screen of a private desk that is not running: %q", c)
+	}
+	// ... but a stream that names it starts, of the main screen.
+	got := dataOf(t, e.computerCmd("d2", protocol.KindScreenStream, map[string]any{"action": "start", "desk": "private",
+		"whip_url": url, "publish_key": "ork_screen_test_key", "seconds": 60}, 20*time.Second))
+	if got["streaming"] != true {
+		t.Fatalf("%+v", got)
+	}
+	dataOf(t, e.computerCmd("d3", protocol.KindScreenStream, map[string]any{"action": "stop"}, 10*time.Second))
 }
 
 func TestScreenStreamRefusesBadTargets(t *testing.T) {

@@ -105,7 +105,8 @@ class DeskModuleTest(unittest.TestCase):
                 p.stdout = io.StringIO(bus_address(address) + "\n")
             return p
         desk = PrivateDesk(which=lambda n: "/usr/bin/" + n if n in have else None, popen=popen, sleep=lambda s: None,
-                           exists=lambda path: path in sockets, base_env=HOST_SESSION, displays=displays, **kw)
+                           exists=lambda path: path in sockets, base_env=HOST_SESSION, displays=displays,
+                           **{"wm_ready": lambda n: True, **kw})
         desk._kill = lambda proc: setattr(proc, "code", -15)
         self.addCleanup(desk.stop)
         return desk
@@ -146,6 +147,46 @@ class DeskModuleTest(unittest.TestCase):
         st = desk.start()
         self.assertIsNone(st["window_manager"])
         self.assertEqual(desk.env()["DBUS_SESSION_BUS_ADDRESS"], "disabled:", "no host discovery when the desk has no bus")
+
+    def test_a_start_returns_once_its_window_manager_takes_windows(self):
+        # A desk handed out before its window manager read events: openbox (Ubuntu 24.04) never managed about one in
+        # four windows mapped in its first milliseconds, and the native fixture's covered run never drew. The start now
+        # waits until the window manager takes windows.
+        asked = []
+
+        def wm_ready(n):
+            asked.append((n, [os.path.basename(p.argv[0]) for p in self.started]))
+            return len(asked) == 3
+        st = self.make(wm_ready=wm_ready).start()
+        self.assertEqual(st["window_manager"], "metacity")
+        self.assertEqual(asked, [(90, ["Xvfb", "dbus-daemon", "metacity"])] * 3,
+                         "asked about its own display, after the window manager started, until it said so")
+
+    def test_a_window_manager_that_never_says_so_costs_a_bounded_wait_not_the_start(self):
+        from openvibe_computer import desk as desk_module
+        now = [0.0]
+        never = self.make(wm_ready=lambda n: False, clock=lambda: now[0])
+        never.sleep = lambda s: now.__setitem__(0, now[0] + s)
+        self.assertTrue(never.start()["running"])
+        self.assertGreaterEqual(now[0], desk_module.WM_READY_S)
+        self.assertLess(now[0], desk_module.WM_READY_S + 1)
+        never.stop()
+        asked = []
+        ended = self.make(wm_ready=lambda n: asked.append(n) or False)
+        real_popen = ended.popen
+
+        def popen(argv, **kw):
+            p = real_popen(argv, **kw)
+            if argv[0] == "metacity":
+                p.code = 1   # the window manager ended as it started
+            return p
+        ended.popen = popen
+        self.assertTrue(ended.start()["running"])
+        self.assertEqual(asked, [], "a window manager that ended is not waited for")
+        ended.stop()
+        self.make(have=("Xvfb", "dbus-daemon"), wm_ready=lambda n: self.fail("no window manager: nothing to wait for")).start()
+        with mock.patch("ctypes.CDLL", side_effect=OSError("no libX11")):
+            self.assertTrue(desk_module._wm_ready(90), "nothing to ask with: never a wait")
 
     def test_rejects_foreign_bus_and_cleans_up_start_failure(self):
         for publish in (lambda _: "tcp:host=fixture-only.invalid", lambda _: "unix:path=/fixture/host/bus",
