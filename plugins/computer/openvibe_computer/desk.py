@@ -28,6 +28,90 @@ from openvibe_plugin import Fault
 WINDOW_MANAGERS = ("metacity", "openbox", "xfwm4", "fluxbox")
 DISPLAYS = range(90, 100)
 START_TIMEOUT_S = 8.0
+WM_READY_TIMEOUT_S = 8.0
+
+# Asks the desk's window manager the way an app does, in a child of its own: Xlib's default handlers end the process on
+# a lost display, and a desk that dies while it is asked must not take the plugin with it. A 1x1 window is mapped; it
+# counts only when the window manager put it in a frame (ReparentNotify) and mapped it (MapNotify). One the X server
+# mapped itself was asked before any window manager took the screen; one left unanswered for 0.25 s was asked while it
+# was still starting. Either is destroyed and a new one asked. Exit 0: it takes windows; 3: not in time; 4: no libX11
+# or no display to ask.
+WM_PROBE = r"""
+import ctypes, sys, time
+try:
+    x = ctypes.CDLL("libX11.so.6")
+except OSError:
+    sys.exit(4)
+vp, ul = ctypes.c_void_p, ctypes.c_ulong
+x.XOpenDisplay.restype, x.XOpenDisplay.argtypes = vp, [ctypes.c_char_p]
+x.XDefaultRootWindow.restype, x.XDefaultRootWindow.argtypes = ul, [vp]
+x.XCreateSimpleWindow.restype = ul
+x.XCreateSimpleWindow.argtypes = [vp, ul, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ul, ul]
+x.XSelectInput.argtypes = [vp, ul, ctypes.c_long]
+x.XMapWindow.argtypes = x.XDestroyWindow.argtypes = [vp, ul]
+x.XFlush.argtypes = [vp]
+x.XSync.argtypes = [vp, ctypes.c_int]
+x.XCheckWindowEvent.restype, x.XCheckWindowEvent.argtypes = ctypes.c_int, [vp, ul, ctypes.c_long, vp]
+d = x.XOpenDisplay(None)
+if not d:
+    sys.exit(4)
+STRUCTURE, MAP_NOTIFY, REPARENT_NOTIFY = 1 << 17, 19, 21
+root, ev, end = x.XDefaultRootWindow(d), (ctypes.c_long * 24)(), time.monotonic() + float(sys.argv[1])
+while True:
+    w = x.XCreateSimpleWindow(d, root, 0, 0, 1, 1, 0, 0, 0)
+    x.XSelectInput(d, w, STRUCTURE)
+    x.XMapWindow(d, w)
+    x.XFlush(d)
+    asked, framed, mapped = time.monotonic(), False, False
+    while not mapped and time.monotonic() - asked < 0.25:
+        while x.XCheckWindowEvent(d, w, STRUCTURE, ev):
+            kind = ctypes.c_int.from_buffer(ev).value
+            framed, mapped = framed or kind == REPARENT_NOTIFY, mapped or kind == MAP_NOTIFY
+        if not mapped:
+            time.sleep(0.01)
+    x.XDestroyWindow(d, w)
+    x.XSync(d, 1)
+    if mapped and framed:
+        sys.exit(0)
+    if time.monotonic() >= end:
+        sys.exit(3)
+    time.sleep(0.05)
+"""
+
+
+def window_manager_ready(env, wm, clock=time.monotonic, sleep=time.sleep, timeout_s=WM_READY_TIMEOUT_S):
+    """Whether the window manager just started on a desk takes windows yet: "ready", "ended" (it exited), "timeout", or
+    None when there is nothing to ask with (no Python to run the probe, no libX11, no display).
+
+    A window manager takes the screen in steps. openbox claims the root window (from then on a window's map request
+    goes to it) well before it reads those requests, and one that arrives in between is never answered: the window
+    stays unmapped and the program that opened it shows nothing. A desk handed back before that point lost the first
+    window opened on it about one start in six (the native desk fixture, Ubuntu 24.04 with openbox)."""
+    if not sys.executable:
+        return None
+    try:
+        probe = subprocess.Popen([sys.executable, "-I", "-c", WM_PROBE, str(timeout_s)], env=env,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+    except OSError:
+        return None
+    end = clock() + timeout_s + 2.0   # the probe keeps its own time; this is for one that hangs
+    try:
+        while probe.poll() is None:
+            if wm.poll() is not None:
+                return "ended"
+            if clock() >= end:
+                return "timeout"
+            sleep(0.02)
+    finally:
+        if probe.poll() is None:
+            PrivateDesk._kill(probe)
+            probe.wait()
+    if probe.returncode == 0:
+        return "ready"
+    if wm.poll() is not None:
+        return "ended"
+    return "timeout" if probe.returncode == 3 else None
 
 
 # A Unix socket's path: at most 108 bytes on Linux, 104 on macOS (sockaddr_un.sun_path, with its NUL).
@@ -95,9 +179,12 @@ class PrivateDesk:
     kind = "desktop"
 
     def __init__(self, which=shutil.which, popen=subprocess.Popen, clock=time.time, sleep=time.sleep,
-                 exists=os.path.exists, base_env=None, displays=DISPLAYS):
+                 exists=os.path.exists, base_env=None, displays=DISPLAYS, wm_ready=None):
         self.which = which
         self.popen = popen
+        # wm_ready(env, wm_proc) -> "ready" | "ended" | "timeout" | None. A stand-in popen starts no real window manager
+        # to ask, so only the real one gets the real probe unless a test passes its own.
+        self.wm_ready = wm_ready or (window_manager_ready if popen is subprocess.Popen else None)
         self.clock = clock
         self.sleep = sleep
         self.exists = exists
@@ -160,9 +247,18 @@ class PrivateDesk:
                 self.bus = self._start_bus()
                 self.wm = self.window_manager()
                 if self.wm:
-                    self.procs.append((self.wm, self.popen([self.wm], env=self._env_locked(), stdin=subprocess.DEVNULL,
-                                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                                           start_new_session=True)))
+                    wm = self.popen([self.wm], env=self._env_locked(), stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                    self.procs.append((self.wm, wm))
+                    # Handed back only once the window manager takes windows: a program opened on the desk right away
+                    # must not lose its window to one still starting.
+                    ready = self.wm_ready(self._env_locked(), wm) if self.wm_ready else None
+                    if ready == "ended":   # the desk runs without one, as where none is installed, and says so
+                        self.procs.remove((self.wm, wm))
+                        self.wm = None
+                    elif ready == "timeout":
+                        raise Fault("hardware", "the window manager (%s) on the private desk did not take a window in %d s"
+                                    % (self.wm, WM_READY_TIMEOUT_S))
                 return self._status_locked()
             except BaseException:
                 self._end_locked()

@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 
 from openvibe_computer import Computer  # noqa: E402
 from openvibe_computer.browser import BrowserError  # noqa: E402
-from openvibe_computer.desk import BrowserDesk, Desks, PrivateDesk, default_max_desks  # noqa: E402
+from openvibe_computer.desk import BrowserDesk, Desks, PrivateDesk, default_max_desks, window_manager_ready  # noqa: E402
 from openvibe_plugin import Fault, Runtime  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
 
@@ -69,7 +69,8 @@ class FakeProc:
 
 
 class DeskModuleTest(unittest.TestCase):
-    def make(self, have=("Xvfb", "dbus-daemon", "metacity"), displays=range(90, 100), bus_address=None, break_wm=False):
+    def make(self, have=("Xvfb", "dbus-daemon", "metacity"), displays=range(90, 100), bus_address=None, break_wm=False,
+             wm_ready=None):
         self.started = []
         sockets = set()
 
@@ -85,10 +86,50 @@ class DeskModuleTest(unittest.TestCase):
                 p.stdout = io.StringIO(bus_address(address) + "\n")
             return p
         desk = PrivateDesk(which=lambda n: "/usr/bin/" + n if n in have else None, popen=popen, sleep=lambda s: None,
-                           exists=lambda path: path in sockets, base_env=HOST_SESSION, displays=displays)
+                           exists=lambda path: path in sockets, base_env=HOST_SESSION, displays=displays,
+                           wm_ready=wm_ready)
         desk._kill = lambda proc: setattr(proc, "code", -15)
         self.addCleanup(desk.stop)
         return desk
+
+    # A desk is handed back only once its window manager takes windows: openbox claims the screen before it reads map
+    # requests, and a window mapped in between was never shown (the native fixture's desks, about one start in six).
+
+    def test_start_waits_until_the_window_manager_takes_windows(self):
+        asked = []
+
+        def ready(env, wm):
+            asked.append((env["DISPLAY"], wm.argv, [os.path.basename(p.argv[0]) for p in self.started]))
+            return "ready"
+        st = self.make(wm_ready=ready).start()
+        self.assertEqual(asked, [(":90", ["metacity"], ["Xvfb", "dbus-daemon", "metacity"])],
+                         "asked once, on the desk's display, after its window manager started")
+        self.assertEqual(st["window_manager"], "metacity")
+
+    def test_a_window_manager_that_never_takes_windows_fails_the_start(self):
+        desk = self.make(wm_ready=lambda env, wm: "timeout")
+        with self.assertRaises(Fault) as e:
+            desk.start()
+        self.assertEqual(e.exception.code, "hardware")
+        self.assertIn("metacity", e.exception.message)
+        self.assertTrue(all(p.code is not None for p in self.started), "nothing it started is left running")
+        self.assertFalse(os.path.exists(self.started[0].kw["env"]["XDG_RUNTIME_DIR"]))
+        self.assertFalse(desk.running())
+
+    def test_a_window_manager_that_ended_leaves_a_desk_without_one(self):
+        desk = self.make(wm_ready=lambda env, wm: "ended")
+        st = desk.start()
+        self.assertIsNone(st["window_manager"], "the desk says it has none rather than naming one that is gone")
+        self.assertTrue(desk.running())
+        self.assertEqual([name for name, _ in desk.procs], ["Xvfb", "dbus-daemon"])
+
+    def test_nothing_to_ask_with_starts_the_desk_as_before(self):
+        st = self.make(wm_ready=lambda env, wm: None).start()
+        self.assertEqual(st["window_manager"], "metacity")
+
+    def test_only_a_real_popen_gets_the_real_probe(self):
+        self.assertIs(PrivateDesk().wm_ready, window_manager_ready)
+        self.assertIsNone(PrivateDesk(popen=lambda argv, **kw: None).wm_ready, "a stand-in starts no window manager")
 
     def test_start_status_env_stop(self):
         desk = self.make()
