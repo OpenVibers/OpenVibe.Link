@@ -166,12 +166,12 @@ func TestClamp(t *testing.T) {
 
 func TestDedup(t *testing.T) {
 	d := NewDedup(2, time.Minute)
-	e, first := d.Begin("a")
-	if !first {
+	e, seen := d.Begin("a")
+	if seen != New {
 		t.Fatal("first")
 	}
-	e2, first2 := d.Begin("a")
-	if first2 || e2 != e {
+	e2, seen2 := d.Begin("a")
+	if seen2 != Repeat || e2 != e {
 		t.Fatal("duplicate treated as new")
 	}
 	d.Complete(e, protocol.Ack{ID: "a"})
@@ -181,16 +181,60 @@ func TestDedup(t *testing.T) {
 		t.Fatal("first result not kept")
 	}
 	d.Begin("b")
-	d.Begin("c")
-	last, _ := d.Begin("d")
-	d.Complete(last, protocol.Ack{ID: "d"})
-	if _, first := d.Begin("a"); !first {
-		t.Fatal("capacity not enforced")
+	c, _ := d.Begin("c")
+	// Capacity forgets a's answer, never its id: a repeat of it is not run again.
+	if got, seen := d.Begin("a"); seen != Forgotten || got != nil {
+		t.Fatal("capacity not enforced, or a forgotten id treated as new")
 	}
+	// b and c are still running: neither is forgotten to make room, so a new id is refused.
+	if _, seen := d.Begin("d"); seen != Full {
+		t.Fatalf("pending entries pushed out or the cache grew past its capacity: %v", seen)
+	}
+	d.Complete(c, protocol.Ack{ID: "c"})
+	last, seen := d.Begin("d")
+	if seen != New {
+		t.Fatal("no room made by a completed entry")
+	}
+	d.Complete(last, protocol.Ack{ID: "d"})
 	now := time.Now()
 	d.now = func() time.Time { return now.Add(2 * time.Minute) }
-	if _, first := d.Begin("d"); !first {
+	if _, seen := d.Begin("d"); seen != Forgotten {
 		t.Fatal("ttl not enforced")
+	}
+}
+
+// A command whose own deadline is still ahead keeps its answer through any flood and past the TTL, so a repeat of it
+// gets that answer and is not run again; after its deadline it is forgotten, and a repeat is unknown, never new.
+func TestDedupKeepsAnIDUntilItsTimeLimit(t *testing.T) {
+	d := NewDedup(2, time.Minute)
+	at := time.Now()
+	clock := at
+	d.now = func() time.Time { return clock }
+	e, _ := d.Begin("input")
+	d.Hold(e, at.Add(5*time.Minute))
+	d.Hold(e, at.Add(time.Second)) // a later, shorter hold never shortens it
+	d.Complete(e, protocol.AckData{ID: "input", Data: json.RawMessage(`{"typed":true}`)})
+	for i := 0; i < 50; i++ {
+		id := strconv.Itoa(i)
+		f, seen := d.Begin(id)
+		if seen != New {
+			t.Fatalf("%s: %v (a held entry must not block the rest)", id, seen)
+		}
+		d.Complete(f, protocol.Ack{ID: id})
+	}
+	clock = at.Add(2 * time.Minute) // past the TTL, still inside its deadline
+	if got, seen := d.Begin("input"); seen != Repeat || got != e {
+		t.Fatalf("a command inside its deadline was forgotten: %v", seen)
+	}
+	clock = at.Add(5*time.Minute + time.Millisecond)
+	if got, seen := d.Begin("input"); seen != Forgotten || got != nil {
+		t.Fatalf("a command past its deadline: %v, want forgotten", seen)
+	}
+	if _, seen := d.Begin("input"); seen != Forgotten {
+		t.Fatal("asking again made it new")
+	}
+	if len(d.goneQ) > 2*ForgottenPerAnswer || len(d.gone) != len(d.goneQ) {
+		t.Fatalf("forgotten ids unbounded: %d", len(d.goneQ))
 	}
 }
 
@@ -225,7 +269,7 @@ func TestDedupPendingSurvivesFloodAndTTL(t *testing.T) {
 		d.Complete(e, protocol.Ack{ID: id})
 	}
 	d.now = func() time.Time { return time.Now().Add(time.Hour) }
-	if got, first := d.Begin("waiting"); first || got != original {
+	if got, seen := d.Begin("waiting"); seen != Repeat || got != original {
 		t.Fatal("unfinished entry was evicted")
 	}
 }

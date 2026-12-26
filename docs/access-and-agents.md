@@ -75,7 +75,8 @@ characters, `x-max-bytes` and every `*_bytes` count UTF-8 bytes) and gives, for 
 - `kept`: what stays behind and where, each with `expires` (when it stops counting) apart from `retained` (when it is
   really deleted): an activity line on each machine (in memory, the newest 30); the target's answer cache for screen,
   desk and computer operations (the whole answer, data included: it expires 10 minutes after the request, but stays in
-  memory until the next command reaches the target, the newest 4,096); a one-line summary of each acting command in the
+  memory until the next command reaches the target, the newest 4,096; after that the request id alone stays in memory,
+  among the newest 16,384 forgotten ids, so the same id is answered as already handled and not run again); a one-line summary of each acting command in the
   target's log; an agent task in the target's inbox (it expires after 24 hours, but stays on disk until the inbox is
   next written); a sealed item in the target's memory until its owner answers; a worker job's `job_exit`, result
   included, in the target's memory (the newest 1,024), its output frames sent to OpenVibe.Bot and, for a Codes job, a

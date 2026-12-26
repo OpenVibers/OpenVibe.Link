@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/OpenVibers/OpenVibe.Link/internal/credentials"
 	"github.com/OpenVibers/OpenVibe.Link/internal/mcp"
 	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
+	"github.com/OpenVibers/OpenVibe.Link/internal/safety"
 )
 
 // commandScope is whether dispatchRelay runs a scope's operations as computer commands (through the answer cache).
@@ -40,6 +42,11 @@ func TestDetailsNameTheSwitchAndTheKeepingTheTargetDoes(t *testing.T) {
 					cached = true
 					if k.Where != mcp.OnTargetMemory || k.Max != commandAnswersKept || k.ExpiresSeconds != int(commandAnswerTTL/time.Second) {
 						t.Fatalf("%s %s: answer cache %+v, the Link keeps %d for %s", scope, action, k, commandAnswersKept, commandAnswerTTL)
+					}
+					// A forgotten answer leaves its id, and a repeat of that id is refused as unknown, never run again.
+					forgotten := fmt.Sprint(commandAnswersKept * safety.ForgottenPerAnswer)
+					if strings.Contains(k.Expires, "runs again") || !strings.Contains(k.Expires, "not run again") || !strings.Contains(k.Retained, "newest "+forgotten+" forgotten ids") {
+						t.Fatalf("%s %s: answer cache %+v, the Link answers a forgotten id as unknown and keeps the newest %s", scope, action, k, forgotten)
 					}
 				}
 			}

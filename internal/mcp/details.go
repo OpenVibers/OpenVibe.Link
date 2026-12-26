@@ -321,9 +321,10 @@ var activityCaller = Kept{What: "one activity line naming the target and the sco
 // answerCache is what every operation the target runs as a computer command keeps: its whole answer, data included.
 var answerCache = Kept{What: "the operation's answer, with its data (a screenshot, a file's content, a program's output), keyed by the request id: the same id within the expiry gets this answer again instead of running twice",
 	Where:   OnTargetMemory,
-	Expires: "10 minutes after the request arrived, once answered: the same id after that runs again (a pending one never expires)", ExpiresSeconds: 600,
-	Retained: "in memory until the next command reaches the target after it expired, or it is past the newest 4096, or the target restarts: with no later command it stays until the restart",
-	Max:      4096}
+	Expires: "10 minutes after the request arrived, once answered: the same id after that is answered as already handled, its outcome unknown, and is not run again (a pending one never expires)", ExpiresSeconds: 600,
+	Retained: "in memory until the next command reaches the target after it expired, or it is past the newest 4096, or the target restarts: with no later command it stays until the restart. " +
+		"After that its request id alone stays in memory, among the newest 16384 forgotten ids, until the target restarts; an id pushed out of those runs again",
+	Max: 4096}
 
 var actingLog = Kept{What: "a one-line summary of the acting operation (the program and its arguments, a file's path, size and sha256, the input or the page step), and any approval prompt's summary",
 	Where: OnTargetLog, Expires: "never by time", Retained: "as long as the target's system log keeps lines"}
