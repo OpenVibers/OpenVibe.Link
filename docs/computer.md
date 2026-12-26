@@ -99,16 +99,31 @@ acting actions until `openvibe-link resume`. `halt` kills what runs. An stop on 
 resume: the owner's remote clear (`estop` `latched:false`, or a config without `estop_latched`) releases the robot's remote
 latch, never this computer.
 
+**When the controller changes:** a `halt` (the turn ended: a release, a handoff, a timeout, an unbind) or the link to Bot
+dropping or restarting also kills what runs and denies what waits. A request it caught waiting for approval, or approved
+but not yet started, is answered `nack expired` ("its controller changed before it ran (halt): it never ran"). It never
+runs for the next controller, and it is not reported as a stop on the machine. When a stop on the machine came after the
+request was authorized, the answer stays `nack local_stop`.
+
 ## What it does
 
 | kind     | value                                                                                         | answer (`ack.data`) |
 |----------|-----------------------------------------------------------------------------------------------|---------------------|
-| `exec`   | `argv` (a program and its arguments: never a shell line), `cwd`, `timeout_s`, `stdin` (≤ 64 KB), `desk`, `detach` (Link v0.26.0: see "Programs on a desk") | `exit_code`, `stdout`, `stderr` (each cut at `max_output_bytes`), `truncated`, `timed_out`, `duration_ms`; detached: `started`, `pid`, `desk` |
+| `exec`   | `argv` (a program and its arguments, 1 to 64 non-empty strings of at most 4096 characters: never a shell line), `cwd` (an absolute folder as written: no `~`, no relative name), `timeout_s` (a whole number, 1 to 600), `stdin` (at most 64 KB: 65,536 bytes once encoded as UTF-8), `desk` (`main`, `private` or `desk-<name>`), `detach` (true or false) (Link v0.26.0: see "Programs on a desk"). These are `bot.command@1`'s fields, checked as OpenVibe.Bot checks them, each one before an approval is asked; a wrong one, a null, or any other field (`timeout` too) is refused with `bad_value`, never ignored. Link refuses beyond the contract only what no program can take: a NUL byte or a lone surrogate (a JSON `\ud800`, not UTF-8 text) in `argv` or `cwd`, a `cwd` not absolute as written, and `stdin` over 65,536 bytes (the contract counts characters, so accented text or emoji reaches the limit sooner) | `exit_code`, `stdout`, `stderr` (each cut at `max_output_bytes`), `truncated`, `timed_out`, `duration_ms`; detached: `started`, `pid`, `desk` |
 | `fs`     | `op` `list` / `stat` / `read` (`offset`, `length`) / `write` (`content_b64`, `mode` `create`, `overwrite` or `append`) / `mkdir`, and an absolute `path` | `entries` (≤ 1000), the stat, `content_b64` (≤ `max_read_bytes`), `written`, `created` |
 | `probe`  | `target`: `http(s)://…` (one GET, no redirect followed) or `tcp://host:port`; `timeout_s` | `status`, `content_type`, `etag`, `last_modified`, `body` (≤ 64 KB), `ms`; or `open`, `ms` |
 | `screen` | `max_width` (default 1280)                                                                    | `format` (`jpeg` with Pillow, else `png` ≤ 300 KB), `width`, `height`, `content_b64`; on a desk also `frame` (`seq`, `changed`, `blank`) |
 | `input`  | `action`: `move`, `click`, `double_click`, `right_click` (`x`, `y`), `scroll` (`dy` clicks, ±20), `type` (`text`, ≤ 2000), `key` (`keys`: one key or chord, `ctrl+s`, `Return`); `width`, `height`: the picture `x`, `y` are measured in; `seq` (on a desk): the picture's own `frame.seq`, see "What a desk's picture shows"; `copilot`: propose it first (see "Copilot") | `done`, `action`, and the real `x`, `y` it used |
 | `browser` | `action`: `open` (`url`, http or https), `click` (`selector`, or the `text` a button or link shows), `fill` (`selector`, `text` ≤ 2000), `press` (`key`: Enter, Tab, Escape, Backspace, Delete, arrows, PageUp, PageDown, Home, End, Space), `back`, `read`, `screenshot` (`max_width`), `close`; optional `tab` (run only on that tab) | a page: `url`, `title`, `text` (visible text, capped at 20,000 serialized bytes), `truncated`, `links` (up to 60); `screenshot`: `format`, `width`, `height`, `content_b64`; `fill`: `done`, `chars`; each names its `tab` and `front` |
+
+`probe`, `fs`, `input`, `screen` and `browser` take only the fields they read: those in the table, `desk` on `screen`,
+`input` and `browser`, plus `find` (`screen`), `target`, `receipt`, `copilot` and `seq` (`input`), and `copilot`,
+`page_check`'s, a routine's (`routine`, `inputs`, `resume`, `confirm`), the saved sign-ins' and the blind fill's fields
+(`browser`). Any other field, a misspelled one too, is refused with
+`bad_value` naming it, before the owner is asked or anything runs; it is never ignored.
+A computer action used from another machine (`machine_use`, scope `computer`) may still carry `level` in its data: the
+sending Link moves it beside the data, where the target checks it against its own level, and never passes it to the
+plugin.
 
 A program runs in its own process group with the Link account's rights, at most 2 at a time, and is killed at
 `timeout_s` (the owner's `timeout_s` is the cap). A write with `overwrite` replaces the file atomically. Screens come
@@ -186,6 +201,7 @@ it rather than type the agent's text.
 | edits      | the edited step's normal answer, plus `"edited": true` |
 | does not answer | as any approval: `nack not_allowed` "nobody answered on the machine in time", after `approval_timeout_s` (or the command's own deadline) |
 | stops (kill switch, remote stop) | `nack local_stop` |
+| the turn ends or the link drops (halt, link lost) | `nack expired`: it never ran |
 
 Each of the first three also carries `"outline": "not drawn: …"` when the place could not be outlined.
 
@@ -296,6 +312,16 @@ You can watch your machine's screen live on openvibe.bot (**Your machines** → 
   When the screen moves, Rust's media path wins, and it always uses about a quarter less memory. The pure-Rust crypto
   backend won, and it is the build. The media path alone was raced on real recordings as well: splitting the frames,
   RTP and SRTP took 11–44% less CPU in Rust (webrtc-rs) than in Go (pion).
+- **Encoding on the GPU (plan 306, off by default).** `"screen": {"encoder": "vaapi"}` in this machine's config.json
+  makes the core start `ov-desk stream` and `ov-desk publish` with `-encoder vaapi`. ov-desk then encodes H.264 through
+  VA-API (ffmpeg's h264_vaapi on `/dev/dri/renderD128`), and uses OpenH264 where VA-API cannot run. Only the local
+  config turns it on; no network role or command can. The Link reads the setting when it starts, and an ov-desk
+  without `-encoder` ignores it. `openvibe-link desk check` encodes one test frame on the GPU and says whether VA-API
+  H.264 works on this machine, and which encoder the setting asks for.
+- **Skipping still frames (plan 306, off by default).** `"screen": {"skip_still": true}` in this machine's config.json
+  makes the core start `ov-desk stream` and `ov-desk publish` with `-skip-still`: ov-desk converts only the rows that
+  changed and sends a still screen 5 times a second instead of 15. Only the local config turns it on; no network role
+  or command does. An ov-desk without the flag ignores it.
 - **Screenshots of the screen through ov-desk (v0.78).** On X11, where ov-desk v0.78 or newer is installed,
   `screen` asks `ov-desk shot` for the picture: it is read through MIT-SHM, shrunk and encoded as JPEG by libjpeg-turbo
   in one process. Before, a forked `import` (or `scrot`) wrote a PNG that the plugin opened, shrank and encoded again
@@ -326,13 +352,17 @@ at `ask` (the approval says exactly what it would do: "click at 640, 360 of a 12
 saw (`width` × `height`), scaled to your real screen. It uses `xdotool` on an X11 session and `cliclick` on macOS
 (`brew install cliclick`; no scrolling there); Wayland has no general input tool yet, so it is not offered there. Typed
 text and keys are passed to the tool as arguments, never through a shell, and `keys` takes only letters, digits, `+`,
-`-` and `_`.
+`-` and `_`. Each part of `keys` must name a key (a letter or digit, `Return`/`enter`, `Tab`, `Escape`, `BackSpace`,
+`Delete`, arrows, `Home`, `End`, `page_up`, `F1`–`F24`, `space`, `minus`, `plus` and the like) after modifiers (`ctrl`,
+`alt`/`option`, `shift`, `super`/`cmd`/`meta`/`win`); any other word, such as `Hello` or `12`, is refused before the
+approval is asked, on X11 (xdotool would skip it or read it as a raw keycode), on macOS and on a browser desk's page. Text is `type`. On X11
+the approval also shows what xdotool is given when it differs ("press cmd+enter (super+Return)").
 
 **The browser** (`browser`) is a Chromium-family browser (Chromium, Chrome, Edge or Brave) the agent drives:
-- **Its own profile.** It runs in a folder of its own (`browser_profile`, by default `~/.local/share/openvibe-link/browser`; on Windows `%LOCALAPPDATA%\openvibe-link\browser`), so the agent never sees the sessions of your own browser unless you point it at one. Sign it in to a site yourself (`browser_headless: false` shows its window) if you want the agent to work there as you.
+- **Its own profile.** It runs in a folder of its own (`browser_profile`, by default `browser` in the [data folder](#the-data-folder)), so the agent never sees the sessions of your own browser unless you point it at one. Sign it in to a site yourself (`browser_headless: false` shows its window) if you want the agent to work there as you.
 - **No port.** The Link starts it on the first command with `--remote-debugging-pipe`: it speaks the DevTools protocol over two file descriptors, so nothing else on the machine can drive it.
 - **Levels.** `read`, `screenshot` and `close` run at every level. `open`, `click`, `fill`, `press` and `back` are acting commands: refused at `observe`, approved one by one at `ask`. The approval says exactly what would happen: "open https://… in the browser", "type 5 characters into #q in the browser: 'hello'".
-- **No typing into a sign-in** (plan 315). The agent never types a password or a one-time code. `fill`, an approved routine's `fill` or `press Space`, a browser desk's `type`, a key that types (`press Space`, `key a`) or pastes (`ctrl+v`, `shift+Insert`) are refused with `not_allowed` when the words would go into a password field, a field marked `current-password`, `new-password` or `one-time-code`, or a field named like one. The check looks into open shadow roots and frames from the same site. A frame from another site, a frame still loading its page, or a closed component (also a closed shadow root in a `div`, a `span` or the body) can't be checked, so typing there is refused too, as is a check that fails. `fill` checks its field before focusing it, so a password you typed is not cleared, and checks the focus again just before typing. The words and keys then go to the page that was checked, even if another page comes to the front meanwhile. The check runs in an isolated world, so the page's own scripts can't answer it. Enter, Tab, Backspace and shortcuts still work. Sign in yourself, or with a blind fill (`blind_fill`) you approve in the Companion. Typing with xdotool or cliclick on a screen or a whole desk is not checked this way.
+- **No typing into a sign-in** (plan 315). The agent never types a password or a one-time code. `fill`, an approved routine's `fill` or `press Space`, a browser desk's `type`, a key that types (`press Space`, `key a`) or pastes (`ctrl+v`, `shift+Insert`) are refused with `not_allowed` when the words would go into a password field, a field marked `current-password`, `new-password` or `one-time-code`, or a field named like one. The check looks into open shadow roots and frames from the same site. A frame from another site, a frame still loading its page, or a closed component (also a closed shadow root in a `div`, a `span` or the body) can't be checked, so typing there is refused too, as is a check that fails. `fill` checks its field before focusing it, so a password you typed is not cleared, and checks the focus again just before typing. The field it checks is the one it picks (the first shown match); for a custom field (`<sl-input>`) that is every field in its open inside, and a custom field closed to scripts is refused. The words and keys then go to the page that was checked, even if another page comes to the front meanwhile. The check runs in an isolated world, so the page's own scripts can't answer it. Enter, Tab, Backspace and shortcuts still work. Sign in yourself, or with a blind fill (`blind_fill`) you approve in the Companion. Typing with xdotool or cliclick on a screen or a whole desk is not checked this way.
 - **Downloads.** Below level `full`, the browser is told to deny every download (a page, a click or a redirect cannot put a file anywhere on the machine). At `full` a desk downloads into its own folder, and only when that folder resolves inside `roots` (it is never used from outside them).
 - **Your own network.** Below level `full`, `open` refuses an address on the machine's own network (private, loopback or link-local, checked for every address the name resolves to).
 - **The egress guard** (Link v0.25.0). A page the agent opened could still reach your network with its own scripts: a
@@ -374,6 +404,15 @@ text and keys are passed to the tool as arguments, never through a shell, and `k
 - **Receipts.** `click`, `press` and `back` answer with a `receipt` of what they changed: `url_changed`, the first lines
   that `appeared` (up to 8) and how many lines are `gone`. An agent knows at once whether its click did anything,
   without another read.
+- **The intended control, or why not** (plan item 23). Before `click` and `fill` touch an element, they check it the
+  way a person would meet it. A control that is turned off, not shown, or under something else (an open suggestion
+  list or a dialog over the Save button) is refused with `bad_value`. So is a field that is read-only, takes no typed
+  words, or does not take the keyboard focus, since typed words go wherever the focus is. Nothing is clicked or typed.
+  The message starts with the state: `disabled`, `hidden`, `covered` (with the covering element's tag and role, never
+  its words), `read_only`, `not_text` or `not_focused`. Among several matches, the first one shown is the target, for
+  `click` and `fill` alike. The origins check picks the same one. A control counts as on top when any of its boxes is
+  (a link that wraps onto a second line has two), and a custom field that hands its focus to an input inside it is
+  checked by that input.
 - **Popups and new tabs** (Link v0.24.0). A page the page opens, such as a "Sign in with Google" popup or a link to a
   new tab, comes to the front. The agent reads and acts on it, and a browser desk shows it, with `"page": "opened"` in
   the receipt. When it closes (a sign-in popup closes itself), the page it came from is in front again
@@ -441,6 +480,15 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   the bus is unavailable it doesn't look for another. The Linux headless browser desk does not start a bus.
   This keeps ordinary child programs from discovering the signed-in desktop by default. It is not a filesystem
   or same-user process sandbox, and it does not enable a Wayland or AT-SPI desk.
+- **What stop removes.** Stopping a desk removes its runtime and temp folders. If an app there mounted something in
+  them (gvfs puts a FUSE mount at `gvfs` in the runtime folder), stop unmounts it with `fusermount3 -u -z` (or
+  `fusermount`). It never deletes through a mount or a symlink, the folder's own name included (a link put in its place
+  goes, not what it points to). A read-only folder there goes too. A mount that won't come off stays, and the stop
+  answer names it in `left` (at most 20 paths; the folder stands for the rest). Stop itself doesn't fail because of it.
+- **Ready means ready for windows.** `start` answers once the window manager takes windows: a 1×1 window mapped on
+  the desk gets `WM_STATE` from it. openbox claims the screen before it reads map requests, and a window opened in
+  between stayed unmapped for good (about one fresh desk in six lost its first app's window, 12-26). The wait is at
+  most 5 s and never fails the start; a window manager that ends, or a machine without libX11, costs none.
 - **Using it.** `desk` `{"action": "start", "width"?, "height"?}` (1280×800 by default), `stop` or `status`. Then
   `screen`, `screen_stream`, `input` and `browser` take `"desk": "private"`: screenshots and the live screen of the desk,
   the mouse and keyboard on the desk (points scale to the desk's own size), and the agent's browser shown on the desk
@@ -486,7 +534,7 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   mid-task ends by itself. `max_desks` caps how many run at once (by default one per
   2 GiB of memory, 1 to 8); one more is refused (`not_ready`), never queued. Stopping a desk ends only its processes,
   and the kill switch stops them all. The desks' own folders are under `desk_dir`
-  (`~/.local/share/openvibe-link/desks`).
+  (`desks` in the [data folder](#the-data-folder)).
 - **Levels.** Starting and stopping a desk are acting commands (refused at `observe`, approved one by one at `ask`);
   `status` and `list` run at every level. What runs on the desk keeps its own rules: input and the browser still act.
 - **Watching and taking over.** Start the live screen with `"desk": "private"` (your desktop is not told, since nothing of
@@ -495,6 +543,35 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   handle, never by name.
 - **Needs** Linux with `Xvfb` (Debian/Ubuntu: `apt install xvfb`), `xdotool` for input and ImageMagick `import` or `scrot`
   for screenshots. Not offered elsewhere; `allow_desk: false` turns it off.
+- **Before setup** (`openvibe-link desk check [--json]`), the Link says which routes this Linux computer can offer. It
+  is read-only: it looks at the session's variables and for programs on PATH (the PATH in the plugin's own `env`
+  entries when it has one, since that is where the plugin looks), and installs and writes nothing; the only program it
+  starts is ffmpeg, for the GPU's one test frame (see *Encoding on the GPU*), which goes nowhere. When the
+  Link runs as a system service (the installer's `--computer`; its unit names the same `--home`, or none), the plugin
+  gets the service's environment, not your terminal's: no `DISPLAY` or `WAYLAND_DISPLAY` unless its `env` names them,
+  and systemd's PATH. The check reads it that way, so your own screen is `unsupported` there until you do.
+  - **The routes.** It names the desktop and its compositor (Cinnamon's Muffin, GNOME's Mutter, KDE's KWin, sway…)
+    and lists three routes, each `ready`, `needs setup`, `unsupported`, `unknown` or `off`. The state is what an agent
+    gets now: the computer's prerequisites (`machine`) and the Link's own config (`policy`) together, and each route
+    also shows both apart. No computer plugin (or a disabled one, or a config the plugin refuses at setup: any field, such
+    as a `copilot` that is not true or false or a `browser_egress` it does not know) offers nothing, so
+    every route is `off` while the computer's own readiness still shows. At level `observe` (the plugin's default) or
+    with a stop latched the screen is `watch only` and the private desk is off (starting one acts); `allow_input: false`
+    makes both `watch only`:
+    - `private`, the private desk: Xvfb, a window manager, `import` or `scrot`, `xdotool`;
+    - `screen`, your own screen: X11 under any window manager, or Wayland only on a wlroots compositor (`grim`, watch
+      only). Cinnamon, GNOME and KDE on Wayland are unsupported; a compositor it does not know, or a session whose
+      variables it cannot verify (`XDG_SESSION_TYPE` with no matching `DISPLAY`/`WAYLAND_DISPLAY`, read with the
+      plugin's own `env` entries over this shell's), is `unknown`;
+    - `greeter`, the login screen: always off. It needs root, and the check gives no recipe for it.
+  - **What comes first.** The private desk is first wherever it can run and is offered, on Cinnamon too, so an agent
+    never shares your windows, mouse or keyboard. When the config offers no route, nothing is first, and the setup line
+    says which route would be.
+  - **What is left.** It ends with the `apt install` line for what is missing, and says when the computer plugin is not
+    configured or `allow_desk` is false. The global `--home` and `--log-level` may come before `desk` too.
+  - **The encoder.** After the routes it says whether VA-API H.264 encoded its test frame on this machine (or why
+    not), and which encoder `screen.encoder` asks for; `--json` gives the same as `vaapi` and `encoder` beside the
+    routes. A config that cannot be read is an error, never the default.
 
 ### Browser desks (`"kind": "browser"`, Link v0.23.0)
 
@@ -753,7 +830,7 @@ only where both are on.
 | `allow_desk`         | `true`         | `false`: never start a private desk (no `desk` capability) |
 | `max_desks`          | memory / 2 GiB, 1 to 8 | how many whole desks run at once (1 to 10); a browser desk counts as half |
 | `desk_idle_s`        | `900`          | a desk no command used this long is stopped (60 to 86400) |
-| `desk_dir`           | `~/.local/share/openvibe-link/desks` (Windows: `%LOCALAPPDATA%\openvibe-link\desks`) | each desk's own temp and downloads folders |
+| `desk_dir`           | `desks` in the [data folder](#the-data-folder) | each desk's own temp and downloads folders |
 | `desk_profile_max_mb` | `256`         | a kept profile larger than this is not saved (16 to 4096) |
 | `desk_isolation`     | `none`         | `sandbox`: a desk host for other people: browser desks only, each in its own sandbox, nothing of the machine offered (Linux, the Link as root with its worker on) |
 | `desk_memory_mb`     | `1024`         | with `sandbox`: each desk's memory (256 to 16384; swap off) |
@@ -769,7 +846,7 @@ only where both are on.
 | `allow_browser`      | `true`         | `false`: no browser (no `browser` capability) |
 | `allow_screen_stream` | `true`        | `false`: never show the screen live (`screen.stream` is false) |
 | `browser_path`       | found on PATH  | the browser to drive (Chromium, Chrome, Edge or Brave) |
-| `browser_profile`    | `~/.local/share/openvibe-link/browser` (Windows: `%LOCALAPPDATA%\openvibe-link\browser`) | its profile folder: the agent's own, unless you choose another |
+| `browser_profile`    | `browser` in the [data folder](#the-data-folder) | its profile folder: the agent's own, unless you choose another |
 | `browser_egress`     | `public`       | `public`: every agent browser goes through the egress guard (never your own network below level `full`); `open`: no guard |
 | `browser_headless`   | `true`         | `false`: show its window |
 | `browser_headless_shell` | `auto`     | `auto`: chrome-headless-shell for a headless browser where it is installed; `off`; or its path |
@@ -780,3 +857,22 @@ telemetry carries the sensors `computer_level` (observe while a stop is latched)
 `computer_running` and `computer_screen_stream` (`live` or `off`). `screen.stream` says whether the live screen is
 offered.
 Every request is logged by the Link (`journalctl -u openvibe-link`), with what it would do, approved or denied.
+
+### The data folder
+
+The agent's browser profile (with its desk and kept profiles beside it) and the desks' folders live in the platform's
+own data folder (computer plugin 0.16.0):
+
+| OS      | Folder |
+| ------- | ------ |
+| Linux   | `$XDG_DATA_HOME/openvibe-link`, or `~/.local/share/openvibe-link` when it is not set |
+| macOS   | `~/Library/Application Support/openvibe-link` (before 0.16.0: `~/.local/share/openvibe-link`) |
+| Windows | `%LOCALAPPDATA%\openvibe-link` (before Link 0.31: `~/.local/share/openvibe-link`) |
+
+A machine whose old `~/.local/share/openvibe-link` holds a profile or desks, while the new folder holds none, keeps
+the old one, so its sign-ins are not lost. The platform's folder is never used when it is the Link's own config or
+state folder: a Link run in your own session on macOS keeps those in `~/Library/Application Support/openvibe-link`
+too, and the file API refuses everything there (a desk's downloads could not be read), so that Mac keeps the old
+folder. Nothing is moved. `describe` says which is in use as
+`browser.profile_folder`: `platform`, `old` or `configured` (you set `browser_profile`). It names no path. The old
+folder stays supported until no Link in use reports `old`.

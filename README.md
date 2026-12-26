@@ -125,6 +125,8 @@ serves the share this computer was picked for at `https://<name>--<you>.openvibe
 
 **Ask another machine for access:** `openvibe-link access request <machine> --scope screen,desk --for 1h`. The target owner approves on their machine; a signed, scoped grant controls each use. Turn on **Let my agents talk** to register local agent CLIs and give them Link's `openvibe-link mcp` tools. [Machine access and agent messages](docs/access-and-agents.md) explains scopes, approval, revocation, the inbox, and MCP setup.
 
+**Preview a private network on your own domain:** `openvibe-link mesh preview --domain home.your-name.net` shows the name and addresses this machine would have there, all marked unverified. It only reads and checks nothing; OpenVibe runs no private network yet ([exploration](docs/private-network.md)).
+
 **Sell a local model** on [OpenVibe.Exchange](https://openvibe.exchange):
 `openvibe-link exchange serve --model qwen3:32b --public-url https://gpu.example.com/v1`. It serves the model from the
 local OpenAI-compatible server (Ollama by default at `127.0.0.1:11434`), registers the public https address through the

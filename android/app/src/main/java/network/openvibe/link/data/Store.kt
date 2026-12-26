@@ -43,9 +43,14 @@ object Store {
     var deviceLabel: String by mutableStateOf("")
         private set
 
+    /** "Stop agents on this phone" (PhoneStop): saved at once, so it outlasts a restart until the person resumes. */
+    var agentsStopped: Boolean by mutableStateOf(false)
+        private set
+
     fun init(context: Context) {
         prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         stayConnected = prefs.getBoolean("stay_connected", false)
+        agentsStopped = prefs.getBoolean("agents_stopped", false)
         deviceLabel = prefs.getString("device_label", "").orEmpty()
         paired = read("pairing")
         signedIn = !read("access").isNullOrEmpty()
@@ -90,6 +95,10 @@ object Store {
         stayConnected = on
         prefs.edit().putBoolean("stay_connected", on).apply()
     }
+
+    /** Written synchronously, and changed only once it is on disk; false when the write failed and nothing changed. */
+    fun stopAgents(on: Boolean): Boolean =
+        PhoneStop.turn(on, save = { prefs.edit().putBoolean("agents_stopped", it).commit() }, show = { agentsStopped = it })
 
     /** The person's "Turn off location", kept until Android no longer allows location (written at once: it must hold). */
     fun locationTurnedOff(): Boolean = prefs.getBoolean("location_turned_off", false)

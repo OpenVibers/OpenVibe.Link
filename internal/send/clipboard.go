@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"os/exec"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -15,11 +17,44 @@ type Clipboard interface {
 	Write(ctx context.Context, text string) error
 }
 
+// ChangeCounter is a clipboard that counts its own changes (NSPasteboard's changeCount on macOS, the clipboard sequence
+// number on Windows). A write reached the clipboard only when the count moved.
+type ChangeCounter interface {
+	ChangeCount(ctx context.Context) (uint64, error)
+}
+
+// errNoChangeCount says this clipboard has no count, so a caller has to read the text back instead.
+var errNoChangeCount = errors.New("this clipboard has no change count")
+
+// ReadChangeCount is the clipboard's change count, or errNoChangeCount when it keeps none.
+func ReadChangeCount(ctx context.Context, c Clipboard) (uint64, error) {
+	counter, ok := c.(ChangeCounter)
+	if !ok || counter == nil {
+		return 0, errNoChangeCount
+	}
+	return counter.ChangeCount(ctx)
+}
+
 // commandClipboard uses the clipboard tool the desktop already has, so Link adds no dependency and no C library.
 type commandClipboard struct {
 	read  [][]string
 	write [][]string
+	// count prints the clipboard's change count, where the system keeps one. Empty means none.
+	count []string
 	tool  string
+}
+
+func (c *commandClipboard) ChangeCount(parent context.Context) (uint64, error) {
+	if len(c.count) == 0 {
+		return 0, errNoChangeCount
+	}
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, c.count[0], c.count[1:]...).Output()
+	if err != nil {
+		return 0, err
+	}
+	return strconv.ParseUint(strings.TrimSpace(string(out)), 10, 64)
 }
 
 func (c *commandClipboard) Read(parent context.Context) (string, error) {
