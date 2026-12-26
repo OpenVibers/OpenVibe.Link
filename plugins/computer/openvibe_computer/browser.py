@@ -3,7 +3,7 @@
 Chromium is started on the first command with ``--remote-debugging-pipe``: it reads Chrome DevTools Protocol commands
 from file descriptor 3 and writes answers and events to 4, each message JSON ended by a NUL byte. No port is opened,
 so nothing else on the machine can drive it. The profile is a folder of its own (``browser_profile``, by default
-``~/.local/share/openvibe-link/browser``): the agent never sees the owner's own browser sessions unless the owner points
+``browser`` in the platform's data folder, node_data_place): the agent never sees the owner's own browser sessions unless the owner points
 that setting at one.
 
     Browser(binary, profile, headless).open(url) / read() / click(selector|text) / fill(selector, text) / press(key)

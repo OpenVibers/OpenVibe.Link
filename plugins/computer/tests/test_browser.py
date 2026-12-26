@@ -409,7 +409,8 @@ class BrowserKindTest(unittest.TestCase):
     def test_described_with_its_level(self):
         caps = self.boot("ask")[0]["capabilities"]
         self.assertEqual(caps["browser"], {"level": "ask", "browser": "chromium", "headless": True, "egress": "public",
-                                           "headless_shell": False, "method": self.host_method(True)})
+                                           "headless_shell": False, "profile_folder": "platform",
+                                           "method": self.host_method(True)})
         caps = self.boot("ask", allow_browser=False)[0]["capabilities"]
         self.assertNotIn("browser", caps)
 

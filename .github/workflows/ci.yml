@@ -147,6 +147,8 @@ jobs:
       - run: OV_DESK_REQUIRED=1 scripts/dist.sh ci
       # OpenVibe.Bot's /install route and BOT_INSTALLER_SOURCE_URL are documented to serve this exact release asset.
       - run: test -s dist/install.sh && cmp -s install/install.sh dist/install.sh
+      # Each tarball installs offline as unpacked (install.sh --local checks it against its own SHA256SUMS).
+      - run: sh scripts/test-install-local.sh dist
       - name: every OS, architecture and package the release promises is in dist
         run: |
           for f in \
@@ -265,6 +267,7 @@ jobs:
       - name: computer plugin native desk fixture (Xvfb)
         if: matrix.python == '3.11'
         run: |
+          set -o pipefail   # a failed test fails the step: "1 failed, 15 passed" still matched the grep below
           sudo apt-get update -qq && sudo apt-get install -y -qq xvfb xdotool imagemagick openbox
           OPENVIBE_EXPECT_X11=1 python -m pytest -q -rs -s plugins/computer/tests/test_native_fixture.py | tee /tmp/native.log
           grep -qE '[0-9]+ passed' /tmp/native.log && ! grep -q skipped /tmp/native.log
@@ -310,9 +313,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: shellcheck -s sh install/install.sh scripts/dist.sh scripts/test-install-stock-server.sh scripts/test-install-pair-args.sh scripts/test-install-worker-config.sh scripts/test-install-computer-config.sh scripts/test-install-plan-logins.sh scripts/test-install-claim.sh scripts/test-install-plugins-installed.sh scripts/test-install-update.sh scripts/test-install-keeps-roles.sh
+      - run: shellcheck -s sh install/install.sh scripts/dist.sh scripts/test-install-stock-server.sh scripts/test-install-pair-args.sh scripts/test-install-worker-config.sh scripts/test-install-computer-config.sh scripts/test-install-plan-logins.sh scripts/test-install-claim.sh scripts/test-install-plugins-installed.sh scripts/test-install-update.sh scripts/test-install-keeps-roles.sh scripts/test-install-local.sh scripts/package.sh
       - run: sh scripts/test-install-stock-server.sh
       - run: sh scripts/test-install-update.sh
+      - run: sh scripts/test-install-local.sh
       - run: sh scripts/test-install-keeps-roles.sh
       - run: sh scripts/test-install-pair-args.sh
       - run: sh scripts/test-install-worker-config.sh
