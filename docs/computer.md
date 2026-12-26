@@ -130,7 +130,9 @@ your graphical session for `screen`; without one the plugin simply does not offe
 checks `desk` (`action`, `desk`, `kind`, `width`, `height`, `profile`) and again what the core passes on. Any other
 field, a misspelled one too, is refused with `bad_value` naming it, before Live or the owner is asked or anything
 starts. A `screen_stream` start's `desk` reaches the plugin: a desk's live screen shows that desk (refused while it
-does not run), never the person's own screen.
+does not run), never the person's own screen. Like every computer command, a `screen_stream` or `desk.stream` that
+arrives after its `deadline_ms` is refused with `expired` before the plugin or OpenVibe.Live sees it; only a stop and a
+`desk.stream` curtain raised (`up: true`), which end or hide a stream, still run late.
 
 ### The person always wins (Link automations step 2)
 

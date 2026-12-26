@@ -817,8 +817,10 @@ func (n *Agent) dispatchRelay(session *machineRelay, scope string, request relay
 			return true, nil, errors.New("invalid command data")
 		}
 		value := request.Data
-		if scope == "computer" {
-			// A Link from before plan item 13 also leaves the level in the data; the plugin would refuse it there.
+		if scope == "computer" || scope == "desk" {
+			// A Link from before plan item 13 also leaves the level in the data; the plugin would refuse it there. The
+			// desk scope's details offered a level too (machine_use_details@4) that nothing checked: a desk start that
+			// followed them must still be asked for, not refused for a field the caller was told to send.
 			value = withoutRelayLevel(value)
 		}
 		n.mu.Lock()

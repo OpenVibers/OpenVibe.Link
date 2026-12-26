@@ -53,6 +53,11 @@ func TestComputerRelayLevelNeverReachesThePlugin(t *testing.T) {
 		t.Fatal(err)
 	}
 	listWithLevel, _ := json.Marshal(map[string]string{"op": "list", "path": work, "level": "observe"})
+	// A browser the plugin finds (never started here), so it offers desks and the desk scope reaches it.
+	browser := filepath.Join(t.TempDir(), "chromium")
+	if err := os.WriteFile(browser, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	start := func(code string, computer bool) (*Agent, config.Paths, *fakebot.Conn) {
 		t.Helper()
 		creds, err := link.PairNetwork(context.Background(), nil, network.URL(), protocol.LinkPairingRequest{Code: code}, "test")
@@ -74,7 +79,7 @@ func TestComputerRelayLevelNeverReachesThePlugin(t *testing.T) {
 		cfg.Plugins = nil
 		cfg.Python = py
 		if computer {
-			cfg.Plugins = []config.PluginConfig{{Name: "computer", Config: map[string]any{"level": "observe", "roots": []string{work}, "timeout_s": 20},
+			cfg.Plugins = []config.PluginConfig{{Name: "computer", Config: map[string]any{"level": "observe", "roots": []string{work}, "timeout_s": 20, "browser_path": browser},
 				Env: map[string]string{"PYTHONPATH": filepath.Join(root, "plugins/sdk") + string(os.PathListSeparator) + filepath.Join(root, "plugins/computer")}}}
 		}
 		cfg.Video.Source = "off"
@@ -186,5 +191,24 @@ func TestComputerRelayLevelNeverReachesThePlugin(t *testing.T) {
 	var reply relayReply
 	if json.Unmarshal(frame.Msg.(protocol.RelayFrame).Body, &reply) != nil || reply.ID != old.ID || !reply.OK || !strings.Contains(string(reply.Data), "readme.txt") {
 		t.Fatalf("an older sender's relayed fs list at observe: %s", frame.Msg.(protocol.RelayFrame).Body)
+	}
+
+	// The desk scope: machine_use_details@4 offered desk a level that nothing checked, and the plugin now refuses
+	// any field desk does not read. The target drops it, so a desk command that followed those details still runs
+	// (here a status, which reads at every level) instead of failing with "desk does not take level".
+	deskSession := &machineRelay{ID: "rly_deskolder0001", Peer: fakenetwork.Principal, Claims: access.Claims{ID: "gra_deskolder"}}
+	deskStatus := relayRequest{ID: access.NewRelayID(), Action: protocol.KindDesk, Data: json.RawMessage(`{"action":"status","desk":"private","level":"ask"}`)}
+	if immediate, _, err := b.dispatchRelay(deskSession, "desk", deskStatus); immediate || err != nil {
+		t.Fatalf("desk dispatch: immediate %v err %v", immediate, err)
+	}
+	frame, err = bconn.Expect(protocol.TypeRelayFrame, 20*time.Second, func(m protocol.Message) bool {
+		return m.(protocol.RelayFrame).Relay == deskSession.ID
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply = relayReply{}
+	if json.Unmarshal(frame.Msg.(protocol.RelayFrame).Body, &reply) != nil || reply.ID != deskStatus.ID || !reply.OK || !strings.Contains(string(reply.Data), `"running":false`) {
+		t.Fatalf("a relayed desk status that carries the level the old details offered: %s", frame.Msg.(protocol.RelayFrame).Body)
 	}
 }
