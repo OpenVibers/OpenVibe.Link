@@ -1464,6 +1464,8 @@ class Browser:
         "other-site frame": ("not_allowed", "that holds a frame from another site, which cannot be checked for a sign-in "
                                             "field: guide the one field itself"),
         "hidden field": ("bad_value", "the person cannot see that field (hidden, see-through or off the page): guide the one they use"),
+        "disabled field": ("bad_value", "that field is turned off (disabled) on the page, so the person cannot use it: "
+                                        "guide one they can"),
         "covered field": ("bad_value", "something on the page covers that field: have it closed first"),
         "page changed": ("not_ready", "the page changed while that field was checked: guide again"),
     }

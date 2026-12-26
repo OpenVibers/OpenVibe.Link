@@ -588,6 +588,16 @@ PAGES = {
                        b"<div class=btn id=drop>Upload<input id=inbtn type=file "
                        b"style='opacity:0;position:absolute;inset:0;width:100%;height:100%'></div>"
                        b"<p><input id=shown></p>"),
+    # Fields a person cannot use though they are shown (the browser's click and fill refuse them too), and a file slot's
+    # label that wraps onto a second line: the middle of its two boxes together is the paragraph's own words.
+    "/off": HEAD + (b"<title>Off</title><input id=off disabled><fieldset disabled><input id=inset></fieldset>"
+                    b"<div inert><input id=asleep></div><input id=aria aria-disabled=true>"
+                    b"<label id=offpick for=offfile>Upload</label><input id=offfile type=file disabled style='display:none'>"
+                    b"<div inert><label id=sleeppick for=sleepfile>Upload</label></div>"
+                    b"<input id=sleepfile type=file style='display:none'>"
+                    b"<p style='width:21ch;font:16px/20px monospace;margin:0'>aaaaaaaaaaaaa <label id=wrap for=wrapfile "
+                    b"style='display:inline;padding:0;border:0'>Upload it</label> bbbbbbbbbbbbbbbbb</p>"
+                    b"<input id=wrapfile type=file accept='image/*' style='display:none'><p><input id=on></p>"),
     "/tall": HEAD + (b"<title>Tall</title><p>About you</p><textarea id=bio style='width:96%;height:1500px'></textarea>"
                      b"<p>End</p><input id=last style='margin-bottom:2px'>"),
     "/form": HEAD + (b"<title>Form</title><label><input id=terms type=checkbox> I agree</label>"
@@ -912,6 +922,23 @@ class RealGuideTest(unittest.TestCase):
         self.assertTrue(self.geometry()["shown"])
         b._eval("document.getElementById('shown').style.display = 'none'")
         self.assertFalse(self.geometry()["shown"], "no ring drawn on nothing while the field is hidden")
+
+    def test_fields_the_person_cannot_use_are_refused_as_a_click_would_be(self):
+        b = self.open("/off")
+        for selector in ("#off", "#inset", "#asleep", "#aria", "#offfile", "#sleepfile"):
+            with self.assertRaises(BrowserError, msg=selector) as refused:
+                b.guide(selector, "Fill this in")
+            self.assertEqual(refused.exception.code, "bad_value", selector)
+            self.assertIn("turned off", refused.exception.message, selector)
+            self.assertEqual(self.overlays(), 0, selector)
+        self.assertEqual(b._eval("wrap.getClientRects().length"), 2, "the fixture's label wraps onto a second line")
+        self.assertEqual(b._eval("(() => { const r = wrap.getBoundingClientRect();"
+                                 " return document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2).tagName; })()"),
+                         "P", "the middle of the label's whole box is the paragraph's words, not the label")
+        self.assertEqual(b.guide("#wrapfile", "Choose your photo", SQUARE)["state"], "waiting",
+                         "a wrapped label is reached at one of its boxes, as a click reaches it")
+        self.assertEqual(self.world("g.target.id"), "wrap")
+        self.assertEqual(b.guide("#on", "Your name")["state"], "waiting")
 
     def test_a_box_to_tick_is_ready_only_once_ticked(self):
         b = self.open("/form")

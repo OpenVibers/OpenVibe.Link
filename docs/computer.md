@@ -403,7 +403,10 @@ the approval also shows what xdotool is given when it differs ("press cmd+enter 
   - **Never covers it.** The ring sits just outside the field, the words stay on the screen (at 390 px as at 1280 px,
     beside a field taller than the screen too), and neither takes a click. A file field the page hides behind its own
     button is outlined at that button: its label, or the one visible element that holds it and no other field. A field
-    the person cannot see (hidden, see-through, off the page or covered) is refused, not outlined somewhere else.
+    the person cannot see (hidden, see-through, off the page or covered) is refused, not outlined somewhere else, and
+    so is one they cannot use: turned off (disabled, in a disabled fieldset, inert or aria-disabled), the field or the
+    label they would press, as a browser click or fill refuses it. Like a click, a field counts as reachable when the
+    middle of any of its boxes is on top, so a label that wraps onto a second line is outlined, not called covered.
   - **Readable.** Amber with dark words while waiting, green when ready and red when something is wrong, each at least
     4.5:1; the ring has a dark edge so it shows on light and dark pages.
   - **The checks.** `expect` (`{ "image"?, "aspect"?: "1:1", "min_width"?, "min_height"? }`) is what the slot should

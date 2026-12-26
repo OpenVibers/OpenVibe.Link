@@ -243,15 +243,23 @@ GUIDE_SHOW_JS = r"""function (field, selector, why, style, deadline) {
     }
     return null;
   };
+  // A person reaches it when the pointer reaches the middle of any of its boxes (the browser's click check, PICK_JS and
+  // STATE_JS, decides the same way): a label that wraps onto a second line has two boxes, and the middle of both
+  // together is often the plain words between them.
   const reachable = (el, field) => {
-    const r = el.getBoundingClientRect(), v = view();
-    if (!(r.right > 0 && r.bottom > 0 && r.left < v.w && r.top < v.h)) return false;
-    const hit = doc.elementFromPoint((Math.max(0, r.left) + Math.min(v.w, r.right)) / 2, (Math.max(0, r.top) + Math.min(v.h, r.bottom)) / 2);
-    if (!hit) return false;
-    if (hit === field || el.contains(hit)) return true;
-    const label = hit.closest('label');
-    return !!label && label.control === field;
+    const v = view();
+    for (const r of Array.from(el.getClientRects()).slice(0, 16).concat([el.getBoundingClientRect()])) {
+      if (!(r.right > 0 && r.bottom > 0 && r.left < v.w && r.top < v.h)) continue;
+      const hit = doc.elementFromPoint((Math.max(0, r.left) + Math.min(v.w, r.right)) / 2, (Math.max(0, r.top) + Math.min(v.h, r.bottom)) / 2);
+      if (!hit) continue;
+      if (hit === field || el.contains(hit)) return true;
+      const label = hit.closest('label');
+      if (label && label.control === field) return true;
+    }
+    return false;
   };
+  // Turned off, as the browser's click and fill refuse it: disabled (a disabled fieldset too), inert or aria-disabled.
+  const off = (el) => !!el && (el.matches(':disabled') || !!el.closest('[inert]') || !!el.closest('[aria-disabled="true"]'));
   const old = window.__ovGuide;
   const refuse = (reason) => { if (old && old.target.isConnected) old.target.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }); return reason; };
   let all; try { all = doc.querySelectorAll(selector); } catch (e) { return 'bad selector'; }
@@ -266,8 +274,10 @@ GUIDE_SHOW_JS = r"""function (field, selector, why, style, deadline) {
       || Array.from(field.querySelectorAll('[type],[autocomplete]')).some(signIn);
   if (holdsSignIn()) return 'sign-in field';
   if (type === 'hidden') return 'hidden field';
+  if (off(field)) return 'disabled field';
   let target = placeOf(field);
   if (!target) return 'hidden field';
+  if (off(target)) return 'disabled field';   // the label or button the person would use for a file slot
   target.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
   if (!reachable(target, field)) {
     const r = target.getBoundingClientRect(), v = view();
