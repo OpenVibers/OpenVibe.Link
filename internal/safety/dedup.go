@@ -55,8 +55,8 @@ type Dedup struct {
 	now   func() time.Time
 }
 
-// goneFactor is how many more forgotten ids than answers are kept (ids only: at most 128 bytes each).
-const goneFactor = 4
+// ForgottenPerAnswer is how many more forgotten ids than answers are kept (ids only: at most 256 bytes each).
+const ForgottenPerAnswer = 4
 
 func NewDedup(max int, ttl time.Duration) *Dedup {
 	return &Dedup{max: max, ttl: ttl, items: map[string]*Entry{}, order: list.New(), gone: map[string]struct{}{}, now: time.Now}
@@ -104,7 +104,7 @@ func (d *Dedup) forget(id string) {
 	if _, ok := d.gone[id]; ok {
 		return
 	}
-	if len(d.goneQ) >= d.max*goneFactor {
+	if len(d.goneQ) >= d.max*ForgottenPerAnswer {
 		delete(d.gone, d.goneQ[0])
 		d.goneQ = d.goneQ[1:]
 	}

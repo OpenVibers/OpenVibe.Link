@@ -683,3 +683,40 @@ func TestComputerCommandIsNeverRunTwice(t *testing.T) {
 		}
 	}
 }
+
+// A relayed computer action carries the requested level in its data (machine_use, requestedComputerLevel): the target
+// checks it against its own and takes it out, so the plugin gets only the command's own fields and an exec (which
+// refuses any field bot.command@1 does not name) still runs. Any other unknown field is still the plugin's to refuse.
+func TestRelayedComputerExecReachesThePluginWithoutTheRelayLevel(t *testing.T) {
+	e, _ := startComputer(t, "trusted")
+	session := &machineRelay{ID: "rly_01J8Z4M2Q0R7T9YV3K6N8P1W2Z", Peer: "lnk_sender"}
+	relayed := func(id, data string) relayReply {
+		t.Helper()
+		immediate, _, err := e.node.dispatchRelay(session, "computer", relayRequest{ID: id, Action: protocol.KindExec, Level: "trusted", Data: json.RawMessage(data)})
+		if immediate || err != nil {
+			t.Fatalf("%s: dispatched at once: %v", id, err)
+		}
+		f, err := e.conn.Expect(protocol.TypeRelayFrame, 15*time.Second, func(m protocol.Message) bool {
+			var r relayReply
+			return json.Unmarshal(m.(protocol.RelayFrame).Body, &r) == nil && r.ID == id
+		})
+		if err != nil {
+			t.Fatalf("%s: %v", id, err)
+		}
+		var r relayReply
+		_ = json.Unmarshal(f.Msg.(protocol.RelayFrame).Body, &r)
+		return r
+	}
+	r := relayed("mrl_relayed_level", `{"argv":["python3","-c","print('relayed')"],"level":"trusted"}`)
+	if !r.OK || !strings.Contains(string(r.Data), `relayed\n`) {
+		t.Fatalf("relayed exec with its level: %+v %s", r, r.Data)
+	}
+	r = relayed("mrl_relayed_casing", `{"argv":["python3","-c","print('relayed')"],"Level":"trusted"}`)
+	if !r.OK || !strings.Contains(string(r.Data), `relayed\n`) {
+		t.Fatalf("relayed exec with its level written Level (Go reads it so): %+v %s", r, r.Data)
+	}
+	r = relayed("mrl_relayed_timeout", `{"argv":["python3","-c","print('relayed')"],"level":"trusted","timeout":5}`)
+	if r.OK || !strings.Contains(r.Error, "timeout") {
+		t.Fatalf("an unknown exec field through the relay: %+v", r)
+	}
+}

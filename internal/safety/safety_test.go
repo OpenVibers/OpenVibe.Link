@@ -233,7 +233,7 @@ func TestDedupKeepsAnIDUntilItsTimeLimit(t *testing.T) {
 	if _, seen := d.Begin("input"); seen != Forgotten {
 		t.Fatal("asking again made it new")
 	}
-	if len(d.goneQ) > 2*goneFactor || len(d.gone) != len(d.goneQ) {
+	if len(d.goneQ) > 2*ForgottenPerAnswer || len(d.gone) != len(d.goneQ) {
 		t.Fatalf("forgotten ids unbounded: %d", len(d.goneQ))
 	}
 }
