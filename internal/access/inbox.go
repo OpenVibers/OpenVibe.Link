@@ -30,6 +30,16 @@ type Task struct {
 	CreatedAt string `json:"created_at,omitempty"`
 }
 
+// An agent task stops being listed or answerable InboxKeep after it arrived: reading the inbox drops it from memory, and
+// the next write (a task added, a reply saved) drops it from disk. The inbox holds at most InboxMax tasks. A task is at
+// most TaskMaxBytes of JSON as it arrives, and each text part, like a reply, at most TaskTextMax bytes.
+const (
+	InboxKeep    = 24 * time.Hour
+	InboxMax     = 100
+	TaskMaxBytes = 200 << 10
+	TaskTextMax  = 8000
+)
+
 type InboxEntry struct {
 	Task       Task      `json:"task"`
 	ReceivedAt time.Time `json:"received_at"`
@@ -64,7 +74,7 @@ func (i *Inbox) prune() {
 	now := i.now()
 	out := i.entries[:0]
 	for _, entry := range i.entries {
-		if now.Sub(entry.ReceivedAt) < 24*time.Hour && now.Sub(entry.ReceivedAt) > -time.Minute {
+		if now.Sub(entry.ReceivedAt) < InboxKeep && now.Sub(entry.ReceivedAt) > -time.Minute {
 			out = append(out, entry)
 		}
 	}
@@ -103,7 +113,7 @@ func (i *Inbox) Add(t Task) error {
 		return errors.New("invalid agent task")
 	}
 	for _, p := range t.Message.Parts {
-		if p.Type != "text" || len(p.Text) > 8000 {
+		if p.Type != "text" || len(p.Text) > TaskTextMax {
 			return errors.New("invalid agent task text")
 		}
 	}
@@ -115,7 +125,7 @@ func (i *Inbox) Add(t Task) error {
 			return nil
 		}
 	}
-	if len(i.entries) >= 100 {
+	if len(i.entries) >= InboxMax {
 		return errors.New("agent inbox is full")
 	}
 	i.entries = append(i.entries, InboxEntry{Task: t, ReceivedAt: i.now(), Status: "pending"})
@@ -137,7 +147,7 @@ func (i *Inbox) List(agent string) []InboxEntry {
 }
 
 func (i *Inbox) Reply(id, text string) (InboxEntry, error) {
-	if id == "" || len(text) > 8000 {
+	if id == "" || len(text) > TaskTextMax {
 		return InboxEntry{}, errors.New("invalid agent reply")
 	}
 	i.mu.Lock()
