@@ -51,7 +51,7 @@ Every key is optional. A section with nothing in it is left out; the window neve
     "tasks": [{ "id": "tsk_01M6Q1Z8V4T7R2N5K3B9C6D0EF", "title": "Make every page work at 320 px", "folder": "~/code/openvibe-site", "agent": "Claude Code", "state": "running", "started_at": "2026-11-07T09:52:00Z", "url": "https://openvibe.codes/tasks/tsk_01M6Q1Z8V4T7R2N5K3B9C6D0EF" }]
   },
   "activity": [{ "at": "2026-11-07T10:02:00Z", "text": "Vibe opened a browser to compare hosting plans" },
-    { "at": "2026-11-07T09:52:00Z", "text": "Job handed over by you · to Workshop desktop · Claude Code, model opus · accepted", "watch": "https://openvibe.codes/tasks/tsk_01M6Q1Z8V4T7R2N5K3B9C6D0EF", "stop": "job:job_01M6Q1Z8V4T7R2N5K3B9C6D0EG" }],
+    { "at": "2026-11-07T09:52:00Z", "text": "Job handed over by you · to Workshop desktop · Claude Code, model opus · accepted", "watch": "https://openvibe.codes/tasks/tsk_01M6Q1Z8V4T7R2N5K3B9C6D0EF", "stop": "receipt:3" }],
   "clipboard": false,
   "auto_accept": false
 }

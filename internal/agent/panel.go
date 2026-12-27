@@ -864,13 +864,10 @@ func (n *Agent) panelStop(id string) error {
 	case strings.HasPrefix(id, "approval:"):
 		return n.answerApproval(strings.TrimPrefix(id, "approval:"), false)
 	case strings.HasPrefix(id, "job:"):
-		jid := strings.TrimPrefix(id, "job:")
-		if n.worker != nil && n.worker.Cancel(jid) {
-			n.addActivity("Stopped a job")
-			return nil
-		}
-		n.jobCancel(protocol.JobCancel{ID: jid})
+		n.stopJob(strings.TrimPrefix(id, "job:"))
 		return nil
+	case strings.HasPrefix(id, receiptStopPrefix):
+		return n.stopReceipt(strings.TrimPrefix(id, receiptStopPrefix))
 	case strings.HasPrefix(id, "share:"):
 		port, err := strconv.Atoi(strings.TrimPrefix(id, "share:"))
 		if err != nil {
@@ -883,6 +880,15 @@ func (n *Agent) panelStop(id string) error {
 		return errors.New("a desk is stopped by the agent that started it, or by Pause everything")
 	}
 	return fmt.Errorf("nothing is running with the id %q", id)
+}
+
+// stopJob stops the worker job that holds jid now: Running's Stop, and a receipt's once its acceptance is checked.
+func (n *Agent) stopJob(jid string) {
+	if n.worker != nil && n.worker.Cancel(jid) {
+		n.addActivity("Stopped a job")
+		return
+	}
+	n.jobCancel(protocol.JobCancel{ID: jid})
 }
 
 // answerApproval lets one waiting request run or refuses it; the tray, the CLI and the window all end here. For a copilot

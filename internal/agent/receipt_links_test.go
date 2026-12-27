@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/OpenVibers/OpenVibe.Link/internal/config"
 	"github.com/OpenVibers/OpenVibe.Link/internal/panel"
 	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
 	"github.com/OpenVibers/OpenVibe.Link/internal/worker"
@@ -23,7 +24,7 @@ func receiptLine(t *testing.T, lines []panel.Activity, want string) panel.Activi
 }
 
 // TestAssignmentReceiptLinksToItsWork: an accepted receipt carries Watch (its Codes task's page) and, only while the
-// worker has the job admitted or running, Stop with the Running list's id. A refused receipt never links, even when
+// worker has the job admitted or running, Stop naming its own acceptance. A refused receipt never links, even when
 // another job holds the same id, and a job that ended keeps Watch but loses Stop.
 func TestAssignmentReceiptLinksToItsWork(t *testing.T) {
 	n := receiptAgent()
@@ -56,11 +57,11 @@ func TestAssignmentReceiptLinksToItsWork(t *testing.T) {
 		t.Fatalf("want four receipts, got %+v", lines)
 	}
 	codesLine := receiptLine(t, lines, "Claude Code, model opus · accepted")
-	if codesLine.Watch != "https://openvibe.codes/tasks/"+task || codesLine.Stop != "job:"+codesJobID {
+	if codesLine.Watch != "https://openvibe.codes/tasks/"+task || codesLine.Stop != "receipt:1" {
 		t.Fatalf("Codes receipt links %q / %q", codesLine.Watch, codesLine.Stop)
 	}
 	fnLine := receiptLine(t, lines, "machine lnk_sender through a grant")
-	if fnLine.Watch != "" || fnLine.Stop != "job:"+fnJobID {
+	if fnLine.Watch != "" || fnLine.Stop != "receipt:2" {
 		t.Fatalf("relayed receipt links %q / %q", fnLine.Watch, fnLine.Stop)
 	}
 	for _, refused := range []string{"machine lnk_other through a grant", "another person"} {
@@ -68,16 +69,10 @@ func TestAssignmentReceiptLinksToItsWork(t *testing.T) {
 			t.Fatalf("refused receipt %q links %q / %q", a.Text, a.Watch, a.Stop)
 		}
 	}
-	// Stop is the id the Running list gives the same job, so the window's stop reaches the same path.
+	// Stop goes through the window's running/:id/stop, the path the Running list's ids take.
 	for _, r := range []panel.Activity{codesLine, fnLine} {
-		found := false
-		for _, j := range running.Jobs {
-			if runningJobID(j.ID) == r.Stop {
-				found = true
-			}
-		}
-		if !found {
-			t.Fatalf("Stop %q is no Running id", r.Stop)
+		if !strings.HasPrefix(r.Stop, receiptStopPrefix) {
+			t.Fatalf("Stop %q is not a receipt's", r.Stop)
 		}
 	}
 
@@ -111,13 +106,13 @@ func TestOnlyTheNewestReceiptForAJobLinks(t *testing.T) {
 	n.addActivity("Resumed")
 	n.addReceipt("second", protocol.Job{ID: id}, true)
 	lines := n.panelActivity(Status{Jobs: []worker.JobInfo{{ID: id, State: "running"}}})
-	if lines[0].Text != "second" || lines[0].Stop != "job:"+id || lines[2].Text != "first" || lines[2].Stop != "" {
+	if lines[0].Text != "second" || lines[0].Stop != "receipt:2" || lines[2].Text != "first" || lines[2].Stop != "" {
 		t.Fatalf("links %+v", lines)
 	}
 	// A refusal naming the id the running job holds links to nothing and leaves the accepted line its links.
 	n.addReceipt("refused", protocol.Job{ID: id}, false)
 	lines = n.panelActivity(Status{Jobs: []worker.JobInfo{{ID: id, State: "running"}}})
-	if lines[0].Text != "refused" || lines[0].Stop != "" || lines[1].Text != "second" || lines[1].Stop != "job:"+id {
+	if lines[0].Text != "refused" || lines[0].Stop != "" || lines[1].Text != "second" || lines[1].Stop != "receipt:2" {
 		t.Fatalf("after a refusal: %+v", lines)
 	}
 }
@@ -163,5 +158,78 @@ func TestReceiptWatchWhenATaskIsHandedOverAgain(t *testing.T) {
 		if a := receiptLine(t, lines, want); a.Watch != "https://openvibe.codes/tasks/"+task {
 			t.Fatalf("%q watches %q", want, a.Watch)
 		}
+	}
+}
+
+// TestStaleReceiptStopCannotSelectReplacement: a receipt's Stop is bound to the acceptance it records. A window drawn
+// while job A ran keeps A's Stop; once A is gone and job B is accepted under the same id, pressing that Stop refuses
+// and leaves B running. B's own Stop stops B, and a receipt for another id, or one that names no receipt, stops nothing
+// else.
+func TestStaleReceiptStopCannotSelectReplacement(t *testing.T) {
+	fnJob := func(id string) protocol.Job {
+		j := receiptCodesJob(id, `{}`)
+		j.Class, j.Artifact = protocol.ClassFunction, &protocol.Artifact{Name: "thumbnail", Version: "1.2.0"}
+		return j
+	}
+	n := receiptAgent()
+	w := worker.New(config.WorkerConfig{Caps: config.WorkerCaps{MaxJobs: 2}, Functions: []config.FunctionConfig{{Name: "thumbnail", Version: "1.2.0",
+		Class: protocol.ClassFunction, Command: []string{"/bin/true"}}}}, func(protocol.Message) {}, n.log)
+	n.worker = w
+	n.jobs.admit = w.AdmitFrom
+	state := func(id string) string {
+		for _, j := range w.Jobs() {
+			if j.ID == id {
+				return j.State
+			}
+		}
+		return ""
+	}
+	accept := func(id, text string) {
+		t.Helper()
+		if _, ok := n.decideReceipted(protocol.JobRequest{Job: fnJob(id)}, "", func(protocol.Message) string { return text }); !ok {
+			t.Fatalf("job %s refused", id)
+		}
+	}
+
+	const reused, other = "job_01JAB2C3D4E5F6G7H8J9K00841", "job_01JAB2C3D4E5F6G7H8J9K00842"
+	// A ran under the id and is gone (ended, forgotten); the window still shows the Stop it drew while A ran.
+	n.addReceipt("receipt A", fnJob(reused), true)
+	stale := receiptLine(t, n.panelActivity(Status{Jobs: []worker.JobInfo{{ID: reused, State: "running"}}}), "receipt A").Stop
+	if stale == "" {
+		t.Fatal("A's receipt offered no Stop while A ran")
+	}
+	n.jobs = newJobs([]string{protocol.ClassFunction}) // A's answer is no longer remembered, so the id can be accepted again
+	n.jobs.admit = w.AdmitFrom
+	accept(reused, "receipt B")
+	accept(other, "receipt C")
+
+	err := n.panelStop(stale)
+	selectedReplacement := state(reused) == "stopping"
+	if selectedReplacement || err == nil {
+		t.Fatalf("A's stale Stop %q reached B: selectedReplacement=%v err=%v", stale, selectedReplacement, err)
+	}
+	lines := n.panelActivity(Status{Jobs: w.Jobs()})
+	if a := receiptLine(t, lines, "receipt A"); a.Stop != "" {
+		t.Fatalf("A's receipt still offers Stop %q", a.Stop)
+	}
+	// No receipt by that number, or no number at all: nothing stopped.
+	for _, id := range []string{"receipt:999", "receipt:0", "receipt:x", "receipt:"} {
+		if err := n.panelStop(id); err == nil {
+			t.Fatalf("%q stopped something", id)
+		}
+	}
+	// Another id's receipt stops its own job only.
+	if err := n.panelStop(receiptLine(t, lines, "receipt C").Stop); err != nil {
+		t.Fatal(err)
+	}
+	if state(other) != "stopping" || state(reused) != "admitted" {
+		t.Fatalf("C's Stop: C %q, B %q", state(other), state(reused))
+	}
+	// B's own Stop stops B.
+	if err := n.panelStop(receiptLine(t, lines, "receipt B").Stop); err != nil {
+		t.Fatal(err)
+	}
+	if state(reused) != "stopping" {
+		t.Fatalf("B's own Stop left B %q", state(reused))
 	}
 }

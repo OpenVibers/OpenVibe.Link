@@ -129,7 +129,7 @@ type Activity struct {
 	At   time.Time `json:"at"`
 	Text string    `json:"text"`
 	// Watch and Stop link an accepted assignment receipt to its work: Watch is its Codes task's page, and Stop, only
-	// while the job runs here, is the running id POST running/:id/stop takes.
+	// while the job runs here, is the id (receipt:<n>, that acceptance's own) POST running/:id/stop takes.
 	Watch string `json:"watch,omitempty"`
 	Stop  string `json:"stop,omitempty"`
 }

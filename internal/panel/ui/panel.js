@@ -165,7 +165,8 @@
         var act = Array.isArray(s.activity) ? s.activity.slice(0, 30) : [];
         $('[data-lk-activity]').replaceChildren.apply($('[data-lk-activity]'), act.map(function (a) {
             var li = el('li'); var t = el('time', '', hhmm(a.at)); t.setAttribute('datetime', a.at || ''); li.append(t, el('span', '', a.text || ''));
-            // An accepted job's receipt: Watch opens its Codes task, Stop (while it runs) is the Running list's stop.
+            // An accepted job's receipt: Watch opens its Codes task, Stop (while it runs) stops the job that receipt accepted;
+            // the Link refuses it once a later job holds the same id.
             var acts = el('span', 'lk-act-links');
             if (a.watch && /^https:\/\/openvibe\.codes\//.test(a.watch)) {
                 var w = el('a', 'lk-btn', 'Watch'); w.href = a.watch; w.target = '_blank'; w.rel = 'noopener'; w.setAttribute('aria-label', 'Watch this job');
