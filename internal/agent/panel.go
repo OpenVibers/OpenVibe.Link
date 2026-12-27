@@ -387,8 +387,8 @@ func (n *Agent) panelState() panel.State {
 		Shares:       n.panelShares(st),
 		Codes:        n.panelCodes(),
 	}
+	out.Activity = n.panelActivity(st)
 	n.mu.Lock()
-	out.Activity = append([]panel.Activity(nil), n.activity...)
 	out.FirstRun = n.panelFirst == nil || !n.panelFirst.Answered
 	out.Clipboard = n.panelClipboard
 	out.AutoAccept = n.panelAutoAccept
@@ -416,7 +416,7 @@ func (n *Agent) panelRunning(st Status) []panel.Running {
 			Detail: "Waiting for your approval", StartedAt: time.UnixMilli(a.At).UTC()})
 	}
 	for _, j := range st.Jobs {
-		r := panel.Running{ID: "job:" + j.ID, Kind: "agent", Title: j.Function, Detail: j.State}
+		r := panel.Running{ID: runningJobID(j.ID), Kind: "agent", Title: j.Function, Detail: j.State}
 		if j.StartedMS > 0 {
 			r.StartedAt = time.UnixMilli(j.StartedMS).UTC()
 		}
@@ -814,12 +814,16 @@ func (n *Agent) addActivity(text string) {
 	n.appendActivityLocked(text)
 }
 
-func (n *Agent) appendActivityLocked(text string) {
+func (n *Agent) appendActivityLocked(text string) { n.appendLineLocked(text, "", "") }
+
+// appendLineLocked records a line; job is the accepted job an assignment receipt is about and task the Codes task it
+// named, "" for any other line.
+func (n *Agent) appendLineLocked(text, job, task string) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return
 	}
-	n.activity = append([]panel.Activity{{At: time.Now().UTC(), Text: text}}, n.activity...)
+	n.activity = append([]activityLine{{Activity: panel.Activity{At: time.Now().UTC(), Text: text}, job: job, task: task}}, n.activity...)
 	if len(n.activity) > activityKept {
 		n.activity = n.activity[:activityKept]
 	}
@@ -860,13 +864,10 @@ func (n *Agent) panelStop(id string) error {
 	case strings.HasPrefix(id, "approval:"):
 		return n.answerApproval(strings.TrimPrefix(id, "approval:"), false)
 	case strings.HasPrefix(id, "job:"):
-		jid := strings.TrimPrefix(id, "job:")
-		if n.worker != nil && n.worker.Cancel(jid) {
-			n.addActivity("Stopped a job")
-			return nil
-		}
-		n.jobCancel(protocol.JobCancel{ID: jid})
+		n.stopJob(strings.TrimPrefix(id, "job:"))
 		return nil
+	case strings.HasPrefix(id, receiptStopPrefix):
+		return n.stopReceipt(strings.TrimPrefix(id, receiptStopPrefix))
 	case strings.HasPrefix(id, "share:"):
 		port, err := strconv.Atoi(strings.TrimPrefix(id, "share:"))
 		if err != nil {
@@ -879,6 +880,15 @@ func (n *Agent) panelStop(id string) error {
 		return errors.New("a desk is stopped by the agent that started it, or by Pause everything")
 	}
 	return fmt.Errorf("nothing is running with the id %q", id)
+}
+
+// stopJob stops the worker job that holds jid now: Running's Stop, and a receipt's once its acceptance is checked.
+func (n *Agent) stopJob(jid string) {
+	if n.worker != nil && n.worker.Cancel(jid) {
+		n.addActivity("Stopped a job")
+		return
+	}
+	n.jobCancel(protocol.JobCancel{ID: jid})
 }
 
 // answerApproval lets one waiting request run or refuses it; the tray, the CLI and the window all end here. For a copilot

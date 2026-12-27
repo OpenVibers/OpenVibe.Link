@@ -622,6 +622,21 @@ func TestShareAddWithoutAMachineIsRefused(t *testing.T) {
 	}
 }
 
+// TestPanelStateLinksReceipts: GET /panel/api/state is where the window reads the links.
+func TestPanelStateLinksReceipts(t *testing.T) {
+	dir, err := os.MkdirTemp("", "ovp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	n := panelTestNode(t, config.HomePaths(dir))
+	const task, id = "tsk_01JAB2C3D4E5F6G7H8J9K0M0N3", "job_01JAB2C3D4E5F6G7H8J9K00821"
+	n.addReceipt("Job handed over by you", receiptCodesJob(id, `{"task_id":"`+task+`"}`), true)
+	if a := receiptLine(t, n.panelState().Activity, "Job handed over by you"); a.Watch != "https://openvibe.codes/tasks/"+task {
+		t.Fatalf("state's receipt has no Watch: %+v", a)
+	}
+}
+
 func TestVoiceStatusShowsCallWordOrPausedByStop(t *testing.T) {
 	ready := PluginStatus{Name: "local-speech", State: plugins.StateReady, Capabilities: map[string]any{"voice": map[string]any{}}}
 	faulted := ready

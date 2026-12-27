@@ -78,6 +78,14 @@ another machine sending an id already in use gets a refused receipt of its own. 
 was not ready or shutting down is not remembered, so its next frame is decided again and writes its own receipt. The
 prompt, folder and other
 arguments are never repeated there.
+An accepted receipt links to its work, read again on every `state`: `watch` is its Codes task's page (the task that job
+named when it was accepted, `https://openvibe.codes/tasks/tsk_…`, kept after it ends, never looked up by an id another
+job held before), and `stop`, only while the worker has the job
+admitted or running, is `receipt:<n>`, the number of that acceptance, which `POST /panel/api/running/:id/stop` takes
+and stops the way Running's Stop does. It stops the job that receipt accepted and nothing else: once a later job is
+accepted under the same id (or the line is gone), that Stop is refused with 409 and stops nothing, even from a window
+drawn before. A refused receipt has neither, even when another job holds its id, and a later accepted receipt for the
+same id takes the links from an older line. The window shows them as Watch and Stop on the line.
 
 `roles` are the machine's roles from the hub (`codes.worker`, `desks.host`, `ai.host`, `bot.robot`), as the owner picked
 them on OpenVibe.Network, each in one of five states with a plain note: `assigned` (nothing for it is set up on this
