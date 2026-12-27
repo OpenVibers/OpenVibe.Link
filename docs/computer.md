@@ -145,15 +145,20 @@ refused by the `mcp` process, by the asking Link and by the target before anythi
 on which one counts, and an older target would stream the person's own screen. The target publishes a desk's stream only
 when the computer plugin's answer names that desk: an older plugin installed on its own drops the desk and captures
 the person's own screen, so its start is refused with `unsupported` and the plugin told to stop. Only the newest
-`screen_stream` start or stop handed to the plugin counts: a start whose answer is read after a newer start or stop
-was handed on (starts that overlap, a private desk and then the person's own screen) is refused with `expired`
+`screen_stream` start or stop that took effect counts: a start whose answer is read after a newer start or stop
+took effect (starts that overlap, a private desk and then the person's own screen) is refused with `expired`
 (with `local_stop` or `estopped` when a stop latched while its answer was awaited),
-nothing of it is published, and the plugin is told to stop that capture by its `sid`, never the newer one; a stop
-from another machine's grant counts too, also when the plugin refuses it because a desk is held from the live screen.
-The core marks a grant's start and stop for the plugin with `"by": "machine"`; a caller's own `by` is an unknown field
-and refused by the core's check, so only the core can set it. Each frame
-names the capture it belongs to (`sid`) and feeds only the stream whose start's answer named it; a frame with no `sid`
-(a plugin from before this) feeds only the person's own screen. The `desk` action, relayed, still has the `level` that machine_use_details@4
+nothing of it is published, and the plugin is told to stop that capture by its `sid`, never the newer one. The
+person's own start or stop takes effect as it is handed on; a start or stop from another machine's grant only once the
+plugin agreed: refused (a desk is held from the live screen), it supersedes nothing, so the person's start is still
+published and the capture they hold a desk from is never ended. The core marks a grant's start and stop for the
+plugin with `"by": "machine"`, and the stop that ends a superseded capture too when it or what superseded it was a
+grant's; a caller's own `by` is an unknown field and refused by the core's check, so only the core can set it. The
+computer plugin answers a start with `"sid_scoped": true`: each frame names the capture it belongs to (`sid`) and
+feeds only the stream whose start's answer named it, and a stop with a `sid` ends only that capture. A plugin from
+before this (the core updated on its own) says no `sid_scoped`: its untagged frames feed the stream its start
+published (a desk's too), and it is never sent a stop by `sid`, which it would read as "stop whatever runs": a capture
+a newer start was handed on after is left to that start. The `desk` action, relayed, still has the `level` that machine_use_details@4
 offered taken out; `desk.stream` never took one, and a `level` in it is refused relayed as it is sent directly. Like every computer command, a `screen_stream` or `desk.stream` that
 arrives after its `deadline_ms` is refused with `expired` before the plugin or OpenVibe.Live sees it; only a stop and a
 `desk.stream` curtain raised (`up: true`), which end or hide a stream, still run late.

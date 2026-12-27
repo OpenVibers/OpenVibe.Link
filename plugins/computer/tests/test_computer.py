@@ -742,6 +742,7 @@ class ComputerTest(unittest.TestCase):
         # (a newer start or stop came first) by its sid, never the capture that replaced it.
         self.boot_stream()
         a = reply(self.out, self.cmd("screen_stream", {"action": "start", "seconds": 60}))["data"]
+        self.assertIs(a.get("sid_scoped"), True, "the core relies on sid-tagged frames and stops only when told so")
         frame = self.out.wait_for(lambda m: m.get("op") == "video" and m.get("stream") == "screen")
         self.assertEqual(frame.get("sid"), a["sid"])
         b = reply(self.out, self.cmd("screen_stream", {"action": "start", "seconds": 60}))["data"]

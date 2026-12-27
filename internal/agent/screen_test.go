@@ -313,10 +313,13 @@ func TestScreenStreamPublishesADeskOnlyWhenThePluginNamesIt(t *testing.T) {
 // racingScreenPlugin answers the first private desk start only when the test writes a line to $RACE_RELEASE (a FIFO),
 // so its answer is read after a later start or stop was handed on, as when each answer's goroutine runs in the other
 // order. Every other start is answered at once. To $RACE_STOPS (a FIFO) it writes {"held": id} once it holds that
-// start, and each stop's value that carries a sid. No capture runs: what matters is which start the core publishes.
+// start, and each stop's value that carries a sid or a by. No capture runs: what matters is which start the core
+// publishes. With $RACE_LEGACY it answers as the computer plugin before plan item 13 does (no sid_scoped: a stop's sid
+// means nothing to it) and writes every stop; with $RACE_HELD it refuses, and writes, every start and stop marked as
+// another machine's grant's, as the computer plugin does while the person holds a desk from the live screen.
 const racingScreenPlugin = `import json, os, sys, threading
 from openvibe_computer.link_egress import LinkComputer
-from openvibe_plugin import run, Deferred
+from openvibe_plugin import run, Deferred, Fault
 def tell(v):
     fd = os.open(os.environ["RACE_STOPS"], os.O_WRONLY | os.O_NONBLOCK)
     os.write(fd, (json.dumps(v, sort_keys=True) + "\n").encode())
@@ -325,10 +328,15 @@ class Racing(LinkComputer):
     held = False
     def handle(self, cmd):
         v = cmd.value or {}
+        if cmd.kind == "screen_stream" and v.get("by") == "machine" and os.environ.get("RACE_HELD"):
+            tell(v)
+            raise Fault("not_allowed", "the person took over a desk from this live screen")
         if cmd.kind == "screen_stream" and v.get("action") == "start":
             desk = v.get("desk") or "main"
             out = {"streaming": True, "sid": desk + "-" + cmd.id, "seconds": v.get("seconds"), "fps": v.get("fps"),
                    "tool": "grim", "desk": desk}
+            if not os.environ.get("RACE_LEGACY"):
+                out["sid_scoped"] = True
             if desk != "private" or self.held:
                 return out
             self.held = True
@@ -340,15 +348,16 @@ class Racing(LinkComputer):
             tell({"held": cmd.id})
             raise Deferred()
         if cmd.kind == "screen_stream" and v.get("action") == "stop":
-            if v.get("sid"):
+            if v.get("sid") or v.get("by") or os.environ.get("RACE_LEGACY"):
                 tell(v)
             return {"streaming": False, "stopped": False}
         return super().handle(cmd)
 sys.exit(run(Racing()))
 `
 
-// racingScreenNode runs racingScreenPlugin → the node, the release FIFO's write end and the stops FIFO's lines.
-func racingScreenNode(t *testing.T) (*env, *os.File, *bufio.Reader, *os.File) {
+// racingScreenNode runs racingScreenPlugin → the node, the release FIFO's write end and the stops FIFO's lines. more
+// are its environment's KEY=value switches (RACE_LEGACY, RACE_HELD).
+func racingScreenNode(t *testing.T, more ...string) (*env, *os.File, *bufio.Reader, *os.File) {
 	t.Helper()
 	py, err := exec.LookPath("python3")
 	if err != nil {
@@ -374,6 +383,10 @@ func racingScreenNode(t *testing.T) (*env, *os.File, *bufio.Reader, *os.File) {
 	e := startScreenNode(t, "observe", func(pc *config.PluginConfig) {
 		pc.Command = []string{py, "-c", racingScreenPlugin}
 		pc.Env["RACE_RELEASE"], pc.Env["RACE_STOPS"] = release, stops
+		for _, kv := range more {
+			k, v, _ := strings.Cut(kv, "=")
+			pc.Env[k] = v
+		}
 	})
 	return e, rel, bufio.NewReader(st), st
 }
@@ -488,6 +501,9 @@ func TestScreenStreamStartAnsweredAfterAGrantsStopIsNotPublished(t *testing.T) {
 	} else if d := dataOf(t, r); d["streaming"] != false {
 		t.Fatalf("the grant's stop: %+v", d)
 	}
+	if got := nextTold(t, stops, stopsFile); got != `{"action": "stop", "by": "machine"}` {
+		t.Fatalf("the grant's stop reached the plugin as: %s", got)
+	}
 	if _, err := release.WriteString("go\n"); err != nil {
 		t.Fatal(err)
 	}
@@ -498,7 +514,8 @@ func TestScreenStreamStartAnsweredAfterAGrantsStopIsNotPublished(t *testing.T) {
 	if n := nackOf(t, r); n.FaultCode != protocol.FaultExpired {
 		t.Fatalf("a start answered after a grant's stop: %+v", n)
 	}
-	if got := nextTold(t, stops, stopsFile); got != `{"action": "stop", "sid": "private-p4"}` {
+	// With the grant's authority that superseded it: never a way past the plugin's check of a held desk.
+	if got := nextTold(t, stops, stopsFile); got != `{"action": "stop", "by": "machine", "sid": "private-p4"}` {
 		t.Fatalf("the late capture's stop: %s", got)
 	}
 	if st := e.node.Status().Screen.State; st != video.StateOff || whip.Packets.Load() != 0 {
@@ -539,6 +556,172 @@ func TestScreenStreamStartAnsweredAfterTheKillSwitchIsNotPublished(t *testing.T)
 	}
 }
 
+// mainScreenPlugin is the computer plugin as it is on main before plan item 13, beside a core updated on its own: it
+// acknowledges a desk start with that desk and a sid, but says no sid_scoped, tags none of its frames and reads no sid
+// on a stop (it ends whatever runs). No private desk runs here, so it captures the fake grim's picture for the desk.
+const mainScreenPlugin = `import sys
+import openvibe_computer as oc
+from openvibe_computer.link_egress import LinkComputer
+from openvibe_plugin import run
+current = oc.Computer._screen_stream
+def as_on_main(self, v, env=None, desk=None, page=False):
+    if v.get("action") == "stop":
+        v = {k: x for k, x in v.items() if k != "sid"}
+    out = current(self, v)
+    if isinstance(out, dict) and out.get("streaming"):
+        out.pop("sid_scoped", None)
+        out["desk"] = v.get("desk") or "main"
+    return out
+oc.Computer._screen_stream = as_on_main
+oc.Computer._desk_env = lambda self, v: None
+emit = oc.Computer.emit_video
+def untagged(self, path, format="jpeg", **fields):
+    fields.pop("sid", None)
+    return emit(self, path, format=format, **fields)
+oc.Computer.emit_video = untagged
+sys.exit(run(LinkComputer()))
+`
+
+// Only the core updated (review of 38255fa5): the computer plugin from main acknowledged a private desk's start with
+// the desk and a sid, so the core published it, then dropped every frame for carrying no sid: a live, black stream.
+// A plugin that does not say sid_scoped has its untagged frames taken for the stream its start published.
+func TestScreenStreamShowsADeskFromAPluginThatTagsNoFrames(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	e := startScreenNode(t, "observe", func(pc *config.PluginConfig) {
+		pc.Command = []string{py, "-c", mainScreenPlugin}
+	})
+	whip, url := screenWHIP(t)
+	d := dataOf(t, e.computerCmd("pm1", protocol.KindScreenStream, map[string]any{"action": "start", "desk": "private", "whip_url": url, "publish_key": "ork_screen_test_key", "seconds": 60, "fps": 5}, 20*time.Second))
+	if d["streaming"] != true {
+		t.Fatalf("a private desk start: %+v", d)
+	}
+	e.node.screen.mu.Lock()
+	cur := e.node.screen.cur
+	e.node.screen.mu.Unlock()
+	if cur == nil || cur.desk != "private" || cur.scoped {
+		t.Fatalf("the running stream: %+v", cur)
+	}
+	tick, deadline := time.NewTicker(25*time.Millisecond), time.NewTimer(20*time.Second)
+	defer tick.Stop()
+	defer deadline.Stop()
+	for whip.Packets.Load() < 5 {
+		select {
+		case <-tick.C:
+		case <-deadline.C:
+			t.Fatalf("the private desk's stream is live with no picture: %d packets, %+v", whip.Packets.Load(), e.node.Status().Screen)
+		}
+	}
+	dataOf(t, e.computerCmd("pm1-stop", protocol.KindScreenStream, map[string]any{"action": "stop"}, 10*time.Second))
+}
+
+// Starts overlap on a plugin that does not say sid_scoped (review of 38255fa5): the core told it to stop the
+// superseded capture by its sid, which that plugin ignores, so it ended the newer capture, the one being published.
+// An older plugin is told nothing for a capture a newer start was handed on after: that start replaced it.
+func TestScreenStreamNeverStopsTheNewerCaptureOfAPluginThatIgnoresTheSid(t *testing.T) {
+	e, release, stops, stopsFile := racingScreenNode(t, "RACE_LEGACY=1")
+	_, privURL := screenWHIP(t)
+	_, mainURL := screenWHIP(t)
+	private, _ := json.Marshal(map[string]any{"action": "start", "desk": "private", "whip_url": privURL, "publish_key": "ork_screen_test_key", "seconds": 60})
+	if err := e.conn.Command(protocol.Command{ID: "l1", Kind: protocol.KindScreenStream, Value: private}, 20000); err != nil {
+		t.Fatal(err)
+	}
+	if got := nextTold(t, stops, stopsFile); got != `{"held": "l1"}` {
+		t.Fatalf("the plugin did not hold the start: %s", got)
+	}
+	if d := dataOf(t, e.computerCmd("lm1", protocol.KindScreenStream, map[string]any{"action": "start", "whip_url": mainURL, "publish_key": "ork_screen_test_key", "seconds": 60}, 20*time.Second)); d["streaming"] != true {
+		t.Fatalf("main: %+v", d)
+	}
+	if _, err := release.WriteString("go\n"); err != nil {
+		t.Fatal(err)
+	}
+	r, err := e.conn.Reply("l1", 20*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := nackOf(t, r); n.FaultCode != protocol.FaultExpired {
+		t.Fatalf("a private desk start answered after the main one: %+v", n)
+	}
+	// Any stop for l1 was handed on before its answer was sent: the next stop the plugin sees must be this one.
+	dataOf(t, e.computerCmd("lm1-stop", protocol.KindScreenStream, map[string]any{"action": "stop"}, 10*time.Second))
+	if got := nextTold(t, stops, stopsFile); got != `{"action": "stop"}` {
+		t.Fatalf("the plugin was told to stop the newer capture first: %s", got)
+	}
+}
+
+// The person's start is awaited when another machine's grant stops the live screen and the plugin refuses that stop
+// (the person took the desk over from the capture the start began). The stop used to supersede the start before the
+// plugin said yes: the start was not published, and its capture was ended without "by": "machine", past the plugin's
+// check of the held desk, so the desk was the grant's agent's again (review of 38255fa5). A grant's stop or start
+// takes effect only once the plugin agreed.
+func TestScreenStreamGrantsRefusedStopOrStartSupersedesNothing(t *testing.T) {
+	for _, name := range []string{"stop", "start"} {
+		t.Run(name, func(t *testing.T) {
+			e, release, stops, stopsFile := racingScreenNode(t, "RACE_HELD=1")
+			_, url := screenWHIP(t)
+			private, _ := json.Marshal(map[string]any{"action": "start", "desk": "private", "whip_url": url, "publish_key": "ork_screen_test_key", "seconds": 60})
+			if err := e.conn.Command(protocol.Command{ID: "h1", Kind: protocol.KindScreenStream, Value: private}, 20000); err != nil {
+				t.Fatal(err)
+			}
+			if got := nextTold(t, stops, stopsFile); got != `{"held": "h1"}` {
+				t.Fatalf("the plugin did not hold the start: %s", got)
+			}
+			grant := map[string]any{"action": "stop"}
+			if name == "start" {
+				_, grantURL := screenWHIP(t)
+				grant = map[string]any{"action": "start", "whip_url": grantURL, "publish_key": "ork_screen_test_key", "seconds": 60}
+			}
+			b, _ := json.Marshal(grant)
+			if err := e.conn.Command(protocol.Command{ID: "hg", Kind: protocol.KindScreenStream, Value: b, Operator: &protocol.Operator{Subject: "lnk_peer", Role: "machine"}}, 20000); err != nil {
+				t.Fatal(err)
+			}
+			if r, err := e.conn.Reply("hg", 10*time.Second); err != nil || nackCode(r) != protocol.FaultNotAllowed {
+				t.Fatalf("the grant's %s, which the plugin refused: %#v %v", name, r, err)
+			}
+			if got := nextTold(t, stops, stopsFile); !strings.Contains(got, `"by": "machine"`) || !strings.Contains(got, `"action": "`+name+`"`) {
+				t.Fatalf("the grant's %s reached the plugin as: %s", name, got)
+			}
+			if _, err := release.WriteString("go\n"); err != nil {
+				t.Fatal(err)
+			}
+			r, err := e.conn.Reply("h1", 20*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d := dataOf(t, r); d["streaming"] != true {
+				t.Fatalf("the person's start, after a grant's refused %s: %+v", name, d)
+			}
+			e.node.screen.mu.Lock()
+			cur := e.node.screen.cur
+			e.node.screen.mu.Unlock()
+			if cur == nil || cur.sid != "private-h1" {
+				t.Fatalf("the running stream is not the person's: %+v", cur)
+			}
+			// Any stop for h1's capture was handed on before its answer was sent: the next stop the plugin sees must be
+			// this grant's (refused again), never one that ended the capture the person holds a desk from.
+			g2, _ := json.Marshal(map[string]any{"action": "stop"})
+			if err := e.conn.Command(protocol.Command{ID: "hg2", Kind: protocol.KindScreenStream, Value: g2, Operator: &protocol.Operator{Subject: "lnk_peer", Role: "machine"}}, 20000); err != nil {
+				t.Fatal(err)
+			}
+			if got := nextTold(t, stops, stopsFile); got != `{"action": "stop", "by": "machine"}` {
+				t.Fatalf("the plugin was told to end the person's capture: %s", got)
+			}
+			if r, err := e.conn.Reply("hg2", 10*time.Second); err != nil || nackCode(r) != protocol.FaultNotAllowed {
+				t.Fatalf("the grant's second stop: %#v %v", r, err)
+			}
+			e.node.screen.mu.Lock()
+			still := e.node.screen.cur
+			e.node.screen.mu.Unlock()
+			if still != cur {
+				t.Fatal("a grant's refused stop ended the person's live screen")
+			}
+			dataOf(t, e.computerCmd("h1-stop", protocol.KindScreenStream, map[string]any{"action": "stop"}, 10*time.Second))
+		})
+	}
+}
+
 type pushedFrames struct{ paths []string }
 
 func (p *pushedFrames) Name() string                                        { return "test" }
@@ -547,32 +730,38 @@ func (p *pushedFrames) RequestKeyframe()                                    {}
 func (p *pushedFrames) Push(path string)                                    { p.paths = append(p.paths, path) }
 
 // A frame reaches the running stream only when it names the capture the start's answer named. The computer plugin's
-// frames carried no id, so a frame of the person's own screen fed a private desk's stream. A frame without one (a
-// plugin from before plan item 13) is taken for the person's own screen only.
+// frames carried no id, so a frame of the person's own screen fed a private desk's stream. A frame without one feeds
+// only a stream whose plugin did not say sid_scoped (the computer plugin before plan item 13, which tags no frame: a
+// private desk's frames from it were all dropped, the stream live and black, after the core alone was updated).
 func TestScreenFramesFeedOnlyTheCaptureTheirStartNamed(t *testing.T) {
 	cases := []struct {
-		desk  string
-		frame map[string]any
-		want  bool
+		desk   string
+		scoped bool
+		frame  map[string]any
+		want   bool
 	}{
-		{"private", map[string]any{"path": "f", "sid": "A"}, true},
-		{"private", map[string]any{"path": "f", "sid": "B"}, false},
-		{"private", map[string]any{"path": "f"}, false},
-		{"private", map[string]any{"path": "f", "sid": 7}, false},
-		{"desk-a", map[string]any{"path": "f"}, false},
-		{"", map[string]any{"path": "f", "sid": "A"}, true},
-		{"", map[string]any{"path": "f", "sid": "B"}, false},
-		{"", map[string]any{"path": "f", "sid": ""}, false},
-		{"", map[string]any{"path": "f"}, true},
+		{"private", true, map[string]any{"path": "f", "sid": "A"}, true},
+		{"private", true, map[string]any{"path": "f", "sid": "B"}, false},
+		{"private", true, map[string]any{"path": "f"}, false},
+		{"private", true, map[string]any{"path": "f", "sid": 7}, false},
+		{"desk-a", true, map[string]any{"path": "f"}, false},
+		{"", true, map[string]any{"path": "f", "sid": "A"}, true},
+		{"", true, map[string]any{"path": "f", "sid": "B"}, false},
+		{"", true, map[string]any{"path": "f", "sid": ""}, false},
+		{"", true, map[string]any{"path": "f"}, false},
+		{"private", false, map[string]any{"path": "f"}, true},
+		{"desk-a", false, map[string]any{"path": "f"}, true},
+		{"", false, map[string]any{"path": "f"}, true},
+		{"private", false, map[string]any{"path": "f", "sid": "B"}, false},
 	}
 	for _, c := range cases {
 		src := &pushedFrames{}
 		n := &Agent{}
-		n.screen.cur = &screenStream{src: src, from: "computer", sid: "A", desk: c.desk}
+		n.screen.cur = &screenStream{src: src, from: "computer", sid: "A", desk: c.desk, scoped: c.scoped}
 		n.screenFrame(plugins.Output{Plugin: "computer", Kind: plugins.OutVideo, Data: c.frame})
 		n.screenFrame(plugins.Output{Plugin: "other", Kind: plugins.OutVideo, Data: map[string]any{"path": "g", "sid": "A"}})
 		if got := len(src.paths) == 1; got != c.want || (got && src.paths[0] != "f") {
-			t.Errorf("desk %q, frame %v: pushed %v, want %v", c.desk, c.frame, src.paths, c.want)
+			t.Errorf("desk %q, scoped %v, frame %v: pushed %v, want %v", c.desk, c.scoped, c.frame, src.paths, c.want)
 		}
 	}
 }

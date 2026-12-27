@@ -51,12 +51,16 @@ type screenPublisher interface {
 }
 
 type screenStream struct {
-	mu     sync.Mutex
-	pub    screenPublisher
-	src    video.Source // ov-desk stream's H.264, or the plugin's JPEG frames (*video.JPEGSource)
-	from   string       // the plugin whose frames feed it
-	sid    string       // the plugin's id for it: its "ended" event and (computer plugin of plan item 13) its frames name it
-	desk   string       // the desk it shows: "" for the person's own screen
+	mu   sync.Mutex
+	pub  screenPublisher
+	src  video.Source // ov-desk stream's H.264, or the plugin's JPEG frames (*video.JPEGSource)
+	from string       // the plugin whose frames feed it
+	sid  string       // the plugin's id for it: its "ended" event and (computer plugin of plan item 13) its frames name it
+	desk string       // the desk it shows: "" for the person's own screen
+	seq  uint64       // its start's place among the screen_stream commands handed to the plugin (screenState.seq)
+	// scoped: the plugin's answer said sid_scoped (the computer plugin from plan item 13 on): its frames name their
+	// capture and a stop with a sid ends only that one. A frame without a sid is then not this stream's.
+	scoped bool
 	until  time.Time
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -65,12 +69,18 @@ type screenStream struct {
 type screenState struct {
 	mu  sync.Mutex
 	cur *screenStream
-	// startMu orders the plugin's screen_stream commands with what their answers install: gen counts every start and
+	// startMu orders the plugin's screen_stream commands with what their answers install: seq numbers every start and
 	// stop handed to the plugin, in the order the plugin reads them, and a start is published only while no newer one
-	// was handed on. Each answer is read on its own goroutine, so without it a private desk's start answered first
+	// took effect. Each answer is read on its own goroutine, so without it a private desk's start answered first
 	// could install its publisher last, after the plugin had already moved on to the person's own screen.
 	startMu sync.Mutex
-	gen     uint64
+	seq     uint64
+	// effective is the seq of the newest start or stop that took effect: the person's own as it is handed on, another
+	// machine's grant's only once the plugin agreed (it refuses one while the person holds a desk from the live
+	// screen, and a refused one must not end or unpublish anything). effectiveByMachine: that one was a grant's.
+	effective          uint64
+	effectiveByMachine bool
+	lastStart          uint64 // the seq of the newest start handed on
 }
 
 // ScreenStatus is the screen stream in `openvibe-link status`.
@@ -207,26 +217,28 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 			// capture in the same step), then the core stops publishing. Its refusal, or no answer, stops nothing: the
 			// person's hold ends with that live screen. It ends only the live screen that ran when it came: one the
 			// person started while the plugin answered is not its to end.
-			// A start whose answer has not come yet is superseded as by any stop: if the plugin agrees, it ended that
-			// capture too; if it refuses, the start is still not published (it raced with a stop).
+			// It takes effect only once the plugin agreed: then it ended every capture handed on before it (a start whose
+			// answer is still awaited is not published; one published meanwhile ends now). Refused, it changes nothing:
+			// a start the person sent before it is still published, and nothing of theirs is ended or released.
 			n.screen.startMu.Lock()
-			n.screen.gen++
-			n.screen.mu.Lock()
-			was := n.screen.cur
-			n.screen.mu.Unlock()
+			n.screen.seq++
+			seq := n.screen.seq
 			wait := p.Begin(n.ctx, c.ID, protocol.KindScreenStream, json.RawMessage(`{"action":"stop","by":"machine"}`), 5000)
 			n.screen.startMu.Unlock()
 			go func() {
 				r := wait()
 				var msg protocol.Message = protocol.Nack{ID: c.ID, FaultCode: r.FaultCode, Message: r.Message}
 				if r.OK {
-					stopped := false
-					if was != nil {
-						n.screen.mu.Lock()
-						stopped = n.screen.cur == was
-						n.screen.mu.Unlock()
+					n.screen.startMu.Lock()
+					n.screen.took(seq, true)
+					n.screen.mu.Lock()
+					was := n.screen.cur
+					n.screen.mu.Unlock()
+					stopped := was != nil && was.seq < seq
+					if stopped {
 						n.endScreen(was, "stopped")
 					}
+					n.screen.startMu.Unlock()
 					data, _ := json.Marshal(map[string]any{"streaming": false, "stopped": stopped})
 					msg = protocol.AckData{ID: c.ID, LatencyMS: mono.Since(received).Milliseconds(), Data: data}
 				}
@@ -237,7 +249,8 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 		}
 		// A start whose answer has not come yet is superseded: it is not published when it does come.
 		n.screen.startMu.Lock()
-		n.screen.gen++
+		n.screen.seq++
+		n.screen.took(n.screen.seq, false)
 		stopped := n.stopScreen("stopped")
 		if p != nil {
 			// Best effort: the plugin stops capturing (its answer does not change the core's).
@@ -302,9 +315,14 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 		start["by"] = "machine" // it never replaces a live screen the person took a desk over from
 	}
 	toPlugin, _ := json.Marshal(start)
+	byMachine := start["by"] == "machine"
 	n.screen.startMu.Lock()
-	n.screen.gen++
-	gen := n.screen.gen
+	n.screen.seq++
+	seq := n.screen.seq
+	n.screen.lastStart = seq
+	if !byMachine {
+		n.screen.took(seq, false) // the person's own start supersedes at once, as their stop does
+	}
 	wait := p.Begin(n.ctx, c.ID, protocol.KindScreenStream, toPlugin, 15000)
 	n.screen.startMu.Unlock()
 	key := credentials.NewSecret(v.PublishKey)
@@ -312,9 +330,10 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 		r := wait()
 		var msg protocol.Message
 		var got struct {
-			SID    string        `json:"sid"`
-			Native *screenNative `json:"native"`
-			Desk   string        `json:"desk"`
+			SID       string        `json:"sid"`
+			Native    *screenNative `json:"native"`
+			Desk      string        `json:"desk"`
+			SIDScoped bool          `json:"sid_scoped"`
 		}
 		if r.OK {
 			_ = json.Unmarshal(r.Data, &got)
@@ -323,15 +342,36 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 		n.screen.startMu.Lock()
 		desk, named := start["desk"].(string)
 		st := n.latch.State()
-		if r.OK && (n.screen.gen != gen || st.Local || st.Computer || st.Remote) {
-			// A newer start or stop was handed to the plugin before this answer was read, or a stop latched while it
-			// was awaited: the plugin has replaced or ended this capture (or refused the newer start and still runs
-			// this one, which the stop below ends by its id, never the newer one's). Nothing is published for it; its
-			// frames are not this stream's.
+		// endCapture asks the plugin to end the capture this answer began, which is not published. One that is
+		// sid_scoped ends only that capture by its sid. An older one ignores a sid and ends whatever runs, so it is
+		// asked only while no newer start was handed on (that start replaced this capture, or, refused, left it to run
+		// out its time unpublished: its frames feed no stream). The stop carries a grant's "by": "machine" when this
+		// start or what superseded it was a grant's, so it never ends a live screen the person holds a desk from.
+		endCapture := func() {
+			if got.SID == "" && got.SIDScoped {
+				return
+			}
+			stop := map[string]string{"action": "stop"}
+			switch {
+			case got.SIDScoped:
+				stop["sid"] = got.SID
+			case n.screen.lastStart != seq:
+				return
+			}
+			if byMachine || (n.screen.effective > seq && n.screen.effectiveByMachine) {
+				stop["by"] = "machine"
+			}
+			b, _ := json.Marshal(stop)
+			end := p.Begin(n.ctx, c.ID+":stop", protocol.KindScreenStream, b, 5000)
+			go end()
+		}
+		if r.OK && (n.screen.effective > seq || st.Local || st.Computer || st.Remote) {
+			// A newer start or stop took effect before this answer was read, or a stop latched while it was awaited:
+			// the plugin has replaced or ended this capture (or refused the newer start and still runs this one, which
+			// endCapture ends by its id, never the newer one's). Nothing is published for it; its frames are not this
+			// stream's.
 			if got.SID != "" {
-				stop, _ := json.Marshal(map[string]string{"action": "stop", "sid": got.SID})
-				end := p.Begin(n.ctx, c.ID+":stop", protocol.KindScreenStream, stop, 5000)
-				go end()
+				endCapture()
 			}
 			switch {
 			case st.Local || st.Computer:
@@ -345,12 +385,14 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 			// A computer plugin from before plan item 13 (installed on its own) drops the desk and captures the
 			// person's own screen: it is published only when the plugin says it captures the desk asked for. The
 			// plugin is told to stop the capture it began; nothing reached OpenVibe.Live.
-			stop := p.Begin(n.ctx, c.ID+":stop", protocol.KindScreenStream, json.RawMessage(`{"action":"stop"}`), 5000)
-			go stop()
+			endCapture()
 			r = plugins.Reply{FaultCode: protocol.FaultUnsupported, Message: "the computer plugin on this machine did not say it streams " + desk +
 				" (an older plugin streams the person's own screen instead); nothing was published: update the computer plugin"}
 		}
 		if r.OK {
+			if byMachine {
+				n.screen.took(seq, true) // a grant's start takes effect once the plugin agreed
+			}
 			var src video.Source
 			var native *video.NativePublisher
 			if argv, env, err := got.Native.command(ScreenNativeFPS, n.opt.Config.Screen); err == nil {
@@ -363,7 +405,7 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 			} else if got.Native != nil {
 				n.log.Warn("screen stream: the plugin's native capture was refused; its frames are used", "err", err)
 			}
-			until := n.startScreen(v.WHIPURL, key, seconds, fps, p.Name(), got.SID, desk, src, native)
+			until := n.startScreen(v.WHIPURL, key, seconds, fps, p.Name(), got.SID, desk, seq, got.SIDScoped, src, native)
 			data, _ := json.Marshal(map[string]any{"streaming": true, "seconds": seconds, "fps": fps, "until_ms": until.UnixMilli(), "native": src != nil})
 			msg = protocol.AckData{ID: c.ID, LatencyMS: mono.Since(received).Milliseconds(), Data: data}
 		} else {
@@ -394,7 +436,7 @@ func (n *Agent) checkScreenURL(raw string) error {
 
 // startScreen publishes the screen until the time is up (replacing a stream that runs) → the end: native's H.264 when
 // it is given (ov-desk stream), else the plugin's JPEG frames.
-func (n *Agent) startScreen(whip string, key credentials.Secret, seconds, fps int, from, sid, desk string, native video.Source, publisher *video.NativePublisher) time.Time {
+func (n *Agent) startScreen(whip string, key credentials.Secret, seconds, fps int, from, sid, desk string, seq uint64, scoped bool, native video.Source, publisher *video.NativePublisher) time.Time {
 	n.stopScreen("replaced")
 	ctx, cancel := context.WithCancel(n.ctx)
 	until := time.Now().Add(time.Duration(seconds) * time.Second)
@@ -405,7 +447,7 @@ func (n *Agent) startScreen(whip string, key credentials.Secret, seconds, fps in
 	goPub := func() *video.Publisher {
 		return video.NewPublisher(video.Options{WHIPURL: whip, PublishKey: key, ICEServers: n.screenICE(), Log: n.log, IncludeLoopback: n.opt.VideoLoopback})
 	}
-	s := &screenStream{src: src, from: from, sid: sid, desk: desk, until: until, cancel: cancel, done: make(chan struct{})}
+	s := &screenStream{src: src, from: from, sid: sid, desk: desk, seq: seq, scoped: scoped, until: until, cancel: cancel, done: make(chan struct{})}
 	if publisher != nil {
 		s.pub = publisher
 	} else {
@@ -489,6 +531,14 @@ func (n *Agent) stopScreen(why string) bool {
 	return true
 }
 
+// took marks the screen_stream command seq as having taken effect (byMachine: another machine's grant's). Called
+// holding startMu.
+func (s *screenState) took(seq uint64, byMachine bool) {
+	if seq > s.effective {
+		s.effective, s.effectiveByMachine = seq, byMachine
+	}
+}
+
 // screenEnded ends the stream the plugin says it ended (by its id), never a newer one.
 func (n *Agent) screenEnded(plugin, sid string) {
 	n.screen.mu.Lock()
@@ -503,9 +553,9 @@ func (n *Agent) screenEnded(plugin, sid string) {
 type framePusher interface{ Push(path string) }
 
 // screenFrame passes a plugin's screen frame to the running stream: only the capture its start's answer named (sid).
-// Frames from any other plugin or capture are dropped. A frame with no sid comes only from a computer plugin from
-// before plan item 13, which never streams a desk (its desk start is refused), so it is taken for the person's own
-// screen only.
+// Frames from any other plugin or capture are dropped. A frame with no sid feeds only a stream whose plugin did not say
+// sid_scoped: the computer plugin from before plan item 13 names no capture in its frames (and runs one capture at a
+// time), so its desk's live screen still shows after the core alone is updated.
 func (n *Agent) screenFrame(o plugins.Output) {
 	n.screen.mu.Lock()
 	s := n.screen.cur
@@ -517,7 +567,7 @@ func (n *Agent) screenFrame(o plugins.Output) {
 		if id, _ := sid.(string); id == "" || id != s.sid {
 			return
 		}
-	} else if s.desk != "" {
+	} else if s.scoped {
 		return
 	}
 	if j, ok := s.src.(framePusher); ok {

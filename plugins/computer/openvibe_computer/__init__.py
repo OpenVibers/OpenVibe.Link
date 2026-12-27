@@ -4471,8 +4471,10 @@ class Computer(Plugin):
                 self.stream = stream
             stream["thread"].start()
             self._notify_stream(seconds)
+            # sid_scoped: this plugin's frames name their capture and a stop with a sid ends only that one, so the core
+            # may rely on both (a plugin without it gets neither).
             return {"streaming": True, "sid": stream["sid"], "seconds": seconds, "fps": fps, "tool": "ov-desk",
-                    "desk": "main", "native": native}
+                    "desk": "main", "native": native, "sid_scoped": True}
         frames = tempfile.mkdtemp(prefix="openvibe-screen-stream-")  # 0700, this account only
         stream = {"sid": os.urandom(8).hex(), "until": self.clock() + seconds, "fps": fps, "tool": tool, "dir": frames,
                   "stop": threading.Event(), "env": env, "desk": desk, "capture": None}
@@ -4484,7 +4486,7 @@ class Computer(Plugin):
         if not env:   # the private desk is not the owner's screen: nothing of theirs goes live
             self._notify_stream(seconds)
         return {"streaming": True, "sid": stream["sid"], "seconds": seconds, "fps": fps, "tool": tool[0],
-                "desk": (desk or "private") if env else "main"}
+                "desk": (desk or "private") if env else "main", "sid_scoped": True}
 
     def _native_stream(self):
         """ov-desk for the live screen, where it can show it: an X11 session (DISPLAY, no WAYLAND_DISPLAY) on Linux with
