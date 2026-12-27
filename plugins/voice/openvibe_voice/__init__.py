@@ -79,6 +79,8 @@ class Voice(Plugin):
         self.stopping = threading.Event()
         self.speaker_lock = threading.Lock()
         self.local_tts_lock = threading.Lock()
+        # The local text-to-audio generation: every config refresh (setup) and every latched or emergency stop starts a
+        # new one, and a render admitted under an older one never returns its audio.
         self.local_tts_epoch = 0
         self.cfg = {}
         self.engine = "vosk"
@@ -89,6 +91,7 @@ class Voice(Plugin):
         return {"voice": {"engine": engine, "speak": self._speaker_name(config or {})}}
 
     def setup(self, config):
+        self.local_tts_epoch += 1
         self.cfg = config or {}
         self.engine = str(self.cfg.get("engine") or "vosk")
         if self.engine == "vosk":
@@ -112,17 +115,43 @@ class Voice(Plugin):
         """Local rendering only. No capability is advertised to Bot yet."""
         return [] if self._stopped() else local_tts.list_voices(self.cfg)
 
+    @staticmethod
+    def _local_tts_consent(cfg):
+        """The part of the owner's config a render was admitted under: the opt-in and the model it names."""
+        if not isinstance(cfg, dict):
+            return None
+        return cfg.get("local_tts") is True, cfg.get("piper_model")
+
+    def _local_tts_refusal(self, epoch, cfg, consent):
+        """Why a render admitted under (epoch, cfg, consent) may no longer start or return, or None."""
+        if self._stopped():
+            return Fault("unsupported", "The machine is stopped")
+        # A stop since admission (also a stop then a resume) or a config refresh started a new generation.
+        if epoch != self.local_tts_epoch or self.cfg is not cfg or self._local_tts_consent(cfg) != consent:
+            return Fault("unsupported", "Local text-to-audio was stopped or its settings changed")
+        return None
+
     def synthesize_local(self, text, voice_id=local_tts.VOICE_ID):
-        """Return audio bytes to a local caller, without playing them or speaking."""
-        epoch = self.local_tts_epoch
+        """Return audio bytes to a local caller, without playing them or speaking.
+
+        The render is bound to the stop/config generation and the owner's config it was admitted under: a stop, a
+        config refresh or a change to the opt-in or model before the slot is taken, or before the audio is returned,
+        refuses it."""
+        epoch, cfg = self.local_tts_epoch, self.cfg
+        consent = self._local_tts_consent(cfg)
         if self._stopped():
             raise Fault("unsupported", "The machine is stopped")
         if not self.local_tts_lock.acquire(blocking=False):
             raise Fault("busy", "Local text-to-audio is already rendering")
         try:
-            audio = local_tts.synthesize(self.cfg, text, voice_id)
-            if self._stopped() or epoch != self.local_tts_epoch:
-                raise Fault("unsupported", "The machine is stopped")
+            refusal = self._local_tts_refusal(epoch, cfg, consent)
+            if refusal:
+                raise refusal
+            # Render from a copy of the admitted settings, so a change made while Piper runs cannot steer this render.
+            audio = local_tts.synthesize(dict(cfg) if isinstance(cfg, dict) else cfg, text, voice_id)
+            refusal = self._local_tts_refusal(epoch, cfg, consent)
+            if refusal:
+                raise refusal
             return audio
         finally:
             self.local_tts_lock.release()

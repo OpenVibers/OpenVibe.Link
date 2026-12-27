@@ -171,8 +171,10 @@ class LocalTtsTest(unittest.TestCase):
         finally:
             self.voice.local_tts_lock.release()
         self.spawn.assert_not_called()
-        with patch.object(self.voice, "_stopped", side_effect=[False, True]):
-            self.error("unsupported", self.voice.synthesize_local, "Read")
+        # Stopped at admission, after the slot is taken, or before the audio is returned: refused each time.
+        for answers in ([True], [False, True], [False, False, True]):
+            with patch.object(self.voice, "_stopped", side_effect=answers):
+                self.error("unsupported", self.voice.synthesize_local, "Read")
         self.assertFalse(self.voice.local_tts_lock.locked())
 
     def test_stop_then_resume_during_render_does_not_return_old_audio(self):
@@ -187,6 +189,87 @@ class LocalTtsTest(unittest.TestCase):
             render.side_effect = None
             render.return_value = pcm
             self.assertTrue(self.voice.synthesize_local("Read again"))
+
+    def refresh(self, config):
+        # The owner's config refresh: the runtime calls setup again with the new block.
+        self.voice.setup({"engine": "file", "heard_file": os.path.join(self.dir.name, "heard"), **config})
+
+    def test_revoked_config_discards_pending_result(self):
+        pcm = b"\x01\x00"
+        other = Path(self.dir.name) / "other.onnx"
+        other.touch()
+        Path(str(other) + ".json").write_text(json.dumps({"audio": {"sample_rate": 16000}}))
+        self.refresh(self.config)
+        changes = [
+            ("opt-in turned off", lambda: self.refresh({**self.config, "local_tts": False})),
+            ("config replaced", lambda: self.refresh({**self.config, "piper_model": str(other)})),
+            ("same config refreshed", lambda: self.refresh(dict(self.config))),
+            ("opt-in removed in place", lambda: self.voice.cfg.pop("local_tts")),
+            ("config object swapped", lambda: setattr(self.voice, "cfg", dict(self.voice.cfg))),
+        ]
+        for name, change in changes:
+            with self.subTest(name), patch.object(local_tts, "_raw_pcm") as render:
+                self.refresh(self.config)
+
+                def finish(*_args, change=change):
+                    change()
+                    return pcm
+                render.side_effect = finish
+                self.error("unsupported", self.voice.synthesize_local, "Read")
+                self.assertEqual(render.call_count, 1)
+                self.assertFalse(self.voice.local_tts_lock.locked())
+        # An unchanged config still gets its audio, rendered with the configured model.
+        self.refresh(self.config)
+        with patch.object(local_tts, "_raw_pcm", return_value=pcm) as render:
+            self.assertTrue(self.voice.synthesize_local("Read"))
+            self.assertEqual(render.call_args[0][1], self.model.resolve())
+
+    def test_stop_crossing_admission_does_not_render(self):
+        voice = self.voice
+        voice.runtime = SimpleNamespace(estopped=False, send=lambda _msg: None)
+        real = voice.local_tts_lock
+
+        class CrossingLock:
+            """The stop lands after the stopped check, while the render slot is being taken."""
+            def __init__(self, crossing):
+                self.crossing = crossing
+
+            def acquire(self, blocking=True):
+                self.crossing()
+                return real.acquire(blocking)
+
+            def release(self):
+                real.release()
+
+            def locked(self):
+                return real.locked()
+
+        def latched_stop():
+            voice.runtime.estopped = True
+            voice.on_stop(SimpleNamespace(emergency=True, latched=True, cause="fixture"))
+
+        def stop_then_resume():
+            latched_stop()
+            voice.runtime.estopped = False
+
+        def refresh_off():
+            self.refresh({**self.config, "local_tts": False})
+
+        with patch.object(local_tts, "_raw_pcm", return_value=b"\x01\x00") as render:
+            for name, crossing in [("stop", latched_stop), ("stop and resume", stop_then_resume),
+                                   ("opt-in revoked", refresh_off)]:
+                with self.subTest(name):
+                    voice.runtime.estopped = False
+                    voice.cfg = dict(self.config)
+                    voice.local_tts_lock = CrossingLock(crossing)
+                    self.error("unsupported", voice.synthesize_local, "Read")
+                    self.assertFalse(real.locked())
+            render.assert_not_called()
+            voice.runtime.estopped = False
+            voice.cfg = dict(self.config)
+            voice.local_tts_lock = CrossingLock(lambda: None)
+            self.assertTrue(voice.synthesize_local("Read"))
+            self.assertEqual(render.call_count, 1)
 
 
 if __name__ == "__main__":
