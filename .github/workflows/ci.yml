@@ -238,6 +238,25 @@ jobs:
         run: go test -count=1 -v -run "TestSkillRunnerJobOn|TestJobSandboxCommandRuns" ./internal/worker
       - run: go test -count=1 ./...
 
+  ov-desk-windows:
+    name: ov-desk on Windows (DXGI capture, plan 306)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: choco install nasm -y --no-progress
+      - run: echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - run: cargo test --locked --manifest-path desk/Cargo.toml
+      - run: cargo build --release --locked --manifest-path desk/Cargo.toml
+      # Two seconds of the runner's screen through DXGI Desktop Duplication. Reported, not required: a hosted runner may
+      # have no desktop to duplicate. The last stderr line says how many of the screen's rows were read.
+      - name: live capture probe (reported)
+        continue-on-error: true
+        shell: bash
+        run: |
+          desk/target/release/ov-desk.exe stream -seconds 2 > screen.h264
+          test "$(head -c 4 screen.h264 | od -An -tx1 | tr -d ' ')" = 00000001
+          test "$(stat -c %s screen.h264)" -gt 1000
+
   python:
     name: plugins (python ${{ matrix.python }})
     runs-on: ubuntu-24.04   # 26.04 (-latest since 2026-11-01) has no Python 3.9 to set up
