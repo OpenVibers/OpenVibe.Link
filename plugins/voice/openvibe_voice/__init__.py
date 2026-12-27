@@ -31,6 +31,8 @@ import uuid
 
 from openvibe_plugin import Fault, Plugin
 
+from . import local_tts
+
 VERSION = "0.2.0"
 SAMPLE_RATE = 16000
 # Speech-to-text writes a spoken greeting several ways (as Live's stream call word, server/ai/vibe-voice.js).
@@ -76,6 +78,8 @@ class Voice(Plugin):
         self.listener = None
         self.stopping = threading.Event()
         self.speaker_lock = threading.Lock()
+        self.local_tts_lock = threading.Lock()
+        self.local_tts_epoch = 0
         self.cfg = {}
         self.engine = "vosk"
 
@@ -103,6 +107,25 @@ class Voice(Plugin):
             raise Fault("bad_value", "engine is vosk or file")
         # Ask for the owner's setting: the core answers with the voice op (on, call word).
         self.emit_event("voice_ready")
+
+    def list_local_voices(self):
+        """Local rendering only. No capability is advertised to Bot yet."""
+        return [] if self._stopped() else local_tts.list_voices(self.cfg)
+
+    def synthesize_local(self, text, voice_id=local_tts.VOICE_ID):
+        """Return audio bytes to a local caller, without playing them or speaking."""
+        epoch = self.local_tts_epoch
+        if self._stopped():
+            raise Fault("unsupported", "The machine is stopped")
+        if not self.local_tts_lock.acquire(blocking=False):
+            raise Fault("busy", "Local text-to-audio is already rendering")
+        try:
+            audio = local_tts.synthesize(self.cfg, text, voice_id)
+            if self._stopped() or epoch != self.local_tts_epoch:
+                raise Fault("unsupported", "The machine is stopped")
+            return audio
+        finally:
+            self.local_tts_lock.release()
 
     def handle(self, cmd):
         raise Fault("unsupported", "the voice plugin takes no commands")
@@ -138,8 +161,10 @@ class Voice(Plugin):
     def on_stop(self, info):
         """The platform's stop (`openvibe-link stop`, the owner's stop) closes the microphone at once, before the core's
         voice op says so; only the core reopens it, after a resume and while the owner's switch is still on."""
-        if (info.emergency or info.latched) and self.on:
-            self._off("voice off: stopped (%s)" % info.cause)
+        if info.emergency or info.latched:
+            self.local_tts_epoch += 1
+            if self.on:
+                self._off("voice off: stopped (%s)" % info.cause)
 
     # ---- hearing ----
     def heard(self, phrase, now=None):
