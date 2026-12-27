@@ -25,6 +25,19 @@ daily Vibe allowance like any other.
 3. On https://openvibe.link/machines, press **Let Vibe answer my voice here** on the machine and choose its call word.
    The Link hears about it in Bot's config at once. **Stop Vibe answering my voice here** turns listening off again.
 
+## Stopping it
+
+`openvibe-link stop` on the machine (or the owner's stop) closes the microphone at once: nothing is heard or sent, and
+an answer that arrives afterwards is not spoken (it is still in your chat), not even after a resume or after voice is
+turned on again. `openvibe-link resume` opens it again only while **Let Vibe answer my voice here** is still on. Turning
+voice off ends a waiting "call word alone" too: after it is on again, the call word is needed again. The Link checks the
+switch and the stop again right before each question leaves, so a question heard just before you turned it off or
+stopped never goes.
+
+## What this machine shows
+
+`openvibe-link status`, the tray menu and its tooltip, and the local panel show the same voice setting. With voice on and its plugin ready, **set to listen for “hey vibe”** uses your call word; this is not proof that the microphone hardware is working. A local or remote voice stop says **paused by stop** while voice is on; a switched-off setting says **off**, a missing or unready plugin says **not ready**, and a missing current setting says **unavailable**. This readout does not start listening or send the call word to another service.
+
 ## Plugin settings
 
 | Setting | Default | What |

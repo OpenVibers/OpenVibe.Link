@@ -14,6 +14,7 @@ import (
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/access"
 	"github.com/OpenVibers/OpenVibe.Link/internal/localctl"
+	"github.com/OpenVibers/OpenVibe.Link/internal/mesh"
 	"github.com/OpenVibers/OpenVibe.Link/internal/mono"
 	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
 	"github.com/OpenVibers/OpenVibe.Link/internal/send"
@@ -54,7 +55,7 @@ func (n *Agent) receiveAgentTask(frame protocol.AgentTaskFrame) error {
 	if n.accessInbox == nil || n.opt.Creds == nil || !n.opt.Creds.NetworkPaired() {
 		return errors.New("agent inbox unavailable")
 	}
-	if len(frame.Task) == 0 || len(frame.Task) > 200<<10 {
+	if len(frame.Task) == 0 || len(frame.Task) > access.TaskMaxBytes {
 		return errors.New("agent task is missing or too large")
 	}
 	var task access.Task
@@ -223,8 +224,8 @@ func (n *Agent) mcpControl(name, caller string, raw json.RawMessage) localctl.Re
 		if n.link == nil {
 			return localctl.Response{Error: "the Link is not connected to OpenVibe.Bot"}
 		}
-		if strings.TrimSpace(args.Text) == "" || len(args.Text) > 8000 {
-			return localctl.Response{Error: "a reply needs up to 8000 characters"}
+		if strings.TrimSpace(args.Text) == "" || len(args.Text) > access.TaskTextMax {
+			return localctl.Response{Error: fmt.Sprintf("a reply is 1 to %d bytes", access.TaskTextMax)}
 		}
 		result, _ := json.Marshal(map[string]any{"parts": []any{map[string]any{"type": "text", "text": args.Text}}})
 		// Bot records the answer on Network; a node token may not post agent
@@ -405,7 +406,7 @@ func (n *Agent) machineUse(raw json.RawMessage) localctl.Response {
 		Action  string          `json:"action"`
 		Data    json.RawMessage `json:"data"`
 	}
-	if json.Unmarshal(raw, &args) != nil || args.Machine == "" || args.Machine == n.opt.Creds.Principal || !access.ValidScope(args.Scope) || !validRelayAction(args.Scope, args.Action) || len(args.Data) > 1<<20 {
+	if json.Unmarshal(raw, &args) != nil || args.Machine == "" || args.Machine == n.opt.Creds.Principal || !access.ValidScope(args.Scope) || !validRelayAction(args.Scope, args.Action) || len(args.Data) > access.RelayMaxData {
 		return localctl.Response{Error: "invalid machine use"}
 	}
 	if !strings.HasPrefix(args.Machine, "lnk_") {
@@ -414,10 +415,17 @@ func (n *Agent) machineUse(raw json.RawMessage) localctl.Response {
 	if len(args.Data) == 0 {
 		args.Data = json.RawMessage(`{}`)
 	}
+	level := ""
 	if args.Scope == "computer" {
-		var object map[string]any
-		if json.Unmarshal(args.Data, &object) != nil || object == nil {
+		var ok bool
+		if level, args.Data, ok = computerRelayData(args.Data); !ok {
 			return localctl.Response{Error: "a computer action must be a JSON object"}
+		}
+	}
+	if args.Scope == "worker" && (args.Action == "cancel" || args.Action == "status") {
+		// Refused here, before Network is asked for a grant token, as the target refuses it.
+		if _, err := workerJobRef(args.Data); err != nil {
+			return localctl.Response{Error: err.Error()}
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -453,11 +461,11 @@ func (n *Agent) machineUse(raw json.RawMessage) localctl.Response {
 		var offer struct {
 			Envelope string `json:"envelope"`
 		}
-		if json.Unmarshal(args.Data, &offer) != nil || offer.Envelope == "" || len(offer.Envelope) > 900000 {
+		if json.Unmarshal(args.Data, &offer) != nil || offer.Envelope == "" || len(offer.Envelope) > access.SendMaxEnvelope {
 			return localctl.Response{Error: "invalid sealed item"}
 		}
 		client := &send.Client{BaseURL: n.opt.Creds.Network, Tokens: n.accessClient.Tokens, Self: n.opt.Creds.Principal}
-		lanCtx, lanCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		lanCtx, lanCancel := context.WithTimeout(context.Background(), access.SendLANWait)
 		id, lanErr := client.SendGrantedLAN(lanCtx, args.Machine, offer.Envelope, token)
 		lanCancel()
 		if lanErr == nil {
@@ -477,14 +485,13 @@ func (n *Agent) machineUse(raw json.RawMessage) localctl.Response {
 	}
 	body := map[string]any{"id": bodyID, "action": args.Action, "data": args.Data}
 	if args.Scope == "computer" {
-		level := requestedComputerLevel(args.Data)
 		body["level"] = level
 	}
 	bodyJSON, err := json.Marshal(body)
 	if err != nil {
 		return localctl.Response{Error: "could not encode the relay body"}
 	}
-	if len(bodyJSON) > 256<<10 {
+	if len(bodyJSON) > access.RelayMaxBody {
 		return localctl.Response{Error: "the relay body is larger than 256 KiB; send files on the LAN or use a smaller item"}
 	}
 	// Bot opens one relay per operation: relay.open, relay.opened to both
@@ -517,7 +524,7 @@ func (n *Agent) machineUse(raw json.RawMessage) localctl.Response {
 		n.mu.Lock()
 		session = n.relaySessions[answer.Frame.Relay]
 		n.mu.Unlock()
-	case <-time.After(15 * time.Second):
+	case <-time.After(access.RelayOpenWait):
 		return localctl.Response{Error: "the other machine did not open the relay in time"}
 	}
 	if session == nil {
@@ -547,11 +554,14 @@ func (n *Agent) machineUse(raw json.RawMessage) localctl.Response {
 		}
 		n.addActivity("Used " + args.Scope + " on machine " + args.Machine)
 		return responseJSON(map[string]any{"id": bodyID, "machine": args.Machine, "scope": args.Scope, "result": publicJSON(reply.Data)})
-	case <-time.After(120 * time.Second):
+	case <-time.After(access.RelayAnswerWait):
 		n.closeRelay(session, "timeout")
-		return localctl.Response{Error: "machine did not answer within 120 seconds"}
+		return localctl.Response{Error: relayTimeoutError}
 	}
 }
+
+// relayTimeoutError is machine_use's answer when the target does not answer in time.
+var relayTimeoutError = fmt.Sprintf("machine did not answer within %d seconds", int(access.RelayAnswerWait/time.Second))
 
 func requestedComputerLevel(raw json.RawMessage) string {
 	var object struct {
@@ -563,6 +573,45 @@ func requestedComputerLevel(raw json.RawMessage) string {
 		return object.Level
 	}
 	return "ask"
+}
+
+// computerRelayData splits the level a caller asks for out of a computer action's data. The level travels beside the
+// data in the relay body, where the target checks it against its own; the data goes to the computer plugin, which
+// refuses any field its kind does not read (plan item 13), so "level" must not stay in it. The level is read as
+// requestedComputerLevel reads it and taken out as withoutRelayLevel does (any letter case, as encoding/json matches
+// it), so the sender and the target agree on what the level was. ok is false when the data is not a JSON object.
+func computerRelayData(raw json.RawMessage) (level string, data json.RawMessage, ok bool) {
+	var object map[string]json.RawMessage
+	if json.Unmarshal(raw, &object) != nil || object == nil {
+		return "", raw, false
+	}
+	return requestedComputerLevel(raw), withoutRelayLevel(raw), true
+}
+
+// withoutRelayLevel is a relayed computer action's data without the level the sender put in it (requestedComputerLevel
+// reads it there; every Link release does). The level belongs to the relay, which has already checked it against this
+// machine's own: it is no field of the command, and a plugin that refuses fields it does not know (exec) must not see
+// it. Data that is not an object goes on as it came, for the plugin to refuse.
+func withoutRelayLevel(raw json.RawMessage) json.RawMessage {
+	var object map[string]json.RawMessage
+	if json.Unmarshal(raw, &object) != nil || object == nil {
+		return raw
+	}
+	found := false
+	for key := range object {
+		if strings.EqualFold(key, "level") { // as encoding/json matched it for requestedComputerLevel
+			delete(object, key)
+			found = true
+		}
+	}
+	if !found {
+		return raw
+	}
+	out, err := json.Marshal(object)
+	if err != nil {
+		return raw
+	}
+	return out
 }
 
 func computerRank(level string) int {
@@ -579,22 +628,28 @@ func computerRank(level string) int {
 	return -1
 }
 
-func validRelayAction(scope, action string) bool {
-	switch scope {
-	case "agent":
-		return action == "task"
-	case "send":
-		return action == "offer"
-	case "screen":
-		return action == protocol.KindScreen || action == protocol.KindScreenStream
-	case "desk":
-		return action == protocol.KindDesk || action == protocol.KindDeskStream
-	case "computer":
-		return action == protocol.KindExec || action == protocol.KindFS || action == protocol.KindInput || action == protocol.KindBrowser || action == protocol.KindProbe
-	case "worker":
-		return action == "run" || action == "cancel" || action == "status"
+// workerJobRef reads the data of a worker cancel or status: exactly {"id":"job_…"}. Any other field, a key spelled
+// another way ("ID" would match a Go struct tag) or a value that is not a string is refused rather than ignored, so
+// the sender never believes an option it added was used.
+func workerJobRef(data json.RawMessage) (string, error) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(data, &fields) != nil || fields == nil {
+		return "", errors.New("invalid job id")
 	}
-	return false
+	for name := range fields {
+		if name != "id" {
+			return "", errors.New(`worker cancel and status take only {"id"}`)
+		}
+	}
+	var id string
+	if json.Unmarshal(fields["id"], &id) != nil || !protocol.ValidJobID(id) {
+		return "", errors.New("invalid job id")
+	}
+	return id, nil
+}
+
+func validRelayAction(scope, action string) bool {
+	return access.ValidAction(scope, action)
 }
 
 func (n *Agent) receiveRelayOpened(frame protocol.RelayOpened) {
@@ -665,7 +720,7 @@ func (n *Agent) receiveRelayFrame(frame protocol.RelayFrame) {
 	n.mu.Lock()
 	session := n.relaySessions[frame.Relay]
 	n.mu.Unlock()
-	if session == nil || frame.From != session.Peer || !session.Scopes[frame.Scope] || len(frame.Body) == 0 || len(frame.Body) > 500<<10 {
+	if session == nil || frame.From != session.Peer || !session.Scopes[frame.Scope] || len(frame.Body) == 0 || len(frame.Body) > access.RelayMaxFrame {
 		if session != nil {
 			n.closeRelay(session, "invalid frame")
 		}
@@ -740,7 +795,7 @@ func (n *Agent) dispatchRelay(session *machineRelay, scope string, request relay
 		var offer struct {
 			Envelope string `json:"envelope"`
 		}
-		if json.Unmarshal(request.Data, &offer) != nil || len(offer.Envelope) > 900000 {
+		if json.Unmarshal(request.Data, &offer) != nil || len(offer.Envelope) > access.SendMaxEnvelope {
 			return true, nil, errors.New("invalid sealed item")
 		}
 		n.mu.Lock()
@@ -753,26 +808,24 @@ func (n *Agent) dispatchRelay(session *machineRelay, scope string, request relay
 		return true, map[string]any{"id": id}, err
 	case "worker":
 		if request.Action == "cancel" || request.Action == "status" {
-			var body struct {
-				ID string `json:"id"`
-			}
-			if json.Unmarshal(request.Data, &body) != nil || !protocol.ValidJobID(body.ID) {
-				return true, nil, errors.New("invalid job id")
+			id, err := workerJobRef(request.Data)
+			if err != nil {
+				return true, nil, err
 			}
 			n.mu.Lock()
-			owner := n.remoteJobs[body.ID]
+			owner := n.remoteJobs[id]
 			n.mu.Unlock()
 			if owner != session.Peer {
 				return true, nil, errors.New("job is not owned by this machine")
 			}
 			if request.Action == "status" {
-				result, ok := n.jobs.answer(body.ID)
+				result, ok := n.jobs.answer(id)
 				if !ok {
 					return true, nil, errors.New("job not found")
 				}
 				return true, result, nil
 			}
-			n.jobCancel(protocol.JobCancel{ID: body.ID})
+			n.jobCancel(protocol.JobCancel{ID: id})
 			return true, map[string]any{"cancelled": true}, nil
 		}
 		var job protocol.Job
@@ -788,10 +841,15 @@ func (n *Agent) dispatchRelay(session *machineRelay, scope string, request relay
 		if !json.Valid(request.Data) {
 			return true, nil, errors.New("invalid command data")
 		}
+		value := request.Data
+		if scope == "computer" {
+			// A Link from before plan item 13 also leaves the level in the data; the plugin would refuse it there.
+			value = withoutRelayLevel(value)
+		}
 		n.mu.Lock()
 		n.relaySources[request.ID] = relaySource{to: session.Peer, scope: scope, relay: session.ID, bodyID: request.ID}
 		n.mu.Unlock()
-		n.command(protocol.Command{ID: request.ID, Kind: request.Action, Value: request.Data, Operator: &protocol.Operator{Subject: session.Peer, Role: "machine"}}, time.Now().UnixMilli(), 0, mono.Now())
+		n.command(protocol.Command{ID: request.ID, Kind: request.Action, Value: value, Operator: &protocol.Operator{Subject: session.Peer, Role: "machine"}}, time.Now().UnixMilli(), 0, mono.Now())
 		return false, nil, nil
 	}
 }
@@ -981,14 +1039,7 @@ func (n *Agent) relayResult(m protocol.Message) bool {
 		}
 		return false
 	}
-	reply := relayReply{ID: source.bodyID, OK: true}
-	if nk, ok := m.(protocol.Nack); ok {
-		reply.OK = false
-		reply.Error = nk.Message
-	} else {
-		reply.Data, _ = json.Marshal(m)
-	}
-	body, err := json.Marshal(reply)
+	body, err := relayAnswerBody(source.bodyID, m)
 	if err != nil {
 		return true
 	}
@@ -996,6 +1047,19 @@ func (n *Agent) relayResult(m protocol.Message) bool {
 		_ = n.link.Send(protocol.RelayFrame{Relay: source.relay, Scope: source.scope, Body: body})
 	}
 	return true
+}
+
+// relayAnswerBody is the answer frame the target sends for a command's or a job's answer: the whole answer message
+// (its id and latency around the data) as the frame's data, so the caller's frame limit counts more than the data.
+func relayAnswerBody(bodyID string, m protocol.Message) ([]byte, error) {
+	reply := relayReply{ID: bodyID, OK: true}
+	if nk, ok := m.(protocol.Nack); ok {
+		reply.OK = false
+		reply.Error = nk.Message
+	} else {
+		reply.Data, _ = json.Marshal(m)
+	}
+	return json.Marshal(reply)
 }
 
 type localAgent struct{ ID, Owner, Name string }
@@ -1241,7 +1305,7 @@ func (n *Agent) accessControl(action string, raw json.RawMessage) localctl.Respo
 	if n.accessClient == nil {
 		return localctl.Response{Error: "pair this machine through OpenVibe.Network first"}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), localctl.AccessTimeout)
 	defer cancel()
 	var args struct {
 		Machine  string   `json:"machine"`
@@ -1266,6 +1330,34 @@ func (n *Agent) accessControl(action string, raw json.RawMessage) localctl.Respo
 		}
 		if err == nil {
 			return responseJSON(map[string]any{"requests": publicJSON(requests), "grants": publicJSON(grants)})
+		}
+	case "machines":
+		// `mesh preview` reads the owner's other machines and the grants between them and this one. Decoding into
+		// mesh.Directory keeps only id, name, online and the grant fields: no key, address or token goes on.
+		var machines, grants json.RawMessage
+		machines, err = n.accessClient.Machines(ctx)
+		if err == nil {
+			grants, err = n.accessClient.Grants(ctx)
+		}
+		if err == nil {
+			// Both lists must be there: an answer without one (an empty body, `{}`, `null`) is not "none", and a
+			// preview built on it would say that nothing connects this machine when Network did not say.
+			var listed struct {
+				Machines *[]mesh.Machine `json:"machines"`
+			}
+			var held struct {
+				Grants *[]mesh.Grant `json:"grants"`
+			}
+			if json.Unmarshal(machines, &listed) != nil || json.Unmarshal(grants, &held) != nil || listed.Machines == nil || held.Grants == nil {
+				return localctl.Response{Error: "Network returned an invalid machine list"}
+			}
+			// Network lists at most mesh.GrantListCap grants, the newest first and revoked ones too, with no next page:
+			// at the cap an older current grant may be left out, so the reply says the list may be incomplete.
+			dir := mesh.Directory{Machines: *listed.Machines, Grants: *held.Grants, GrantsIncomplete: len(*held.Grants) >= mesh.GrantListCap}
+			if n.opt.Creds != nil {
+				dir.Self = n.opt.Creds.Principal
+			}
+			return responseJSON(dir)
 		}
 	case "approve", "deny":
 		data, err = n.accessClient.Answer(ctx, args.ID, action == "approve", args.Scopes, args.Duration)

@@ -17,6 +17,8 @@ type blindFillRequest struct {
 	Action    string `json:"action"`
 	RequestID string `json:"request_id"`
 	Envelope  string `json:"envelope"`
+	// Tab: the browser tab the fill is for (plan item 22); passed on so the plugin fills that tab or nothing.
+	Tab json.RawMessage `json:"tab"`
 }
 type blindFillGrant struct {
 	RequestID string `json:"request_id"`
@@ -35,11 +37,15 @@ type blindFillPluginRequest struct {
 	Password  string `json:"password"`
 	Code      string `json:"code,omitempty"`
 	Submit    bool   `json:"submit"`
+	Tab       string `json:"tab,omitempty"`
 }
 
 var totpDigits = regexp.MustCompile(`^[0-9]{6,8}$`)
 var exactFillRequestID = regexp.MustCompile(`^fr_[A-Za-z0-9_-]{16,64}$`)
 var exactHTTPSOrigin = regexp.MustCompile(`^https://[a-z0-9.-]+(:[0-9]{1,5})?$`)
+
+// A browser tab's handle, as the computer plugin names it (browser.py TAB_HANDLE).
+var exactTabHandle = regexp.MustCompile(`^tab-[0-9a-f]{8}-[0-9]{1,9}$`)
 
 func (n *Agent) prepareBlindFill(value json.RawMessage) (json.RawMessage, func(), error) {
 	return n.prepareBlindFillAt(value, time.Now())
@@ -47,10 +53,12 @@ func (n *Agent) prepareBlindFill(value json.RawMessage) (json.RawMessage, func()
 
 func (n *Agent) prepareBlindFillAt(value json.RawMessage, now time.Time) (json.RawMessage, func(), error) {
 	var req blindFillRequest
+	var tab string
 	if json.Unmarshal(value, &req) != nil || req.Action != "blind_fill" {
 		return value, func() {}, nil
 	}
-	if n.opt.Creds == nil || !strings.HasPrefix(n.opt.Creds.Principal, "lnk_") || !exactFillRequestID.MatchString(req.RequestID) || len(req.Envelope) > 16384 {
+	if n.opt.Creds == nil || !strings.HasPrefix(n.opt.Creds.Principal, "lnk_") || !exactFillRequestID.MatchString(req.RequestID) || len(req.Envelope) > 16384 ||
+		!blindFillTab(req.Tab, &tab) {
 		return nil, func() {}, fmt.Errorf("invalid blind fill request")
 	}
 	encoded, err := lockeropen.DecodeEnvelope(req.Envelope)
@@ -88,12 +96,21 @@ func (n *Agent) prepareBlindFillAt(value json.RawMessage, now time.Time) (json.R
 		return nil, func() {}, fmt.Errorf("blind fill grant reused")
 	}
 	pluginRequest := blindFillPluginRequest{Action: "blind_fill", RequestID: req.RequestID, Origin: grant.Origin, Username: grant.Username, Password: grant.Password, Code: grant.Code, Submit: grant.Submit}
+	pluginRequest.Tab = tab
 	pluginValue, err := json.Marshal(pluginRequest)
 	pluginRequest.Username, pluginRequest.Password, pluginRequest.Code = "", "", ""
 	if err != nil {
 		return nil, func() {}, fmt.Errorf("invalid blind fill grant")
 	}
 	return pluginValue, func() { wipeSecret(pluginValue) }, nil
+}
+
+// blindFillTab reads the request's optional tab: absent or null names none; anything else must be one tab handle.
+func blindFillTab(raw json.RawMessage, tab *string) bool {
+	if len(raw) == 0 || string(raw) == "null" {
+		return true
+	}
+	return json.Unmarshal(raw, tab) == nil && exactTabHandle.MatchString(*tab)
 }
 
 func onlyFillFields(fields map[string]json.RawMessage) bool {

@@ -31,7 +31,7 @@ A restart makes a new port and a new token: an old link stops working.
 
 | Call | What it does | Today |
 |---|---|---|
-| `GET /panel/api/state` | Everything the page shows | Machine (with its paired id), running (waiting approvals, jobs, connected shares, desks), capabilities, shares, Codes (the agent CLIs here and the worker's tasks today), activity |
+| `GET /panel/api/state` | Everything the page shows | Machine (with its paired id), running (waiting approvals, jobs, connected shares, desks), capabilities, roles, shares, Codes (the agent CLIs here and the worker's tasks today), activity |
 | `POST /panel/api/pause` `{ "paused": true }` | The local kill switch, the same latch as `openvibe-link stop` / the tray | Real |
 | `POST /panel/api/running/:id/stop` | Stops one running thing | Waiting approvals (deny), jobs (cancel), shares (end) |
 | `POST /panel/api/codes/tasks/:id/stop` | Stops a local Codes task | Real: cancels the Run job in the worker, the same way Codes' own stop does; `409` when it is not running here |
@@ -48,13 +48,18 @@ A restart makes a new port and a new token: an old link stops working.
 | `POST /panel/api/files/:id/accept` | Gets the pending envelope after you choose Accept | Real; the window opens it locally and downloads it |
 | `POST /panel/api/files/:id/decline` | Removes a pending item | Real |
 | `POST /panel/api/files/:id/complete` | Removes an accepted item after the browser download starts | Real |
+| `POST /panel/api/send/clipboard-hold` | Pauses automatic clipboard sync while the window sends or receives clipboard text by hand; returns `{ "hold": "clh_…" }` | Real; at most 8 at once (`409` beyond), each ends by itself 30 s after it was taken or last renewed, and after 2 min at most |
+| `POST /panel/api/send/clipboard-hold/:id` | Renews that pause for another 30 s while the window still works on the transfer (it does so every 10 s), so a slow relay does not end it early | `404` when that pause already ended; a renewal never starts it again |
+| `DELETE /panel/api/send/clipboard-hold/:id` | Ends that pause only; sync starts again from what is on the clipboard now, so the text just moved is not sent again | `404` when that pause already ended; it never ends another one |
 
 `state.clipboard` and `state.auto_accept` are the two per-machine switches; both are `false` until the person turns
 them on, and `panel.json` keeps them with the capability switches. The daemon keeps the transfer loop running without
 the window: with auto-accept on it opens each item from this account's own machines, saves a file or note to
 `~/Downloads` (never replacing an existing file) and reports the save in activity; with clipboard sharing on it does
 the same for copied text, and seals each new clipboard change for the person's other machines. Clipboard text is
-capped at 64 KB and is never sent in clear. An item granted by another account through machine access stays in
+capped at 64 KB and is never sent in clear. The daemon finishes a received clipboard item only when the clipboard
+really changed: on macOS and Windows its change count must have advanced, and with the X11 or Wayland tools the text
+must read back the same. Otherwise the item stays waiting in the window. An item granted by another account through machine access stays in
 `send/inbox` for a person to answer, even when auto-accept is on.
 
 A direct transfer on the same network is queued in memory by this machine's listener and appears in `send/inbox`
@@ -65,6 +70,25 @@ signed `send` grant, and always waits for the person.
 `state` omits what the Link cannot fill truthfully: `devices` (the paired account's machine list is not read here),
 `gpu` (no GPU detection), and `earnings_today`. `activity` is the Link's own record of what it saw (an approval
 waiting or answered, a pause, a share, a capability), newest first, at most 30.
+Each job handed to this machine adds one assignment receipt: who handed it over (you, another person, or machine
+`lnk_…` through a grant, which may be another person's), this machine's name, the agent and model of a Codes task (or the artifact of any other job),
+and accepted or refused with the reason, e.g. `Job handed over by you · to studio · Claude Code, model opus ·
+accepted`. A resent job frame, or a relayed job sent again with the same id by the machine that sent it, adds none;
+another machine sending an id already in use gets a refused receipt of its own. A job refused because the worker
+was not ready or shutting down is not remembered, so its next frame is decided again and writes its own receipt. The
+prompt, folder and other
+arguments are never repeated there.
+
+`roles` are the machine's roles from the hub (`codes.worker`, `desks.host`, `ai.host`, `bot.robot`), as the owner picked
+them on OpenVibe.Network, each in one of five states with a plain note: `assigned` (nothing for it is set up on this
+computer), `configured` (set up here but not verified ready now: the plugin is starting, down or faulted, no model is
+ready, jobs cannot run in a sandbox, or a restarted computer plugin has not said its level yet), `on` (only when it is
+verified ready now: the job worker started, a ready
+computer plugin offering desks, a ready model server, a ready robot driver), `off` (off in this computer's settings: the
+worker is off, the window's desk or AI models switch is off, or the computer is at level observe for desks; or the
+computer is paused or stopped from OpenVibe.Bot) and `unknown` (a role this version does not know, or, with
+`last_known`, the link to the hub is down or its config has not come since the last connect, so the list is the last one
+it sent). The window only shows them; the local configuration always wins, and showing a role turns nothing on.
 
 `codes` is the desktop's Codes module: `agents` are the coding CLIs on this machine, read the way OpenVibe.Codes reads
 them (installed on PATH, signed in by the CLI's own login file, the version the binary reports); `tasks` are the jobs
@@ -86,3 +110,12 @@ the plugin already offers, and it cannot raise the computer's level.
 what that means (the capability's `confirm` text); the first-run answer never turns them on. They were gated until
 the 11-05 review's fixes landed (Link #102-#104, 2026-11-06); [computer.md](computer.md) says what a program run at
 `trusted` can reach. At level `observe` nothing can be turned on from the panel: the level is set on the machine.
+
+## Analytics
+
+Link's desktop window can report one anonymous page event (`site: openvibe.link`, `route: /panel`, `client_class:
+link`, `device_class: desktop`, `kind: page`) to the network's analytics ingest each time the panel page opens. It is
+off by default: `config.json` must set `analytics.enabled`, and the bearer token is read from
+`analytics.token_env` (default `OPENVIBE_ANALYTICS_TOKEN`) in the daemon's environment, never from the config file.
+The default endpoint is `https://openvibe.network/api/v1/analytics/ingest`. Without the token the panel still runs
+and nothing is sent; a failed send never affects the window.

@@ -7,7 +7,7 @@
   color-scheme: dark;
 }
 @media (prefers-color-scheme: light) {
-  :root { --bg: #f5f7fb; --surface: #ffffff; --surface-2: #eef2f8; --line: #d9e0ec; --text: #0f172a; --text-2: #3c4a63; --muted: #66748c;
+  :root { --bg: #f5f7fb; --surface: #ffffff; --surface-2: #eef2f8; --line: #d9e0ec; --text: #0f172a; --text-2: #3c4a63; --muted: #5b6981;
     --accent: #2f5bea; --accent-2: #2f5bea; --shadow: 0 10px 28px rgba(15, 23, 42, .12); color-scheme: light; }
 }
 * { box-sizing: border-box; }
@@ -34,6 +34,7 @@ button, input { font: inherit; color: inherit; }
 .lk[data-state="paused"] .lk-ring::after { content: ""; position: absolute; left: 50%; top: 8px; bottom: 8px; width: 3px; margin-left: -1.5px; border-radius: 2px; background: var(--muted); transform: rotate(45deg); }
 .lk[data-needs="1"] .lk-ring-dot { display: block; }
 .lk-who { min-width: 0; }
+[data-lk-voice] { overflow-wrap: anywhere; }
 .lk-who h1 { margin: 0; font-size: 16px; font-weight: 800; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lk-who p { margin: 1px 0 0; color: var(--text-2); font-size: 13px; }
 .lk-pause { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 14px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface-2); cursor: pointer; font-weight: 700; }
@@ -130,6 +131,18 @@ a.lk-btn.is-primary { color: var(--on-accent); }
 .lk-devices li.is-here { border-color: color-mix(in srgb, var(--accent) 50%, var(--line)); }
 .lk-devices li::before { content: ""; position: absolute; top: 12px; right: 12px; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
 .lk-devices li.is-on::before { background: var(--ok); }
+
+/* Roles: what the owner asked this computer to do; the words say the state, the dot repeats it. */
+.lk-roles { display: grid; gap: 6px; }
+.lk-roles li { position: relative; display: grid; gap: 2px; padding: 10px 28px 10px 12px; border-radius: 12px; background: var(--surface-2); }
+.lk-roles b { overflow-wrap: anywhere; }
+.lk-roles small { color: var(--muted); font-size: 12px; }
+.lk-roles li::before { content: ""; position: absolute; top: 14px; right: 12px; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.lk-roles li.is-on::before { background: var(--ok); }
+.lk-roles li[data-state="configured"]::before { background: var(--warn); }
+.lk-roles li[data-state="assigned"]::before, .lk-roles li[data-state="unknown"]::before { background: transparent; border: 2px solid var(--muted); box-sizing: border-box; }
+.lk-roles-acts { margin: 10px 0 0; }
+.lk-roles-acts .lk-btn { min-height: 44px; }
 
 .lk-activity { display: grid; gap: 0; }
 .lk-activity li { display: grid; grid-template-columns: 74px minmax(0, 1fr); gap: 10px; padding: 7px 0; border-top: 1px solid var(--line); font-size: 13px; }

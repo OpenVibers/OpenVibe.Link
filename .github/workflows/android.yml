@@ -5,6 +5,8 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+    # The app is the Go core and android/; a change to neither builds the same APK. Every merge to main still builds it.
+    paths: ['android/**', '**.go', 'go.mod', 'go.sum', '.github/workflows/android.yml']
 
 permissions:
   contents: read

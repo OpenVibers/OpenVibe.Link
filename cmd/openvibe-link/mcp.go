@@ -35,7 +35,7 @@ func (s socketMCP) Call(name string, args json.RawMessage) (json.RawMessage, err
 
 func mcpCommand(g *globals, args []string, agent string, in io.Reader, out io.Writer) error {
 	if len(args) == 0 {
-		return mcp.Serve(in, out, socketMCP{path: g.paths.SocketPath(), agent: agent})
+		return mcp.ServeOptions(in, out, socketMCP{path: g.paths.SocketPath(), agent: agent}, mcpOptions(g))
 	}
 	if len(args) == 2 && args[0] == "--print-config" {
 		return printMCPConfig(g, args[1], out)
@@ -44,6 +44,16 @@ func mcpCommand(g *globals, args []string, agent string, in io.Reader, out io.Wr
 		return installMCP(g, args[1], in, out)
 	}
 	return errors.New("usage: openvibe-link mcp [--print-config claude|codex|muse|opencode | install claude|codex|muse|opencode]")
+}
+
+// mcpOptions reads the owner's MCP choices from config.json. A config that
+// cannot be read leaves every choice at its default (off).
+func mcpOptions(g *globals) mcp.Options {
+	cfg, err := loadConfig(g)
+	if err != nil || cfg == nil {
+		return mcp.Options{}
+	}
+	return mcp.Options{Batch: cfg.MCPBatch}
 }
 
 func mcpArgs(g *globals, cli string) (string, []string, error) {

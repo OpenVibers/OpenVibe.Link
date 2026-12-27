@@ -43,6 +43,9 @@ fun LinkApp() {
         val raw = authUri ?: return@LaunchedEffect
         try {
             Session.complete(Uri.parse(raw))
+            // A session that ended by itself (a 401) never went through Sign out: whatever the last account answered
+            // or shared must not be shown to, or sent for, the one signing in now.
+            ActionsRepo.clear()
             Messages.show("Signed in.")
             ActionsRepo.refresh()
         } catch (e: Exception) {

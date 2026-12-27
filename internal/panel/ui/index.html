@@ -14,7 +14,7 @@
 <main class="lk" data-state="loading" aria-busy="true">
   <header class="lk-head">
     <span class="lk-ring" aria-hidden="true"><svg viewBox="0 0 40 40"><circle class="lk-ring-bg" cx="20" cy="20" r="16"/><circle class="lk-ring-fill" cx="20" cy="20" r="16"/></svg><i class="lk-ring-dot"></i></span>
-    <div class="lk-who"><h1 data-lk-name>This computer</h1><p data-lk-status role="status">Connecting to Link…</p></div>
+    <div class="lk-who"><h1 data-lk-name>This computer</h1><p data-lk-status role="status">Connecting to Link…</p><p data-lk-voice>Voice: unavailable</p></div>
     <button class="lk-pause" type="button" data-lk-pause aria-pressed="false"><span class="lk-pause-ic" aria-hidden="true"></span><span data-lk-pause-label>Pause everything</span></button>
   </header>
 
@@ -88,6 +88,13 @@
         <h2 id="lk-gpu-h">Models on this computer</h2>
         <p class="lk-gpu-name" data-lk-gpu-name></p>
         <ul class="lk-models" data-lk-models></ul>
+      </section>
+
+      <section class="lk-sec" data-lk-sec="roles" aria-labelledby="lk-roles-h" hidden>
+        <h2 id="lk-roles-h">What this computer does</h2>
+        <ul class="lk-roles" data-lk-roles></ul>
+        <p class="lk-fine">You pick these on OpenVibe.Network. What is off here stays off.</p>
+        <p class="lk-roles-acts"><a class="lk-btn" href="https://openvibe.network/my#machines" target="_blank" rel="noopener">Change roles</a></p>
       </section>
 
       <section class="lk-sec" data-lk-sec="devices" aria-labelledby="lk-dev-h">

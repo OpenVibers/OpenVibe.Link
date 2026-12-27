@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/access"
+	linkanalytics "github.com/OpenVibers/OpenVibe.Link/internal/analytics"
 	"github.com/OpenVibers/OpenVibe.Link/internal/codesrunner"
 	"github.com/OpenVibers/OpenVibe.Link/internal/config"
 	"github.com/OpenVibers/OpenVibe.Link/internal/connect"
@@ -78,12 +79,13 @@ type Options struct {
 
 // Agent is a running device agent.
 type Agent struct {
-	opt   Options
-	mic   *video.MicSource // the camera stream's microphone (video.audio), or nil
-	log   *slog.Logger
-	latch *safety.Latch
-	dedup *safety.Dedup
-	jobs  *jobs
+	opt       Options
+	mic       *video.MicSource // the camera stream's microphone (video.audio), or nil
+	log       *slog.Logger
+	analytics *linkanalytics.Reporter
+	latch     *safety.Latch
+	dedup     *safety.Dedup
+	jobs      *jobs
 	// worker runs function jobs; nil unless config.worker is enabled on Linux and its boot-time probe passed.
 	worker *worker.Worker
 	// fleet is what this machine's coding agents have left (Codes C9c): the Codes runner's own logins probe, sent
@@ -139,9 +141,10 @@ type Agent struct {
 	events     []protocol.Event
 	// Vibe by voice (contracts 0.214.0): the owner's setting from Bot's config, and which plugin asked each voice_ask
 	// still waiting for its answer.
-	voiceOn      bool
-	callWord     string
-	voiceAskedBy map[string]string
+	voiceStatusKnown bool // a voice setting from this connection, for local status only
+	voiceOn          bool
+	callWord         string
+	voiceAskedBy     map[string]string
 	// roles are what the machine does for the network, as the owner set them on the hub (plan L34): the ids of the
 	// catalogue (codes.worker, desks.host, ai.host, bot.robot). They arrive in the config frame at check-in.
 	roles     []string
@@ -202,8 +205,22 @@ type Agent struct {
 // ErrQuit is what Run returns after `openvibe-link quit`: every actuator stopped, nothing latched, the process may exit.
 var ErrQuit = errors.New("quit by its owner")
 
+// The command answer cache (dedup): every command's answer, its data included, is kept in memory so a resent id gets
+// the same answer and never runs twice. An answer older than commandAnswerTTL, or past the newest commandAnswersKept,
+// is dropped when the next command arrives, unless its command's own deadline is still ahead (it is kept until then).
+// A dropped answer leaves its id alone in the newest commandAnswersKept*safety.ForgottenPerAnswer forgotten ids, so
+// the same id is answered as already handled, its outcome unknown, and is not run again.
+const (
+	commandAnswersKept = 4096
+	commandAnswerTTL   = 10 * time.Minute
+)
+
 // InputGuard is how long after an input command `approve` stays refused.
 const InputGuard = 2 * time.Second
+
+// deadlineSlack is how long past a command's deadline_ms its id is still remembered: a repeat of it on a new
+// connection is judged on that connection's fresh estimate of Bot's clock, which may trail the old one.
+const deadlineSlack = 10 * time.Second
 
 // Headlights (Maticus's 2026-11-11 handoff, docs/hardware-looi.md): Bot mints a headlight with an original 300 ms
 // lifetime and a deadline of at most 250 ms; by the time it reaches this machine at least 50 ms of that original
@@ -253,9 +270,16 @@ func New(opt Options) (*Agent, error) {
 	if err != nil {
 		opt.Log.Error("latch", "err", err)
 	}
+	var reporter *linkanalytics.Reporter
+	if opt.Config != nil && opt.Config.Analytics.Enabled {
+		reporter, err = linkanalytics.NewReporter(opt.Config.Analytics, os.Getenv, opt.Log)
+		if err != nil {
+			opt.Log.Warn("analytics off: invalid configuration", "err", err)
+		}
+	}
 	panelOff, panelFirst := loadPanel(opt.Paths.StateDir, opt.Creds != nil)
 	panelClipboard, panelAutoAccept := loadPanelSettings(opt.Paths.StateDir)
-	n := &Agent{opt: opt, log: opt.Log, latch: latch, dedup: safety.NewDedup(4096, 10*time.Minute),
+	n := &Agent{opt: opt, log: opt.Log, analytics: reporter, latch: latch, dedup: safety.NewDedup(commandAnswersKept, commandAnswerTTL),
 		jobs: newJobs(nil), telemetry: map[string]map[string]any{}, telemMS: 500, approvals: map[string]Approval{}, inputs: map[string]bool{},
 		panelOff: panelOff, panelFirst: panelFirst, panelClipboard: panelClipboard, panelAutoAccept: panelAutoAccept, localAgents: loadLocalAgents(opt.Paths.StateDir), relayWaiting: map[string]chan relayReply{}, relayOpening: map[string]chan relayOpened{}, relaySessions: map[string]*machineRelay{}, relaySources: map[string]relaySource{}, agentResults: map[string]chan string{}, remoteJobs: map[string]string{}}
 	home, _ := os.UserHomeDir()
@@ -493,6 +517,7 @@ func (n *Agent) Run(parent context.Context) error {
 func (n *Agent) Connected() {
 	n.mu.Lock()
 	n.configured, n.robotIDs, n.session = false, nil, ""
+	n.voiceStatusKnown = false
 	n.mu.Unlock()
 }
 
@@ -508,6 +533,7 @@ func (n *Agent) Disconnected(err error) {
 	}
 	n.mu.Lock()
 	n.configured = false
+	n.voiceStatusKnown = false
 	n.mu.Unlock()
 }
 
@@ -603,7 +629,10 @@ func (n *Agent) applyConfig(c protocol.Config) {
 		}
 	}
 	first := !n.configured
+	// The roles change with the flag that says they are this connection's: the window never shows the last
+	// connection's roles as current while the first status and the stop state go out.
 	n.configured = true
+	n.roles = append([]string(nil), c.Roles...)
 	n.mu.Unlock()
 	if first {
 		n.sendStatus()
@@ -623,7 +652,7 @@ func (n *Agent) applyConfig(c protocol.Config) {
 		"allowed", c.AllowedCommands, "estop_latched", c.EstopLatched)
 	n.mu.Lock()
 	n.voiceOn, n.callWord = c.Voice, c.CallWord
-	n.roles = append([]string(nil), c.Roles...)
+	n.voiceStatusKnown = true
 	n.mu.Unlock()
 	n.tellVoice(nil)
 	n.applyRoles(c.Roles)
@@ -753,10 +782,27 @@ func (n *Agent) hasAIHost() bool {
 	return false
 }
 
-// tellVoice gives the voice plugins (or just p) the owner's voice setting: they listen for the call word only while on.
-func (n *Agent) tellVoice(only *plugins.Plugin) {
+// voiceAllowed is whether Vibe may hear this machine now: the owner's switch is on and no stop is latched (the local
+// `openvibe-link stop` or the owner's remote one). It is asked again right before a question leaves and before an
+// answer is spoken, so a switch turned off or a stop pressed while a question waited is never overtaken.
+func (n *Agent) voiceAllowed() bool {
 	n.mu.Lock()
-	on, word := n.voiceOn, n.callWord
+	on := n.voiceOn
+	n.mu.Unlock()
+	return on && !n.latch.State().Stopped()
+}
+
+// tellVoice gives the voice plugins (or just p) the owner's voice setting: they listen for the call word only while on
+// and while nothing is stopped; a stop closes the microphone and a resume opens it again only if the switch is still on.
+func (n *Agent) tellVoice(only *plugins.Plugin) {
+	on := n.voiceAllowed()
+	n.mu.Lock()
+	word := n.callWord
+	if !on {
+		// The questions still waiting were asked before the stop or the switch: their answers stay in the person's chat
+		// and are never spoken here, not even after a resume or the switch turned on again.
+		n.voiceAskedBy = nil
+	}
 	n.mu.Unlock()
 	for _, p := range n.mgr.Plugins() {
 		if (only == nil || p == only) && p.HasCapability("voice") {
@@ -777,7 +823,13 @@ func (n *Agent) voiceAsk(pluginName string, data map[string]any) {
 		n.log.Warn("voice_ask from a plugin without id or text, or too long: dropped", "plugin", pluginName)
 		return
 	}
+	// Decided and remembered under one lock, so a stop or a switch turned off at the same moment forgets it (tellVoice).
 	n.mu.Lock()
+	if !n.voiceOn || n.latch.State().Stopped() {
+		n.mu.Unlock()
+		n.log.Info("voice question dropped: voice is off or the machine is stopped", "plugin", pluginName, "id", id)
+		return
+	}
 	if n.voiceAskedBy == nil {
 		n.voiceAskedBy = map[string]string{}
 	}
@@ -803,6 +855,11 @@ func (n *Agent) voiceAnswer(a protocol.VoiceAnswer) {
 		n.log.Debug("voice_answer for no waiting question", "id", a.ID)
 		return
 	}
+	if !n.voiceAllowed() {
+		// Turned off or stopped since the question: the machine stays quiet (the answer is still in the person's chat).
+		n.log.Info("voice answer not spoken: voice is off or the machine is stopped", "id", a.ID)
+		return
+	}
 	if err := p.VoiceAnswer(a.ID, a.State, a.Text, a.URL); err != nil {
 		n.log.Warn("voice answer not delivered", "plugin", name, "err", err)
 	}
@@ -819,11 +876,18 @@ func (n *Agent) command(c protocol.Command, sentMS int64, seq uint64, received m
 		n.log.Warn("command without id ignored", "kind", c.Kind)
 		return
 	}
+	// A malformed id never came from Bot or a relay: it is not answered (the answer would echo it), not remembered (so
+	// junk cannot push real ids out) and never run.
+	if !protocol.ValidCommandID(c.ID) {
+		n.log.Warn("command with a malformed id ignored", "kind", c.Kind, "id_bytes", len(c.ID))
+		return
+	}
 	if c.Operator != nil {
 		n.log.Debug("command", "id", c.ID, "ref", c.Ref, "kind", c.Kind, "robot", c.RobotID, "operator", c.Operator.Subject, "role", c.Operator.Role)
 	}
-	entry, first := n.dedup.Begin(c.ID)
-	if !first {
+	entry, seen := n.dedup.Begin(c.ID)
+	switch seen {
+	case safety.Repeat:
 		go func() {
 			select {
 			case <-entry.Done():
@@ -832,6 +896,30 @@ func (n *Agent) command(c protocol.Command, sentMS int64, seq uint64, received m
 			}
 		}()
 		return
+	case safety.Forgotten:
+		// Handled before, and its answer is no longer kept (its deadline and the cache's time are over): whether it ran
+		// is unknown here, and it is not run again. Decided before any plugin, approval or input guard sees it.
+		n.send(protocol.Nack{ID: c.ID, FaultCode: protocol.FaultExpired,
+			Message: "this command was already handled and its answer is no longer kept: its outcome is unknown, and it is not run again"})
+		return
+	case safety.Full:
+		if c.Kind == protocol.KindHalt {
+			// A stop is never refused for bookkeeping: it runs and is acked, just not remembered (stopping twice is
+			// harmless).
+			n.send(n.halt(c, received))
+			return
+		}
+		n.send(protocol.Nack{ID: c.ID, FaultCode: protocol.FaultNotReady,
+			Message: "too many commands are still inside their time limits on this machine: try again with a new id"})
+		return
+	}
+	// Remember the id until its own deadline has passed (and some slack), so no flood of later commands can make a
+	// repeat of it look new while that deadline still lets it run.
+	if c.DeadlineMS > 0 {
+		left, unc, _ := n.timeLeft(c.DeadlineMS, sentMS, received)
+		if left += time.Duration(unc) * time.Millisecond; left > 0 {
+			n.dedup.Hold(entry, time.Now().Add(left-mono.Since(received)+deadlineSlack))
+		}
 	}
 	nack := func(code, msg string) {
 		r := protocol.Nack{ID: c.ID, FaultCode: code, Message: msg}
@@ -850,9 +938,7 @@ func (n *Agent) command(c protocol.Command, sentMS int64, seq uint64, received m
 	limits, allowed, configured, session := n.limits, n.allowed, n.configured, n.session
 	n.mu.Unlock()
 	if c.Kind == protocol.KindHalt {
-		n.noteHaltEpoch(c.RobotID, c.TurnEpoch)
-		n.mgr.HaltAll(c.TurnEpoch)
-		r := protocol.Ack{ID: c.ID, LatencyMS: mono.Since(received).Milliseconds()}
+		r := n.halt(c, received)
 		n.dedup.Complete(entry, r)
 		n.send(r)
 		return
@@ -1179,6 +1265,13 @@ func skippedStep(data json.RawMessage) bool {
 	return json.Unmarshal(data, &d) == nil && d.Skipped && d.Done != nil && !*d.Done
 }
 
+// halt stops every plugin, notes the halt's turn epoch and returns its ack.
+func (n *Agent) halt(c protocol.Command, received mono.Instant) protocol.Ack {
+	n.noteHaltEpoch(c.RobotID, c.TurnEpoch)
+	n.mgr.HaltAll(c.TurnEpoch)
+	return protocol.Ack{ID: c.ID, LatencyMS: mono.Since(received).Milliseconds()}
+}
+
 // noteHaltEpoch records a halt's turn_epoch for its robot (the newest wins); haltEpoch reads it (0: none seen).
 func (n *Agent) noteHaltEpoch(robotID string, epoch int64) {
 	if epoch <= 0 {
@@ -1304,6 +1397,7 @@ func (n *Agent) onLatch(st safety.LatchState) {
 		n.stopDeskStream(true) // Revoke before the plugin's ordinary capture-ended event can arrive.
 	}
 	n.applyPluginLatch(st, true)
+	n.tellVoice(nil) // a stop closes the voice plugins' microphone; a resume reopens it only while the owner's switch is on
 
 	n.sendEstopState()
 	n.sendStatus()
@@ -1737,6 +1831,7 @@ type Status struct {
 	Plugins   []PluginStatus    `json:"plugins"`
 	Video     VideoStatus       `json:"video"`
 	Screen    ScreenStatus      `json:"screen"`
+	Voice     string            `json:"voice,omitempty"` // local setting, not microphone telemetry
 	// Desk stream is the agent's own stream, when one is running (Agent Streams S1).
 	DeskStream *stream.Status     `json:"desk_stream,omitempty"`
 	ConfigDir  string             `json:"config_dir"`
@@ -1787,6 +1882,7 @@ func (n *Agent) Status() Status {
 		s.Paired, s.DeviceID, s.Principal, s.Server = true, n.opt.Creds.DeviceID, n.opt.Creds.Principal, n.opt.Creds.Server
 	}
 	n.mu.Lock()
+	known, on, word := n.voiceStatusKnown, n.voiceOn, n.callWord
 	s.Limits = n.limits
 	s.Video.Source = n.videoSrc
 	s.Telemetry = mergeTelemetry(n.liveTelemetry(), nil)
@@ -1803,6 +1899,7 @@ func (n *Agent) Status() Status {
 		}
 		s.Plugins = append(s.Plugins, ps)
 	}
+	s.Voice = localVoiceLabel(known, on, word, s.Latch.Stopped(), s.Plugins)
 	s.Jobs = []worker.JobInfo{}
 	if n.worker != nil {
 		s.Jobs = n.worker.Jobs()
@@ -1831,6 +1928,31 @@ func (n *Agent) browsingStatus() *egress.ActivityStatus {
 		return &egress.ActivityStatus{State: "off", Problem: "a shared desk host never offers its connection"}
 	}
 	return nil
+}
+
+// localVoiceLabel reports only what Link knows locally. A ready plugin is not
+// proof that the OS granted a microphone: don't announce actual audio capture.
+func localVoiceLabel(known, on bool, word string, stopped bool, pp []PluginStatus) string {
+	if !known {
+		return "unavailable"
+	}
+	if !on {
+		return "off"
+	}
+	if stopped {
+		return "paused by stop"
+	}
+	for _, p := range pp {
+		if _, ok := p.Capabilities["voice"]; !ok || p.State != plugins.StateReady || p.Fault != nil {
+			continue
+		}
+		word = strings.TrimSpace(word)
+		if word == "" {
+			word = "hey vibe"
+		}
+		return "set to listen for “" + safety.DisplayText(word) + "”"
+	}
+	return "not ready"
 }
 
 // reporting is whether status and estop_state may go out: only once this connection's config has been applied.

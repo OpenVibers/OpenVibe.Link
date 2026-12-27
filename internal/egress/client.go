@@ -39,9 +39,21 @@ type Plan struct {
 type Grant struct {
 	Session string `json:"session_id"`
 	Link    string `json:"link_id"`
+	// Node is the name Network's open reply uses (server/link/egress.js open); Link is kept for older replies.
+	Node    string `json:"node_id"`
 	Expires int64  `json:"expires_at"`
 	Cap     int64  `json:"monthly_bytes"`
 	Enabled bool   `json:"egress_via_link"`
+}
+
+// Device is the exit the grant was opened for, under either spelling. 12-13: only link_id was read, Network's reply
+// says node_id, so every session was refused on the person's computer and every desk page failed with
+// ERR_TUNNEL_CONNECTION_FAILED.
+func (g Grant) Device() string {
+	if g.Node != "" {
+		return g.Node
+	}
+	return g.Link
 }
 
 func NewClient(c *credentials.Credentials) *Client {
@@ -88,7 +100,7 @@ func (c *Client) Call(ctx context.Context, method, path string, body, out any, a
 func (c *Client) Open(ctx context.Context, session, credential, node string) (Grant, error) {
 	var grant Grant
 	err := c.Call(ctx, "POST", "/api/v1/link-egress/open", map[string]string{"session_id": session, "credential": credential, "link_id": node}, &grant, false)
-	if err == nil && (grant.Session != session || grant.Link != node || !grant.Enabled || grant.Expires <= time.Now().UnixMilli()) {
+	if err == nil && (grant.Session != session || grant.Device() != node || !grant.Enabled || grant.Expires <= time.Now().UnixMilli()) {
 		err = errors.New("browsing connection refused")
 	}
 	return grant, err

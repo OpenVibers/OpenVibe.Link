@@ -15,12 +15,14 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
 import tempfile
 import signal
 import subprocess
 import sys
 import threading
 import time
+import weakref
 from urllib.parse import quote, unquote
 
 from openvibe_plugin import Fault
@@ -28,6 +30,9 @@ from openvibe_plugin import Fault
 WINDOW_MANAGERS = ("metacity", "openbox", "xfwm4", "fluxbox")
 DISPLAYS = range(90, 100)
 START_TIMEOUT_S = 8.0
+# How long a start waits for its window manager to take windows. One mapped before that can be lost: on Ubuntu 24.04
+# openbox left about one in four windows mapped in its first milliseconds unmapped for good, the app never drawn.
+WM_READY_S = 5.0
 
 
 # A Unix socket's path: at most 108 bytes on Linux, 104 on macOS (sockaddr_un.sun_path, with its NUL).
@@ -60,9 +65,181 @@ OWNER_SESSION = BASE_SESSION | frozenset((
 ))
 
 
+# Where Linux lists this process's mounts; the desk's apps can mount inside the desk's own folders (gvfs puts a FUSE
+# mount at $XDG_RUNTIME_DIR/gvfs as soon as an app opens a file dialog or a `gio` call on the desk's bus).
+MOUNTINFO = "/proc/self/mountinfo"
+UNMOUNT_TIMEOUT_S = 3
+
+
+def _mounts_under(root, mountinfo=None):
+    """The mount points at root or below it, deepest first ([] when the list can't be read: not Linux)."""
+    try:
+        with open(mountinfo or MOUNTINFO, "rb") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return []
+    found = set()
+    for line in lines:
+        fields = line.split(b" ")
+        if len(fields) > 4:
+            point = os.fsdecode(re.sub(rb"\\([0-7]{3})", lambda m: bytes((int(m.group(1), 8),)), fields[4]))
+            if point == root or point.startswith(root + os.sep):
+                found.add(point)
+    return sorted(found, key=lambda p: (-p.count(os.sep), p))
+
+
+def _unmount(path):
+    """Detach a FUSE mount the desk's apps made (lazily, so a busy or dead one goes too); True when a tool said yes."""
+    for tool in ("fusermount3", "fusermount"):
+        exe = shutil.which(tool)
+        if not exe:
+            continue
+        try:
+            if subprocess.run([exe, "-u", "-z", path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=UNMOUNT_TIMEOUT_S).returncode == 0:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return False
+
+
+# The most paths a stop answer names: a folder an app filled with what can't go must not make the answer too large for
+# the core to read (it reads a plugin's lines up to 4 MiB, and stops reading at a longer one).
+LEFT_MAX = 20
+
+
+def remove_desk_folder(root):
+    """Remove a folder the desk owns, and never raise: unmount what its apps mounted there, never delete through a
+    mount or a symlink (the folder's own name included), and keep what can't go. The paths left behind ([] when it is
+    all gone; at most LEFT_MAX, the folder itself standing for the rest)."""
+    root = os.path.abspath(root)
+    # Only the folder's parent is resolved (the mount list names real paths): an app on the desk can swap the folder
+    # itself for a link, and what the link points to is not the desk's.
+    root = os.path.join(os.path.realpath(os.path.dirname(root)), os.path.basename(root))
+    if not hasattr(os, "O_DIRECTORY") or not {os.open, os.stat, os.unlink, os.rmdir} <= os.supports_dir_fd:
+        shutil.rmtree(root, ignore_errors=True)   # desks run on Linux and macOS, which both have these
+        return [root] if os.path.lexists(root) else []
+    for _ in range(3):   # a mount can sit over another one
+        points = _mounts_under(root)
+        if not points or not any([_unmount(point) for point in points]):
+            break
+    kept = set(_mounts_under(root))
+    left = []
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+
+    def writable(fd, op):
+        # A folder an app made read-only (a module cache, chmod -R a-w): make the open folder the desk's own writable
+        # again and try once more, as TemporaryDirectory's cleanup did.
+        try:
+            op()
+        except PermissionError:
+            os.fchmod(fd, stat.S_IRWXU)
+            op()
+
+    def opened(name, dir_fd, path, st):
+        """The folder open (and its names), or None when it is kept: a mount, another device, a swap, unreadable."""
+        if path in kept or st.st_dev != dev:
+            return None   # a mount: what is inside belongs to someone else
+        fd = os.open(name, flags, dir_fd=dir_fd)
+        try:
+            if os.path.samestat(st, os.fstat(fd)):
+                return [fd, path, [e.name for e in os.scandir(fd)], True]
+        except OSError:
+            pass
+        os.close(fd)
+        return None
+
+    try:
+        top = os.lstat(root)
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return [root]
+    if root in kept:
+        return [root]
+    if not stat.S_ISDIR(top.st_mode):
+        try:
+            os.unlink(root)   # a link (or a file) in the folder's place: the name goes, what it points to stays
+            return []
+        except FileNotFoundError:
+            return []
+        except OSError:
+            return [root]
+    dev = top.st_dev
+    try:
+        frame = opened(root, None, root, top)
+    except OSError:
+        frame = None
+    if frame is None:
+        return [root]
+    # Depth first without recursion: a folder nested past the recursion limit must not raise RecursionError (which
+    # would end the kill switch's stop_all before the rest of its work).
+    stack = [frame]
+    while stack:
+        fd, path, names, _ = frame = stack[-1]
+        if not names:
+            stack.pop()
+            os.close(fd)
+            if not stack:
+                break
+            parent = stack[-1]
+            if frame[3]:
+                try:
+                    writable(parent[0], lambda: os.rmdir(os.path.basename(path), dir_fd=parent[0]))
+                    continue
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    left.append(path)
+            parent[3] = False
+            continue
+        name = names.pop()
+        sub = os.path.join(path, name)
+        try:
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISDIR(st.st_mode):
+                inner = opened(name, fd, sub, st)
+                if inner is None:
+                    left.append(sub)
+                    frame[3] = False
+                else:
+                    stack.append(inner)
+            else:
+                writable(fd, lambda: os.unlink(name, dir_fd=fd))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            left.append(sub)
+            frame[3] = False
+    if frame[3]:
+        try:
+            os.rmdir(root)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            left.append(root)
+    elif not left:
+        left.append(root)
+    if len(left) > LEFT_MAX:
+        left = [path for path in left if path != root][:LEFT_MAX - 1] + [root]
+    return left
+
+
+class _RuntimeDir:
+    """A desk's runtime folder ($XDG_RUNTIME_DIR): mode 0700, made per start, removed once by remove_desk_folder (on
+    stop, or when a desk that was never stopped is collected or the plugin exits)."""
+
+    def __init__(self, name):
+        self.name = name
+        self._remove = weakref.finalize(self, remove_desk_folder, name)
+
+    def cleanup(self):
+        return self._remove() or []
+
+
 def _new_runtime():
     # A short, mode-0700, per-start directory, not a link to the user's runtime.
-    return tempfile.TemporaryDirectory(prefix="ov-desk-run-", dir=short_tmp_root("desk-run"))
+    return _RuntimeDir(tempfile.mkdtemp(prefix="ov-desk-run-", dir=short_tmp_root("desk-run")))
 
 
 def _session_env(base, runtime=None, display=None, bus=None):
@@ -83,6 +260,53 @@ def _session_env(base, runtime=None, display=None, bus=None):
     return env
 
 
+def _wm_ready(display, sleep=time.sleep, seconds=0.25):
+    """True once a window manager on display :N takes windows: a 1×1 probe window mapped there gets WM_STATE (ICCCM:
+    every manager sets it on a window it manages) within `seconds`; the probe is destroyed either way. A root property
+    says too little: openbox sets _NET_SUPPORTING_WM_CHECK before it loads its theme and only then reads events, and a
+    window mapped in between was never managed. Also True when nothing can be asked (no libX11, the display does not
+    answer): then there is nothing to wait for."""
+    try:
+        import ctypes
+        import ctypes.util
+        x11 = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
+        vp, ul, ui, i = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_uint, ctypes.c_int
+        x11.XOpenDisplay.restype, x11.XOpenDisplay.argtypes = vp, [ctypes.c_char_p]
+        x11.XDefaultRootWindow.restype, x11.XDefaultRootWindow.argtypes = ul, [vp]
+        x11.XInternAtom.restype, x11.XInternAtom.argtypes = ul, [vp, ctypes.c_char_p, i]
+        x11.XCreateSimpleWindow.restype = ul
+        x11.XCreateSimpleWindow.argtypes = [vp, ul, i, i, ui, ui, ui, ul, ul]
+        x11.XStoreName.argtypes = [vp, ul, ctypes.c_char_p]
+        x11.XGetWindowProperty.argtypes = [vp, ul, ul, ctypes.c_long, ctypes.c_long, i, ul, ctypes.POINTER(ul),
+                                           ctypes.POINTER(i), ctypes.POINTER(ul), ctypes.POINTER(ul), ctypes.POINTER(vp)]
+        x11.XMapWindow.argtypes = [vp, ul]
+        x11.XSync.argtypes = [vp, i]
+        x11.XFree.argtypes, x11.XCloseDisplay.argtypes = [vp], [vp]
+    except (OSError, AttributeError):
+        return True
+    dpy = x11.XOpenDisplay((":%d" % display).encode())
+    if not dpy:
+        return True
+    try:
+        state = x11.XInternAtom(dpy, b"WM_STATE", 0)
+        probe = x11.XCreateSimpleWindow(dpy, x11.XDefaultRootWindow(dpy), 0, 0, 1, 1, 0, 0, 0)
+        x11.XStoreName(dpy, probe, b"OpenVibe desk check")
+        x11.XMapWindow(dpy, probe)
+        x11.XSync(dpy, 0)
+        for _ in range(max(1, int(seconds / 0.01))):
+            kind, fmt, n, after, data = ul(), i(), ul(), ul(), vp()
+            got = x11.XGetWindowProperty(dpy, probe, state, 0, 2, 0, 0, ctypes.byref(kind), ctypes.byref(fmt),
+                                         ctypes.byref(n), ctypes.byref(after), ctypes.byref(data))
+            if data.value:
+                x11.XFree(data)
+            if got == 0 and n.value > 0:
+                return True
+            sleep(0.01)
+        return False
+    finally:
+        x11.XCloseDisplay(dpy)   # destroys the probe with the connection
+
+
 def _owns_bus_address(address, socket):
     parts = address.split(",")
     # Require the exact Unix path requested from our child; no alternate addresses or transports.
@@ -95,8 +319,9 @@ class PrivateDesk:
     kind = "desktop"
 
     def __init__(self, which=shutil.which, popen=subprocess.Popen, clock=time.time, sleep=time.sleep,
-                 exists=os.path.exists, base_env=None, displays=DISPLAYS):
+                 exists=os.path.exists, base_env=None, displays=DISPLAYS, wm_ready=_wm_ready):
         self.which = which
+        self.wm_ready = wm_ready
         self.popen = popen
         self.clock = clock
         self.sleep = sleep
@@ -160,9 +385,12 @@ class PrivateDesk:
                 self.bus = self._start_bus()
                 self.wm = self.window_manager()
                 if self.wm:
-                    self.procs.append((self.wm, self.popen([self.wm], env=self._env_locked(), stdin=subprocess.DEVNULL,
-                                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                                           start_new_session=True)))
+                    wm = self.popen([self.wm], env=self._env_locked(), stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                    self.procs.append((self.wm, wm))
+                    # The desk is handed out once its window manager takes windows: an app started on it at once must
+                    # not be lost. One that never says so (or ends) costs WM_READY_S, never the start.
+                    self._wait_for(lambda: wm.poll() is not None or self.wm_ready(n), WM_READY_S)
                 return self._status_locked()
             except BaseException:
                 self._end_locked()
@@ -171,8 +399,8 @@ class PrivateDesk:
     def stop(self):
         with self.mu:
             was = self._running()
-            self._end_locked()
-            return {"running": False, "stopped": was}
+            left = self._end_locked()
+            return dict({"running": False, "stopped": was}, **({"left": left} if left else {}))
 
     def env(self):
         """The environment for a tool or app that should run on the desk (its display and its own bus)."""
@@ -195,8 +423,8 @@ class PrivateDesk:
                 return n
         raise Fault("not_ready", "no free display number for a private desk (:%d to :%d are taken)" % (self.displays[0], self.displays[-1]))
 
-    def _wait_for(self, ready):
-        end = self.clock() + START_TIMEOUT_S
+    def _wait_for(self, ready, seconds=START_TIMEOUT_S):
+        end = self.clock() + seconds
         while self.clock() < end:
             if ready():
                 return True
@@ -236,7 +464,8 @@ class PrivateDesk:
         self.display = self.width = self.height = self.since = self.bus = self.wm = None
         if self.runtime:
             runtime, self.runtime = self.runtime, None
-            runtime.cleanup()
+            return runtime.cleanup()
+        return []
 
     @staticmethod
     def _kill(proc):
@@ -303,11 +532,12 @@ class BrowserDesk:
     def stop(self):
         with self.mu:
             was, self.on = self.on, False
+            left = []
             if self.runtime:
                 runtime, self.runtime = self.runtime, None
-                runtime.cleanup()
+                left = runtime.cleanup()
             self.width = self.height = self.since = None
-        return {"running": False, "stopped": was}
+        return dict({"running": False, "stopped": was}, **({"left": left} if left else {}))
 
     def env(self):
         with self.mu:
@@ -421,8 +651,8 @@ class Desks:
         if d is None:
             return {"running": False, "stopped": False, "desk": name}
         out = dict(d.stop(), desk=name)
-        self._drop_tmp(name)
-        return out
+        left = out.pop("left", []) + self._drop_tmp(name)
+        return dict(out, left=left) if left else out
 
     def stop_all(self):
         with self.mu:
@@ -468,8 +698,7 @@ class Desks:
     def _drop_tmp(self, name):
         with self.mu:
             tmp = self.tmpdirs.pop(name, None)
-        if tmp:
-            shutil.rmtree(tmp, ignore_errors=True)
+        return remove_desk_folder(tmp) if tmp else []
 
     def dir(self, name, part):
         """A folder of the desk's own (downloads, …), 0700, under base_dir; None without one."""
