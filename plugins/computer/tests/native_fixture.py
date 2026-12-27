@@ -35,6 +35,10 @@ LENT_APP = "/usr/local/lib/openvibe-desk-fixture/native_fixture_app.py"
 LENT_LOGS = "/tmp/desk/.logs"   # the desktop's HOME/.logs: what its helper's "logs" answers (each file's last 2 KB)
 
 
+class NotStarted(Exception):
+    """The window could not be started the way an agent starts it: no claim about what the desk draws (unknown)."""
+
+
 def colour_at(shot, x, y):
     from PIL import Image
     image = Image.open(io.BytesIO(base64.b64decode(shot["content_b64"]))).convert("RGB")
@@ -84,7 +88,7 @@ class PrivateDesk:
     def events(self, path):
         return events(path)
 
-    def started(self, desk):
+    def started(self, desk, wait):
         pass
 
     def launch(self, command, desk, argv, mark):
@@ -120,9 +124,9 @@ class LentDesktop:
     plugin's SandboxDesktop. Its answers are the desk user's and read as untrusted, as the private desk's log is."""
     surface, start = "lent_desktop", {"kind": "desktop"}
 
-    def __init__(self, lookup, python="/usr/bin/python3", app=LENT_APP):
-        self.lookup, self.python, self.app_path = lookup, python, app
-        self.proc, self.clicks = None, 0
+    def __init__(self, lookup, python="/usr/bin/python3", app=LENT_APP, show_s=60.0):
+        self.lookup, self.python, self.app_path, self.show_s = lookup, python, app, show_s
+        self.proc, self.clicks, self.wait = None, 0, None
 
     def app(self):
         return [self.python, "-I", self.app_path]
@@ -136,41 +140,64 @@ class LentDesktop:
             raise RuntimeError("the lent desktop %s is gone" % self.desk)
         return lent
 
-    def _tail(self, name):
+    def _logs(self):
         answer = self._helper().logs()
         # Every helper (Python, Go, Rust) names its display among what runs. SandboxDesktop.logs() hands on an error
         # answer (or none of the right shape) as no logs at all: that is no empty log either.
         if "display" not in answer["running"]:
             raise RuntimeError("the lent desktop %s did not answer with its logs" % self.desk)
-        return answer["logs"].get(name) or ""
+        return answer
+
+    def _tail(self, name):
+        return self._logs()["logs"].get(name) or ""
+
+    def _shown(self, cls):
+        """The ids of the desktop's visible windows of that class; none while it has none (xdotool then exits 1)."""
+        answer = self._helper().xdotool(["xdotool", "search", "--onlyvisible", "--class", cls])
+        return str(answer.get("out") or "").split() if answer.get("ok") else []
+
+    def _terminal_has_keys(self):
+        focus = self._helper().xdotool(["xdotool", "getwindowfocus"])
+        return focus.get("ok") is True and str(focus.get("out") or "").strip() in self._shown("xterm")
 
     def events(self, path):
         text = self._tail(os.path.basename(path)[:-4])
         found = [_record(line) for line in text.splitlines(True) if line.endswith("\n")]
         return [e for e in found if e is not None]
 
-    def started(self, desk):
-        self.desk, self.clicks = desk, 0
-        lent = self.lookup(desk)
-        self.proc = getattr(lent, "proc", None)
+    def started(self, desk, wait):
+        """What an agent waits for before it types: the desktop's terminal on its screen, and its browser too when it
+        has one, since the browser takes the keyboard when it shows (CI, 12-27: a click at once typed into nothing)."""
+        self.desk, self.clicks, self.wait = desk, 0, wait
+        self.proc = getattr(self._helper(), "proc", None)
+        want = ["xterm"] + (["chrom"] if "browser" in self._logs()["running"] else [])
+        if not wait(lambda: all(self._shown(cls) for cls in want), seconds=self.show_s):
+            raise NotStarted("the lent desktop never showed its %s in %g s" % (" and ".join(
+                {"xterm": "terminal", "chrom": "browser"}[cls] for cls in want), self.show_s))
 
     def _type(self, command, desk, text, mark=None):
+        """Typed into the desktop's terminal; False, and nothing typed, when the click did not give it the keyboard."""
         # A point of its own each time: xdotool --sync waits for a move, and the pointer may already be on the last one.
         self.clicks += 1
         command("input", {"action": "click", "x": WIDTH - 40 - 24 * self.clicks, "y": HEIGHT - 20, "desk": desk})
+        if not self.wait(self._terminal_has_keys, seconds=2.0):
+            return False
         command("input", {"action": "type", "text": text, "desk": desk})
         if mark:
             mark()
         command("input", {"action": "key", "keys": "Return", "desk": desk})
+        return True
 
     def launch(self, command, desk, argv, mark):
-        self._type(command, desk, shlex.join(argv) + " &", mark)
+        if not self._type(command, desk, shlex.join(argv) + " &", mark):
+            raise NotStarted("the click on the lent desktop's terminal did not give it the keyboard: nothing was typed")
         return None   # no pid from a terminal: teardown asks the sandbox instead
 
     def minimize(self, command, desk, window, wait):
         """Typed into the terminal, which also writes xdotool's exit code to the desktop's logs: a typed command gives
         no answer of its own, and one that never ran (the typing did not reach the terminal) is None, not a refusal."""
-        self._type(command, desk, "xdotool windowminimize %d; echo $? > %s/minimize.log" % (int(window), LENT_LOGS))
+        if not self._type(command, desk, "xdotool windowminimize %d; echo $? > %s/minimize.log" % (int(window), LENT_LOGS)):
+            return None
         code = wait(lambda: self._tail("minimize").strip())
         return int(code) if code and code.isdigit() else None
 
@@ -268,7 +295,7 @@ def measure(state, command, workdir, *, desk="private", python=None, clock=time.
     started = command("desk", dict(via.start, action="start", desk=desk, width=WIDTH, height=HEIGHT))
     record["window_manager"] = started.get("window_manager")
     try:
-        via.started(desk)
+        via.started(desk, wait)
         t0 = launch("fixture", FIXTURE, AT, SIZE)
         drawn = wait(lambda: first("fixture", "drawn"))
         if not drawn:
@@ -344,6 +371,8 @@ def measure(state, command, workdir, *, desk="private", python=None, clock=time.
             return stop_here("unknown", "no window confirmed the click and the desk did not say where it landed")
         record["landed_on"] = "nothing"   # the desk's background, not a window of the fixture's
         return remapped() or held(None, clicked) or record
+    except NotStarted as e:   # the window was never started as an agent starts it: that says nothing of the desk
+        return stop_here("unknown", str(e))
     finally:
         command("desk", {"action": "stop", "desk": desk})
         record["teardown"] = via.teardown(pids, wait, is_alive)

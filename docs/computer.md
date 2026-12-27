@@ -696,7 +696,10 @@ OPENVIBE_EXPECT_X11=1 python3 plugins/computer/tests/test_native_fixture.py -v R
 **The same window on a lent desktop.** Each record says where it ran: `"surface": "private_desk"` (the machine's own
 desk) or `"surface": "lent_desktop"` (a desk host's desktop for other people, in its own `openvibe-link desk-sandbox`).
 A pass on one surface says nothing about the other. An agent on a lent desktop has no `exec`, so the fixture starts the
-window as that agent would: a click on the desktop's terminal, then the command typed there. The window must be
+window as that agent would: a click on the desktop's terminal, then the command typed there. It first waits (up to 60
+s) until the terminal is on the screen, and the browser too when the desktop has one, because the browser takes the
+keyboard when it shows. It types only after the click has given the terminal the keyboard; otherwise nothing is typed
+and the record is `unknown`, never "the fixture never drew". The window must be
 installed where the sandbox can see it (`/usr/local/lib/openvibe-desk-fixture/`). The harness reads the window's log
 through the desktop's helper and checks that stopping the desk ended the whole sandbox. A desktop that is gone in the
 middle of a state, or whose helper answers its logs with an error, makes that record `unknown`; neither is ever

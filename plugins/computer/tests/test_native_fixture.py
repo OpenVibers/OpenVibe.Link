@@ -276,11 +276,19 @@ class FixtureRecordTest(unittest.TestCase):
 class FakeLentDesk:
     """A desk host's lent desktop over FakeDesk's windows: no exec (the plugin nacks it there), a terminal along the
     bottom that runs what is typed into it once it has the focus, and the desktop's helper for the harness (logs, the
-    pointer, the sandbox's process)."""
+    pointer, the sandbox's process). Its terminal and its browser show shows_ms after the desktop started (a window
+    takes a moment in a cold sandbox); until then a click there meets nothing. A browser that steals takes the keyboard
+    from every click."""
 
-    def __init__(self, home, survives=False, **desk):
+    TERMINAL, BROWSER = "9001", "9002"
+
+    def __init__(self, home, survives=False, shows_ms=0, browser=True, steals=False, **desk):
         self.inner, self.home, self.survives = FakeDesk(**desk), home, survives
-        self.calls, self.focus, self.line, self.gone = [], None, "", False
+        self.shows_ms, self.browser, self.steals, self.since = shows_ms, browser, steals, None
+        self.calls, self.focus, self.window, self.line, self.gone = [], None, None, "", False
+
+    def shown(self):
+        return self.inner.running and self.inner.now >= self.since + self.shows_ms * 1_000_000
 
     def command(self, kind, v):
         self.calls.append((kind, v.get("action") or v.get("argv", [""])[0]))
@@ -288,10 +296,15 @@ class FakeLentDesk:
             raise RuntimeError("nack: unsupported: a lent desktop is used through its screen, mouse and keyboard only")
         if kind == "desk" and v["action"] == "start" and v.get("kind") != "desktop":
             raise RuntimeError("nack: bad_value: this host lends desktop desks only")
+        if kind == "desk" and v["action"] == "start":
+            self.focus, self.since = None, self.inner.now
         if kind == "input" and v["action"] == "click":
-            on = any(w["mapped"] and w["box"][0] <= v["x"] < w["box"][2] and w["box"][1] <= v["y"] < w["box"][3]
-                     for w in self.inner.windows)
-            self.focus = "window" if on else "terminal" if v["y"] >= HEIGHT - 30 else None
+            on = next((i + 1 for i, w in reversed(list(enumerate(self.inner.windows))) if w["mapped"] and
+                       w["box"][0] <= v["x"] < w["box"][2] and w["box"][1] <= v["y"] < w["box"][3]), None)
+            self.focus = "window" if on else "terminal" if v["y"] >= HEIGHT - 30 and self.shown() else None
+            self.window = on
+            if self.focus == "terminal" and self.browser and self.steals:
+                self.focus = "browser"
             if self.focus == "terminal":   # a click to type there is not the measured one: no window goes on it
                 ends, self.inner.ends = self.inner.ends, None
                 try:
@@ -336,9 +349,20 @@ class FakeLentDesk:
         for f in sorted(os.listdir(self.home)):
             with open(os.path.join(self.home, f)) as fh:
                 tails[f[:-4]] = fh.read()[-2048:]
-        return {"logs": tails, "running": {"display": True, "wm": True, "terminal": True}}   # as every helper names them
+        running = {"display": True, "wm": True, "terminal": True}   # as every helper names them
+        if self.browser:
+            running["browser"] = True
+        return {"logs": tails, "running": running}
 
     def xdotool(self, argv):
+        if argv[1] == "search":   # xdotool exits 1 when no window matches
+            ids = {"xterm": self.TERMINAL, "chrom": self.BROWSER if self.browser else None}[argv[-1]]
+            ok = bool(ids) and self.shown()
+            return {"ok": ok, "out": ids + "\n" if ok else "", "err": ""}
+        if argv[1] == "getwindowfocus":
+            focus = {"terminal": self.TERMINAL, "browser": self.BROWSER,
+                     "window": str(self.window)}.get(self.focus, str(FakeDesk.ROOT))
+            return {"ok": True, "out": focus + "\n", "err": ""}
         if argv[1] == "getwindowgeometry":   # BadWindow once the window's process ended and took it with it
             number = int(argv[2])
             ok = 0 < number <= len(self.inner.windows) and number not in self.inner.dead
@@ -356,7 +380,7 @@ class LentDesktopRecordTest(unittest.TestCase):
         home = tempfile.mkdtemp(prefix="ov-lent-home-")
         self.addCleanup(shutil.rmtree, home, True)
         fake = FakeLentDesk(home, **desk)
-        via = LentDesktop(lookup or fake.lookup)
+        via = LentDesktop(lookup or fake.lookup, show_s=1.0)
         command = fake.command
         if gone_after:
             def command(kind, v):
@@ -429,6 +453,29 @@ class LentDesktopRecordTest(unittest.TestCase):
         self.assertIn("exit code 1", record["why"])
         self.assertEqual(fake.calls.count(("input", "click")), 2, "the terminal's two clicks, none on the fixture")
         self.assertEqual(self.run_state("minimized", wm=None)[0]["status"], "unsupported", "no window manager stays so")
+
+    def test_the_terminal_is_typed_into_once_the_desktop_shows_it(self):
+        # CI, 12-27: the harness clicked the terminal straight after desk start, before its terminal (and the browser,
+        # which takes the keyboard when it shows) were on the screen, so the typed start went nowhere: "never drew".
+        for state in ("foreground", "covered", "minimized"):
+            record, fake = self.run_state(state, shows_ms=200)
+            self.assertEqual((record["surface"], record["status"], record["teardown"]),
+                             ("lent_desktop", "measured", "clean"), (state, record))
+            self.assertGreater(record["app_drawn_ms"], 0)
+        record, _ = self.run_state("foreground", shows_ms=5000)   # longer than the harness waits: no claim on the desk
+        self.assertEqual((record["status"], record["visible"], record["teardown"]), ("unknown", None, "clean"), record)
+        self.assertIn("never showed its terminal and browser", record["why"])
+        record, _ = self.run_state("foreground", shows_ms=5000, browser=False)
+        self.assertIn("never showed its terminal in", record["why"], "a desktop without a browser waits for none")
+
+    def test_typing_the_terminal_did_not_get_is_unknown_not_failed(self):
+        # The click did not give the terminal the keyboard (the browser kept it): nothing was typed, so the fixture
+        # was never started. That is no "never drew" about the desk, and nothing goes to the browser.
+        record, fake = self.run_state("foreground", steals=True)
+        self.assertEqual((record["surface"], record["status"], record["visible"], record["teardown"]),
+                         ("lent_desktop", "unknown", None, "clean"), record)
+        self.assertIn("did not give it the keyboard", record["why"])
+        self.assertNotIn(("input", "type"), fake.calls, "nothing typed into a window that is not the terminal")
 
     def test_a_window_gone_before_the_click_is_unknown_on_the_lent_desktop_too(self):
         # No pid from a terminal: whether a window still runs is asked of the desktop's display instead.
