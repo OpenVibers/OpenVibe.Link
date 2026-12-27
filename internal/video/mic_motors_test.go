@@ -169,7 +169,7 @@ func TestTheDenoiserComesInWithTheMotorsAndGoesAfterThem(t *testing.T) {
 	stop, done := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
-		m.followMotors(stop, newZmqReq(f.l.Addr().String()))
+		m.followMotors(stop, newZmqReq(f.l.Addr().String()), func() (time.Duration, bool) { return 0, false })
 	}()
 	// The controller has returned before MotorTail goes back (the deferred restore above runs after this one).
 	defer func() { close(stop); <-done }()
