@@ -192,6 +192,26 @@ class TakeoverTest(unittest.TestCase):
         self.assertEqual(reply(self.out, self.cmd({"action": "click", "selector": "#go"}))["op"], "ack")
         self.assertEqual(len(self.inputs()), 2)
 
+    def test_the_guide_waits_too_while_the_person_has_the_browser(self):
+        # main's guide (plan item 24) reaches the browser without browser(): the takeover still refuses it first.
+        self.boot("trusted")
+        reply(self.out, self.cmd({"action": "read"}))
+        shown = object()
+        self.made[0]._guide = shown   # an outline the agent drew before the person took over
+        before = list(self.made[0].out.sent)
+        self.take(True)
+        for value in ({"action": "guide", "selector": "#avatar", "why": "Choose your profile photo"},
+                      {"action": "guide_check"}, {"action": "guide_end"}):
+            r = reply(self.out, self.cmd(value))
+            self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_ready"), value)
+            self.assertIn("took over", r["message"])
+        self.assertEqual(self.made[0].out.sent, before, "nothing was read or drawn on the person's tabs")
+        self.assertIs(self.made[0]._guide, shown, "the outline was not taken away under them")
+        self.take(False)
+        self.made[0]._guide = None
+        r = reply(self.out, self.cmd({"action": "guide_end"}))
+        self.assertEqual((r["op"], r["data"]["was_shown"]), ("ack", False))
+
     def test_a_step_running_at_the_takeover_stops_at_its_next_message(self):
         self.boot("trusted")
         reply(self.out, self.cmd({"action": "read"}))
