@@ -33,8 +33,8 @@ A restart makes a new port and a new token: an old link stops working.
 |---|---|---|
 | `GET /panel/api/state` | Everything the page shows | Machine (with its paired id), running (waiting approvals, jobs, connected shares, desks), capabilities, roles, shares, Codes (the agent CLIs here and the worker's tasks today), activity |
 | `POST /panel/api/pause` `{ "paused": true }` | The local kill switch, the same latch as `openvibe-link stop` / the tray | Real |
-| `POST /panel/api/running/:id/stop` | Stops one running thing | Waiting approvals (deny), jobs (cancel), shares (end) |
-| `POST /panel/api/codes/tasks/:id/stop` | Stops a local Codes task | Real: cancels the Run job in the worker, the same way Codes' own stop does; `409` when it is not running here |
+| `POST /panel/api/running/:id/stop` | Stops one running thing | Waiting approvals (deny), jobs (cancel), shares (end); `409` for a malformed job id, a job the worker does not hold, one that already ended, or no worker |
+| `POST /panel/api/codes/tasks/:id/stop` | Stops a local Codes task | Real: cancels the Run job in the worker, the same way Codes' own stop does; `409` when it is not running here or its Run job already ended |
 | `POST /panel/api/capabilities/:id` `{ "on": false }` | Turns a capability off here | Real; persisted in `<state>/panel.json` |
 | `POST /panel/api/shares` `{ "port": 3000 }` | Shares a port through Connect | Real for a share Connect already picked for this computer |
 | `DELETE /panel/api/shares/:port` | Ends that share | Real |
@@ -84,7 +84,8 @@ job held before), and `stop`, only while the worker has the job
 admitted or running, is `receipt:<n>`, the number of that acceptance, which `POST /panel/api/running/:id/stop` takes
 and stops the way Running's Stop does. It stops the job that receipt accepted and nothing else: once a later job is
 accepted under the same id (or the line is gone), that Stop is refused with 409 and stops nothing, even from a window
-drawn before. A refused receipt has neither, even when another job holds its id, and a later accepted receipt for the
+drawn before. A receipt's Stop for a job that ended since the window was drawn is refused with 409 as Running's is.
+A refused receipt has neither, even when another job holds its id, and a later accepted receipt for the
 same id takes the links from an older line. The window shows them as Watch and Stop on the line.
 
 `roles` are the machine's roles from the hub (`codes.worker`, `desks.host`, `ai.host`, `bot.robot`), as the owner picked

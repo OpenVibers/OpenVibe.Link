@@ -164,7 +164,8 @@ func receiptStopID(receipt uint64) string { return receiptStopPrefix + strconv.F
 var errReceiptGone = errors.New("that receipt's job is no longer here: stop what runs now from Running")
 
 // stopReceipt stops the job the receipt numbered id accepted, and only that job: the line must still hold its job (no
-// later acceptance of the same id took it) when the stop is sent.
+// later acceptance of the same id took it) when the stop is sent. A job that ended meanwhile is refused as stopJob
+// refuses it.
 func (n *Agent) stopReceipt(id string) error {
 	num, err := strconv.ParseUint(id, 10, 64)
 	if err != nil || num == 0 {
@@ -184,8 +185,7 @@ func (n *Agent) stopReceipt(id string) error {
 	if jobID == "" {
 		return errReceiptGone
 	}
-	n.stopJob(jobID)
-	return nil
+	return n.stopJob(jobID)
 }
 
 // panelActivity is "What happened here" as the window reads it. Each accepted receipt links to its work, read now:
