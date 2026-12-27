@@ -34,6 +34,10 @@ voice off ends a waiting "call word alone" too: after it is on again, the call w
 switch and the stop again right before each question leaves, so a question heard just before you turned it off or
 stopped never goes.
 
+## What this machine shows
+
+`openvibe-link status`, the tray menu and its tooltip, and the local panel show the same voice setting. With voice on and its plugin ready, **set to listen for “hey vibe”** uses your call word; this is not proof that the microphone hardware is working. A local or remote voice stop says **paused by stop** while voice is on; a switched-off setting says **off**, a missing or unready plugin says **not ready**, and a missing current setting says **unavailable**. This readout does not start listening or send the call word to another service.
+
 ## Plugin settings
 
 | Setting | Default | What |

@@ -995,7 +995,12 @@ func cmdStatus(g *globals, asJSON bool, stdout io.Writer) error {
 	if err := json.Unmarshal(resp.Data, &s); err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "OpenVibe Link %s, running for %s (service: %s)\n", s.Version, s.Uptime, service.Status(serviceOptions(g, "")))
+	writeRunningStatus(stdout, s, service.Status(serviceOptions(g, "")))
+	return nil
+}
+
+func writeRunningStatus(stdout io.Writer, s agent.Status, serviceName string) {
+	fmt.Fprintf(stdout, "OpenVibe Link %s, running for %s (service: %s)\n", s.Version, s.Uptime, serviceName)
 	if s.Paired {
 		fmt.Fprintf(stdout, "Device:   %s\n", deviceLine(s.DeviceID, s.Principal, s.Server))
 	} else {
@@ -1009,6 +1014,7 @@ func cmdStatus(g *globals, asJSON bool, stdout io.Writer) error {
 	}
 	fmt.Fprintf(stdout, "Link:     %s, %d reconnects\n", link, s.Link.Reconnects)
 	fmt.Fprint(stdout, sharesText(s.Shares))
+	fmt.Fprintf(stdout, "Voice:    %s\n", voiceText(s.Voice))
 	fmt.Fprintf(stdout, "Stop:     %s\n", latchText(s.Latch))
 	fmt.Fprintf(stdout, "Limits:   speed %.2f, turn %.2f, command deadline ≤ %d ms\n", s.Limits.MaxSpeed, s.Limits.MaxTurn, s.Limits.MaxCommandMS)
 	fmt.Fprintf(stdout, "Video:    %s", s.Video.State)
@@ -1047,7 +1053,6 @@ func cmdStatus(g *globals, asJSON bool, stdout io.Writer) error {
 	if b := s.Telemetry.Battery; b != nil {
 		fmt.Fprintf(stdout, "Battery:  %.0f%%\n", *b*100)
 	}
-	return nil
 }
 
 // deviceLine is "dev_… on <server>", with the node principal of a Network-paired machine ("not bound yet" before
@@ -1105,6 +1110,7 @@ func offlineStatus(g *globals, asJSON bool, stdout io.Writer) error {
 		fmt.Fprintln(stdout, "Device:   not paired (openvibe-link pair <CODE>)")
 	}
 	fmt.Fprintf(stdout, "Stop:     %s\n", latchText(o.Latch))
+	fmt.Fprintln(stdout, "Voice:    unavailable")
 	fmt.Fprintf(stdout, "Config:   %s\n", o.Config)
 	return nil
 }

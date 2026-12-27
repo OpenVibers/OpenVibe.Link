@@ -138,9 +138,10 @@ type Agent struct {
 	events     []protocol.Event
 	// Vibe by voice (contracts 0.214.0): the owner's setting from Bot's config, and which plugin asked each voice_ask
 	// still waiting for its answer.
-	voiceOn      bool
-	callWord     string
-	voiceAskedBy map[string]string
+	voiceStatusKnown bool // a voice setting from this connection, for local status only
+	voiceOn          bool
+	callWord         string
+	voiceAskedBy     map[string]string
 	// roles are what the machine does for the network, as the owner set them on the hub (plan L34): the ids of the
 	// catalogue (codes.worker, desks.host, ai.host, bot.robot). They arrive in the config frame at check-in.
 	roles     []string
@@ -513,6 +514,7 @@ func (n *Agent) Run(parent context.Context) error {
 func (n *Agent) Connected() {
 	n.mu.Lock()
 	n.configured, n.robotIDs, n.session = false, nil, ""
+	n.voiceStatusKnown = false
 	n.mu.Unlock()
 }
 
@@ -528,6 +530,7 @@ func (n *Agent) Disconnected(err error) {
 	}
 	n.mu.Lock()
 	n.configured = false
+	n.voiceStatusKnown = false
 	n.mu.Unlock()
 }
 
@@ -646,6 +649,7 @@ func (n *Agent) applyConfig(c protocol.Config) {
 		"allowed", c.AllowedCommands, "estop_latched", c.EstopLatched)
 	n.mu.Lock()
 	n.voiceOn, n.callWord = c.Voice, c.CallWord
+	n.voiceStatusKnown = true
 	n.mu.Unlock()
 	n.tellVoice(nil)
 	n.applyRoles(c.Roles)
@@ -1824,6 +1828,7 @@ type Status struct {
 	Plugins   []PluginStatus    `json:"plugins"`
 	Video     VideoStatus       `json:"video"`
 	Screen    ScreenStatus      `json:"screen"`
+	Voice     string            `json:"voice,omitempty"` // local setting, not microphone telemetry
 	// Desk stream is the agent's own stream, when one is running (Agent Streams S1).
 	DeskStream *stream.Status     `json:"desk_stream,omitempty"`
 	ConfigDir  string             `json:"config_dir"`
@@ -1871,6 +1876,7 @@ func (n *Agent) Status() Status {
 		s.Paired, s.DeviceID, s.Principal, s.Server = true, n.opt.Creds.DeviceID, n.opt.Creds.Principal, n.opt.Creds.Server
 	}
 	n.mu.Lock()
+	known, on, word := n.voiceStatusKnown, n.voiceOn, n.callWord
 	s.Limits = n.limits
 	s.Video.Source = n.videoSrc
 	s.Telemetry = mergeTelemetry(n.liveTelemetry(), nil)
@@ -1887,6 +1893,7 @@ func (n *Agent) Status() Status {
 		}
 		s.Plugins = append(s.Plugins, ps)
 	}
+	s.Voice = localVoiceLabel(known, on, word, s.Latch.Stopped(), s.Plugins)
 	s.Jobs = []worker.JobInfo{}
 	if n.worker != nil {
 		s.Jobs = n.worker.Jobs()
@@ -1901,6 +1908,31 @@ func (n *Agent) Status() Status {
 		s.Video.State, s.Video.Frames, s.Video.LastError = n.pub.State(), n.pub.Frames(), n.pub.LastError()
 	}
 	return s
+}
+
+// localVoiceLabel reports only what Link knows locally. A ready plugin is not
+// proof that the OS granted a microphone: don't announce actual audio capture.
+func localVoiceLabel(known, on bool, word string, stopped bool, pp []PluginStatus) string {
+	if !known {
+		return "unavailable"
+	}
+	if !on {
+		return "off"
+	}
+	if stopped {
+		return "paused by stop"
+	}
+	for _, p := range pp {
+		if _, ok := p.Capabilities["voice"]; !ok || p.State != plugins.StateReady || p.Fault != nil {
+			continue
+		}
+		word = strings.TrimSpace(word)
+		if word == "" {
+			word = "hey vibe"
+		}
+		return "set to listen for “" + safety.DisplayText(word) + "”"
+	}
+	return "not ready"
 }
 
 // reporting is whether status and estop_state may go out: only once this connection's config has been applied.
