@@ -411,7 +411,9 @@ the approval also shows what xdotool is given when it differs ("press cmd+enter 
     the button comes to hold another field too), the ring moves to a place that still leads to the outlined field,
     and with none the guide ends (`gone`), so the person is never sent to another slot. Every place it moves to is
     asked the same: a label that wraps the field but whose `for` names another one (or anything inside or around such
-    a label) opens that other picker, so it is never the place, at the start or later. A field (or its label or
+    a label) opens that other picker, so it is never the place, at the start or later. A place it moves to must also
+    pass the start's click check: one another control covers (or one off the screen) is not taken, and the guide ends
+    (`gone`) rather than ring a spot where a press opens something else. A field (or its label or
     button) the page turns off after the guide began ends it the same way, as one turned off at the start is refused:
     the ring goes at the next frame, no answer is painted on it, and the check says `gone` with the words "The page
     turned this field off" (a frame that ends the guide between the check and its words leaves that reason too, as it

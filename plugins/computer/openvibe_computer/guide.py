@@ -6,7 +6,8 @@ the words sit above or below it, kept on the screen, so nothing inside the field
 (``pointer-events: none``). A file field that the page hides behind its own button is outlined at that button (its
 label, or the one visible element that holds that file field and no other field), the place the person actually clicks;
 every frame and every check asks again that the place still leads to that field (a label the page points elsewhere does
-not), finds it again or ends the guide.
+not), finds it again or ends the guide. A place found again is held to the start's click check: one that another
+control covers (or that is off the screen) is not taken, and the guide ends.
 A field the person cannot see (hidden, see-through, off the page or covered) is refused, not outlined somewhere else.
 
 Everything runs in the guide's own isolated world: the page's scripts share the page but not the guide's state, so they
@@ -331,15 +332,18 @@ GUIDE_SHOW_JS = r"""function (field, selector, why, style, deadline) {
   // The page turned the field, or the place the person would press, off since the guide began: the guide ends, as such
   // a field is refused at the start, and the next check says so.
   const turnOff = () => { turnedOff = true; if (window.__ovGuide === g) window.__ovGuideOff = true; g.stop(); return false; };
-  // The place found again when it no longer leads to the field (leadsTo); false, and the guide ended, when there is none
-  // or the field (or that place) is turned off. Every frame asks, and so does every check: a tab that draws no frames
-  // still never keeps a ring on another slot or on a field the person cannot use.
+  // The place found again when it no longer leads to the field (leadsTo); false, and the guide ended, when there is none,
+  // when a press there would not reach the field (another control over it, or it is off the screen: the start's own
+  // reachable check, never skipped for a place found later), or the field (or that place) is turned off. Every frame
+  // asks, and so does every check: a tab that draws no frames still never keeps a ring on another slot or on a field the
+  // person cannot use.
   const replaced = () => {
     if (off(field)) return turnOff();
     if (leadsTo(g.target)) return off(g.target) ? turnOff() : true;
     const t = placeOf(field);
     if (!t) { g.stop(); return false; }
     if (off(t)) return turnOff();
+    if (!reachable(t, field)) { g.stop(); return false; }   // a press there opens what covers it, not this slot
     g.target = t;
     return true;
   };

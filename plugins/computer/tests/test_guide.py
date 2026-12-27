@@ -820,6 +820,42 @@ class RealGuideTest(unittest.TestCase):
         self.assertEqual(b.guide_check()["state"], "gone", "the button now opens two slots: the ring goes")
         self.assertEqual(self.overlays(), 0)
 
+    def test_a_replacement_label_another_control_covers_is_never_its_place(self):
+        # The page points the guided label at the cover slot and offers another label for the avatar, but the cover's own
+        # label lies over it: a press there opens the cover picker. The start refuses such a place ('covered field'), so
+        # a place found later is never taken either: the ring goes rather than move onto it.
+        frames = ("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() =>"
+                  " r(document.querySelectorAll('[data-ov-guide]').length))))")
+        cover = ("(() => { const l = document.createElement('label'); l.id = 'pick2'; l.htmlFor = 'avatar';"
+                 " l.textContent = 'Choose a photo'; document.getElementById('cover').before(l);"
+                 " const r = l.getBoundingClientRect(), c = document.createElement('label'); c.id = 'over'; c.htmlFor = 'cover';"
+                 " c.textContent = 'Cover'; c.style.cssText = 'position:fixed;padding:0;border:0;background:#eee;z-index:5;left:'"
+                 " + (r.left - 4) + 'px;top:' + (r.top - 4) + 'px;width:' + (r.width + 8) + 'px;height:' + (r.height + 8) + 'px';"
+                 " document.body.append(c); document.getElementById('pick').htmlFor = 'cover'; })()")
+        b = self.open()
+        b.guide("#avatar", "Choose your profile photo", SQUARE)
+        self.assertEqual(self.world("g.target.id"), "pick")
+        b._eval(cover)
+        self.assertEqual(b._eval("(() => { const r = pick2.getBoundingClientRect();"
+                                 " return document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2).id; })()"),
+                         "over", "the cover's label lies over the avatar's new one")
+        self.assertEqual(b._eval(frames), 0, "no ring moved onto a label another control covers")
+        self.assertEqual(b.guide_check()["state"], "gone")
+
+        # Checked before any frame ran (a tab that draws none): the check refuses the covered place too.
+        b = self.open()
+        b.guide("#avatar", "Choose your profile photo", SQUARE)
+        self.assertEqual(self.world("(%s, g.check(3000))" % cover), {"found": False})
+        self.assertEqual(self.overlays(), 0)
+
+        # A label for the slot off the screen cannot be checked for what a press there reaches: not taken either.
+        b = self.open()
+        b.guide("#avatar", "Choose your profile photo", SQUARE)
+        b._eval("(() => { const l = document.createElement('label'); l.htmlFor = 'avatar'; l.textContent = 'Choose a photo';"
+                " document.body.append(l); document.getElementById('pick').htmlFor = 'cover'; })()")
+        self.assertEqual(b._eval(frames), 0, "no ring on a place no press was checked to reach")
+        self.assertEqual(b.guide_check()["state"], "gone")
+
     def test_a_label_wrapping_the_slot_is_never_its_place_once_it_names_another(self):
         # The hidden avatar field sits inside its visible label; the page points that label at the cover slot. A press on
         # the label now opens the cover picker, though it still holds the avatar field: it is no place for the ring.
