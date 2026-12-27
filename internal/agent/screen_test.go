@@ -3,11 +3,13 @@
 package agent
 
 import (
+	"encoding/json"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -124,35 +126,51 @@ func TestScreenStreamEndsOnTheKillSwitchAndIsRefusedWhileLatched(t *testing.T) {
 	}
 }
 
-// screen_stream takes no desk: the core passes the plugin only action, seconds and fps, so a start that names a desk
-// streams the target's main screen. machine_use_details says so and does not offer desk for it, as it does for screen,
-// where the plugin does act on the desk named.
-func TestScreenStreamAlwaysStreamsTheMainScreenAsTheDetailsSay(t *testing.T) {
+// A screen_stream start that names a desk streams that desk, never the target's main screen (plan item 22): a desk that
+// does not run is refused, and machine_use_details says so, offers desk for it and never offers take or give.
+func TestScreenStreamStreamsTheDeskItNamesAsTheDetailsSay(t *testing.T) {
 	d, err := mcp.Describe("screen", "screen_stream")
 	if err != nil {
 		t.Fatal(err)
 	}
 	props, _ := d.Actions[0].Data["properties"].(map[string]any)
-	if _, ok := props["desk"]; ok {
-		t.Fatalf("the screen_stream details offer a desk the target does not take: %v", props["desk"])
+	if _, ok := props["desk"]; !ok {
+		t.Fatalf("the screen_stream details do not offer the desk the target streams: %v", props)
 	}
-	if !strings.Contains(strings.Join(d.Actions[0].Policy, " "), "always streams the target's main screen") {
-		t.Fatalf("the screen_stream details do not say it streams the main screen: %v", d.Actions[0].Policy)
+	if actions, _ := json.Marshal(props["action"]); strings.Contains(string(actions), "take") || strings.Contains(string(actions), "give") {
+		t.Fatalf("the screen_stream details offer take or give to a grant: %s", actions)
+	}
+	policy := strings.Join(d.Actions[0].Policy, " ")
+	for _, want := range []string{"never the main screen instead", "take and give", "not machine_use actions"} {
+		if !strings.Contains(policy, want) {
+			t.Fatalf("the screen_stream details do not say %q: %v", want, d.Actions[0].Policy)
+		}
+	}
+	if strings.Contains(policy, "always streams the target's main screen") {
+		t.Fatalf("the screen_stream details still say a desk is ignored: %v", d.Actions[0].Policy)
 	}
 
 	e := startScreenNode(t, "observe")
 	_, url := screenWHIP(t)
-	// The private desk is not running: the plugin refuses a picture of it ...
+	// The private desk is not running: neither a picture nor a stream of it is given, and the stream is not the main
+	// screen in its place.
 	if c := nackCode(e.computerCmd("d1", protocol.KindScreen, map[string]any{"desk": "private"}, 10*time.Second)); c != protocol.FaultNotReady {
 		t.Fatalf("screen of a private desk that is not running: %q", c)
 	}
-	// ... but a stream that names it starts, of the main screen.
-	got := dataOf(t, e.computerCmd("d2", protocol.KindScreenStream, map[string]any{"action": "start", "desk": "private",
+	if c := nackCode(e.computerCmd("d2", protocol.KindScreenStream, map[string]any{"action": "start", "desk": "private",
+		"whip_url": url, "publish_key": "ork_screen_test_key", "seconds": 60}, 20*time.Second)); c != protocol.FaultNotReady {
+		t.Fatalf("stream of a private desk that is not running: %q", c)
+	}
+	if st := e.node.Status().Screen.State; st != video.StateOff {
+		t.Fatalf("a refused desk stream left the screen %q", st)
+	}
+	// desk main is the target's own screen.
+	got := dataOf(t, e.computerCmd("d3", protocol.KindScreenStream, map[string]any{"action": "start", "desk": "main",
 		"whip_url": url, "publish_key": "ork_screen_test_key", "seconds": 60}, 20*time.Second))
 	if got["streaming"] != true {
 		t.Fatalf("%+v", got)
 	}
-	dataOf(t, e.computerCmd("d3", protocol.KindScreenStream, map[string]any{"action": "stop"}, 10*time.Second))
+	dataOf(t, e.computerCmd("d4", protocol.KindScreenStream, map[string]any{"action": "stop"}, 10*time.Second))
 }
 
 func TestScreenStreamRefusesBadTargets(t *testing.T) {
@@ -170,6 +188,118 @@ func TestScreenStreamRefusesBadTargets(t *testing.T) {
 	}
 	if st := e.node.Status().Screen.State; st != video.StateOff {
 		t.Fatalf("%q", st)
+	}
+}
+
+// A desk's live screen is that desk's: the core passes the desk to the plugin (a desk that does not run is refused,
+// never shown as the person's own screen). take and give (plan item 22) reach the plugin with the desk they name, and
+// never from another machine's grant.
+func TestScreenStreamShowsTheDeskItNamesAndTakesItOver(t *testing.T) {
+	e := startScreenNode(t, "trusted")
+	_, url := screenWHIP(t)
+	r := e.computerCmd("d1", protocol.KindScreenStream, map[string]any{"action": "start", "whip_url": url, "publish_key": "ork_screen_test_key", "desk": "desk-gone"}, 20*time.Second)
+	if c := nackCode(r); c != protocol.FaultNotReady {
+		t.Fatalf("a desk that does not run: %#v", r)
+	}
+	if st := e.node.Status().Screen.State; st != video.StateOff {
+		t.Fatalf("the person's own screen went live instead: %q", st)
+	}
+	r = e.computerCmd("d2", protocol.KindScreenStream, map[string]any{"action": "take", "desk": "desk-a"}, 10*time.Second)
+	if n, ok := r.(protocol.Nack); !ok || n.FaultCode != protocol.FaultNotReady || !strings.Contains(n.Message, "live screen") {
+		t.Fatalf("take with no live screen of that desk: %#v", r)
+	}
+	if d := dataOf(t, e.computerCmd("d3", protocol.KindScreenStream, map[string]any{"action": "give", "desk": "desk-a"}, 10*time.Second)); d["held"] != false || d["given"] != false {
+		t.Fatalf("give: %+v", d)
+	}
+	for i, v := range []map[string]any{{"action": "take"}, {"action": "take", "desk": "main"}, {"action": "give", "desk": "../desk"}} {
+		if c := nackCode(e.computerCmd("d"+string(rune('4'+i)), protocol.KindScreenStream, v, 10*time.Second)); c != protocol.FaultBadValue {
+			t.Fatalf("%v: %q", v, c)
+		}
+	}
+	b, _ := json.Marshal(map[string]any{"action": "give", "desk": "desk-a"})
+	if err := e.conn.Command(protocol.Command{ID: "d9", Kind: protocol.KindScreenStream, Value: b, Operator: &protocol.Operator{Subject: "lnk_peer", Role: "machine"}}, 20000); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := e.conn.Reply("d9", 10*time.Second); err != nil || nackCode(r) != protocol.FaultNotAllowed {
+		t.Fatalf("another machine gave a desk back: %#v %v", r, err)
+	}
+}
+
+// Another machine's grant never ends or replaces a live screen the person took a desk over from (plan item 22): the
+// hold ends with that live screen, and the desk would be the grant's agent's again. The core marks a grant's start and
+// stop for the plugin (by machine), which alone knows the hold, and stops publishing only once the plugin agreed. Here
+// a stand-in plugin answers as the computer plugin does while a desk is held; the person's own stop still ends it.
+func TestScreenStreamFromAGrantNeverEndsALiveScreenADeskIsHeldFrom(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	root, _ := filepath.Abs("../..")
+	record := filepath.Join(t.TempDir(), "screen.jsonl")
+	e := startWithPlugin(t, nil, true, &config.PluginConfig{Name: "screenheld",
+		Command: []string{py, filepath.Join(root, "internal/agent/testdata/screen_held_plugin.py")},
+		Config:  map[string]any{"record": record}})
+	_, url := screenWHIP(t)
+	send := func(id string, v map[string]any, op *protocol.Operator) protocol.Message {
+		t.Helper()
+		b, _ := json.Marshal(v)
+		if err := e.conn.Command(protocol.Command{ID: id, Kind: protocol.KindScreenStream, Value: b, Operator: op}, 20000); err != nil {
+			t.Fatal(err)
+		}
+		r, err := e.conn.Reply(id, 10*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	start := map[string]any{"action": "start", "whip_url": url, "publish_key": "ork_screen_test_key", "seconds": 60, "desk": "desk-a"}
+	if d := dataOf(t, send("g1", start, nil)); d["streaming"] != true {
+		t.Fatalf("the person's own start: %+v", d)
+	}
+	running := func() *screenStream {
+		e.node.screen.mu.Lock()
+		defer e.node.screen.mu.Unlock()
+		return e.node.screen.cur
+	}
+	person := running()
+	if person == nil {
+		t.Fatal("the person's live screen does not run")
+	}
+	machine := &protocol.Operator{Subject: "lnk_peer", Role: "machine"}
+	for i, v := range []map[string]any{{"action": "stop"}, start} {
+		r := send("g"+string(rune('2'+i)), v, machine)
+		if n, ok := r.(protocol.Nack); !ok || n.FaultCode != protocol.FaultNotAllowed {
+			t.Fatalf("a grant's %v of a live screen a desk is held from: %#v", v["action"], r)
+		}
+		if running() != person {
+			t.Fatalf("a grant's refused %v ended or replaced the person's live screen", v["action"])
+		}
+	}
+	if d := dataOf(t, send("g4", map[string]any{"action": "stop"}, nil)); d["stopped"] != true {
+		t.Fatalf("the person's own stop: %+v", d)
+	}
+	if running() != nil {
+		t.Fatal("the person's own stop left the live screen running")
+	}
+	b, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var by []string
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		var got struct {
+			ID    string `json:"id"`
+			Value struct {
+				By string `json:"by"`
+			} `json:"value"`
+		}
+		if json.Unmarshal([]byte(line), &got) == nil {
+			by = append(by, got.ID+":"+got.Value.By)
+		}
+	}
+	// The person's own stop reaches the plugin after its answer (best effort): only the first three are certain here.
+	if len(by) < 3 || strings.Join(by[:3], " ") != "g1: g2:machine g3:machine" {
+		t.Fatalf("the plugin was not told which start and stop came from a grant: %q", by)
 	}
 }
 
