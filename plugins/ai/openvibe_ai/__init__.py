@@ -1155,13 +1155,15 @@ class Ai(Plugin):
             out["ai"]["serving"] = self._serve_view()
         if self.cfg.get("pool_directory"):
             runtime = self.pool_runtime
+            state = ("stopped" if self.pool_killed.is_set() else "waiting" if not runtime
+                     else "serving" if not runtime.paused else "paused")
             out["ai"]["pool"] = {"id": runtime.doc["id"] if runtime else None,
                                  "role": (("head" if runtime.machine == runtime.doc["head"] else "member") if runtime else None),
-                                 "state": ("stopped" if self.pool_killed.is_set() else "waiting" if not runtime
-                                           else "serving" if not runtime.paused else "paused"),
+                                 "state": state,
                                  "problem": (self.pool_error or "")[:200] or None,
-                                 # Its engine's priority as the system reports it while it runs (AW-03).
-                                 **(runtime.engine_priority() if runtime else {})}
+                                 # Its engine's priority as the system reports it while it serves (AW-03): never beside
+                                 # "paused" or "stopped", even while a paused head still keeps its engine alive.
+                                 **(runtime.engine_priority() if runtime and state == "serving" else {})}
         return out
 
     def setup(self, config):

@@ -37,7 +37,7 @@ from openvibe_ai import Ai, pool_runtime, serve  # noqa: E402
 from openvibe_ai.pool import Identity  # noqa: E402
 from openvibe_ai.pool_runtime import Namespace, PoolRuntime, isolation_method  # noqa: E402
 from test_attended import LOAD_S, MIN_RATIO, WINDOW_S, WORKERS, autogroup_nice, cpu_s, work  # noqa: E402
-from test_pool import ENGINE, HEAD, MEMBER, record  # noqa: E402
+from test_pool import ENGINE, HEAD, MEMBER, LoopbackRuntime, free_port, record  # noqa: E402
 
 METHOD = isolation_method() if sys.platform == "linux" else None
 
@@ -98,7 +98,10 @@ class PoolAttendedTest(unittest.TestCase):
         plugin._configure(cfg, start=False)
         plugin.pool_runtime = runtime
         self.assertNotIn("nice", plugin.describe(cfg)["ai"]["pool"], "no engine runs yet: no nice is claimed")
-        runtime.launch()
+        # The head said RUN: the member's own tick unpauses it and starts its engine, as its watch thread would.
+        runtime.head_running = True
+        runtime.tick()
+        self.assertFalse(runtime.paused, runtime.last_error)
 
         socket_path = directories[MEMBER] / "rpc.sock"
         answer, until = b"", time.monotonic() + 15
@@ -198,6 +201,71 @@ class PoolAttendedTest(unittest.TestCase):
         engine.close()
         self.assertFalse([t for t in threading.enumerate() if t.name == "pool engine group"],
                          "nothing is left to write a group after the pool paused: %s" % tries)
+
+
+class NicedEngine:
+    """What the namespace factory returns, with a real process started as Namespace starts one (under nice, in a
+    session of its own), so the runtime reads a real nice value from the system."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.process = subprocess.Popen(serve.yielding(["sleep", "60"]), start_new_session=True)
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.kill()
+        self.process.wait()
+
+
+@unittest.skipUnless(sys.platform == "linux", "machine pools run on Linux")
+class PausedPoolPriorityTest(unittest.TestCase):
+    """A paused pool claims no priority, also while the head keeps its engine alive (docs/ai.md, AW-03)."""
+
+    def test_a_paused_head_that_keeps_its_engine_claims_no_nice(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        dirs = {HEAD: root / "head", MEMBER: root / "member"}
+        doc = record(*(Identity.approve(dirs[m] / "identity") for m in (HEAD, MEMBER)))
+        LoopbackRuntime.ports = {HEAD: free_port(), MEMBER: free_port()}
+        engines = []
+
+        def factory(cfg):
+            engines.append(NicedEngine(cfg))
+            return engines[-1]
+        self.addCleanup(lambda: [e.close() for e in engines])
+        head, member = (LoopbackRuntime(doc, m, dirs[m], dict(ENGINE), lambda: False, lambda: doc, namespace_factory=factory)
+                        for m in (HEAD, MEMBER))
+        member.start(watch=False)
+        head.start(watch=False)
+        self.addCleanup(head.close)
+        self.addCleanup(member.close)
+        plugin = Ai(opener=Refused(), busy_probe=lambda: (False, None))
+        cfg = {"pool_directory": str(dirs[HEAD]), "pool_engine": ENGINE, "offer": {"enabled": True}}
+        plugin._configure(cfg, start=False)
+        plugin.pool_runtime = head
+        for _ in range(4):
+            head.tick()
+            member.tick()
+        self.assertFalse(head.paused, head.last_error)
+        serving = plugin.describe(cfg)["ai"]["pool"]
+        self.assertEqual(serving["state"], "serving")
+        self.assertGreaterEqual(serving.get("nice", -20), serve.priority(head.worker.process.pid),
+                                "a serving head reports the nice it reads: %s" % serving)
+
+        # The member's rpc-server exits (before the member's next tick restarts it): the head, not busy but not every
+        # member ready, pauses without closing its own engine.
+        member.worker.process.kill()
+        member.worker.process.wait()
+        kept = head.worker
+        head.tick()
+        self.assertTrue(head.paused, head.last_error)
+        self.assertIs(head.worker, kept, "the head keeps its engine while the member is not ready")
+        self.assertIsNone(kept.process.poll(), "and that engine is still alive")
+        self.assertEqual(head.engine_priority(), {}, "a paused pool claims no priority")
+        pool = plugin.describe(cfg)["ai"]["pool"]
+        self.assertEqual(pool["state"], "paused")
+        self.assertNotIn("nice", pool, "paused, so no nice beside it: %s" % pool)
+        self.assertNotIn("nice_scope", pool, "nor where it counts: %s" % pool)
 
 
 if __name__ == "__main__":

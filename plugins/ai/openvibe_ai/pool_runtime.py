@@ -410,14 +410,19 @@ class PoolRuntime:
     def engine_priority(self):
         """How this machine's pool engine runs beside the person's programs, read from the system while it runs (AW-03):
         ``nice``, the least lowered of the namespace and everything under it, and ``nice_scope`` (serve.nice_scope).
-        Empty when no engine runs or nothing could be read: never the value asked for."""
+        Empty when no engine runs, while the pool is paused or stopped, or when nothing could be read: never the value
+        asked for. Paused counts even with an engine still alive: the head keeps its llama-server while a member's
+        rpc-server is not ready (tick), and a paused pool claims no priority (docs/ai.md)."""
+        if self.paused or self.stopped.is_set():
+            return {}
         process = getattr(self.worker, 'process', None)
         if process is None or process.poll() is not None:
             return {}
         nices = [n for n in (priority(pid) for pid in _tree(process.pid)) if n is not None]
-        if not nices:
+        scope = nice_scope(process.pid) if nices else None
+        if not nices or self.paused or self.stopped.is_set():
+            # Paused while it was being read (a tick or the kill switch on another thread): the reading is not reported.
             return {}
-        scope = nice_scope(process.pid)
         return {'nice': min(nices), **({'nice_scope': scope} if scope else {})}
 
     def opener(self, request, timeout=30):
