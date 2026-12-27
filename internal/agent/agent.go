@@ -179,7 +179,11 @@ type Agent struct {
 	panelFirst      *panelFirstRun
 	panelClipboard  bool
 	panelAutoAccept bool
-	activity        []panel.Activity
+	activity        []activityLine
+	// receiptSeq numbers accepted assignment receipts, one number per acceptance; receiptMu makes accepting a job and
+	// writing its receipt one step against a receipt's Stop, so that Stop never reaches a later job holding the same id.
+	receiptSeq uint64
+	receiptMu  sync.Mutex
 	// codes is what the Codes worker ran here today; codesAgents caches the coding-agent CLIs the window shows.
 	codes       *codesTaskState
 	codesAgents codesAgentsCache

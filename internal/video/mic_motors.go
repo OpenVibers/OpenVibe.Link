@@ -204,9 +204,21 @@ func (m *MicSource) Motors(running bool, until time.Time) {
 
 // followMotors sends the denoiser's mix to ffmpeg as the motors start and stop, until stop closes. A command that
 // fails (ffmpeg not listening yet, or restarting) is tried again on the next step.
-func (m *MicSource) followMotors(stop <-chan struct{}, z *zmqReq) {
+func (m *MicSource) followMotors(stop <-chan struct{}, z *zmqReq, clock func() (time.Duration, bool)) {
 	m.motorsOnce.Do(func() { m.motors = newMotorState() })
 	defer z.Close()
+	now := time.Now()
+	cost := newDenoiseCost(now, m.motors.commanded(now), clock)
+	observed := mixOff
+	observe := func(final bool) {
+		now := time.Now()
+		report := final || now.Sub(cost.reported) >= time.Minute
+		cost.sample(now, m.motors.commanded(now), observed, report)
+		if report {
+			cost.report(m.Log, now)
+		}
+	}
+	defer observe(true)
 	tick := time.NewTicker(motorTick)
 	defer tick.Stop()
 	mix, sent := 0.0, 0.0 // the chain starts with it off (mix=0)
@@ -217,6 +229,7 @@ func (m *MicSource) followMotors(stop <-chan struct{}, z *zmqReq) {
 		case <-tick.C:
 		case <-m.motors.poke:
 		}
+		observe(false)
 		target := 0.0
 		if m.motors.running(time.Now()) {
 			target = 1
@@ -230,7 +243,13 @@ func (m *MicSource) followMotors(stop <-chan struct{}, z *zmqReq) {
 		if mix == sent {
 			continue
 		}
-		if _, err := z.Send(fmt.Sprintf("%s mix %s", motorFilterName, strconv.FormatFloat(mix, 'f', 2, 64))); err != nil {
+		wire := strconv.FormatFloat(mix, 'f', 2, 64)
+		observed = mixUnknown
+		observe(false)
+		reply, err := z.Send(fmt.Sprintf("%s mix %s", motorFilterName, wire))
+		observed = observedMix(wire, reply, err)
+		observe(false)
+		if err != nil {
 			continue
 		}
 		sent = mix
