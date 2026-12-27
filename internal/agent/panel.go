@@ -379,6 +379,7 @@ func (n *Agent) panelState() panel.State {
 			OS:       runtime.GOOS,
 			Online:   st.Link.Connected,
 			Paused:   st.Latch.Stopped(),
+			Voice:    st.Voice,
 			NeedsYou: len(n.Approvals()),
 		},
 		Running:      n.panelRunning(st),
@@ -387,8 +388,8 @@ func (n *Agent) panelState() panel.State {
 		Shares:       n.panelShares(st),
 		Codes:        n.panelCodes(),
 	}
+	out.Activity = n.panelActivity(st)
 	n.mu.Lock()
-	out.Activity = append([]panel.Activity(nil), n.activity...)
 	out.FirstRun = n.panelFirst == nil || !n.panelFirst.Answered
 	out.Clipboard = n.panelClipboard
 	out.AutoAccept = n.panelAutoAccept
@@ -416,7 +417,7 @@ func (n *Agent) panelRunning(st Status) []panel.Running {
 			Detail: "Waiting for your approval", StartedAt: time.UnixMilli(a.At).UTC()})
 	}
 	for _, j := range st.Jobs {
-		r := panel.Running{ID: "job:" + j.ID, Kind: "agent", Title: j.Function, Detail: j.State}
+		r := panel.Running{ID: runningJobID(j.ID), Kind: "agent", Title: j.Function, Detail: j.State}
 		if j.StartedMS > 0 {
 			r.StartedAt = time.UnixMilli(j.StartedMS).UTC()
 		}
@@ -814,12 +815,16 @@ func (n *Agent) addActivity(text string) {
 	n.appendActivityLocked(text)
 }
 
-func (n *Agent) appendActivityLocked(text string) {
+func (n *Agent) appendActivityLocked(text string) { n.appendLineLocked(text, "", "") }
+
+// appendLineLocked records a line; job is the accepted job an assignment receipt is about and task the Codes task it
+// named, "" for any other line.
+func (n *Agent) appendLineLocked(text, job, task string) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return
 	}
-	n.activity = append([]panel.Activity{{At: time.Now().UTC(), Text: text}}, n.activity...)
+	n.activity = append([]activityLine{{Activity: panel.Activity{At: time.Now().UTC(), Text: text}, job: job, task: task}}, n.activity...)
 	if len(n.activity) > activityKept {
 		n.activity = n.activity[:activityKept]
 	}
@@ -860,7 +865,9 @@ func (n *Agent) panelStop(id string) error {
 	case strings.HasPrefix(id, "approval:"):
 		return n.answerApproval(strings.TrimPrefix(id, "approval:"), false)
 	case strings.HasPrefix(id, "job:"):
-		return n.panelStopJob(strings.TrimPrefix(id, "job:"))
+		return n.stopJob(strings.TrimPrefix(id, "job:"))
+	case strings.HasPrefix(id, receiptStopPrefix):
+		return n.stopReceipt(strings.TrimPrefix(id, receiptStopPrefix))
 	case strings.HasPrefix(id, "share:"):
 		port, err := strconv.Atoi(strings.TrimPrefix(id, "share:"))
 		if err != nil {
@@ -875,10 +882,11 @@ func (n *Agent) panelStop(id string) error {
 	return fmt.Errorf("nothing is running with the id %q", id)
 }
 
-// panelStopJob stops one job this computer's worker holds. A malformed id, a job the worker does not hold (never here,
-// or forgotten after its end was acknowledged) and a job that already ended are refused, so the panel never says
-// "stopped" for something it did not stop. A job already being stopped answers as stopped, without a second line.
-func (n *Agent) panelStopJob(jid string) error {
+// stopJob stops the worker job that holds jid now: Running's Stop, and a receipt's once its acceptance is checked. A
+// malformed id, a job the worker does not hold (never here, or forgotten after its end was acknowledged) and a job that
+// already ended are refused, so the panel never says "stopped" for something it did not stop. A job already being
+// stopped answers as stopped, without a second line.
+func (n *Agent) stopJob(jid string) error {
 	if !protocol.ValidJobID(jid) {
 		return errors.New("that is not a job id")
 	}

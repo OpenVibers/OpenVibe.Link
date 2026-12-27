@@ -2,6 +2,7 @@
 //! GetImage), shrunk when asked as X's own BGRX pixels, encoded by libjpeg-turbo (loaded at run time; a pure-Rust encoder
 //! where the library is missing), and the mouse and keyboard through XTest. Every input is a checked round trip.
 use crate::keys;
+use crate::pixels::shrink_bgrx;
 use std::collections::HashMap;
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::shm::{self, ConnectionExt as _};
@@ -332,66 +333,9 @@ fn encode(turbo: Option<&Turbo>, rgb: &mut Vec<u8>, pix: &[u8], w: usize, h: usi
     Ok(out)
 }
 
-/// Shrinks a BGRX frame (sw×sh, tightly packed) to w wide, keeping its shape, into dst (grown when too small): each output
-/// pixel averages the source pixels it covers, so a picture of text stays legible. Answers the new height. Link's
-/// shrinkBGRX, line for line.
-pub fn shrink_bgrx(dst: &mut Vec<u8>, src: &[u8], sw: usize, sh: usize, w: usize) -> usize {
-    if w >= sw {
-        dst.clear();
-        dst.extend_from_slice(&src[..sw * sh * 4]);
-        return sh;
-    }
-    let h = std::cmp::max(1, sh * w / sw);
-    if dst.len() < w * h * 4 { dst.resize(w * h * 4, 0); }
-    let xs: Vec<usize> = (0..=w).map(|x| x * sw / w).collect();
-    let max_n = (sw / w + 1) * (sh / h + 1);
-    let inv: Vec<u64> = (0..=max_n).map(|n| if n == 0 { 0 } else { ((1u64 << 24) + n as u64 / 2) / n as u64 }).collect();
-    let mut br = vec![0u64; w];
-    let mut gg = vec![0u64; w];
-    for y in 0..h {
-        let (y0, y1) = (y * sh / h, (y + 1) * sh / h);
-        br.fill(0);
-        gg.fill(0);
-        for yy in y0..y1 {
-            let row = &src[yy * sw * 4..(yy + 1) * sw * 4];
-            for x in 0..w {
-                let (mut a, mut b) = (0u64, 0u64);
-                for px in row[xs[x] * 4..xs[x + 1] * 4].chunks_exact(4) {
-                    let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
-                    a += (v & 0xff) as u64 | ((v & 0xff0000) as u64) << 16;
-                    b += ((v >> 8) & 0xff) as u64;
-                }
-                br[x] += a;
-                gg[x] += b;
-            }
-        }
-        let out = &mut dst[y * w * 4..(y + 1) * w * 4];
-        for x in 0..w {
-            let r = inv[(xs[x + 1] - xs[x]) * (y1 - y0)];
-            let o = &mut out[x * 4..x * 4 + 4];
-            o[0] = std::cmp::min(255, ((br[x] & 0xffffffff) * r + (1 << 23)) >> 24) as u8;
-            o[1] = std::cmp::min(255, (gg[x] * r + (1 << 23)) >> 24) as u8;
-            o[2] = std::cmp::min(255, ((br[x] >> 32) * r + (1 << 23)) >> 24) as u8;
-            o[3] = 0xff;
-        }
-    }
-    h
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn shrink_averages_spans() {
-        // 4×2 white and black columns to 2 wide: each output pixel averages a white and a black one.
-        let mut src = Vec::new();
-        for _ in 0..2 { for x in 0..4 { let v = if x % 2 == 0 { 255 } else { 0 }; src.extend_from_slice(&[v, v, v, 0]); } }
-        let mut dst = Vec::new();
-        let h = shrink_bgrx(&mut dst, &src, 4, 2, 2);
-        assert_eq!(h, 1);
-        assert_eq!(&dst[..8], &[128, 128, 128, 255, 128, 128, 128, 255]);
-    }
-
     // Run in the Xvfb-equipped CI step, never against the caller's DISPLAY.
     #[test]
     #[ignore = "needs Xvfb with one private display per capture path"]

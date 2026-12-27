@@ -201,6 +201,18 @@ object Api {
         } ?: throw ApiException(PhoneStop.REFUSED)
     }
 
+    /** Is this answered photo or location still shared (TakeBack.check)? No session reads as unknown, never as shared. */
+    suspend fun sharedStatus(item: ActionItem): TakeBack.Status = withContext(Dispatchers.IO) {
+        val token = Session.token() ?: return@withContext TakeBack.Status.Unknown
+        TakeBack.check(client, ACTOR, token, item)
+    }
+
+    /** Take back one photo or location (TakeBack.revoke), with the token read right before it is sent. */
+    suspend fun takeBack(item: ActionItem): TakeBack.Outcome = withContext(Dispatchers.IO) {
+        val token = Session.token() ?: return@withContext TakeBack.Outcome.Failed("Sign in to OpenVibe to take it back.")
+        TakeBack.revoke(client, ACTOR, token, item)
+    }
+
     fun photoAnswer(mediaId: String): JSONObject = JSONObject().put("decision", "answer")
         .put("photo", JSONObject().put("media_id", mediaId))
 

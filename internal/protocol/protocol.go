@@ -12,6 +12,8 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Version is the envelope version, the `v` field of every frame.
@@ -205,8 +207,9 @@ const (
 	KindDesk = "desk"
 	// KindAI is one chat completion on the person's own model server (contracts 0.219.0, the ai plugin): {"model",
 	// "messages", "max_tokens"?, "temperature"?} → {model, message, usage?}; or embeddings (contracts 0.448.0, Link
-	// v0.82.0): {"model", "input": [text]} → {model, embeddings, usage?}. It reads and changes nothing on the
-	// machine, so it never acts and runs while a stop is latched like a read.
+	// v0.82.0): {"model", "input": [text]} → {model, embeddings, usage?}; or read-aloud (bot.command@1 1.2.0, ai
+	// plugin 0.7.0, for the owner only): {"model", "input": text, "voice", "speed"?} → {model, voice, mime_type, audio}.
+	// It reads and changes nothing on the machine, so it never acts and runs while a stop is latched like a read.
 	KindAI = "ai"
 	// KindDeskStream is an agent's own desk stream (Agent Streams S1, live.agent-stream@1): {"action": "start", "title",
 	// "task": {source, ref, title, url?}, "visibility": "private"|"unlisted"|"public", "allow_sites"?}, or
@@ -538,6 +541,24 @@ var (
 
 // ValidJobID reports whether id is a job_<ULID>.
 func ValidJobID(id string) bool { return jobIDRe.MatchString(id) }
+
+// MaxCommandID is the longest command id, in characters: bot.command@1's maxLength (a relay's mrl_<32 hex> is 36).
+const MaxCommandID = 64
+
+// ValidCommandID reports whether id can be a command's id as bot.command@1 has it: 1 to MaxCommandID characters of
+// valid UTF-8, none of them a control character. Anything else never came from Bot or a relay and is neither
+// remembered nor run.
+func ValidCommandID(id string) bool {
+	if id == "" || !utf8.ValidString(id) || utf8.RuneCountInString(id) > MaxCommandID {
+		return false
+	}
+	for _, r := range id {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
 
 // ValidMediaID reports whether id is a Media object id, med_<ULID>.
 func ValidMediaID(id string) bool { return mediaIDRe.MatchString(id) }

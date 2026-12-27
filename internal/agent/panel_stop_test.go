@@ -204,3 +204,28 @@ func TestRelayCancelRefusesAnEndedJob(t *testing.T) {
 		t.Fatalf("jobs after the cancel = %+v", jobs)
 	}
 }
+
+// TestReceiptStopRefusesAnEndedJob: an accepted receipt's Stop drawn while its job ran, pressed in the moment after the
+// job ended, stopped nothing; like Running's Stop it is refused and writes no "Stopped a job".
+func TestReceiptStopRefusesAnEndedJob(t *testing.T) {
+	w, j := endedButNotDelivered(t)
+	n := receiptAgent()
+	n.worker = w
+	n.addReceipt("receipt E", j, true)
+	n.mu.Lock()
+	num := n.activity[0].receipt
+	n.mu.Unlock()
+	if num == 0 {
+		t.Fatal("the accepted receipt got no acceptance number")
+	}
+	if err := n.panelStop(receiptStopID(num)); err == nil || !strings.Contains(err.Error(), "already ended") {
+		t.Fatalf("a receipt's Stop of an ended job: %v", err)
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for _, a := range n.activity {
+		if a.Text == "Stopped a job" {
+			t.Fatalf("an ended job's receipt Stop was recorded: %+v", n.activity)
+		}
+	}
+}

@@ -566,3 +566,17 @@ func TestJobStdinAndSandbox(t *testing.T) {
 		}
 	}
 }
+
+// A command id is what bot.command@1 allows: 1 to 64 characters, here also valid UTF-8 without control characters.
+func TestValidCommandID(t *testing.T) {
+	for _, id := range []string{"x", "cmd_01J8Z4F…", "mrl_0123456789abcdef0123456789abcdef", "op:1.a-b", strings.Repeat("é", MaxCommandID)} {
+		if !ValidCommandID(id) {
+			t.Errorf("%q refused", id)
+		}
+	}
+	for _, id := range []string{"", strings.Repeat("x", MaxCommandID+1), "a\nb", "a\x00", "\x7f", "a\u0085", "\xff"} {
+		if ValidCommandID(id) {
+			t.Errorf("%q accepted", id)
+		}
+	}
+}

@@ -60,6 +60,29 @@ type Response struct {
 	Data  json.RawMessage `json:"data,omitempty"`
 }
 
+// AccessTimeout bounds what the running Link spends on OpenVibe.Network for one `access` request (it may make two
+// reads, such as the machines and the grants for `mesh preview`). AccessCallTimeout is how long a caller waits for
+// that answer: longer than the socket keeps the request open (deadline), which is longer than AccessTimeout, so a
+// slow but valid reply from Network still reaches the caller.
+const (
+	AccessTimeout     = 15 * time.Second
+	AccessCallTimeout = 20 * time.Second
+)
+
+// deadline is how long the socket keeps one request open: 5 s for the local commands, AccessTimeout and a margin for
+// an access request (Network answers it), and the MCP tools' 120 s wait and a margin.
+func deadline(cmd string) time.Duration {
+	switch cmd {
+	case CmdMCP:
+		// agent_ask may wait for a remote agent's reply. The socket is local and the MCP server still caps that wait
+		// at 120 seconds.
+		return 123 * time.Second
+	case CmdAccess:
+		return AccessTimeout + 3*time.Second
+	}
+	return 5 * time.Second
+}
+
 // Handler answers one request.
 type Handler func(Request) Response
 
@@ -96,16 +119,14 @@ func Serve(ctx context.Context, path string, h Handler) error {
 		}
 		go func(c net.Conn) {
 			defer c.Close()
-			_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+			_ = c.SetDeadline(time.Now().Add(deadline("")))
 			var req Request
 			if err := json.NewDecoder(c).Decode(&req); err != nil {
 				_ = json.NewEncoder(c).Encode(Response{Error: "bad request"})
 				return
 			}
-			if req.Cmd == CmdMCP {
-				// agent_ask may wait for a remote agent's reply. The socket is local and
-				// the MCP server still caps that wait at 120 seconds.
-				_ = c.SetDeadline(time.Now().Add(123 * time.Second))
+			if d := deadline(req.Cmd); d != deadline("") {
+				_ = c.SetDeadline(time.Now().Add(d))
 			}
 			_ = json.NewEncoder(c).Encode(h(req))
 		}(c)
