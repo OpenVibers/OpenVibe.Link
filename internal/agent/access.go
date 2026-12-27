@@ -14,6 +14,7 @@ import (
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/access"
 	"github.com/OpenVibers/OpenVibe.Link/internal/localctl"
+	"github.com/OpenVibers/OpenVibe.Link/internal/mesh"
 	"github.com/OpenVibers/OpenVibe.Link/internal/mono"
 	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
 	"github.com/OpenVibers/OpenVibe.Link/internal/send"
@@ -421,6 +422,12 @@ func (n *Agent) machineUse(raw json.RawMessage) localctl.Response {
 			return localctl.Response{Error: "a computer action must be a JSON object"}
 		}
 	}
+	if args.Scope == "worker" && (args.Action == "cancel" || args.Action == "status") {
+		// Refused here, before Network is asked for a grant token, as the target refuses it.
+		if _, err := workerJobRef(args.Data); err != nil {
+			return localctl.Response{Error: err.Error()}
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	grants, err := n.accessClient.Grants(ctx)
 	cancel()
@@ -621,6 +628,26 @@ func computerRank(level string) int {
 	return -1
 }
 
+// workerJobRef reads the data of a worker cancel or status: exactly {"id":"job_…"}. Any other field, a key spelled
+// another way ("ID" would match a Go struct tag) or a value that is not a string is refused rather than ignored, so
+// the sender never believes an option it added was used.
+func workerJobRef(data json.RawMessage) (string, error) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(data, &fields) != nil || fields == nil {
+		return "", errors.New("invalid job id")
+	}
+	for name := range fields {
+		if name != "id" {
+			return "", errors.New(`worker cancel and status take only {"id"}`)
+		}
+	}
+	var id string
+	if json.Unmarshal(fields["id"], &id) != nil || !protocol.ValidJobID(id) {
+		return "", errors.New("invalid job id")
+	}
+	return id, nil
+}
+
 func validRelayAction(scope, action string) bool {
 	return access.ValidAction(scope, action)
 }
@@ -781,26 +808,24 @@ func (n *Agent) dispatchRelay(session *machineRelay, scope string, request relay
 		return true, map[string]any{"id": id}, err
 	case "worker":
 		if request.Action == "cancel" || request.Action == "status" {
-			var body struct {
-				ID string `json:"id"`
-			}
-			if json.Unmarshal(request.Data, &body) != nil || !protocol.ValidJobID(body.ID) {
-				return true, nil, errors.New("invalid job id")
+			id, err := workerJobRef(request.Data)
+			if err != nil {
+				return true, nil, err
 			}
 			n.mu.Lock()
-			owner := n.remoteJobs[body.ID]
+			owner := n.remoteJobs[id]
 			n.mu.Unlock()
 			if owner != session.Peer {
 				return true, nil, errors.New("job is not owned by this machine")
 			}
 			if request.Action == "status" {
-				result, ok := n.jobs.answer(body.ID)
+				result, ok := n.jobs.answer(id)
 				if !ok {
 					return true, nil, errors.New("job not found")
 				}
 				return true, result, nil
 			}
-			n.jobCancel(protocol.JobCancel{ID: body.ID})
+			n.jobCancel(protocol.JobCancel{ID: id})
 			return true, map[string]any{"cancelled": true}, nil
 		}
 		var job protocol.Job
@@ -1280,7 +1305,7 @@ func (n *Agent) accessControl(action string, raw json.RawMessage) localctl.Respo
 	if n.accessClient == nil {
 		return localctl.Response{Error: "pair this machine through OpenVibe.Network first"}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), localctl.AccessTimeout)
 	defer cancel()
 	var args struct {
 		Machine  string   `json:"machine"`
@@ -1305,6 +1330,34 @@ func (n *Agent) accessControl(action string, raw json.RawMessage) localctl.Respo
 		}
 		if err == nil {
 			return responseJSON(map[string]any{"requests": publicJSON(requests), "grants": publicJSON(grants)})
+		}
+	case "machines":
+		// `mesh preview` reads the owner's other machines and the grants between them and this one. Decoding into
+		// mesh.Directory keeps only id, name, online and the grant fields: no key, address or token goes on.
+		var machines, grants json.RawMessage
+		machines, err = n.accessClient.Machines(ctx)
+		if err == nil {
+			grants, err = n.accessClient.Grants(ctx)
+		}
+		if err == nil {
+			// Both lists must be there: an answer without one (an empty body, `{}`, `null`) is not "none", and a
+			// preview built on it would say that nothing connects this machine when Network did not say.
+			var listed struct {
+				Machines *[]mesh.Machine `json:"machines"`
+			}
+			var held struct {
+				Grants *[]mesh.Grant `json:"grants"`
+			}
+			if json.Unmarshal(machines, &listed) != nil || json.Unmarshal(grants, &held) != nil || listed.Machines == nil || held.Grants == nil {
+				return localctl.Response{Error: "Network returned an invalid machine list"}
+			}
+			// Network lists at most mesh.GrantListCap grants, the newest first and revoked ones too, with no next page:
+			// at the cap an older current grant may be left out, so the reply says the list may be incomplete.
+			dir := mesh.Directory{Machines: *listed.Machines, Grants: *held.Grants, GrantsIncomplete: len(*held.Grants) >= mesh.GrantListCap}
+			if n.opt.Creds != nil {
+				dir.Self = n.opt.Creds.Principal
+			}
+			return responseJSON(dir)
 		}
 	case "approve", "deny":
 		data, err = n.accessClient.Answer(ctx, args.ID, action == "approve", args.Scopes, args.Duration)
