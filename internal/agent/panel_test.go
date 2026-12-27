@@ -646,3 +646,42 @@ func TestPanelShowsTheAgentsBrowserAndWhoHasIt(t *testing.T) {
 		t.Fatalf("take over with no computer plugin: %v", err)
 	}
 }
+
+func TestVoiceStatusShowsCallWordOrPausedByStop(t *testing.T) {
+	ready := PluginStatus{Name: "local-speech", State: plugins.StateReady, Capabilities: map[string]any{"voice": map[string]any{}}}
+	faulted := ready
+	faulted.State = plugins.StateFaulted
+	other := PluginStatus{Name: "voice", State: plugins.StateReady}
+	for _, tc := range []struct {
+		name               string
+		known, on, stopped bool
+		word               string
+		pp                 []PluginStatus
+		want               string
+	}{
+		{"unknown even if previously enabled", false, true, false, "old", []PluginStatus{ready}, "unavailable"},
+		{"disabled", true, false, false, "old", []PluginStatus{ready}, "off"},
+		{"disabled even under stop", true, false, true, "old", []PluginStatus{ready}, "off"},
+		{"paused even before driver ready", true, true, true, "old", nil, "paused by stop"},
+		{"no plugin", true, true, false, "hey desk", nil, "not ready"},
+		{"not a voice capability", true, true, false, "hey desk", []PluginStatus{other}, "not ready"},
+		{"faulted plugin", true, true, false, "hey desk", []PluginStatus{faulted}, "not ready"},
+		{"custom call word", true, true, false, "hey desk", []PluginStatus{ready}, "set to listen for “hey desk”"},
+		{"default call word", true, true, false, "", []PluginStatus{ready}, "set to listen for “hey vibe”"},
+		{"control character", true, true, false, "test\nword", []PluginStatus{ready}, `set to listen for “test\u000aword”`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := localVoiceLabel(tc.known, tc.on, tc.word, tc.stopped, tc.pp); got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+	n := panelTestNode(t, config.HomePaths(t.TempDir()))
+	n.voiceStatusKnown, n.voiceOn = true, true
+	if got := n.panelState().Machine.Voice; got != "not ready" {
+		t.Fatalf("panel voice = %q", got)
+	}
+	if got := n.Status().Voice; got != "not ready" {
+		t.Fatalf("local status voice = %q", got)
+	}
+}

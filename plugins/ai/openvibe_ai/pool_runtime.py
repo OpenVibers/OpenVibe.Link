@@ -5,8 +5,10 @@ Every machine runs a PoolRuntime. A member opens the private link (pool.Tunnel) 
 the head says RUN and keeps calling, runs `rpc-server` inside its own network namespace. The head asks every member's
 status each half second, pauses the whole pool when any member is busy (idle-only), stopped (the kill switch) or
 unreachable, measures every link before it starts, and runs `llama-server --rpc` in its own namespace with the members
-reached only through the authenticated link. Leaving (a removal, a sign-out, another owner, a revoked pool) closes the
-link and deletes the key; a plain close (the Link stopping) keeps the key for the next start.
+reached only through the authenticated link. Both engines run below the person's own programs, as a served model does
+(serve.YIELD_NICE, their session group too), so someone at a member or the head keeps working. Leaving (a removal, a
+sign-out, another owner, a revoked pool) closes the link and deletes the key; a plain close (the Link stopping) keeps the
+key for the next start.
 """
 import http.client
 import ipaddress
@@ -23,6 +25,7 @@ import time
 import urllib.error
 import urllib.parse
 from .pool import Identity, Tunnel, fit_table, probe, relay, validate_pool
+from .serve import GROUP_TRIES, nice_scope, priority, yield_group, yielding
 
 
 BWRAP = 'bwrap'
@@ -120,20 +123,47 @@ class Namespace:
             raise RuntimeError(ISOLATION_HELP)
         cfg = dict(cfg, host_namespace=os.readlink('/proc/self/ns/net'))
         self.sockets = [Path(cfg[key]) for key in ('rpc_socket', 'api_socket') if cfg.get(key)]
-        self.process = subprocess.Popen(_guard(method) + namespace_prefix(method) +
-                                        [sys.executable, '-m', 'openvibe_ai.pool_worker'],
+        # Under nice(1), so the namespace, the worker and the engine it starts (rpc-server or llama-server) all inherit
+        # the served models' lower priority (AW-03); its own session's autogroup is lowered too.
+        self.process = subprocess.Popen(yielding(_guard(method) + namespace_prefix(method) +
+                                                 [sys.executable, '-m', 'openvibe_ai.pool_worker']),
                                         env=_worker_environment(),
                                         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                         start_new_session=True)
+        self.closing, self.group_lock, self.regrouping = threading.Event(), threading.Lock(), None
+        grouped = yield_group(self.process.pid)
         self.process.stdin.write((json.dumps(cfg) + '\n').encode())
         self.process.stdin.close()
         time.sleep(.15)
+        if not grouped:
+            # The kernel takes one autogroup change per 0.1 s from the whole machine: another start just now got it.
+            grouped = yield_group(self.process.pid)
         if self.process.poll() is not None:
             # The probe chose a working method, so this is the worker or the engine, not a licence to use the host
             # network. (A machine with neither method never reaches here: it gets ISOLATION_HELP above.)
             raise RuntimeError('pool isolation failed; no host-network fallback')
+        if not grouped:
+            # Lost at both tries (more starts at once): the engine runs as long as the pool does, so keep trying while
+            # it runs, as a served model does, or it keeps the person's group priority while its own nice says 10.
+            self.regrouping = threading.Thread(target=self._regroup, name='pool engine group', daemon=True)
+            self.regrouping.start()
+
+    def _regroup(self):
+        for _ in range(GROUP_TRIES):
+            if self.closing.wait(.5):
+                return
+            with self.group_lock:
+                # close() sets closing and then takes this lock before it signals or reaps the engine: the pid is still
+                # its own here.
+                if self.closing.is_set() or self.process.poll() is not None or yield_group(self.process.pid):
+                    return
 
     def close(self):
+        self.closing.set()
+        with self.group_lock:
+            pass   # a try under way has finished; none starts after this
+        if self.regrouping is not None and self.regrouping is not threading.current_thread():
+            self.regrouping.join()
         if self.process.poll() is None:
             # This process group belongs exclusively to this namespace worker.
             os.killpg(self.process.pid, signal.SIGTERM)
@@ -376,6 +406,24 @@ class PoolRuntime:
         if process is None or process.poll() is not None:
             return set()
         return _tree(process.pid)
+
+    def engine_priority(self):
+        """How this machine's pool engine runs beside the person's programs, read from the system while it runs (AW-03):
+        ``nice``, the least lowered of the namespace and everything under it, and ``nice_scope`` (serve.nice_scope).
+        Empty when no engine runs, while the pool is paused or stopped, or when nothing could be read: never the value
+        asked for. Paused counts even with an engine still alive: the head keeps its llama-server while a member's
+        rpc-server is not ready (tick), and a paused pool claims no priority (docs/ai.md)."""
+        if self.paused or self.stopped.is_set():
+            return {}
+        process = getattr(self.worker, 'process', None)
+        if process is None or process.poll() is not None:
+            return {}
+        nices = [n for n in (priority(pid) for pid in _tree(process.pid)) if n is not None]
+        scope = nice_scope(process.pid) if nices else None
+        if not nices or self.paused or self.stopped.is_set():
+            # Paused while it was being read (a tick or the kill switch on another thread): the reading is not reported.
+            return {}
+        return {'nice': min(nices), **({'nice_scope': scope} if scope else {})}
 
     def opener(self, request, timeout=30):
         if self.paused or self.stopped.is_set() or self.machine != self.doc['head']:

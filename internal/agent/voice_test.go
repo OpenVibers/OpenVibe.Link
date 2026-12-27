@@ -100,6 +100,9 @@ func TestVoiceStopAndSwitchAreTruthful(t *testing.T) {
 		t.Fatal(err)
 	}
 	waiting := f.Msg.(protocol.VoiceAsk)
+	if got := e.node.Status().Voice; got != "set to listen for “hey desk”" {
+		t.Fatalf("local voice status = %q", got)
+	}
 	noAsk := func(why string) {
 		t.Helper()
 		if f, err := e.conn.Expect(protocol.TypeVoiceAsk, 700*time.Millisecond, nil); err == nil {
@@ -110,6 +113,9 @@ func TestVoiceStopAndSwitchAreTruthful(t *testing.T) {
 	// The person stops the machine: nothing heard goes, a question already on its way does not, the late answer is quiet.
 	e.ctl("stop")
 	e.expectEstopState(true, true)
+	if got := e.node.Status().Voice; got != "paused by stop" {
+		t.Fatalf("local voice status = %q", got)
+	}
 	appendLine("hey desk are you still listening")
 	noAsk("stopped: the microphone")
 	e.node.voiceAsk("voice", map[string]any{"id": "va-inflight", "text": "heard just before the stop"})
@@ -145,6 +151,9 @@ func TestVoiceStopAndSwitchAreTruthful(t *testing.T) {
 			t.Fatal("the switch never reached the core")
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+	if got := e.node.Status().Voice; got != "off" {
+		t.Fatalf("local voice status = %q", got)
 	}
 	e.node.voiceAsk("voice", map[string]any{"id": "va-late", "text": "heard just before the switch"})
 	noAsk("switched off: a question on its way")

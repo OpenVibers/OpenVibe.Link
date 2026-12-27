@@ -313,6 +313,20 @@ llama.cpp's RPC has no authentication of its own, so the plugin never exposes it
   count), outside its hours, offline or stopped by its kill switch pauses the whole pool, and a member the head stops
   calling pauses itself after three seconds. The kill switch (an stop of any machine) holds the pool until
   its latch is cleared. Network marks the pool's offer not ready when any machine misses a renewal for ten seconds.
+- **You keep working (AW-03).** Between those checks the engine runs below your programs, as a served model does: the
+  namespace starts under `nice -n 10`, so `rpc-server`, `llama-server --rpc` and every process they make inherit it,
+  and its session group is lowered too. The same limit holds: a nice value counts only inside its CPU group. While
+  the engine runs, `ai.pool` carries `nice` (the least lowered of the namespace and everything under it, read from the
+  system) and `nice_scope` (`machine` or `cgroup`, as under `serve`); neither key appears while it is paused or when
+  it cannot be read. Measured by `plugins/ai/tests/test_pool_attended.py`: a member's real namespace runs a throwaway
+  `rpc-server` with 4 busy workers, sharing one core with your own CPU work.
+
+  | Platform | Where | You got, beside one engine worker | Without this change |
+  |---|---|---|---|
+  | Linux x86_64 (Intel i7-10750H, 12 threads, kernel 7.0), bubblewrap, 2026-12-24 | a test run already at nice 15 beside other work (the engine held at 19), one CPU group for both | 38% of the shared core vs 16% (2.4×) | 20% vs 20% (1.0×) |
+
+  Only the platform above was measured. Under the installed service (a CPU group of its own, `nice_scope: cgroup`) the
+  nice does not put the engine below your desktop, as the second row of the `serve` table measured.
 
 ### Setting one up
 
