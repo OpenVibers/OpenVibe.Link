@@ -213,17 +213,6 @@ class FramesTest(FromOne):
             self.assertGreater(fresh["seq"], seq)
             self.assertEqual(f.aimed("desk-a", fresh["seq"]), sizes[-1])
 
-    def test_withdrawn_ticket_restores_the_one_before(self):
-        f = frames.Frames()
-        a = f.life("desk-a")
-        b = f.life("desk-a")
-        f.withdraw("desk-a", a)   # not the newest: nothing changes
-        self.assertTrue(f.wanted("desk-a", b))
-        f.withdraw("desk-a", b)
-        self.assertTrue(f.wanted("desk-a", a))
-        f.withdraw("desk-b", a)   # no such desk: no record is made
-        self.assertNotIn("desk-b", f.last)
-
     def test_another_size_or_format_of_the_same_picture_is_not_fresh(self):
         # Review of 8d62a7f: the counter followed the bytes, so the same page asked at another max_width, re-encoded at
         # another quality or sent as PNG counted as a new picture.
@@ -400,6 +389,36 @@ class DeskScreenFramesTest(FromOne):
             self.assertEqual(answer["op"], "ack", answer)
             self.assertEqual(take.call_count, 1)
             self.assertEqual(take.call_args.args[1], 320)
+            self.assertEqual(self.plugin.running, 0)
+
+    def test_failed_admission_never_becomes_current(self):
+        # Review of 220a0902: B's ticket was issued before its worker started, so A's worker running in
+        # that moment saw B as the newest look and expired for good, though B was then refused.
+        self.boot("trusted")
+        self.assertEqual(reply(self.out, self.cmd("desk", {"action": "start"}))["op"], "ack")
+        pending, interim = [], []
+
+        def start(thread):
+            if pending:
+                # A's worker runs while B is being started; B is not yet accepted.
+                seen = self.plugin.desk_frames.last["private"]
+                interim.append(seen.asked)
+                pending.pop().run()
+                raise RuntimeError("can't start new thread")
+            pending.append(thread)
+
+        with mock.patch.object(threading.Thread, "start", start), \
+             mock.patch.object(self.plugin, "_screen", return_value=shot(b"fixture")) as take:
+            a = self.cmd("screen", {"desk": "private", "max_width": 320})
+            b = self.cmd("screen", {"desk": "private", "max_width": 640})
+            self.assertEqual(interim, [1], "B's admission was visible before it was accepted")
+            answer = reply(self.out, a)
+            self.assertEqual(answer["op"], "ack", answer)
+            self.assertEqual(take.call_count, 1)
+            self.assertEqual(take.call_args.args[1], 320)
+            failed = reply(self.out, b)
+            self.assertEqual((failed["op"], failed["fault_code"]), ("nack", "not_ready"))
+            self.assertEqual(self.plugin.desk_frames.last["private"].asked, 1, "B left no admission behind")
             self.assertEqual(self.plugin.running, 0)
 
     def test_a_browser_desk_says_white_then_fresh_content(self):

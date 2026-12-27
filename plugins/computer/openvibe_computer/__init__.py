@@ -2725,15 +2725,14 @@ class Computer(Plugin):
         raise Deferred()
 
     def _start_desk_still(self, cmd, desk, take):
-        # The request itself is demand. No timer, waiter or retained picture is
-        # needed. Issue its ticket only once it has a real bounded worker slot.
+        # The request itself is demand. No timer, waiter or retained picture is needed. Its ticket is
+        # issued only once its worker is running: a look refused before that never was the newest, not
+        # even for a moment, so the look before it (perhaps being taken right then) is never expired by it.
         ticket = None
 
         def admit():
             nonlocal ticket
             ticket = self.desk_frames.life(desk)
-            # A worker that never starts must not displace the look before it.
-            return lambda: self.desk_frames.withdraw(desk, ticket)
 
         def read():
             if not self.desk_frames.wanted(desk, ticket):
@@ -2745,16 +2744,24 @@ class Computer(Plugin):
         except Fault:
             raise
         except Exception as e:
-            # Nothing ran and the earlier look is current again: refuse like a busy
-            # slot, not as a handler error, whose stop would fence that look too.
+            # Nothing ran and no ticket was issued: refuse like a busy slot, not as a handler
+            # error, whose stop would fence the earlier look too.
             raise Fault("not_ready", "could not start a worker for this desk picture: %s" % e)
         raise Deferred()
 
     def _thread(self, cid, run, on_admit=None):
+        """Run ``run`` on a worker in one of the MAX_RUNNING slots. ``on_admit`` runs only after the worker has
+        started, and the worker waits for it: what it records is never seen for a worker that did not start."""
         self._reserve()   # raises not_ready to the caller before anything is started
+        go = threading.Event() if on_admit is not None else None
+        dropped = []
 
         def work():
             try:
+                if go is not None:
+                    go.wait()
+                    if dropped:
+                        return   # its admission failed: the caller answers it
                 self.complete(cid, run())
             except Fault as f:
                 self.fail(cid, f.code, f.message)
@@ -2763,18 +2770,19 @@ class Computer(Plugin):
             finally:
                 self._release()
 
-        undo = None
         try:
-            if on_admit is not None:
-                undo = on_admit()
             threading.Thread(target=work, name="computer-%s" % cid, daemon=True).start()
         except Exception:
-            try:
-                if undo is not None:
-                    undo()
-            finally:
-                self._release()
+            self._release()
             raise
+        if go is not None:
+            try:
+                on_admit()
+            except Exception:
+                dropped.append(True)   # the worker gives its slot back
+                raise
+            finally:
+                go.set()
 
     # ---- exec ------------------------------------------------------------------------------------------------------
     def _exec_summary(self, argv, cwd, stdin, desk, detached=False):

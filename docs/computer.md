@@ -568,8 +568,8 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   screen's `screen` answer is unchanged.
   A selected desk's still is pulled by a request, not by a timer. If another admitted look replaces one before it
   starts, or the desk ends, the older look expires without taking a picture. A busy refusal cannot displace a look
-  already admitted, and neither can a look whose worker fails to start: it is refused `not_ready` and the look before
-  it stays current. The machine's existing two worker slots still bound in-flight work; a picture already being taken
+  already admitted, and neither can a look whose worker fails to start: a look is admitted only once its worker is
+  running, so one refused `not_ready` never was the newest, not even for a moment, and the look before it is taken. The machine's existing two worker slots still bound in-flight work; a picture already being taken
   is not interrupted. When too many sizes may be stale under one number, or a size handed out under it has dropped
   out of the four it remembers, none is safe to aim at after a picture that cannot be compared, until a known change.
 - **Input aimed at a picture** (plan item 170). An `input` with `x`, `y` on a desk may name the `seq` of the picture

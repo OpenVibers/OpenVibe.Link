@@ -183,13 +183,6 @@ class Frames:
             seen = self.last.get(desk)
             return seen is not None and ticket == (seen.life, seen.asked)
 
-    def withdraw(self, desk, ticket):
-        """A look admitted by ``life`` that never started: the one admitted before it is the newest again."""
-        with self.mu:
-            seen = self.last.get(desk)
-            if seen is not None and ticket == (seen.life, seen.asked):
-                seen.asked -= 1
-
     def note(self, desk, shot, life=None):
         """Add ``frame`` to a picture answer ({content_b64, ...}) of a desk and return it.
 
