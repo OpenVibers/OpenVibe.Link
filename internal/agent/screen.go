@@ -87,7 +87,8 @@ type screenValue struct {
 	PublishKey string `json:"publish_key"`
 	Seconds    *int   `json:"seconds"`
 	FPS        *int   `json:"fps"`
-	// Desk is the desk the live screen shows (private or desk-<name>; main or empty: the person's own screen).
+	// Desk is the desk the live screen shows (private or desk-<name>; main or empty: the person's own screen). On take
+	// and give it names the desk the person takes over from that live screen, or gives back.
 	Desk string `json:"desk"`
 }
 
@@ -172,7 +173,68 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 	}
 	p := n.mgr.Route(protocol.KindScreenStream, c.Target, "")
 	switch v.Action {
+	case "take", "give":
+		// The person takes over the desk their live screen shows, or gives it back. Only the owner's live screen sends
+		// screen_stream through Bot, so no agent can give itself a desk back; another machine's grant (relayed, role
+		// machine) never can either. Taking over only takes from the agent, so a latched stop does not refuse it.
+		if c.Operator != nil && c.Operator.Role == "machine" {
+			nack(protocol.FaultNotAllowed, "only the person's own live screen takes over a desk or gives it back")
+			return
+		}
+		if v.Desk == "" || v.Desk == "main" {
+			nack(protocol.FaultBadValue, "take and give name the desk the live screen shows (private or desk-<name>)")
+			return
+		}
+		if p == nil {
+			nack(protocol.FaultUnsupported, "no driver on this device has desks (the computer plugin is off)")
+			return
+		}
+		body, _ := json.Marshal(map[string]string{"action": v.Action, "desk": v.Desk})
+		wait := p.Begin(n.ctx, c.ID, protocol.KindScreenStream, body, 5000)
+		go func() {
+			r := wait()
+			var msg protocol.Message = protocol.Nack{ID: c.ID, FaultCode: r.FaultCode, Message: r.Message}
+			if r.OK {
+				msg = protocol.AckData{ID: c.ID, LatencyMS: mono.Since(received).Milliseconds(), Data: r.Data}
+			}
+			n.dedup.Complete(entry, msg)
+			n.send(msg)
+		}()
+		return
 	case "stop":
+		if c.Operator != nil && c.Operator.Role == "machine" && p != nil {
+			// Another machine's grant: the plugin first says no desk is held from this live screen (and ends its
+			// capture in the same step), then the core stops publishing. Its refusal, or no answer, stops nothing: the
+			// person's hold ends with that live screen. It ends only the live screen that ran when it came: one the
+			// person started while the plugin answered is not its to end.
+			// A start whose answer has not come yet is superseded as by any stop: if the plugin agrees, it ended that
+			// capture too; if it refuses, the start is still not published (it raced with a stop).
+			n.screen.startMu.Lock()
+			n.screen.gen++
+			n.screen.mu.Lock()
+			was := n.screen.cur
+			n.screen.mu.Unlock()
+			wait := p.Begin(n.ctx, c.ID, protocol.KindScreenStream, json.RawMessage(`{"action":"stop","by":"machine"}`), 5000)
+			n.screen.startMu.Unlock()
+			go func() {
+				r := wait()
+				var msg protocol.Message = protocol.Nack{ID: c.ID, FaultCode: r.FaultCode, Message: r.Message}
+				if r.OK {
+					stopped := false
+					if was != nil {
+						n.screen.mu.Lock()
+						stopped = n.screen.cur == was
+						n.screen.mu.Unlock()
+						n.endScreen(was, "stopped")
+					}
+					data, _ := json.Marshal(map[string]any{"streaming": false, "stopped": stopped})
+					msg = protocol.AckData{ID: c.ID, LatencyMS: mono.Since(received).Milliseconds(), Data: data}
+				}
+				n.dedup.Complete(entry, msg)
+				n.send(msg)
+			}()
+			return
+		}
 		// A start whose answer has not come yet is superseded: it is not published when it does come.
 		n.screen.startMu.Lock()
 		n.screen.gen++
@@ -199,7 +261,7 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 		return
 	case "start":
 	default:
-		nack(protocol.FaultBadValue, "action is start or stop")
+		nack(protocol.FaultBadValue, "action is start, stop, take or give")
 		return
 	}
 	st := n.latch.State()
@@ -235,6 +297,9 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 	start := map[string]any{"action": "start", "seconds": seconds, "fps": fps}
 	if v.Desk != "" && v.Desk != "main" {
 		start["desk"] = v.Desk
+	}
+	if c.Operator != nil && c.Operator.Role == "machine" {
+		start["by"] = "machine" // it never replaces a live screen the person took a desk over from
 	}
 	toPlugin, _ := json.Marshal(start)
 	n.screen.startMu.Lock()

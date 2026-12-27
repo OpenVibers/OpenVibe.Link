@@ -187,7 +187,7 @@ func TestDetailsTransportAndPolicy(t *testing.T) {
 	all := everyDetail(t)
 	policy := func(key string) string { return strings.Join(all[key].Policy, " | ") }
 	for key, want := range map[string][]string{
-		"screen screen_stream": {"allow_screen_stream", "no level check", "observe included", "whip_url", "replaces the one running, the owner's own included", "stop ends whichever"},
+		"screen screen_stream": {"allow_screen_stream", "no level check", "observe included", "whip_url", "replaces the one running, the owner's own included", "except one the person took a desk over from", "stop ends whichever"},
 		"desk desk.stream":     {"allow_desk_stream", "allow_screen_stream", "no level check", "observe included", "public", "OpenVibe.Live", "stop, status and curtain"},
 		"desk desk":            {"status and list read", "start and stop need the target's desks (allow_desk) and act"},
 		"send offer":           {fmt.Sprintf("LAN for %d seconds", int(access.SendLANWait/time.Second)), "Link Send"},

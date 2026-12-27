@@ -441,11 +441,12 @@ var details = map[string]map[string]Detail{
 			Policy: []string{
 				"the target's screen switch must be on, for stop too",
 				"start: the target's live screen (allow_screen_stream) must be on and a capture tool present; " + stopPolicy,
-				"start streams the desk named: main (the default) is the target's own screen, its owner's; private or desk-<name> is that desk only, never the owner's screen, and needs the target's desks (allow_desk) and the desk running: a desk that does not run is refused (not_ready)",
+				"start streams the desk named: main (the default) is the target's own screen, its owner's; private or desk-<name> is that desk only, never the main screen instead, and needs the target's desks (allow_desk) and the desk running: a desk that does not run is refused (not_ready)",
 				"start that names a desk other than main: the caller's Link first asks the target whether it streams the desk named and sends the start only on its yes; a target that does not say so (an older Link drops the desk and would stream its owner's own screen) is refused before anything starts",
+				"take and give (the person taking a desk over from its live screen) are not machine_use actions: the target refuses them from another machine's grant",
 				"start has no level check: it runs at every level, observe included, without asking the target's owner; the target shows a desktop notice that its screen is live when its notices are on",
 				"start publishes to whip_url, which must be https: the target does not check whose endpoint it is",
-				"one screen stream at a time: a start replaces the one running, the owner's own included",
+				"one screen stream at a time: a start replaces the one running, the owner's own included, except one the person took a desk over from: then start and stop are refused (not_allowed) until they give it back or end it",
 				"stop ends whichever screen stream runs, at every level and while stopped",
 				"a desk host for other people refuses it",
 			},
@@ -597,6 +598,7 @@ var details = map[string]map[string]Detail{
 			Policy: []string{
 				"the target's input switch must be on, and its computer plugin must allow input",
 				"it acts: " + actingPolicy + "; " + stopPolicy,
+				"on a desk the person took over from its live screen it is refused (not_ready) until they give it back, one sent before they took it over included",
 			},
 			Limits: []string{computerWindow, computerAnswer},
 			Kept:   kept(answerCache, actingLog),

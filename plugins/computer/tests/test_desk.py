@@ -469,7 +469,8 @@ class DeskPluginTest(unittest.TestCase):
             ("desk", {"action": "stop", "desk": "desk-a", "force": True}, "force"),
             ("desk", {"action": "status", "programs": ["xterm"]}, "programs"),
             ("screen_stream", {"action": "start", "secconds": 60}, "secconds"),
-            ("screen_stream", {"action": "stop", "sid": "s1"}, "sid"),
+            ("screen_stream", {"action": "stop", "stream": "s1"}, "stream"),
+            ("screen_stream", {"action": "take", "desk": "desk-a", "force": True}, "force"),
             ("desk.stream", {"action": "start", "desk": "desk-a", "sid": "cast-a", "allow_site": ["https://a.example"]}, "allow_site"),
             ("desk.stream", {"action": "curtain", "up": True, "sid": "cast-a", "password": "s3cret"}, "password"),
         ]
@@ -487,11 +488,17 @@ class DeskPluginTest(unittest.TestCase):
 
         # Every field they read still gets through: bot.command@1's desk (pinned from OpenVibe.Contracts,
         # contracts/bot/command.v1.json) and exactly what the core sends for screen_stream and desk.stream, the sid
-        # of the stream it registered included (internal/agent/screen.go and stream.go).
+        # of the stream it registered or did not publish and a grant's "by" included (internal/agent/screen.go and
+        # stream.go).
         sent = [
             ("desk", {"action": None, "desk": None, "kind": None, "width": None, "height": None, "profile": None}),
             ("screen_stream", {"action": "start", "seconds": 600, "fps": 2}),
+            ("screen_stream", {"action": "start", "seconds": 600, "fps": 2, "desk": "desk-a", "by": "machine"}),
             ("screen_stream", {"action": "stop"}),
+            ("screen_stream", {"action": "stop", "sid": "s1"}),   # the capture of a start it did not publish
+            ("screen_stream", {"action": "stop", "by": "machine"}),   # another machine's grant (plan item 22)
+            ("screen_stream", {"action": "take", "desk": "desk-a"}),
+            ("screen_stream", {"action": "give", "desk": "desk-a"}),
             ("desk.stream", {"action": "start", "desk": "desk-a", "allow_sites": [], "visibility": "private",
                              "title": "AI agent", "sid": "cast-a"}),
             ("desk.stream", {"action": "stop", "sid": "cast-a"}),
