@@ -25,7 +25,7 @@ import time
 import urllib.error
 import urllib.parse
 from .pool import Identity, Tunnel, fit_table, probe, relay, validate_pool
-from .serve import nice_scope, priority, yield_group, yielding
+from .serve import GROUP_TRIES, nice_scope, priority, yield_group, yielding
 
 
 BWRAP = 'bwrap'
@@ -130,19 +130,40 @@ class Namespace:
                                         env=_worker_environment(),
                                         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                         start_new_session=True)
+        self.closing, self.group_lock, self.regrouping = threading.Event(), threading.Lock(), None
         grouped = yield_group(self.process.pid)
         self.process.stdin.write((json.dumps(cfg) + '\n').encode())
         self.process.stdin.close()
         time.sleep(.15)
         if not grouped:
             # The kernel takes one autogroup change per 0.1 s from the whole machine: another start just now got it.
-            yield_group(self.process.pid)
+            grouped = yield_group(self.process.pid)
         if self.process.poll() is not None:
             # The probe chose a working method, so this is the worker or the engine, not a licence to use the host
             # network. (A machine with neither method never reaches here: it gets ISOLATION_HELP above.)
             raise RuntimeError('pool isolation failed; no host-network fallback')
+        if not grouped:
+            # Lost at both tries (more starts at once): the engine runs as long as the pool does, so keep trying while
+            # it runs, as a served model does, or it keeps the person's group priority while its own nice says 10.
+            self.regrouping = threading.Thread(target=self._regroup, name='pool engine group', daemon=True)
+            self.regrouping.start()
+
+    def _regroup(self):
+        for _ in range(GROUP_TRIES):
+            if self.closing.wait(.5):
+                return
+            with self.group_lock:
+                # close() sets closing and then takes this lock before it signals or reaps the engine: the pid is still
+                # its own here.
+                if self.closing.is_set() or self.process.poll() is not None or yield_group(self.process.pid):
+                    return
 
     def close(self):
+        self.closing.set()
+        with self.group_lock:
+            pass   # a try under way has finished; none starts after this
+        if self.regrouping is not None and self.regrouping is not threading.current_thread():
+            self.regrouping.join()
         if self.process.poll() is None:
             # This process group belongs exclusively to this namespace worker.
             os.killpg(self.process.pid, signal.SIGTERM)

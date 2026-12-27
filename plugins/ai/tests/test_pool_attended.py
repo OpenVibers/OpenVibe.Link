@@ -25,6 +25,7 @@ import socket
 import statistics
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -32,7 +33,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE.parent.parent / "sdk"))
-from openvibe_ai import Ai, serve  # noqa: E402
+from openvibe_ai import Ai, pool_runtime, serve  # noqa: E402
 from openvibe_ai.pool import Identity  # noqa: E402
 from openvibe_ai.pool_runtime import Namespace, PoolRuntime, isolation_method  # noqa: E402
 from test_attended import LOAD_S, MIN_RATIO, WINDOW_S, WORKERS, autogroup_nice, cpu_s, work  # noqa: E402
@@ -144,10 +145,10 @@ class PoolAttendedTest(unittest.TestCase):
         runtime.pause()
         self.assertNotIn("nice", plugin.describe(cfg)["ai"]["pool"], "a paused pool claims no nice")
 
-    @unittest.skipUnless(autogroup_nice(os.getpid()) is not None, "Linux's autogroup is off here")
-    def test_its_session_group_is_lowered_when_another_start_took_the_kernels_slot(self):
-        # The kernel takes one autogroup change per 0.1 s from the whole machine: a served model (or anything else)
-        # lowering its own group just before the pool's engine starts makes the engine's first try fail.
+    def contended_start(self, taken):
+        """A real Namespace whose first `taken` tries each lose the kernel's slot to another start just before them
+        (a served model's and its sibling's, or any other program). → (engine, the result of every try, an Event set
+        when one succeeds)"""
         root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, root, True)
         rpc = root / "rpc-server"
@@ -156,10 +157,47 @@ class PoolAttendedTest(unittest.TestCase):
         other = subprocess.Popen(["sleep", "30"], start_new_session=True)
         self.addCleanup(other.wait)
         self.addCleanup(other.kill)
-        self.assertTrue(serve.yield_group(other.pid), "the other start lowered its group")
+        real, tries, lowered = pool_runtime.yield_group, [], threading.Event()
+
+        def contended(pid):
+            if len(tries) < taken:
+                serve.yield_group(other.pid)   # another start, just before this try
+            tries.append(real(pid))
+            if tries[-1]:
+                lowered.set()
+            return tries[-1]
+        pool_runtime.yield_group = contended
+        self.addCleanup(setattr, pool_runtime, "yield_group", real)
         engine = Namespace({"role": "member", "rpc_binary": str(rpc), "rpc_port": 50052, "rpc_socket": str(root / "rpc.sock")})
         self.addCleanup(engine.close)
+        return engine, tries, lowered
+
+    @unittest.skipUnless(autogroup_nice(os.getpid()) is not None, "Linux's autogroup is off here")
+    def test_its_session_group_is_lowered_when_another_start_took_the_kernels_slot(self):
+        # The kernel takes one autogroup change per 0.1 s from the whole machine: a served model (or anything else)
+        # lowering its own group just before the pool's engine starts makes the engine's first try fail.
+        engine, tries, _ = self.contended_start(1)
+        self.assertEqual(tries[:2], [False, True], "the first try lost the slot, the start's own second try won it")
         self.assertGreaterEqual(autogroup_nice(engine.process.pid), serve.YIELD_NICE, "the engine's session group too")
+
+    @unittest.skipUnless(autogroup_nice(os.getpid()) is not None, "Linux's autogroup is off here")
+    def test_its_session_group_is_lowered_when_the_slot_was_taken_at_both_tries(self):
+        # The engine runs for as long as the pool does: it keeps trying, as a served model does, instead of keeping the
+        # person's group priority for its whole run while describe reports its lowered nice.
+        engine, tries, lowered = self.contended_start(2)
+        self.assertEqual(tries[:2], [False, False], "both of the start's tries lost the slot")
+        self.assertTrue(lowered.wait(5), "it tried again while the engine ran: %s" % tries)
+        self.assertGreaterEqual(autogroup_nice(engine.process.pid), serve.YIELD_NICE, "the engine's session group too")
+
+    @unittest.skipUnless(autogroup_nice(os.getpid()) is not None, "Linux's autogroup is off here")
+    def test_it_stops_trying_once_the_engine_is_closed(self):
+        engine, tries, _ = self.contended_start(10 ** 6)
+        self.assertEqual(tries[:2], [False, False], "both of the start's tries lost the slot")
+        self.assertTrue([t for t in threading.enumerate() if t.name == "pool engine group"],
+                        "it keeps trying while it runs")
+        engine.close()
+        self.assertFalse([t for t in threading.enumerate() if t.name == "pool engine group"],
+                         "nothing is left to write a group after the pool paused: %s" % tries)
 
 
 if __name__ == "__main__":
