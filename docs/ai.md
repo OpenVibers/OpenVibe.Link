@@ -173,6 +173,30 @@ openvibe.link/machines shows it when the offer is on.
 router as pending until the requester is charged; a volunteer (price 0) earns kudos instead, which never expire and
 buy queue priority and a bigger free limit, never cash. Cash payouts are a separate, later switch.
 
+## Three separate things: your use, sharing, the desktop
+
+Using your own models, sharing them with the network and letting an agent use the screen or browser are three
+different choices. Turning one on never turns on another. `status.capabilities.ai` reports each one apart, as
+`ai.uses`, with a plain sentence (`says`) a screen can show as it is. Describe is read once, when the plugin starts, so
+it holds only what the configuration fixes; what own use and sharing are doing now is in every telemetry, as `ai_own`
+and `ai_sharing`, and `ai.uses.own.states` / `ai.uses.sharing.states` give the sentence for each state:
+
+| key | `on` | states (telemetry) |
+|---|---|---|
+| `own` | `true` while the plugin is here | `ai_own`: `ready`, `busy` (every slot is answering now), `offline` (no server answered the last check; a request checks again and is refused if none answers, never sent elsewhere) |
+| `sharing` | `offer.enabled` only | `ai_sharing`: `off`, `ready`, `closed` (outside its hours), `paused` (the machine is in use), `offline`, `waiting` (a pool) |
+| `desktop` | always `false` | `separate` (in describe): this plugin never grants the screen, keyboard, files or browser; the computer plugin has its own permission |
+
+`own.where` says where your prompts may go, from every model server configured for them (the endpoint and every
+`extra_endpoints` server, answering or not: a request for a model not known yet reads them again and goes to the one that
+lists it; no name lookup) and the `speech` server below when one is set (it reads your finished answers), and the
+farthest counts. It is `this machine` (loopback) or `your network` (a private or
+link-local address, or a machine pool); a screen must not say "on this machine" unless it says `this machine`. No proxy
+is on the way: the model-server transport ignores `http_proxy`/`https_proxy` and refuses redirects, and a public address
+is refused before contact (below), so `elsewhere` is only the fallback for an address it cannot read. `own.models` are the models known when the plugin started; `sharing.models` are
+only the ones offered (empty while sharing is off). Every state comes from what was observed: a server that answered,
+replies running now, the clock and the busy check. Nothing in `ai.uses` is a switch: it changes nothing on the machine.
+
 ## Where your models answer
 
 Once "Let my AI use this computer's models" is on for the machine, on openvibe.link/machines:
@@ -197,7 +221,8 @@ When the machine is off or its model server is down, the request fails and says 
 - At most 200 messages of 64 KB each. A model the machine does not offer is refused (`bad_value`), and so is a request
   while another runs (`not_ready`).
 - When no model server answers, the command is `not_ready` and `describe` says `ai.ready: false`.
-- Its telemetry (Link v0.29.0) says whether a model is answering now (`ai_busy`). Once one has answered, it also gives
+- Its telemetry (Link v0.29.0) says whether a model is answering now (`ai_busy`), and what own use and sharing are doing
+  now (`ai_own`, `ai_sharing`, the states of `ai.uses` above). Once one has answered, it also gives
   how fast the last model answered here (`ai_model`, `ai_tokens_per_s`): the reply's tokens over the whole answer's
   time, averaged with the earlier answers, the latest counting most. openvibe.link/machines shows it beside the models.
   Only a current measurement is shown (ai plugin, AW-03): a speed goes after 15 minutes without a new answer, when its
@@ -227,6 +252,38 @@ as an external fallback. Discovery, chat and embeddings never follow a redirect 
 (a redirect is refused) while model/build downloads keep their separate provisioning transport. The whole config is
 validated before any setting or readiness changes, so a refused config leaves the accepted one in place. Turning on an
 own model never turns on the network offer, and the desktop/browser plugins have separate controls and permissions.
+
+**Read-aloud in your own voice (ai plugin 0.7.0, bot.command@1 1.2.0).** When you choose your own machine's voice
+for read-aloud, the words of one finished answer can be read by a speech server on this machine instead of OpenVibe's.
+It is off until you set it up, in the plugin's config:
+
+```json
+{ "speech": { "endpoint": "http://127.0.0.1:8880", "voices": ["af_heart", "bm_george"] } }
+```
+
+| key | default | meaning |
+|---|---|---|
+| `endpoint` | none (needed) | the speech server's OpenAI-compatible base (`/v1/audio/speech`), such as Kokoro-FastAPI, or Piper behind one; loopback, private or link-local only |
+| `voices` | none (needed) | the voices you offer, 1 to 64 ids the server has |
+| `model` | `kokoro` | the model name the server is asked for |
+| `format` | `mp3` | `mp3`, `wav` or `opus` (sent as `audio/mpeg`, `audio/wav`, `audio/ogg`) |
+| `timeout_s` | `60` | how long one reading may take (5 to 300) |
+
+`describe` then says `ai.speech: true`, lists `ai.voices`, and adds the speech model to `ai.models`. The speech model
+is never offered to the network, and a chat or embedding for it is refused. The speech server counts in
+`ai.uses.own.where`, so a speech server on another machine of your network makes it `your network`.
+
+`ai` `{"model", "input": text, "voice", "speed"?}` → `{model, voice, mime_type, audio}` (base64).
+
+- Only for the machine's owner: a request Bot does not name as from the owner, and any community request, is refused
+  (`not_allowed`).
+- 1 to 1000 characters; `speed` 0.5 to 2 (1 when missing); a voice or model the machine does not list is refused
+  (`bad_value`). Any other field is refused too, so the volume, which stays in the browser, is never sent.
+- It shares the model's slots: while another request runs it is `not_ready`, never queued.
+- More than 360 KB of sound is refused ("send fewer words"), because the answer must fit in the core's 512 KB. A
+  server that fails, or gives no sound, fails the reading and says why. It never answers with an empty reading.
+- If you turn read-aloud off or change it while a reading is being made, that reading is not sent.
+- The machine keeps neither the words nor the sound, listens to nothing, and plays nothing itself.
 
 ## Machine pools (Linux)
 

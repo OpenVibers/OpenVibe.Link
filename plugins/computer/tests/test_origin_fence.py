@@ -36,7 +36,8 @@ class OriginFenceTest(unittest.TestCase):
     def test_page_answer_caps_serialized_bytes_and_marks_the_cut(self):
         b = Browser("chromium", "/nonexistent")
         b._follow = lambda: None
-        b._eval = lambda _script: {"url": "https://example.org/", "title": "é" * 5000,
+        b.session = "S1"
+        b._eval = lambda _script, **kw: {"url": "https://example.org/", "title": "é" * 5000,
                                    "text": "é" * 20000, "truncated": False,
                                    "links": [{"text": "é" * 100, "href": "https://example.org/" + "x" * 3000}] * 60,
                                    "elements": ["e1 button " + "é" * 300] * 120}

@@ -71,6 +71,21 @@
         var nw = $('[data-lk-codes-new]');
         if (machine && machine.id) nw.href = 'https://openvibe.codes/?machine=' + encodeURIComponent(machine.id);
     }
+    // The roles the owner picked on the hub, each in one of five states said in words (the local settings win). When
+    // Link stops answering, the list stays as the last one it sent, every role unknown: nothing claims to be on.
+    var ROLE_STATE = { on: 'On here', configured: 'Set up, not ready', off: 'Off here', assigned: 'Not set up here', unknown: 'Unknown' };
+    var lastRoles = [];
+    function drawRoles(roles, lastKnown) {
+        lastRoles = roles;
+        $('[data-lk-roles]').replaceChildren.apply($('[data-lk-roles]'), roles.map(function (r) {
+            var state = lastKnown ? 'unknown' : ROLE_STATE[r.state] ? r.state : 'unknown';
+            var note = lastKnown ? 'Last known: Link is not answering' : r.note || '';
+            var li = el('li', state === 'on' ? 'is-on' : ''); li.setAttribute('data-state', state);
+            li.append(el('b', '', r.name || r.id), el('small', '', ROLE_STATE[state] + (note && note !== ROLE_STATE[state] ? ' · ' + note : '')));
+            return li;
+        }));
+        root.querySelector('[data-lk-sec="roles"]').hidden = roles.length === 0;
+    }
     function draw(s) {
         var m = s.machine || {};
         var running = Array.isArray(s.running) ? s.running : [];
@@ -116,6 +131,8 @@
         }));
         root.querySelector('[data-lk-sec="caps"]').hidden = caps.length === 0;
 
+        drawRoles(Array.isArray(s.roles) ? s.roles : [], false);
+
         var shares = Array.isArray(s.shares) ? s.shares : [];
         $('[data-lk-shares]').replaceChildren.apply($('[data-lk-shares]'), shares.map(function (sh) {
             var li = el('li'); var t = el('span'); t.append(el('b', '', 'Port ' + sh.port), el('small', '', sh.url || ''));
@@ -159,11 +176,18 @@
         root.setAttribute('data-state', 'down');
         $('[data-lk-status]').textContent = 'Not connected';
         $('[data-lk-down]').hidden = false;
+        drawRoles(lastRoles, true);
     }
     var timer = 0;
+    // Loads overlap (the 3 s tick, a tab coming back, every write): only an answer newer than the one shown is drawn,
+    // so an older snapshot that arrives late never puts back what the daemon has since changed.
+    var asked = 0, shown = 0;
     function load() {
+        var n = ++asked;
         return fetch('/panel/api/state', { credentials: 'same-origin', headers: { 'X-Link-Panel': token } })
-            .then(function (r) { if (!r.ok) throw new Error(String(r.status)); return r.json(); }).then(draw).catch(down);
+            .then(function (r) { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
+            .then(function (s) { if (n > shown) { shown = n; draw(s); } })
+            .catch(function () { if (n >= shown) { shown = n; down(); } });
     }
     // The first run: the uses ticked, or Not now; the daemon then turns on what each says and stops asking.
     $('[data-lk-first-form]').addEventListener('submit', function (e) {
@@ -228,7 +252,22 @@
         var a = document.createElement('a'); a.href = url; a.download = safeName; a.click(); setTimeout(function () { URL.revokeObjectURL(url); }, 30000);
         return panelApi('files/' + encodeURIComponent(id) + '/complete', 'POST', {}).then(function () { say('Accepted. Your browser saved ' + safeName + ' to Downloads.'); });
     }
+    // While the window moves clipboard text by hand, the daemon's automatic sync waits, so the same text is not sent
+    // twice and nothing is written over it. The window renews the pause every 10 seconds while it works, so a slow relay
+    // does not outlast it; the daemon ends it by itself 30 seconds after the last renewal, and after 2 minutes at most.
+    function withClipboardHold(work) {
+        return panelApi('send/clipboard-hold', 'POST', {}).then(function (h) {
+            var path = 'send/clipboard-hold/' + encodeURIComponent(h.hold);
+            var renew = setInterval(function () { panelApi(path, 'POST', {}).catch(function () { clearInterval(renew); }); }, 10000);
+            function done() { clearInterval(renew); return panelApi(path, 'DELETE').catch(function () {}); }
+            return Promise.resolve().then(work).then(function (v) { return done().then(function () { return v; }); },
+                function (e) { return done().then(function () { throw e; }); });
+        });
+    }
     function downloadAccepted(item) {
+        return settings.clipboard ? withClipboardHold(function () { return openAccepted(item); }) : openAccepted(item);
+    }
+    function openAccepted(item) {
         var path = 'files/' + encodeURIComponent(item.id);
         return Promise.all([moduleLocker(), panelApi('send/key'), panelApi(path + '/accept', 'POST', {})]).then(function (parts) {
             var locker = parts[0], own = parts[1], envelope = unbase64(parts[2].envelope || '');
@@ -280,8 +319,9 @@
         if (!navigator.clipboard || !navigator.clipboard.readText) { say('This browser does not let Link read the clipboard.'); return; }
         navigator.clipboard.readText().then(function (text) {
             if (!text.trim()) { say('There is no text on this computer\'s clipboard.'); return; }
-            return sendPayload('clipboard.txt', 'text/plain;charset=utf-8', new TextEncoder().encode(text), 'clipboard');
-        }).catch(function () { say('Link could not read the clipboard. Click the page and try again.'); });
+            return withClipboardHold(function () { return sendPayload('clipboard.txt', 'text/plain;charset=utf-8', new TextEncoder().encode(text), 'clipboard'); })
+                .catch(function (e) { say(e.message || 'Link could not send the clipboard.'); });
+        }, function () { say('Link could not read the clipboard. Click the page and try again.'); });
     });
     loadTargets(); loadInbox(); setInterval(function () { if (document.visibilityState === 'visible') { loadTargets(); loadInbox(); } }, 3000);
     function tick() { if (document.visibilityState === 'visible') load(); }

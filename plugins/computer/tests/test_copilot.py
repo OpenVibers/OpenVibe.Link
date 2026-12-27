@@ -162,7 +162,7 @@ class CopilotTest(unittest.TestCase):
         self.assertEqual(reply(self.out, cid)["data"], {"done": True, "action": "click", "x": 1280, "y": 720},
                          "accepted: the normal answer")
         self.assertTrue(o.removed, "the outline goes away when answered")
-        self.assertEqual(self.argvs, [["xdotool", "mousemove", "--sync", "1280", "720", "click", "1"]])
+        self.assertEqual(self.argvs, [["xdotool", "mousemove", "1280", "720", "click", "1"]])
 
     def test_a_click_by_words_is_found_once_and_lands_where_it_was_shown(self):
         self.boot("trusted")
@@ -178,7 +178,7 @@ class CopilotTest(unittest.TestCase):
         self.assertEqual(find.call_count, 1, "the screen is read for the proposal, not again after it was accepted")
         self.assertEqual(r["data"], {"done": True, "action": "click", "x": 1280, "y": 720,
                                      "target": {"text": "Save", "box": [600, 340, 80, 40], "width": 1280, "height": 720}})
-        self.assertEqual(self.argvs, [["xdotool", "mousemove", "--sync", "1280", "720", "click", "1"]])
+        self.assertEqual(self.argvs, [["xdotool", "mousemove", "1280", "720", "click", "1"]])
 
     def test_words_that_are_not_on_the_screen_are_never_proposed(self):
         self.boot("trusted")

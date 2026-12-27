@@ -65,6 +65,30 @@ type Capability struct {
 	Confirm string `json:"confirm,omitempty"`
 }
 
+// Role is one thing the owner asked this machine to do for the network, on the machines hub (codes.worker,
+// desks.host, ai.host, bot.robot), and what the machine does about it. The local configuration always wins, so a role
+// can be asked for and still be off here; State says which of five it is and Note says why in plain words. The window
+// only shows them: the owner picks them on OpenVibe.Network.
+type Role struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// State is RoleAssigned, RoleConfigured, RoleOn, RoleOff or RoleUnknown. On is State == RoleOn.
+	State string `json:"state"`
+	On    bool   `json:"on"`
+	Note  string `json:"note"`
+	// LastKnown: the link to the hub is down, so this is the last role list it sent (State is RoleUnknown).
+	LastKnown bool `json:"last_known,omitempty"`
+}
+
+// The states of a Role. Only RoleOn says the machine does it now; the others never claim it.
+const (
+	RoleAssigned   = "assigned"   // asked for on the hub; nothing for it is set up on this computer
+	RoleConfigured = "configured" // set up here, but not verified ready now (starting, down, faulted, no sandbox)
+	RoleOn         = "on"         // set up here and verified ready now
+	RoleOff        = "off"        // set up here but off: in this computer's settings, or the computer is paused
+	RoleUnknown    = "unknown"    // a role this version does not know, or the hub link is down (LastKnown)
+)
+
 // Share is one port put on the web through OpenVibe Connect.
 type Share struct {
 	Port      int       `json:"port"`
@@ -138,6 +162,7 @@ type State struct {
 	Machine       *Machine     `json:"machine,omitempty"`
 	Running       []Running    `json:"running,omitempty"`
 	Capabilities  []Capability `json:"capabilities,omitempty"`
+	Roles         []Role       `json:"roles,omitempty"`
 	Shares        []Share      `json:"shares,omitempty"`
 	Devices       []Device     `json:"devices,omitempty"`
 	GPU           *GPU         `json:"gpu,omitempty"`
@@ -207,7 +232,16 @@ type Options struct {
 	SendAccept   func(id string) (string, error)
 	SendDecline  func(id string) error
 	SendComplete func(id string) error
-	Log          *slog.Logger
+	// SendClipboardHold pauses automatic clipboard sync while the window moves clipboard text by hand, and returns the
+	// hold's id. SendClipboardRenew extends that hold while the window still works on it, and SendClipboardRelease
+	// ends that hold only; both say false for one that already ended.
+	SendClipboardHold    func() (string, error)
+	SendClipboardRenew   func(id string) bool
+	SendClipboardRelease func(id string) bool
+	// OnPageView, when set, is told after the panel page itself (GET /panel/) has been served. Static assets,
+	// HEAD requests and API calls do not count as a page view; a failure here never affects the response.
+	OnPageView func(method, path string, status int, bytes int64, duration time.Duration)
+	Log        *slog.Logger
 }
 
 // Server is one running panel server.
@@ -295,10 +329,15 @@ func (s *Server) files() http.Handler {
 			http.NotFound(w, r)
 			return
 		}
+		start := time.Now()
+		page := name == "" || name == "index.html"
 		w.Header().Set("Content-Type", typ)
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		_, _ = w.Write(b)
+		if page && r.Method == http.MethodGet && s.opt.OnPageView != nil {
+			s.opt.OnPageView(r.Method, "/panel", http.StatusOK, int64(len(b)), time.Since(start))
+		}
 	})
 }
 
@@ -543,6 +582,31 @@ func (s *Server) api() http.Handler {
 			}
 			if err := s.opt.SendDecline(id); err != nil {
 				writeJSON(w, http.StatusConflict, errBody(err.Error()))
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case path == "send/clipboard-hold" && r.Method == http.MethodPost:
+			if s.opt.SendClipboardHold == nil {
+				writeJSON(w, http.StatusServiceUnavailable, errBody("clipboard sync is not available on this machine"))
+				return
+			}
+			id, err := s.opt.SendClipboardHold()
+			if err != nil {
+				writeJSON(w, http.StatusConflict, errBody(err.Error()))
+				return
+			}
+			writeJSON(w, http.StatusCreated, map[string]string{"hold": id})
+		case strings.HasPrefix(path, "send/clipboard-hold/") && r.Method == http.MethodPost:
+			id := strings.TrimPrefix(path, "send/clipboard-hold/")
+			if id == "" || strings.Contains(id, "/") || s.opt.SendClipboardRenew == nil || !s.opt.SendClipboardRenew(id) {
+				writeJSON(w, http.StatusNotFound, errBody("this clipboard transfer already ended"))
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case strings.HasPrefix(path, "send/clipboard-hold/") && r.Method == http.MethodDelete:
+			id := strings.TrimPrefix(path, "send/clipboard-hold/")
+			if id == "" || strings.Contains(id, "/") || s.opt.SendClipboardRelease == nil || !s.opt.SendClipboardRelease(id) {
+				writeJSON(w, http.StatusNotFound, errBody("this clipboard transfer already ended"))
 				return
 			}
 			w.WriteHeader(http.StatusNoContent)

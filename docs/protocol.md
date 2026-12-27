@@ -4,7 +4,7 @@
 
 A Network-paired Link asks Bot for a relay with `relay.open` (`to`, `grant_token`). Bot verifies Network's signed token, opens a session and sends `relay.opened` to both machines with the relay id, its scopes and the same token. Each operation or answer then travels as `relay.frame` (`relay`, `scope`, `body`); Bot checks the grant and scope on every frame, and both Links verify the token and check Network's current grant state themselves. `relay.close` ends the session and `relay.closed` tells both sides why (closed, expired or revoked). `access.revoked` with `grant_id` also ends a locally cached grant at once.
 
-The relay body is `{"id","action","data"}`, plus `level` for `computer`. The answer is `{"id","ok","data"}` or `{"id","ok":false,"error"}`. The scope maps to an existing local feature: `agent` queues a task, `send` places a Locker-sealed envelope in Link Send, `screen` and `desk` use their command kinds, `computer` uses the computer plugin's own owner level and per-action approval (Bot and the target both refuse a level above the target's own), and `worker` uses the sandbox job handler. The LAN handover for granted Send uses `/api/link-send/v2` with both the owner's HMAC and the same grant check.
+The relay body is `{"id","action","data"}`, plus `level` for `computer` (the sender reads it from `data`; the target checks it and takes it out of `data`, so the command reaches the plugin with only its own fields). The answer is `{"id","ok","data"}` or `{"id","ok":false,"error"}`. The scope maps to an existing local feature: `agent` queues a task, `send` places a Locker-sealed envelope in Link Send, `screen` and `desk` use their command kinds, `computer` uses the computer plugin's own owner level and per-action approval (Bot and the target both refuse a level above the target's own), and `worker` uses the sandbox job handler. The LAN handover for granted Send uses `/api/link-send/v2` with both the owner's HMAC and the same grant check.
 
 Network delivers an A2A task to a machine through Bot as `agent.task` (`task`), after checking the sender, the receiving agent and any machine grant. The machine answers with `agent.task_result` (`task_id`, `status`, `result`); Bot records it on Network and acknowledges with `agent.task_result_ack`. The local agent inbox is gated by the owner's `agents_talk` switch.
 
@@ -225,10 +225,10 @@ reading until the next one.
 | `headlight` | `{"on": true}` or `{"on": false}` — explicit, never a toggle; Bot's provenance and a 300 ms original lifetime/250 ms deadline | no |
 | `point`    | `{"x": 0..1, "y": 0..1}` normalised click on the video, for the [`relay`](plugins.md) plugin              | guarded |
 | `halt`     | `{}` — stop every actuator now (not latched); always accepted                                           | —      |
-| `exec`     | `{"argv": ["prog", "arg"…], "cwd"?, "timeout_s"?, "stdin"?}`: run a program on the machine ([computer.md](computer.md)) | computer |
+| `exec`     | `{"argv": ["prog", "arg"…], "cwd"?, "timeout_s"?, "stdin"?, "desk"?, "detach"?}`: run a program on the machine; any other field is refused ([computer.md](computer.md)) | computer |
 | `fs`       | `{"op": "list"\|"stat"\|"read"\|"write"\|"mkdir", "path", …}`: a file or folder on the machine                  | computer |
 | `screen`   | `{"max_width"?}`: capture the machine's screen                                                          | computer |
-| `screen_stream` | `{"action": "start", "whip_url", "publish_key", "seconds"?, "fps"?}` or `{"action": "stop"}`: show the screen live on the machine's private stream (Bot fills in the URL and key) | computer |
+| `screen_stream` | `{"action": "start", "whip_url", "publish_key", "seconds"?, "fps"?, "desk"?}` or `{"action": "stop"}`: show the screen (or the desk named) live on the machine's private stream (Bot fills in the URL and key); `{"action": "take" \| "give", "desk"}`: the person takes over the desk that live screen shows, or gives it back (never from another machine's grant) | computer |
 | `probe`    | `{"target": "http(s)://…" \| "tcp://host:port", "timeout_s"?}`: a read-only check of the machine's own network | computer |
 
 Sign conventions: `throttle`/`x` positive = forward; `steer` positive = turn right; `y` positive = strafe left;
@@ -280,8 +280,14 @@ expiry on the shared clock, and Link's own clock bound):
 
 What the Link does with a command, in order:
 
-1. A repeated `id` is answered with the first result and never executed again (the cache lives for 10 minutes and
-   across reconnects).
+1. An `id` that is not 1 to 64 characters of valid UTF-8 without control characters is ignored: not answered, not
+   remembered, never run. A repeated `id` is answered with the first result and never executed again. The cache keeps
+   an id across reconnects for 10 minutes, and always until 10 s after its own `deadline_ms`, so a flood of later
+   commands cannot push out one whose deadline still lets it run. It keeps at most 4096 answers; when every one of them
+   is still running or inside its deadline, a new `id` gets `nack not_ready` instead of one being forgotten (a `halt`
+   still runs and is acked: it is only not remembered). A repeat
+   of an `id` whose answer was already forgotten (the last 16384 are listed) gets `nack expired` saying its outcome is
+   unknown, and it is not run again.
 2. Unknown kind → `nack unsupported`.
 3. `halt` → every plugin stops, `ack`.
 4. No `config` yet on this connection → `nack not_ready`. Kind not in `config.allowed_commands` → `nack not_allowed`.

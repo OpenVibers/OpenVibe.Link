@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -24,6 +25,7 @@ import network.openvibe.link.MainActivity
 import network.openvibe.link.R
 import network.openvibe.link.data.LinkController
 import network.openvibe.link.data.Api
+import network.openvibe.link.data.DeviceAccess
 import network.openvibe.link.data.Store
 import org.json.JSONObject
 
@@ -76,7 +78,7 @@ class StayConnectedService : Service() {
                     LinkController.connected -> "Connected as ${Store.deviceLabel.ifBlank { "this phone" }}"
                     LinkController.state == "revoked" -> "This phone was unpaired: pair it again"
                     else -> "Offline. Reconnecting…"
-                }
+                } + if (Store.agentsStopped) " · Agents stopped" else ""
                 val manager = getSystemService(NotificationManager::class.java)
                 manager?.notify(NOTIFICATION_ID, notification(text))
                 if (Store.stayConnected && Store.signedIn && System.currentTimeMillis() - lastPoll >= 20_000 && polling?.isActive != true) {
@@ -164,6 +166,23 @@ class StayConnectedService : Service() {
                 })
             }
         }
+
+        /**
+         * "This phone"'s notifications line from Android's current state: the app-wide switch and the "Your agents"
+         * channel, made sure of first and then read (DeviceAccess.currentNotificationsLine holds the rule).
+         */
+        fun noticesLine(context: Context): String = DeviceAccess.currentNotificationsLine(
+            stayConnected = Store.stayConnected,
+            signedIn = Store.signedIn,
+            // watch() stops its tick, and with it the notice poll, once the link is revoked.
+            linkRevoked = LinkController.state == "revoked",
+            sdk = Build.VERSION.SDK_INT,
+            appAllowed = { NotificationManagerCompat.from(context).areNotificationsEnabled() },
+            ensureChannel = { ensureChannel(context) },
+            channelImportance = {
+                context.getSystemService(NotificationManager::class.java)?.getNotificationChannel(AGENTS_CHANNEL)?.importance
+            },
+        )
 
         fun start(context: Context) {
             ensureChannel(context)
