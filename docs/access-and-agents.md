@@ -38,7 +38,7 @@ Set `agents_talk: true` in Link's config to turn on **Let my agents talk**. It i
 | `machine_use` | `{"machine":"lnk_…","scope":"send","action":"offer","data":{"envelope":"<sealed Locker envelope>"}}` | One operation's answer, or a refusal |
 | `machine_use_details` | `{"scope":"computer","action":"exec"}` | One scope's operations, or one of them: the `data` it takes, what the target checks, what is kept |
 
-`machine_use` accepts `task` for `agent`, `offer` for `send`, `screen` or `screen_stream` for `screen`, `desk` or `desk.stream` for `desk`, `exec`, `fs`, `input`, `browser` or `probe` for `computer`, and `run`, `status` or `cancel` for `worker`. Its `data` is the existing local feature's JSON value, except an `offer` wraps an `envelope`, `run` carries a platform job, and worker `status`/`cancel` take `{ "id": "job_…" }`. The target checks the specific scope before dispatch. Agent tasks are queued; they do not silently start an agent CLI.
+`machine_use` accepts `task` for `agent`, `offer` for `send`, `screen` or `screen_stream` for `screen`, `desk` or `desk.stream` for `desk`, `exec`, `fs`, `input`, `browser` or `probe` for `computer`, and `run`, `status` or `cancel` for `worker`. Its `data` is the existing local feature's JSON value, except an `offer` wraps an `envelope`, `run` carries a platform job, and worker `status`/`cancel` take `{ "id": "job_…" }` and nothing else: any other field (or `"ID"`) is refused by the asking Link before it asks Network for a grant token, and by the target, never ignored. The target checks the specific scope before dispatch. Agent tasks are queued; they do not silently start an agent CLI.
 
 `machine_use_details` keeps the tool list short: an agent asks for the one operation it is about to run instead of
 reading every one up front. The `openvibe-link mcp` process answers it itself, from the same action list and the same
@@ -55,8 +55,10 @@ characters, `x-max-bytes` and every `*_bytes` count UTF-8 bytes) and gives, for 
   (`platform.job@1` for a worker `run`, `live.agent-stream@1` for `desk.stream`);
 - `switch`: the target switch that refuses it (a test holds each one to the switch the target really checks);
 - `policy`: what the target checks, per operation and per action inside it. `screen_stream` and `desk.stream` start
-  with no level check (they run at `observe` without asking the owner); `screen_stream` always streams the target's main
-  screen (it takes no `desk`), publishes to the `whip_url` in `data` and replaces any running screen stream; `desk.stream` opens a stream on OpenVibe.Live with the visibility in
+  with no level check (they run at `observe` without asking the owner); `screen_stream` streams the target's main
+  screen, or the running desk its `desk` names (a desk that does not run is refused, never shown as the main screen;
+  `take` and `give` are refused from a grant), publishes to the `whip_url` in `data` and replaces any running screen stream, except one the person took a desk
+  over from (then a grant's start and stop are refused, `not_allowed`); `desk.stream` opens a stream on OpenVibe.Live with the visibility in
   `data` (`private` unless it says `unlisted` or `public`);
 - `limits` and the scope's `transport`, each saying what it counts: the call's JSON-RPC line at most 1,048,576 bytes,
   data's JSON at most 1,048,576 bytes, the request sent to the target at most 262,144 bytes of JSON, the answer's data

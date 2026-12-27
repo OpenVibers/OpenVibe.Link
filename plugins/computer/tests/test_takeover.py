@@ -88,7 +88,8 @@ class ActingPipe(Pipe):
             if gesture:
                 # Each event is (method, the page's session it came from), as Browser's reader records it.
                 self.browser.events += [(m, msg.get("sessionId")) for m in ("Page.frameStartedLoading", "Page.loadEventFired")]
-        slot[1] = {"id": msg["id"], "result": {"result": {"value": True}} if gesture else {}}
+        # The click's script answers as the page's own does since plan item 23: {"state": "done"} once it clicked.
+        slot[1] = {"id": msg["id"], "result": {"result": {"value": {"state": "done"}}} if gesture else {}}
         slot[0].set()
         if gesture:
             self.acted()
@@ -359,7 +360,7 @@ class TakeoverTest(unittest.TestCase):
 
     def test_a_routine_taken_over_while_it_runs_holds_and_still_answers_its_receipt(self):
         # A routine is many effects under one command (plan item 310). A takeover after its first effect holds it
-        # before the next one, as "taken" (not "uncertain": nothing more was sent), and its receipt still answers
+        # before the next one, as "taken_over" (not "uncertain": nothing more was sent), and its receipt still answers
         # with the resume token, so the agent learns where it held. It resumes only after the hand back.
         self.boot("full", kind=RoutinePipeBrowser)
         reply(self.out, self.cmd({"action": "read"}))
@@ -371,7 +372,7 @@ class TakeoverTest(unittest.TestCase):
         r = reply(self.out, cid)
         self.assertEqual(r["op"], "ack", r)
         data = r["data"]
-        self.assertEqual((data["state"], data["hold"], data["at"], data["checkpoint"]), ("held", "taken", "send", 1))
+        self.assertEqual((data["state"], data["hold"], data["at"], data["checkpoint"]), ("held", "taken_over", "send", 1))
         self.assertNotIn("uncertain", data)
         self.assertEqual(self.inputs(), ["Input.insertText"], "the second effect never reached the person's tab")
         self.made[0].page.on_act = lambda step: None

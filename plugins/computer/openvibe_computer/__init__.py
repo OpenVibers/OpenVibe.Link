@@ -20,8 +20,9 @@ Command kinds and their answers (the ack's ``data``):
 
 * ``exec`` ``{"argv": [...], "cwd"?, "timeout_s"?, "stdin"?, "desk"?, "detach"?}`` → ``{exit_code, stdout, stderr,
   truncated, timed_out, duration_ms}``. A program and its arguments, never a shell line; output is cut at
-  ``max_output_bytes``. ``desk`` (Node v0.26) runs it in that desk's session (its display, bus and temp folder), so a
-  program with windows opens on the desk. ``detach`` (a whole desk only) starts a program that keeps running (an office
+  ``max_output_bytes``. Each field is checked as OpenVibe.Bot's ``bot.command@1`` checks it, before any approval,
+  plus what no program can take (EXEC_FIELDS); any other field (``timeout`` too) is refused, never ignored. ``desk`` (Node v0.26) runs it in that desk's session
+  (its display, bus and temp folder), so a program with windows opens on the desk. ``detach`` (a whole desk only) starts a program that keeps running (an office
   suite, a terminal) and answers at once ``{started, pid, desk}``; it is ended when its desk stops (at most
   MAX_DESK_PROGRAMS per desk).
 * ``fs`` ``{"op": "list"|"stat"|"read"|"write"|"mkdir", "path", …}``: ``read`` takes ``offset``/``length`` and answers
@@ -35,6 +36,11 @@ Command kinds and their answers (the ack's ``data``):
   it to the owner's private stream; the core alone holds the WHIP URL and key. It runs at every level, like a
   screenshot, says so on the desktop when it starts (config ``notify``), and ends when its time is up (30 s to 30 min),
   on stop, and at once on the local kill switch or an stop. Config ``allow_screen_stream: false`` turns it off.
+  ``{"action": "take"|"give", "desk"}``: the person takes over the desk their live screen shows, or gives it back. While
+  they have it, the agent's ``browser`` steps and ``desk stop`` on that desk are refused (``not_ready``), and a step sent
+  before the takeover never acts, even after the hand back; a routine running there holds (``taken_over``) before its
+  next effect. It lasts until they give it back or that live screen ends, and a start or stop the core marks as another
+  machine's grant (``"by": "machine"``) is refused (``not_allowed``) while a desk is held from it.
 * ``input`` ``{"action", "x"?, "y"?, "width"?, "height"?, "dy"?, "text"?, "keys"?}`` → ``{done, action, x?, y?}``: move,
   click, double_click or right_click at a point, scroll by ``dy`` clicks, type ``text`` into whatever has focus, or press
   one key or chord (``keys``, for example ``ctrl+s``). ``x``/``y`` are in the space of a screen picture ``width`` ×
@@ -133,11 +139,12 @@ import urllib.parse
 from openvibe_plugin import Deferred, Fault, Plugin
 
 from . import support, watching
-from .browser import EXACT_HTTPS_ORIGIN, PROFILE_MAX_BYTES, KEY_CODES, TAB_HANDLE, Browser, BrowserError, find_binary, find_headless_shell, profile_bytes
+from .browser import (EXACT_HTTPS_ORIGIN, PROFILE_MAX_BYTES, KEY_CODES, TAB_HANDLE, Browser, BrowserError, find_binary,
+                      find_headless_shell, page_chord, profile_bytes)
 from .origins import OriginError, allowed as origins_allow, parse_origins
 from .curtain import (Curtain, EnvPrintDetector, Hotkey, PasswordFieldDetector, SecretFileDetector, SiteDetector,
                       _active_window, install_sigusr1)
-from .desk import MAX_DESKS_CAP, BrowserDesk, Desks, PrivateDesk, default_max_desks
+from .desk import DESK_NAME, MAX_DESKS_CAP, BrowserDesk, Desks, PrivateDesk, default_max_desks
 from .sandbox_desk import SandboxDesktop
 from .egress import EgressProxy, not_public
 from .stream import PageScreencast, capture_kinds, desktop_capture
@@ -181,6 +188,9 @@ ROUTINE_ANSWER_S = 1.0
 # An approval from the desktop (the notification's button or the macOS dialog) is not taken while the agent drives the
 # mouse or keyboard, nor this many seconds after: an approved click must not land on another request's Approve button.
 INPUT_GUARD_S = 2.0
+# The person's last input counts as our own only when it was at most this long after our last input on their screen
+# ended (the display may register our final key a moment after the input tool exits). Anything later is theirs.
+OWN_INPUT_SLACK_MS = 50
 # A desktop surface that cannot show the whole request offers no Approve button on cut text (notify-send's body, a
 # macOS dialog); the owner answers it in full with `openvibe-link approvals`.
 NOTIFY_SUMMARY_MAX = 300
@@ -221,6 +231,15 @@ STREAM_MAX_FAILURES = 5
 RECEIPT_WIDTH = 960
 RECEIPT_SETTLE_S = 0.35
 RECEIPT_THRESHOLD = 24
+# exec's fields: exactly those of bot.command@1 (OpenVibe.Contracts), the contract OpenVibe.Bot checks every exec
+# against, so what Bot refuses is refused here too (an access relay reaches this plugin without Bot's check). The only
+# extra refusals are what no program can take, each named in docs/computer.md: a NUL byte or a lone surrogate (JSON's
+# "\ud800" is no UTF-8 text) in argv or cwd, a cwd that is not absolute as written ("~" too), and stdin over
+# MAX_STDIN bytes once encoded as UTF-8 (the contract counts characters; the pipe takes bytes). A field it does not
+# know is refused before any approval prompt, never ignored: a "timeout": 5 that is dropped would run the program
+# for the owner's whole timeout_s.
+EXEC_FIELDS = ("argv", "cwd", "timeout_s", "stdin", "desk", "detach")
+EXEC_TIMEOUT_MAX = 600   # bot.command@1's timeout_s maximum; the owner's timeout_s caps it further
 INPUT_ACTIONS = frozenset({"move", "click", "double_click", "right_click", "scroll", "type", "key"})
 BROWSER_READS = frozenset({"read", "screenshot", "close", "active_origin"})
 # page_check (plan §AD.25): opens a page like open does (so it is an act at level ask) and answers it as a phone and a
@@ -251,6 +270,25 @@ CLICLICK_KEYS = {"return": "return", "enter": "enter", "escape": "esc", "esc": "
                  "delete": "fwd-delete", "space": "space", "up": "arrow-up", "down": "arrow-down", "left": "arrow-left",
                  "right": "arrow-right", "home": "home", "end": "end", "page_up": "page-up", "prior": "page-up",
                  "page_down": "page-down", "next": "page-down"}
+# The key names an X11 chord may use (lower case → the X keysym name xdotool is given). xdotool presses any keysym name
+# it knows, silently skips a name it does not ("Hello", "enter") and takes a number of two digits or more as a raw
+# keycode, so a word meant as text could press nothing or some other key after the owner approved it. Only these
+# names, single letters and digits, F1 to F24 and the modifiers pass, checked before any approval (as on macOS);
+# anything else is text, for action type.
+X11_KEYS = {"return": "Return", "enter": "Return", "kp_enter": "KP_Enter", "tab": "Tab", "backspace": "BackSpace",
+            "escape": "Escape", "esc": "Escape", "delete": "Delete", "insert": "Insert", "home": "Home", "end": "End",
+            "left": "Left", "up": "Up", "right": "Right", "down": "Down", "page_up": "Page_Up", "prior": "Prior",
+            "page_down": "Page_Down", "next": "Next", "space": "space", "menu": "Menu", "print": "Print",
+            "pause": "Pause", "caps_lock": "Caps_Lock", "num_lock": "Num_Lock", "scroll_lock": "Scroll_Lock",
+            "minus": "minus", "-": "minus", "underscore": "underscore", "_": "underscore", "equal": "equal",
+            "plus": "plus", "comma": "comma", "period": "period", "slash": "slash", "backslash": "backslash",
+            "semicolon": "semicolon", "apostrophe": "apostrophe", "grave": "grave", "bracketleft": "bracketleft",
+            "bracketright": "bracketright", "xf86audiomute": "XF86AudioMute", "xf86audioraisevolume": "XF86AudioRaiseVolume",
+            "xf86audiolowervolume": "XF86AudioLowerVolume", "xf86audioplay": "XF86AudioPlay",
+            "xf86audionext": "XF86AudioNext", "xf86audioprev": "XF86AudioPrev"}
+X11_KEYS.update({"f%d" % i: "F%d" % i for i in range(1, 25)})
+# MODIFIERS' names → xdotool's own (it knows ctrl, alt, shift, super and meta; cmd, option and win it would skip).
+X11_MODIFIERS = {"ctrl": "ctrl", "alt": "alt", "shift": "shift", "cmd": "super", "super": "super"}
 # A desk host serving other people (desk_isolation sandbox, Desks plan D5): each desk's browser runs under
 # `openvibe-link desk-sandbox`, which replaces Chrome's own sandbox (it cannot nest inside ours) and has no /dev/shm;
 # its profile and downloads live in the sandbox's /tmp, gone with the desk; its environment is only this.
@@ -262,7 +300,43 @@ SANDBOX_ENV = ("HOME=/tmp/desk", "TMPDIR=/tmp/desk", "PATH=/usr/bin:/bin", "LANG
 # No screen_stream: the live view goes to the machine owner's one stream, which is the host's operator's, not the
 # person's whose desk it is (a desk is seen there through screen, a picture answered to the command).
 SHARED_DESK_KINDS = frozenset({"screen", "input", "browser"})
+# The fields each of these kinds reads (plan item 13). Any other field is refused with bad_value before the command is
+# checked further, asked about or run, never ignored: a misspelled "max_widht", an "offest" or a "copilot" on a kind
+# that has none would otherwise run with the default the caller meant to change. OpenVibe.Bot's bot.command@1 takes a
+# subset of each (browser's routine, inputs, resume and confirm too, plan item 310); the rest (find, target, receipt,
+# copilot, input's seq, page_check's, the profile and blind-fill fields, browser's tab) are this plugin's own, sent by
+# the core or a local caller. A routine's "from" is not one: it is refused here like any other unknown field.
+KNOWN_FIELDS = {
+    "probe": frozenset({"target", "timeout_s"}),
+    "fs": frozenset({"op", "path", "offset", "length", "content_b64", "mode"}),
+    "screen": frozenset({"max_width", "find", "desk"}),
+    "input": frozenset({"action", "x", "y", "width", "height", "dy", "text", "keys", "target", "receipt", "copilot", "desk",
+                        "seq"}),
+    "browser": frozenset({"action", "url", "origins", "selector", "text", "key", "max_width", "widths", "themes", "shots",
+                          "profile", "site", "request_id", "origin", "username", "password", "code", "submit",
+                          "copilot", "desk", "tab", "routine", "inputs", "resume", "confirm"}),
+}
 
+
+
+def _x11_chord(keys):
+    """The chord xdotool is given for keys ("enter" → "Return", "cmd+s" → "super+s"), or a bad_value Fault when any
+    part names no key here: a word is text to type, never a key name xdotool would skip or read as a keycode."""
+    parts = keys.split("+")
+    if not 1 <= len(parts) <= 5 or "" in parts:
+        raise Fault("bad_value", "keys is one key or chord of up to five parts, for example Return or ctrl+s (plus is \"plus\")")
+    mods = [X11_MODIFIERS.get(MODIFIERS.get(p.lower(), "")) for p in parts[:-1]]
+    if None in mods:
+        raise Fault("bad_value", "unknown modifier in %s" % keys)
+    key = parts[-1]
+    if len(key) == 1 and key.isalnum():
+        named = key
+    else:
+        low = key.lower()
+        named = X11_KEYS.get(low) or X11_MODIFIERS.get(MODIFIERS.get(low, ""))
+        if named is None:
+            raise Fault("bad_value", "no key is named %s; to write text, use action type" % key)
+    return "+".join(mods + [named])
 
 
 def _parse_notify_send(out):
@@ -324,6 +398,18 @@ def _account_name():
         return str(os.geteuid()) if hasattr(os, "geteuid") else "this account"
 
 
+def _exec_text(value):
+    """An exec argument or folder: a string of 1 to MAX_ARG_LEN characters (bot.command@1 counts characters) that a
+    program can be given, so no NUL byte and no lone surrogate (JSON lets "\\ud800" through; no UTF-8 encodes it)."""
+    if not isinstance(value, str) or not 0 < len(value) <= MAX_ARG_LEN or "\x00" in value:
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _no_new_privs_available():
     """Whether exec'd programs can be given PR_SET_NO_NEW_PRIVS here (it is a no-op requirement outside Linux)."""
     if not sys.platform.startswith("linux"):
@@ -374,20 +460,77 @@ def _int(v, name, lo, hi, default):
     return int(max(lo, min(hi, v)))
 
 
-def node_data_dir():
-    """Where the plugin keeps what it keeps (the agent's browser profile, the desks' folders). ~/.local/share/openvibe-link
-    on Linux and macOS; on Windows %LOCALAPPDATA%\\openvibe-link, where a Windows program keeps its data (it was the
-    Linux path with mixed separators before 0.31, found by running the tests on Windows). A Windows machine that already
-    has the old folder keeps using it, so a kept sign-in is not lost."""
-    old = os.path.normpath(os.path.expanduser("~/.local/share/openvibe-link"))
-    if os.name != "nt":
-        return old
-    new = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser(os.path.join("~", "AppData", "Local")), "openvibe-link")
-    return old if os.path.isdir(old) and not os.path.isdir(new) else new
+def _holds_plugin_data(folder):
+    """Whether a data folder holds this plugin's own things: the browser profile and its siblings (browser-desk,
+    browser-kept-<name>, …) or the desks' folders. An empty or missing folder holds nothing to keep."""
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return False
+    return any(n == "desks" or n.startswith("browser") for n in names)
+
+
+def node_control_dirs(env):
+    """The Node's own config and state directories, as it passes them to the plugin in its environment, resolved."""
+    dirs = []
+    for key in ("OPENVIBE_LINK_CONFIG", "OPENVIBE_LINK_STATE"):
+        value = env.get(key)
+        if isinstance(value, str) and value.strip():
+            real = os.path.realpath(os.path.expanduser(value.strip()))
+            if real not in dirs:
+                dirs.append(real)
+    return dirs
+
+
+def _in_control_dir(folder, control_dirs):
+    """Whether a folder is one of the Node's control directories or inside one, by the rule _is_control applies: the
+    file API refuses everything there, so a desk's downloads or the profile kept there could not be used."""
+    norm = os.path.normcase(os.path.realpath(folder))
+    for d in control_dirs:
+        control = os.path.normcase(d)
+        if norm == control or norm.startswith(control.rstrip(os.sep) + os.sep):
+            return True
+    return False
+
+
+def node_data_place(platform=None, env=None, home=None):
+    """Where the plugin keeps what it keeps (the agent's browser profile, the desks' folders), and whether that is the
+    platform's own data folder ("platform") or the one older plugins used everywhere, ~/.local/share/openvibe-link
+    ("old"). The platform's: $XDG_DATA_HOME/openvibe-link on Linux (~/.local/share when it is unset or not absolute),
+    ~/Library/Application Support/openvibe-link on macOS (since computer 0.16.0) and %LOCALAPPDATA%\\openvibe-link on
+    Windows (since 0.31). A machine whose old folder holds a profile or desks, while the platform's holds none, keeps
+    the old one, so a kept sign-in is not lost; describe says which is in use, so the old path is retired only once no
+    Link reports it. The platform's folder is never used when it is the Node's own config or state directory (on macOS
+    a Link run in the person's session keeps those in ~/Library/Application Support/openvibe-link too): the file API
+    refuses everything there, so the old folder is kept instead."""
+    platform = platform or sys.platform
+    env = os.environ if env is None else env
+    home = home or os.path.expanduser("~")
+    old = os.path.normpath(os.path.join(home, ".local", "share", "openvibe-link"))
+    if platform == "win32":
+        base = env.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+    elif platform == "darwin":
+        base = os.path.join(home, "Library", "Application Support")
+    else:
+        xdg = env.get("XDG_DATA_HOME") or ""
+        base = xdg if os.path.isabs(xdg) else os.path.join(home, ".local", "share")
+    new = os.path.normpath(os.path.join(base, "openvibe-link"))
+    control = node_control_dirs(env)
+    if new != old and not _in_control_dir(old, control) and (
+            _in_control_dir(new, control) or (_holds_plugin_data(old) and not _holds_plugin_data(new))):
+        return old, "old"
+    return new, "platform"
+
+
+# Stops that end the controller's hold, not the machine's: Bot's halt (the controlling turn ended: a release, a handoff,
+# a timeout, an unbind) and the link to Bot dropping or closing to restart. Work authorized before one belongs to a
+# controller that is gone: it is refused as expired, never run, and never reported as a stop on the machine.
+CONTROLLER_STOPS = ("halt", "link_lost", "link_restart")
+
 
 class Computer(Plugin):
     driver = "computer"
-    version = "0.15.0"
+    version = "0.16.0"
     motion_kinds = frozenset()
     telemetry_interval_s = 2.0
 
@@ -416,6 +559,9 @@ class Computer(Plugin):
         self.tray_until = 0.0  # the Node's tray shows the approvals until then (op "tray")
         self.input_busy = 0
         self.input_ended = None
+        # When our last input on the person's own screen ended (not a desk's or a lent desktop's display: input there
+        # does not touch the person's idle time, so it must never excuse it).
+        self.screen_input_ended = None
         self.approval_timeout_s = 120
         self.pending = {}  # command id -> ((run, threaded), expires_at, summary)
         self.routine_revisions = {}   # (name, version) -> digest of the revision the person at the machine approved
@@ -434,6 +580,8 @@ class Computer(Plugin):
         self._shots = None          # the kept `ov-desk shots` helper (OPENVIBE_SCREEN_SHOTS_KEEP=1), or None
         self._shots_mu = threading.Lock()
         self.generation = 0         # rises on every stop: work authorized before one never starts after it
+        self.machine_generation = 0  # the generation the newest stop on the machine (not the controller's) raised
+        self.controller_stop = None  # the newest controller stop's cause (CONTROLLER_STOPS)
         self._gate = threading.local()   # the generation of the closure this thread is running
         # Every exec'd program carries this in its environment, so a stop can find its descendants even after they
         # leave the process group (and never touches a process this plugin did not start).
@@ -448,6 +596,7 @@ class Computer(Plugin):
         self.allow_browser = True
         self.browser_path = None
         self.browser_profile = None
+        self.data_folder = "platform"   # where browser_profile is: platform, old or configured (node_data_place)
         self.browser_headless = True
         self.headless_shell = "auto"
         self.browser_idle_s = 600
@@ -499,6 +648,10 @@ class Computer(Plugin):
         self.desk_profile_max_mb = 256
         self.desk_programs = {}    # desk name -> programs started there with detach, ended with the desk
         self.desk_idle_s = 900
+        # A desk the person took over from its live screen (screen_stream take): desk name -> the sid of that live
+        # screen, kept only while it runs. Each takeover raises the desk's epoch, so a step sent before it never acts.
+        self.desks_held = {}
+        self.desk_epochs = {}
         self.person_quiet_ms = 1500   # input on the person's own screen waits for this much stillness (0: off)
         self.person_wait_s = 8        # and gives up after this long
         self.browser_locks = {}    # "main" or a desk name -> one action at a time in that browser
@@ -562,9 +715,12 @@ class Computer(Plugin):
             raise Fault("bad_value", "copilot is true or false")
         self.copilot = copilot is True
         self.desk_profile_max_mb = _int(config.get("desk_profile_max_mb"), "desk_profile_max_mb", 16, 4096, 256)
-        self.desks.base_dir = os.path.normpath(os.path.expanduser(config.get("desk_dir") or os.path.join(node_data_dir(), "desks")))
+        data, self.data_folder = node_data_place(self.platform, self.env)
+        self.desks.base_dir = os.path.normpath(os.path.expanduser(config.get("desk_dir") or os.path.join(data, "desks")))
         self.browser_path = config.get("browser_path") or None
-        self.browser_profile = os.path.normpath(os.path.expanduser(config.get("browser_profile") or os.path.join(node_data_dir(), "browser")))
+        self.browser_profile = os.path.normpath(os.path.expanduser(config.get("browser_profile") or os.path.join(data, "browser")))
+        if config.get("browser_profile"):
+            self.data_folder = "configured"
         self.browser_headless = config.get("browser_headless", True) is not False
         shell = config.get("browser_headless_shell", "auto")
         if shell is False:
@@ -657,7 +813,8 @@ class Computer(Plugin):
         if binary:
             shell = self._headless_binary(binary, True)
             caps["browser"] = {"level": self.level, "browser": os.path.basename(binary), "headless": self.browser_headless,
-                               "egress": self.browser_egress, "headless_shell": shell != binary}
+                               "egress": self.browser_egress, "headless_shell": shell != binary,
+                               "profile_folder": self.data_folder}
         kinds = self._desk_kinds()
         if self.allow_desk_stream and (kinds or tool):
             caps["desk.stream"] = {"capture": capture_kinds(self.platform), "browser": "browser" in kinds,
@@ -731,11 +888,23 @@ class Computer(Plugin):
             return "observe"
         return self.level
 
-    def stop(self):
-        """halt, stop, the local kill switch and an stop: kill what runs, deny what waits."""
+    def on_stop(self, info):
+        """Every stop kills what runs and denies what waits (stop). One that only ends the controller's hold (halt,
+        link_lost, link_restart, never an emergency) is remembered as such, so what it fenced is answered expired."""
+        controller = info.cause if info.cause in CONTROLLER_STOPS and not info.emergency else None
+        self.stop(controller=controller)
+
+    def stop(self, controller=None):
+        """halt, stop, the local kill switch and an stop: kill what runs, deny what waits. controller is the cause when
+        the stop only ends the controller's hold (CONTROLLER_STOPS); None is a stop on the machine."""
         with self.mu:
             # The generation rises before anything is killed: a closure authorized before this stop fails its check.
             self.generation += 1
+            if controller in CONTROLLER_STOPS:
+                self.controller_stop = controller
+            else:
+                self.machine_generation = self.generation
+            fenced = self._fenced(self.generation - 1, "it ran")
             procs = list(self.procs)
             groups = list(self.groups)
             inputs = list(self.inputs)
@@ -774,10 +943,10 @@ class Computer(Plugin):
         for cid in waiting:
             self._close_prompt(cid)
             self.emit_event("approval_done", id=cid, approved=False, reason="stopped")
-            self.fail(cid, "local_stop", "stopped on the machine before it ran")
+            self.fail(cid, fenced.code, fenced.message)
         for cid, _ in proposals:
             if cid not in waiting:   # still being prepared: it was never shown, so only its command is answered
-                self.fail(cid, "local_stop", "stopped on the machine before it ran")
+                self.fail(cid, fenced.code, fenced.message)
         if errors:
             raise Fault("hardware", "; ".join(errors))
 
@@ -911,6 +1080,16 @@ class Computer(Plugin):
         gen = self._gate_generation()
         return gen is not None and gen != self.generation
 
+    def _fenced(self, gen=None, before="it started"):
+        """The refusal for work authorized under generation gen (None: this thread's gate) that a stop has since
+        fenced: local_stop when a stop on the machine came after gen; expired when every stop since was the
+        controller's (its turn ended, its link dropped), since that work belongs to a controller that is gone."""
+        if gen is None:
+            gen = self._gate_generation()
+        if gen is None or self.machine_generation > gen:
+            return Fault("local_stop", "stopped on the machine before " + before)
+        return Fault("expired", "its controller changed before %s (%s): it never ran" % (before, self.controller_stop))
+
     def _deadline_clock(self):
         """The clock a command's deadline is counted on: the runtime's (a deadline is an instant on it, taken from the
         moment its line arrived). The plugin's own clock may be another one (a test's, a host's), and a deadline read
@@ -936,7 +1115,7 @@ class Computer(Plugin):
             try:
                 with self.mu:
                     if gen != self.generation:
-                        raise Fault("local_stop", "stopped on the machine before it started")
+                        raise self._fenced(gen)
                     if expires is not None and now() >= expires:
                         raise Fault("expired", "its deadline passed before it started")
                 self._check_identity()
@@ -954,8 +1133,10 @@ class Computer(Plugin):
         it (and kills it) or the spawn sees the newer generation (and does not start). generation: the one the caller
         was started in, when its thread carries none."""
         with self.mu:
-            if self._generation_changed() or (generation is not None and generation != self.generation):
-                raise Fault("local_stop", "stopped on the machine before it started")
+            if self._generation_changed():
+                raise self._fenced()
+            if generation is not None and generation != self.generation:
+                raise self._fenced(generation)
             proc = self.popen(argv, **kwargs)
             self.procs.add(proc)
             pid = getattr(proc, "pid", None)
@@ -1001,7 +1182,9 @@ class Computer(Plugin):
         # A desk no command used for desk_idle_s is stopped: an agent that crashed or restarted mid-task never ran its
         # own stop, and a desk left running would hold its share of the machine and its browser's sessions.
         for name in self.desks.running_names():
-            if now - self.desk_used.get(name, now) > self.desk_idle_s:
+            if self._desk_held(name):   # the person has it: it is never idle-stopped under them
+                self.desk_used[name] = now
+            elif now - self.desk_used.get(name, now) > self.desk_idle_s:
                 with self._desk_lifecycle_lock(name):
                     if now - self.desk_used.get(name, now) <= self.desk_idle_s:
                         continue
@@ -1050,14 +1233,7 @@ class Computer(Plugin):
     # ---- paths -----------------------------------------------------------------------------------------------------
     def _node_control_dirs(self):
         """The Node's own config and state directories, as it passes them to the plugin in its environment."""
-        dirs = []
-        for key in ("OPENVIBE_LINK_CONFIG", "OPENVIBE_LINK_STATE"):
-            value = self.env.get(key)
-            if isinstance(value, str) and value.strip():
-                real = os.path.realpath(os.path.expanduser(value.strip()))
-                if real not in dirs:
-                    dirs.append(real)
-        return dirs
+        return node_control_dirs(self.env)
 
     def _node_control_files(self):
         """The control files inside those directories, for the hard-link aliases a path check cannot see."""
@@ -1163,6 +1339,7 @@ class Computer(Plugin):
         v = cmd.value
         if not isinstance(v, dict):
             raise Fault("bad_value", "value must be an object")
+        self._known_fields(cmd.kind, v)   # before the desk is looked up, the owner is asked or anything runs
         level = self.effective_level()
         if self._shared():
             self._shared_check(cmd.kind, v)
@@ -1175,6 +1352,8 @@ class Computer(Plugin):
         lent = self._lent_desktop(v) if cmd.kind in ("screen", "input", "browser") else None
         if lent is not None:
             return self._lent_desktop_cmd(cmd, v, level, lent)
+        if cmd.kind == "screen_stream" and v.get("action") in ("take", "give"):
+            return self._desk_takeover(v)
         desk_env = self._desk_env(v) if cmd.kind in ("screen", "screen_stream", "input", "browser") else None
         desk_name = v.get("desk") if desk_env else None
         if desk_name:
@@ -1228,6 +1407,16 @@ class Computer(Plugin):
                 raise Fault("unsupported", "no input tool on this machine (xdotool on X11, cliclick on macOS)")
             copilot = self._copilot_wanted(v)
             run, summary = self._input_op(tool, v, env=desk_env, desk=desk_name)   # every check, before any proposal
+            if desk_name and (cmd.operator or {}).get("role") == "machine":
+                # Bot holds an agent's input off a desk the person took over; another machine's grant comes through the
+                # access relay, not Bot, so it is held here: refused now, and checked again once its approval came.
+                epoch = self._desk_epoch(desk_name)
+                self._desk_fence(desk_name, epoch)
+                unfenced = run
+
+                def run():
+                    self._desk_fence(desk_name, epoch)
+                    return unfenced()
             if copilot:
                 return self._propose(cmd, level, self._input_plan(tool, v, desk_env, desk_name))
             return self._act(cmd, level, self._driving(run), summary, threaded=True)
@@ -1261,6 +1450,19 @@ class Computer(Plugin):
             run, summary = self._exec_op(cmd, v, level)
             return self._act(cmd, level, run, summary, threaded=True)
         raise Fault("unsupported", "kind %s not supported" % cmd.kind)
+
+    @staticmethod
+    def _known_fields(kind, v):
+        """Refuse a probe, fs, input, screen or browser command that carries a field its kind does not read, naming
+        the field (escaped, at most three). The field's name is checked only, never its value, so a refused secret
+        (a blind fill's password sent to the wrong kind) is not repeated in the answer."""
+        known = KNOWN_FIELDS.get(kind)
+        if known is None:
+            return
+        unknown = sorted(str(k) for k in v if k not in known)
+        if unknown:
+            named = ", ".join(_plain(k)[:40] for k in unknown[:3]) + (" …" if len(unknown) > 3 else "")
+            raise Fault("bad_value", "%s does not take %s: it takes %s" % (kind, named, ", ".join(sorted(known))))
 
     def _shared_check(self, kind, v):
         """On a desk host for other people: browser desks (started without a kept profile) and the commands that act on
@@ -1493,7 +1695,8 @@ class Computer(Plugin):
             return self.desks.list()
         Desks.check(name)
         if action == "status":
-            return self.desks.status(name)
+            st = self.desks.status(name)
+            return dict(st, held=True) if self._desk_held(name) else st
         if action not in ("start", "stop"):
             raise Fault("bad_value", "action is start, stop, status or list")
         self.desk_used[name] = self.clock()
@@ -1539,7 +1742,7 @@ class Computer(Plugin):
                         raise Fault("not_ready", "stop this desk before changing its kept profile")
                     with self.mu:
                         if self._generation_changed():
-                            raise Fault("local_stop", "stopped on the machine before the desk started")
+                            raise self._fenced(before="the desk started")
                         claim = (name, self.generation)
                         if profile and self.profile_writers.get(profile, claim) != claim:
                             raise Fault("not_ready", "the kept profile already has a writer; stop that desk first")
@@ -1554,7 +1757,7 @@ class Computer(Plugin):
                         with self.mu:
                             if self._generation_changed():
                                 self.desks.stop(name)
-                                raise Fault("local_stop", "stopped on the machine before the desk started")
+                                raise self._fenced(before="the desk started")
                             if new_claim:
                                 self.desk_profiles[name] = profile
                                 self.desk_restored.discard(name)
@@ -1568,11 +1771,64 @@ class Computer(Plugin):
                              % (what, width, height, ", in your kept browser profile %s" % profile if profile else ""),
                              threaded=True)
 
+        # Never close a desk the person is using, nor one they took over after this stop was sent (it may wait for an
+        # approval meanwhile); the kill switch still does.
+        epoch = self._desk_epoch(name)
+        self._desk_fence(name, epoch)
+
         def stop():
             self._check_identity()
+            self._desk_fence(name, epoch)
             with self._desk_lifecycle_lock(name):
                 return self._stop_named_desk(name)
         return self._act(cmd, level, stop, "stop %s (and close what runs on it)" % what, threaded=False)
+
+    def _desk_takeover(self, v):
+        """screen_stream take/give: the person takes over the desk their live screen shows now, or gives it back. Only
+        the owner's live screen sends screen_stream (Bot: not a command kind an operator, agent or service may send)."""
+        action, name = v.get("action"), v.get("desk", "main")
+        if name == "main":
+            raise Fault("bad_value", "take and give name the desk the live screen shows (private or desk-<name>)")
+        Desks.check(name)
+        if action == "give":
+            with self.mu:
+                was = self.desks_held.pop(name, None) is not None
+            if was:
+                self.log("the person gave desk %s back", name)
+            return {"held": False, "desk": name, "given": was}
+        with self.mu:   # the live screen is looked at under the lock a grant's start or stop ends it under
+            stream = self.stream
+            if stream is None or stream.get("desk") != name or stream["stop"].is_set():
+                raise Fault("not_ready", "show this desk's live screen first: a desk is taken over from its live screen")
+            if self.desks_held.get(name) != stream["sid"]:
+                self.desk_epochs[name] = self.desk_epochs.get(name, 0) + 1
+            self.desks_held[name] = stream["sid"]
+        self.desk_used[name] = self.clock()
+        self.log("the person took over desk %s from its live screen", name)
+        return {"held": True, "desk": name}
+
+    def _desk_held(self, name):
+        """True while the person has this desk: they took it over and that live screen still runs."""
+        with self.mu:
+            sid = self.desks_held.get(name)
+            if sid is None:
+                return False
+            stream = self.stream
+            if stream is not None and stream.get("sid") == sid and not stream["stop"].is_set():
+                return True
+            self.desks_held.pop(name, None)   # its live screen ended: the desk is the agent's again
+            return False
+
+    def _desk_epoch(self, name):
+        with self.mu:
+            return self.desk_epochs.get(name, 0)
+
+    def _desk_fence(self, name, epoch):
+        """Refuse an agent's step on a desk the person has, or one sent (epoch) before they took it over."""
+        if self._desk_held(name):
+            raise Fault("not_ready", "the person took over this desk from its live screen: wait until they give it back")
+        if epoch is not None and epoch != self._desk_epoch(name):
+            raise Fault("not_ready", "the person took over this desk after this step was sent: send it again")
 
     def _desk_lifecycle_lock(self, desk):
         with self.mu:
@@ -1606,14 +1862,20 @@ class Computer(Plugin):
             if any(current.get(key) != previous_env.get(key) for key in ("TMPDIR", "XDG_RUNTIME_DIR")):
                 raise Fault("not_ready", "this desk was stopped or replaced")
 
-    def _desk_browser(self, desk, binary=None, env=None, origins=None):
+    def _desk_browser(self, desk, binary=None, env=None, origins=None, fence=None):
         """The agent's browser on a desk, started on first use: shown on a whole desk's display, headless on a browser
-        desk (its window the desk's size: its page is the desk's screen). Its own profile, downloads and temp folder."""
+        desk (its window the desk's size: its page is the desk's screen). Its own profile, downloads and temp folder.
+        fence: an agent's step checks again here, after waiting for the desk, before it starts or replaces a browser
+        the person may have taken over meanwhile."""
         with self._desk_lifecycle_lock(desk), self.browser_mu:
+            if fence is not None:
+                fence()
             with self.mu:
                 generation = self.generation
-                if self._generation_changed() or (self.runtime is not None and self.runtime.estopped):
+                if self.runtime is not None and self.runtime.estopped:
                     raise Fault("local_stop", "stopped on the machine before the browser started")
+                if self._generation_changed():
+                    raise self._fenced(before="the browser started")
             if not self.desks.status(desk).get("running"):
                 raise Fault("not_ready", "start the desk first")
             self._check_desk_instance(desk, env)
@@ -1650,12 +1912,16 @@ class Computer(Plugin):
                 b.allow_downloads = self.effective_level() == "full" and b.download_dir is not None
             self._set_task_origins(b, origins)
             with self.mu:
-                stopped = generation != self.generation or self._generation_changed()
-                if not stopped:
+                stopped = None
+                if generation != self.generation:
+                    stopped = self._fenced(generation)
+                elif self._generation_changed():
+                    stopped = self._fenced()
+                if stopped is None:
                     self.desk_browsers[desk] = b
-            if stopped:
+            if stopped is not None:
                 self._retire_browser(b)
-                raise Fault("local_stop", "stopped on the machine before it started")
+                raise stopped
             if page:
                 st = self.desks.status(desk)
                 b.window = b.page_size = (st.get("width") or 1280, st.get("height") or 800)
@@ -2107,12 +2373,35 @@ class Computer(Plugin):
             idle = self._person_idle_ms()
             if idle is None:
                 return   # this machine cannot tell: the approval and the tray stay the guard
-            since_ours = (self.clock() - self.input_ended) * 1000 if self.input_ended else None
-            if idle >= self.person_quiet_ms or (since_ours is not None and since_ours <= idle + 250):
+            if not self._person_moved(idle):
                 return
             if self.clock() >= deadline:
                 raise Fault("not_ready", "the person is using the computer right now; try again when they stop")
             time.sleep(0.25)
+
+    def _person_moved(self, idle):
+        """The stillness test _person_first and _person_active_now share: the last input was under person_quiet_ms
+        ago and was not our own. Ours is only our input on the person's screen (screen_input_ended), and only when the
+        last input came no later than OWN_INPUT_SLACK_MS after it ended: a key the person pressed after our input is
+        theirs however recent ours was. The clock is read after idle, so the read's own time counts against ours."""
+        if idle >= self.person_quiet_ms:
+            return False
+        ended = self.screen_input_ended
+        if ended is None:
+            return True
+        since_ours = (self.clock() - ended) * 1000
+        return since_ours > idle + OWN_INPUT_SLACK_MS
+
+    def _person_active_now(self):
+        """Whether the person is using their keyboard or mouse right now, by the same stillness test as
+        _person_first. A machine that cannot tell (or person_quiet_ms off) answers False: the observation's own
+        budget stays the guard there."""
+        if not self.person_quiet_ms:
+            return False
+        idle = self._person_idle_ms()
+        if idle is None:
+            return False
+        return self._person_moved(idle)
 
     def _driving(self, run):
         """An input command, counted while it runs so desktop approvals wait it out (INPUT_GUARD_S)."""
@@ -2600,24 +2889,18 @@ class Computer(Plugin):
         return {"cwd": None, "pass_fds": (fd,), "_cwd_fd": fd}
 
     def _exec_op(self, cmd, v, level):
-        argv = v.get("argv")
-        if not isinstance(argv, list) or not argv or len(argv) > MAX_ARGS or \
-                not all(isinstance(a, str) and len(a) <= MAX_ARG_LEN and "\x00" not in a for a in argv) or not argv[0]:
-            raise Fault("bad_value", "argv is a list of 1 to %d strings: a program and its arguments" % MAX_ARGS)
+        self._exec_fields(v)   # every field, each on its own, before any is used
+        argv = v["argv"]
         if not _no_new_privs_available():
             raise Fault("unsupported", "no_new_privs is unavailable on this machine: running a program could gain a privilege")
-        cwd = self._path(v["cwd"], level) if v.get("cwd") is not None else self._default_cwd(level)
+        cwd = self._path(v["cwd"], level) if "cwd" in v else self._default_cwd(level)
         if cwd is not None:
             cwd.remember()   # what it is now: a folder that is swapped later is refused
         stdin = v.get("stdin")
-        if stdin is not None and (not isinstance(stdin, str) or len(stdin.encode("utf-8")) > MAX_STDIN):
-            raise Fault("bad_value", "stdin is a string of at most 64 KB")
-        timeout = _int(v.get("timeout_s"), "timeout_s", 1, self.timeout_s, self.timeout_s)
+        timeout = min(int(v["timeout_s"]), self.timeout_s) if "timeout_s" in v else self.timeout_s
         deadline = cmd.deadline
         desk = v.get("desk", "main")
         detach = v.get("detach", False)
-        if not isinstance(detach, bool):
-            raise Fault("bad_value", "detach is true or false")
         env = None
         if desk != "main":
             env = self._desk_env(v)   # checks the name and that the desk runs
@@ -2643,6 +2926,47 @@ class Computer(Plugin):
             return out
 
         return run, self._exec_summary(argv, cwd.path if cwd is not None else None, stdin, desk)
+
+    @staticmethod
+    def _exec_fields(v):
+        """Check exec's value field by field, as bot.command@1 does, or raise a bad_value naming the first that is wrong.
+
+        Nothing is converted, clamped or compared before this: a supplied field is the right type and in range, or the
+        command is refused before an approval is asked. A field given as null counts as given (Bot refuses it too)."""
+        unknown = sorted(k for k in v if k not in EXEC_FIELDS)
+        if unknown:
+            named = ", ".join(_plain(str(k))[:40] for k in unknown[:3]) + (" …" if len(unknown) > 3 else "")
+            raise Fault("bad_value", "exec does not take %s: it takes %s" % (named, ", ".join(EXEC_FIELDS)))
+        argv = v.get("argv")
+        if not isinstance(argv, list) or not argv or len(argv) > MAX_ARGS or \
+                not all(_exec_text(a) for a in argv):
+            raise Fault("bad_value", "argv is a list of 1 to %d non-empty strings of UTF-8 text: a program and its arguments"
+                        % MAX_ARGS)
+        if "cwd" in v:
+            cwd = v["cwd"]
+            # Absolute as written, on this machine's own rules (C:\\ on Windows): no "~" or relative name is resolved
+            # into one, so the folder the owner approves is the one the request named.
+            if not _exec_text(cwd) or not os.path.isabs(cwd):
+                raise Fault("bad_value", "cwd is an absolute folder: a non-empty string of UTF-8 text")
+        if "timeout_s" in v:
+            t = v["timeout_s"]
+            whole = isinstance(t, int) or (isinstance(t, float) and t.is_integer())
+            if isinstance(t, bool) or not whole or not 1 <= t <= EXEC_TIMEOUT_MAX:
+                raise Fault("bad_value", "timeout_s is a whole number of seconds from 1 to %d" % EXEC_TIMEOUT_MAX)
+        if "stdin" in v:
+            stdin = v["stdin"]
+            try:
+                fits = isinstance(stdin, str) and len(stdin.encode("utf-8")) <= MAX_STDIN
+            except UnicodeEncodeError:   # a lone surrogate from JSON's \ud800: not text it could write
+                fits = False
+            if not fits:
+                raise Fault("bad_value", "stdin is text of at most 64 KB (%d bytes) as UTF-8" % MAX_STDIN)
+        if "desk" in v:
+            desk = v["desk"]
+            if not isinstance(desk, str) or not (desk == "main" or DESK_NAME.fullmatch(desk)):
+                raise Fault("bad_value", "desk is main, private or desk-<name> (lower-case letters, digits and dashes, at most 29 characters)")
+        if "detach" in v and not isinstance(v["detach"], bool):
+            raise Fault("bad_value", "detach is true or false")
 
     def _default_cwd(self, level):
         """The folder a program runs in when the request names none: the first root, as a handle."""
@@ -3094,10 +3418,28 @@ class Computer(Plugin):
         lock_key = desk if env else "main"
         if epoch is None:
             epoch = self.browser_epoch
+        desk_epoch = None
+        if env:   # a desk the person took over from its live screen takes no agent step
+            desk_epoch = self._desk_epoch(desk)
+            self._desk_fence(desk, desk_epoch)
+
+        taken = []   # the fence refused this step: the person took the browser over before or while it ran
+
+        def fence():
+            """The person's takeover, checked again wherever the step may have waited: on a desk the one from its live
+            screen (Fault), on this machine's own browser the one from Link's window (BrowserError)."""
+            if env:   # it may have waited for approval or the browser while the person took the desk over
+                self._desk_fence(desk, desk_epoch)
+                return
+            try:
+                self._browser_fence(epoch)
+            except BrowserError:
+                taken.append(True)
+                raise
 
         def browser():
             if env:   # on a desk: its own browser (shown on a whole desk, headless on a browser desk)
-                return self._desk_browser(desk, binary, env, origins)
+                return self._desk_browser(desk, binary, env, origins, fence=fence)
             with self.browser_mu:
                 # It may have waited for this lock while the person took over: never replace or start their browser then.
                 try:
@@ -3115,7 +3457,7 @@ class Computer(Plugin):
                     with self.mu:
                         if self._generation_changed():
                             b.close()
-                            raise Fault("local_stop", "stopped on the machine before it started")
+                            raise self._fenced()
                         self.browser = b
                 self._set_downloads(self.browser)
                 return self.browser
@@ -3124,15 +3466,11 @@ class Computer(Plugin):
             with self.browser_mu:
                 return self.browser_locks.setdefault(lock_key, threading.Lock())
 
-        taken = []   # the fence refused this step: the person took the browser over before or while it ran
-
-        def fence():
-            if not env:   # this machine's own browser, the one the person can take over
-                try:
-                    self._browser_fence(epoch)
-                except BrowserError:
-                    taken.append(True)
-                    raise
+        @contextlib.contextmanager
+        def fenced_lock():
+            with lock():
+                fence()
+                yield
 
         def run():
             self._check_identity()
@@ -3143,6 +3481,7 @@ class Computer(Plugin):
             if action == "close":
                 if env:
                     with self._desk_lifecycle_lock(desk):
+                        fence()   # it may have waited for the desk while the person took it over
                         self._check_desk_instance(desk, env)
                         self._close_desk_browser(desk)
                 else:
@@ -3151,11 +3490,12 @@ class Computer(Plugin):
             b = browser()
             sent = None
             try:
-                # One action at a time in each browser; two desks' browsers act in parallel. The step's fence is on
-                # before the command binds its tab, so binding a named tab sends nothing once the person took over.
-                step = b.step(fence) if hasattr(b, "step") else contextlib.nullcontext()
-                with lock(), step as sent, self._browser_command(b, want_tab):
-                    fence()   # it may have waited for the lock while the person took over
+                # One action at a time in each browser; two desks' browsers act in parallel. The fence runs once the
+                # lock is held and before the command binds a tab: a step that waited for the lock while the person
+                # took the browser or the desk over touches nothing. On this machine's own browser the step's fence
+                # then stays on, before every DevTools message, so a takeover mid-step stops it at its next one.
+                step = b.step(fence) if not env and hasattr(b, "step") else contextlib.nullcontext()
+                with fenced_lock(), step as sent, self._browser_command(b, want_tab):
                     if origins is not None and action == "click":
                         href = b.click_href(selector=selector, text=None if selector else text)
                         if href and not origins_allow(href, origins):
@@ -3219,10 +3559,10 @@ class Computer(Plugin):
                 raise Fault(e.code, e.message)
 
         def taken_now():
-            """Whether the person has taken this machine's own browser over since the step was sent."""
+            """Whether the person has taken this browser (or this desk) over since the step was sent."""
             try:
                 fence()
-            except BrowserError:
+            except (BrowserError, Fault):
                 return True
             return False
 
@@ -3240,8 +3580,8 @@ class Computer(Plugin):
             def guard():   # asked before every effect, not once per command
                 if self._generation_changed() or getattr(b, "retired", False):
                     return "stopped"
-                if taken_now():
-                    return "taken"   # the person took this browser over: nothing more is sent to it (plan item 22)
+                if taken_now():   # the person took this browser or desk over mid-replay: not one more click or fill
+                    return "taken_over"
                 now = self.effective_level()
                 if now == "observe":
                     return "stopped"
@@ -3257,7 +3597,7 @@ class Computer(Plugin):
             if out["state"] == "held":
                 out["resume"] = self._routine_hold({"revision": revision, "inputs": fingerprint, "start": out["checkpoint"],
                                                     "uncertain": "uncertain" in out, "desk": lock_key})
-            if taken_now():
+            if not env and taken_now():
                 # Taken over while it ran: its receipt (which step held, which may have happened) still answers, but
                 # reading the tabs would be one more message to the person's browser.
                 return out
@@ -3366,6 +3706,15 @@ class Computer(Plugin):
             keys = v.get("keys")
             if not isinstance(keys, str) or not keys or len(keys) > 64 or not set(keys) <= KEYS_OK or keys.startswith("-"):
                 raise Fault("bad_value", "keys is one key or chord, for example Return or ctrl+s")
+            if tool == "xdotool":
+                _x11_chord(keys)   # an unknown name is refused here, before any approval, not skipped by xdotool
+            elif tool == "cliclick":
+                self._input_argv(tool, action, None, v)   # the same for macOS: refused before the approval
+            elif tool == "page":
+                try:
+                    page_chord(keys)   # and for a browser desk's page, which presses only the keys it has
+                except BrowserError as e:
+                    raise Fault(e.code, e.message)
 
         def run():
             nonlocal point
@@ -3429,6 +3778,8 @@ class Computer(Plugin):
                 self._forget(proc, "input")
                 with self.mu:
                     self.input_ended = self.clock()
+                    if not env:
+                        self.screen_input_ended = self.input_ended
             if proc.returncode != 0:
                 raise Fault("hardware", "%s failed: %s" % (tool, (err or b"").decode("utf-8", "replace")[:200]))
             out = {"done": True, "action": action}
@@ -3446,7 +3797,8 @@ class Computer(Plugin):
                 # A person may be typing a sign-in on this desk. Keep neither text nor a password digest in history.
                 summary = "type %d characters%s" % (len(text), where)
         elif action == "key":
-            summary = "press %s%s" % (_plain(v["keys"]), where)
+            pressed = _x11_chord(v["keys"]) if tool == "xdotool" else v["keys"]
+            summary = "press %s%s%s" % (_plain(v["keys"]), " (%s)" % pressed if pressed != v["keys"] else "", where)
         elif action == "scroll":
             summary = "scroll %s %d%s" % ("up" if v["dy"] < 0 else "down", abs(v["dy"]), where)
         elif target is not None:
@@ -3543,7 +3895,7 @@ class Computer(Plugin):
                 return ["xdotool"] + move + ["click", "--repeat", str(abs(v["dy"])), "4" if v["dy"] < 0 else "5"]
             if action == "type":
                 return ["xdotool", "type", "--delay", "12", "--", v["text"]]
-            return ["xdotool", "key", "--", v["keys"]]
+            return ["xdotool", "key", "--", _x11_chord(v["keys"])]
         # cliclick (macOS): c: click, dc: double, rc: right, m: move, t: type, kd/ku: modifier down/up, kp: a named key.
         if action in POINT_ACTIONS:
             verb = {"move": "m", "click": "c", "double_click": "dc", "right_click": "rc"}[action]
@@ -4107,7 +4459,8 @@ class Computer(Plugin):
         wanted = self.desk_stream_detectors or ("password_field", "secret_file", "env_print", "site")
         out = {}
         if "password_field" in wanted:
-            out["password_field"] = PasswordFieldDetector()
+            # The walk stops while the person types (18.1#7): no accessibility reading under their hands.
+            out["password_field"] = PasswordFieldDetector(person_active=self._person_active_now)
         if "secret_file" in wanted:
             out["secret_file"] = SecretFileDetector(window=(lambda: _active_window(env)) if env else None)
         if "env_print" in wanted:
@@ -4172,9 +4525,11 @@ class Computer(Plugin):
     def _screen_stream(self, v, env=None, desk=None, page=False):
         action = v.get("action")
         if action == "stop":
-            return {"streaming": False, "stopped": self._end_stream("stopped by its owner")}
+            return {"streaming": False, "stopped": self._end_stream_for(v, "stopped by its owner")}
         if action != "start":
             raise Fault("bad_value", "action is start or stop")
+        with self.mu:   # refused before anything is prepared; checked again as it ends the old one
+            self._grant_spares_held(v)
         if not self.allow_screen_stream:
             raise Fault("unsupported", "this machine does not show its screen live (allow_screen_stream is off)")
         if self.runtime is not None and self.runtime.estopped:
@@ -4189,7 +4544,7 @@ class Computer(Plugin):
                 raise Fault("unsupported", "%s only writes PNG: install Pillow (pip install pillow) to show the screen live" % tool[0])
         seconds = _int(v.get("seconds"), "seconds", 30, 1800, 600)
         fps = _int(v.get("fps"), "fps", 1, 5, 2)
-        self._end_stream("replaced")
+        self._end_stream_for(v, "replaced")
         if native:
             # ov-desk shows the screen itself (Link v0.75): the core runs `ov-desk stream` (MIT-SHM and H.264 in one
             # process, 15 a second) and this plugin only keeps the stream's time and its ending.
@@ -4245,6 +4600,33 @@ class Computer(Plugin):
                 if self.stream is stream:
                     self.stream = None
             self.emit_event("screen_stream_ended", sid=stream["sid"], reason=stream.get("reason") or reason, frames=0)
+
+    def _grant_spares_held(self, v):
+        """A start or stop another machine's grant sent (the core says so: by machine) never ends a live screen the
+        person took a desk over from: the hold ends with that live screen, and the desk would be the agents' again.
+        Called holding self.mu."""
+        if v.get("by") != "machine":
+            return
+        stream = self.stream
+        if stream is not None and not stream["stop"].is_set() and stream["sid"] in self.desks_held.values():
+            raise Fault("not_allowed", "the person took over a desk from this live screen: another machine's grant "
+                                       "does not end or replace it")
+
+    def _end_stream_for(self, v, reason):
+        """_end_stream for a screen_stream start or stop. From another machine's grant the check that no desk is held
+        from it and the ending are one step under self.mu, which a take holds too: a take either lands first (refused
+        here) or finds the live screen ended."""
+        if v.get("by") != "machine":
+            return self._end_stream(reason)
+        with self.mu:
+            self._grant_spares_held(v)
+            with self.stream_mu:
+                stream = self.stream
+            ended = self._end_stream(reason, join=False)
+        thread = stream.get("thread") if ended and stream is not None else None
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+            thread.join(CAPTURE_JOIN_S)
+        return ended
 
     def _end_stream(self, reason, desk=None, join=True):
         """End the matching live screen, if one runs; do not join a page capture while holding its lifecycle lock."""

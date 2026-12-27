@@ -205,8 +205,9 @@ const (
 	KindDesk = "desk"
 	// KindAI is one chat completion on the person's own model server (contracts 0.219.0, the ai plugin): {"model",
 	// "messages", "max_tokens"?, "temperature"?} → {model, message, usage?}; or embeddings (contracts 0.448.0, Link
-	// v0.82.0): {"model", "input": [text]} → {model, embeddings, usage?}. It reads and changes nothing on the
-	// machine, so it never acts and runs while a stop is latched like a read.
+	// v0.82.0): {"model", "input": [text]} → {model, embeddings, usage?}; or read-aloud (bot.command@1 1.2.0, ai
+	// plugin 0.7.0, for the owner only): {"model", "input": text, "voice", "speed"?} → {model, voice, mime_type, audio}.
+	// It reads and changes nothing on the machine, so it never acts and runs while a stop is latched like a read.
 	KindAI = "ai"
 	// KindDeskStream is an agent's own desk stream (Agent Streams S1, live.agent-stream@1): {"action": "start", "title",
 	// "task": {source, ref, title, url?}, "visibility": "private"|"unlisted"|"public", "allow_sites"?}, or
