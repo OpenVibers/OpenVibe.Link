@@ -321,9 +321,10 @@ var activityCaller = Kept{What: "one activity line naming the target and the sco
 // answerCache is what every operation the target runs as a computer command keeps: its whole answer, data included.
 var answerCache = Kept{What: "the operation's answer, with its data (a screenshot, a file's content, a program's output), keyed by the request id: the same id within the expiry gets this answer again instead of running twice",
 	Where:   OnTargetMemory,
-	Expires: "10 minutes after the request arrived, once answered: the same id after that runs again (a pending one never expires)", ExpiresSeconds: 600,
-	Retained: "in memory until the next command reaches the target after it expired, or it is past the newest 4096, or the target restarts: with no later command it stays until the restart",
-	Max:      4096}
+	Expires: "10 minutes after the request arrived, once answered: the same id after that is answered as already handled, its outcome unknown, and is not run again (a pending one never expires)", ExpiresSeconds: 600,
+	Retained: "in memory until the next command reaches the target after it expired, or it is past the newest 4096, or the target restarts: with no later command it stays until the restart. " +
+		"After that its request id alone stays in memory, among the newest 16384 forgotten ids, until the target restarts; an id pushed out of those runs again",
+	Max: 4096}
 
 var actingLog = Kept{What: "a one-line summary of the acting operation (the program and its arguments, a file's path, size and sha256, the input or the page step), and any approval prompt's summary",
 	Where: OnTargetLog, Expires: "never by time", Retained: "as long as the target's system log keeps lines"}
@@ -431,6 +432,8 @@ var details = map[string]map[string]Detail{
 				"publish_key": byteText(1, 256, "start: the key for that endpoint"),
 				"seconds":     integer(30, 1800, 600, "start: how long it streams; out-of-range values are clamped"),
 				"fps":         integer(1, 5, 2, "start: frames a second; out-of-range values are clamped"),
+				"desk": map[string]any{"type": "string", "pattern": deskNamePattern, "default": "main",
+					"description": "start: the screen it streams; main is the target's own screen, private or desk-<name> is that desk's (it must be running)"},
 			}, "action"),
 				when(is("action", "start"), has("whip_url", "publish_key")),
 			),
@@ -438,10 +441,11 @@ var details = map[string]map[string]Detail{
 			Policy: []string{
 				"the target's screen switch must be on, for stop too",
 				"start: the target's live screen (allow_screen_stream) must be on and a capture tool present; " + stopPolicy,
-				"start always streams the target's main screen, its owner's own: the target takes no desk for it, and a desk in data is ignored, not refused",
+				"start streams the desk in data: main (or no desk) is the target's main screen, its owner's own; private or desk-<name> is that desk's screen, refused (not_ready) when that desk does not run, never the main screen instead",
+				"take and give (the person taking a desk over from its live screen) are not machine_use actions: the target refuses them from another machine's grant",
 				"start has no level check: it runs at every level, observe included, without asking the target's owner; the target shows a desktop notice that its screen is live when its notices are on",
 				"start publishes to whip_url, which must be https: the target does not check whose endpoint it is",
-				"one screen stream at a time: a start replaces the one running, the owner's own included",
+				"one screen stream at a time: a start replaces the one running, the owner's own included, except one the person took a desk over from: then start and stop are refused (not_allowed) until they give it back or end it",
 				"stop ends whichever screen stream runs, at every level and while stopped",
 				"a desk host for other people refuses it",
 			},
@@ -594,6 +598,7 @@ var details = map[string]map[string]Detail{
 			Policy: []string{
 				"the target's input switch must be on, and its computer plugin must allow input",
 				"it acts: " + actingPolicy + "; " + stopPolicy,
+				"on a desk the person took over from its live screen it is refused (not_ready) until they give it back, one sent before they took it over included",
 			},
 			Limits: []string{computerWindow, computerAnswer},
 			Kept:   kept(answerCache, actingLog),

@@ -9,9 +9,11 @@ from openvibe_computer import Computer
 class LinkComputer(Computer):
     # The base's whole signature (12-13: #156 added origins to Computer._desk_browser and to the browser command's call,
     # not here, so every browser command on a desk host answered "takes from 2 to 4 positional arguments but 5 were
-    # given": Computer's Go and Back on ov-node-01 did nothing).
-    def _desk_browser(self, desk, binary=None, env=None, origins=None):
-        browser = super()._desk_browser(desk, binary=binary, env=env, origins=origins)
+    # given": Computer's Go and Back on ov-node-01 did nothing). fence (plan item 22) is the browser command's check that
+    # the person has not taken the desk over; without it here every browser command on a desk answered "unexpected
+    # keyword argument 'fence'".
+    def _desk_browser(self, desk, binary=None, env=None, origins=None, fence=None):
+        browser = super()._desk_browser(desk, binary=binary, env=env, origins=origins, fence=fence)
         if self._shared() and desk.startswith("desk-s") and len(desk) == 22:
             if browser.sandbox and "--link-egress-desk" not in browser.sandbox:
                 separator = browser.sandbox.index("--")
