@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 
 import shlex  # noqa: E402
 
-from native_fixture import HEIGHT, STATES, LentDesktop, measure, measure_all  # noqa: E402
+from native_fixture import HEIGHT, STATES, WIDTH, LentDesktop, measure, measure_all  # noqa: E402
 from openvibe_computer.desk import WINDOW_MANAGERS  # noqa: E402
 
 
@@ -278,14 +278,16 @@ class FakeLentDesk:
     bottom that runs what is typed into it once it has the focus, and the desktop's helper for the harness (logs, the
     pointer, the sandbox's process). Its terminal and its browser show shows_ms after the desktop started (a window
     takes a moment in a cold sandbox); until then a click there meets nothing. A browser that steals takes the keyboard
-    from every click."""
+    from every click. under_mouse places each new window as openbox does when the browser and the terminal fill the
+    screen: centred on the pointer (the last click), within the screen, whatever --at asked for."""
 
     TERMINAL, BROWSER = "9001", "9002"
 
-    def __init__(self, home, survives=False, shows_ms=0, browser=True, steals=False, **desk):
+    def __init__(self, home, survives=False, shows_ms=0, browser=True, steals=False, under_mouse=False, **desk):
         self.inner, self.home, self.survives = FakeDesk(**desk), home, survives
         self.shows_ms, self.browser, self.steals, self.since = shows_ms, browser, steals, None
         self.calls, self.focus, self.window, self.line, self.gone = [], None, None, "", False
+        self.under_mouse, self.clicked, self.typed_on = under_mouse, None, []
 
     def shown(self):
         return self.inner.running and self.inner.now >= self.since + self.shows_ms * 1_000_000
@@ -299,6 +301,7 @@ class FakeLentDesk:
         if kind == "desk" and v["action"] == "start":
             self.focus, self.since = None, self.inner.now
         if kind == "input" and v["action"] == "click":
+            self.clicked = (v["x"], v["y"])
             on = next((i + 1 for i, w in reversed(list(enumerate(self.inner.windows))) if w["mapped"] and
                        w["box"][0] <= v["x"] < w["box"][2] and w["box"][1] <= v["y"] < w["box"][3]), None)
             self.focus = "window" if on else "terminal" if v["y"] >= HEIGHT - 30 and self.shown() else None
@@ -312,6 +315,7 @@ class FakeLentDesk:
                 finally:
                     self.inner.ends = ends
         elif kind == "input" and v["action"] == "type":
+            self.typed_on.append(self.focus)
             self.line += v["text"] if self.focus == "terminal" else ""
             return {}
         elif kind == "input" and v["action"] == "key":
@@ -327,6 +331,11 @@ class FakeLentDesk:
                 else:   # the sandbox's /tmp/desk/.logs is this fake's home
                     i = argv.index("--log") + 1
                     argv[i] = os.path.join(self.home, os.path.basename(argv[i]))
+                    if self.under_mouse:
+                        w, h = (int(n) for n in argv[argv.index("--size") + 1].split("x"))
+                        x = min(max(0, self.clicked[0] - w // 2), WIDTH - w)
+                        y = min(max(0, self.clicked[1] - h // 2), HEIGHT - h)
+                        argv[argv.index("--at") + 1] = "%d,%d" % (x, y)
                     self.inner.command("exec", {"argv": argv, "detach": True})
             return {}
         return self.inner.command(kind, v)
@@ -435,13 +444,31 @@ class LentDesktopRecordTest(unittest.TestCase):
         self.assertEqual((record["surface"], record["status"]), ("lent_desktop", "unknown"), record)
         self.assertIn("logs", record["why"])
 
+    def test_the_terminal_is_clicked_beside_the_fixture_openbox_put_under_the_pointer(self):
+        # CI on 948f1632 (openbox, the browser across the top, the terminal along the bottom): a new window goes under
+        # the pointer, which is where the terminal was clicked to start it. The next click on the same line met the
+        # fixture, not the terminal, so the cover and the minimize were never typed: "did not give it the keyboard".
+        for state, (visible, landed) in (("foreground", (True, "fixture")), ("covered", (False, "cover")),
+                                         ("minimized", (False, "nothing"))):
+            record, fake = self.run_state(state, under_mouse=True)
+            self.assertEqual((record["surface"], record["status"], record["visible"], record["landed_on"],
+                              record["teardown"]), ("lent_desktop", "measured", visible, landed, "clean"),
+                             (state, record))
+            self.assertEqual(set(fake.typed_on), {"terminal"}, (state, "every line was typed into the terminal"))
+            self.assertEqual(fake.calls.count(("input", "type")), {"foreground": 1}.get(state, 2), state)
+
     def test_a_window_on_the_terminal_keeps_the_typing_from_it(self):
-        # The fixture drawn where the terminal is: the click meant for the terminal reaches the window, so the typed
-        # minimize never runs. That is no pass, and no claim about what the desktop can minimize either: unknown.
+        # The fixture drawn on part of the terminal's line: the terminal is clicked beside it, and the typed minimize
+        # runs there. Across the whole line, no click can reach the terminal: nothing is typed and the minimize never
+        # runs. That is no pass, and no claim about what the desktop can minimize either: unknown.
         import native_fixture
         with mock.patch.object(native_fixture, "AT", (520, HEIGHT - 120)):
             record, fake = self.run_state("minimized")
-        self.assertEqual(fake.focus, "window", "the terminal's click met the fixture")
+        self.assertEqual((record["status"], set(fake.typed_on)), ("measured", {"terminal"}), record)
+        with mock.patch.object(native_fixture, "AT", (0, HEIGHT - 120)), \
+                mock.patch.object(native_fixture, "SIZE", (WIDTH, 120)):
+            record, fake = self.run_state("minimized")
+        self.assertEqual(fake.calls.count(("input", "type")), 1, "only the fixture's start was typed")
         self.assertEqual((record["status"], record["landed_on"]), ("unknown", None), record)
         self.assertIn("windowminimize", record["why"])
 

@@ -33,6 +33,7 @@ AT, SIZE = (120, 90), (200, 150)   # off the middle: a fresh Xvfb's pointer star
 # Where a desk host's test machine installs the window, so a lent desktop's sandbox (which sees /usr) can run it.
 LENT_APP = "/usr/local/lib/openvibe-desk-fixture/native_fixture_app.py"
 LENT_LOGS = "/tmp/desk/.logs"   # the desktop's HOME/.logs: what its helper's "logs" answers (each file's last 2 KB)
+FRAME, TITLE = 12, 32   # round a window's own area: what a window manager's frame (its border, its title) may add
 
 
 class NotStarted(Exception):
@@ -126,7 +127,7 @@ class LentDesktop:
 
     def __init__(self, lookup, python="/usr/bin/python3", app=LENT_APP, show_s=60.0):
         self.lookup, self.python, self.app_path, self.show_s = lookup, python, app, show_s
-        self.proc, self.clicks, self.wait = None, 0, None
+        self.proc, self.clicks, self.wait, self.opened = None, 0, None, []
 
     def app(self):
         return [self.python, "-I", self.app_path]
@@ -168,18 +169,47 @@ class LentDesktop:
     def started(self, desk, wait):
         """What an agent waits for before it types: the desktop's terminal on its screen, and its browser too when it
         has one, since the browser takes the keyboard when it shows (CI, 12-27: a click at once typed into nothing)."""
-        self.desk, self.clicks, self.wait = desk, 0, wait
+        self.desk, self.clicks, self.wait, self.opened = desk, 0, wait, []
         self.proc = getattr(self._helper(), "proc", None)
         want = ["xterm"] + (["chrom"] if "browser" in self._logs()["running"] else [])
         if not wait(lambda: all(self._shown(cls) for cls in want), seconds=self.show_s):
             raise NotStarted("the lent desktop never showed its %s in %g s" % (" and ".join(
                 {"xterm": "terminal", "chrom": "browser"}[cls] for cls in want), self.show_s))
 
+    def _boxes(self):
+        """Where the windows the fixture opened are (x0, y0, x1, y1), each by the last place its own log gave, with
+        room for the frame a window manager draws round it. A line without whole numbers there places nothing."""
+        boxes = []
+        for name in self.opened:
+            placed = [e for e in self.events(name + ".log") if e["event"] in ("drawn", "placed") and
+                      all(isinstance(e.get(k), int) and not isinstance(e.get(k), bool) for k in "xywh")]
+            if placed:
+                e = placed[-1]
+                boxes.append((e["x"] - FRAME, e["y"] - TITLE, e["x"] + e["w"] + FRAME, e["y"] + e["h"] + FRAME))
+        return boxes
+
+    def _spot(self):
+        """A point on the terminal's bottom line, of its own each time (xdotool --sync waits for a move, and the
+        pointer may already be on the last one), beside every window of the fixture's: openbox puts a new window under
+        the pointer when the browser and the terminal fill the screen, so the fixture sits on the very spot the last
+        click met (CI on 948f1632: the covered and minimized states' second click gave the fixture the keyboard).
+        None when no such point is left."""
+        boxes, y = self._boxes(), HEIGHT - 20
+        while True:
+            self.clicks += 1
+            x = WIDTH - 40 - 24 * self.clicks
+            if x < 20:
+                return None
+            if not any(x0 <= x < x1 and y0 <= y < y1 for x0, y0, x1, y1 in boxes):
+                return x, y
+
     def _type(self, command, desk, text, mark=None):
-        """Typed into the desktop's terminal; False, and nothing typed, when the click did not give it the keyboard."""
-        # A point of its own each time: xdotool --sync waits for a move, and the pointer may already be on the last one.
-        self.clicks += 1
-        command("input", {"action": "click", "x": WIDTH - 40 - 24 * self.clicks, "y": HEIGHT - 20, "desk": desk})
+        """Typed into the desktop's terminal; False, and nothing typed, when the click did not give it the keyboard
+        (or the fixture's windows leave no point of the terminal's line to click)."""
+        spot = self._spot()
+        if spot is None:
+            return False
+        command("input", {"action": "click", "x": spot[0], "y": spot[1], "desk": desk})
         if not self.wait(self._terminal_has_keys, seconds=2.0):
             return False
         command("input", {"action": "type", "text": text, "desk": desk})
@@ -191,6 +221,7 @@ class LentDesktop:
     def launch(self, command, desk, argv, mark):
         if not self._type(command, desk, shlex.join(argv) + " &", mark):
             raise NotStarted("the click on the lent desktop's terminal did not give it the keyboard: nothing was typed")
+        self.opened.append(os.path.basename(argv[argv.index("--log") + 1])[:-4])
         return None   # no pid from a terminal: teardown asks the sandbox instead
 
     def minimize(self, command, desk, window, wait):
