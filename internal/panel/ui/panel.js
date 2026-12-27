@@ -100,6 +100,7 @@
         if ($('[data-lk-auto-accept]')) $('[data-lk-auto-accept]').checked = settings.auto_accept;
         $('[data-lk-first]').hidden = !s.first_run;
         $('[data-lk-name]').textContent = m.name || 'This computer';
+        $('[data-lk-voice]').textContent = 'Voice: ' + (m.voice || 'unavailable');
         drawCodes(s.codes, m);
         $('[data-lk-status]').textContent = m.paused ? 'Paused: nothing runs until you resume'
             : m.needs_you ? (m.needs_you === 1 ? 'Online · something needs you' : 'Online · ' + m.needs_you + ' things need you')
@@ -188,6 +189,7 @@
         root.setAttribute('aria-busy', 'false');
         root.setAttribute('data-state', 'down');
         $('[data-lk-status]').textContent = 'Not connected';
+        $('[data-lk-voice]').textContent = 'Voice: unavailable';
         $('[data-lk-down]').hidden = false;
         drawRoles(lastRoles, true);
     }

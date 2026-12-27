@@ -34,6 +34,7 @@ button, input { font: inherit; color: inherit; }
 .lk[data-state="paused"] .lk-ring::after { content: ""; position: absolute; left: 50%; top: 8px; bottom: 8px; width: 3px; margin-left: -1.5px; border-radius: 2px; background: var(--muted); transform: rotate(45deg); }
 .lk[data-needs="1"] .lk-ring-dot { display: block; }
 .lk-who { min-width: 0; }
+[data-lk-voice] { overflow-wrap: anywhere; }
 .lk-who h1 { margin: 0; font-size: 16px; font-weight: 800; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lk-who p { margin: 1px 0 0; color: var(--text-2); font-size: 13px; }
 .lk-pause { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 14px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface-2); cursor: pointer; font-weight: 700; }

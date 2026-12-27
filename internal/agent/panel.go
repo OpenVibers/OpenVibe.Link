@@ -378,6 +378,7 @@ func (n *Agent) panelState() panel.State {
 			OS:       runtime.GOOS,
 			Online:   st.Link.Connected,
 			Paused:   st.Latch.Stopped(),
+			Voice:    st.Voice,
 			NeedsYou: len(n.Approvals()),
 		},
 		Running:      n.panelRunning(st),
