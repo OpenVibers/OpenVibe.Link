@@ -26,6 +26,7 @@ import (
 	"github.com/OpenVibers/OpenVibe.Link/internal/plugins"
 	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
 	"github.com/OpenVibers/OpenVibe.Link/internal/send"
+	"github.com/OpenVibers/OpenVibe.Link/internal/worker"
 )
 
 // panelCapabilities are the switches the window shows, in its order. Every one is a switch the daemon already has:
@@ -864,8 +865,7 @@ func (n *Agent) panelStop(id string) error {
 	case strings.HasPrefix(id, "approval:"):
 		return n.answerApproval(strings.TrimPrefix(id, "approval:"), false)
 	case strings.HasPrefix(id, "job:"):
-		n.stopJob(strings.TrimPrefix(id, "job:"))
-		return nil
+		return n.stopJob(strings.TrimPrefix(id, "job:"))
 	case strings.HasPrefix(id, receiptStopPrefix):
 		return n.stopReceipt(strings.TrimPrefix(id, receiptStopPrefix))
 	case strings.HasPrefix(id, "share:"):
@@ -882,13 +882,27 @@ func (n *Agent) panelStop(id string) error {
 	return fmt.Errorf("nothing is running with the id %q", id)
 }
 
-// stopJob stops the worker job that holds jid now: Running's Stop, and a receipt's once its acceptance is checked.
-func (n *Agent) stopJob(jid string) {
-	if n.worker != nil && n.worker.Cancel(jid) {
-		n.addActivity("Stopped a job")
-		return
+// stopJob stops the worker job that holds jid now: Running's Stop, and a receipt's once its acceptance is checked. A
+// malformed id, a job the worker does not hold (never here, or forgotten after its end was acknowledged) and a job that
+// already ended are refused, so the panel never says "stopped" for something it did not stop. A job already being
+// stopped answers as stopped, without a second line.
+func (n *Agent) stopJob(jid string) error {
+	if !protocol.ValidJobID(jid) {
+		return errors.New("that is not a job id")
 	}
-	n.jobCancel(protocol.JobCancel{ID: jid})
+	if n.worker == nil {
+		return errors.New("no job runs on this computer: its worker is off")
+	}
+	switch n.worker.CancelHeld(jid) {
+	case worker.CancelStopped:
+		n.addActivity("Stopped a job")
+		return nil
+	case worker.CancelStopping:
+		return nil
+	case worker.CancelEnded:
+		return errors.New("that job already ended")
+	}
+	return errors.New("no job with that id is running on this computer")
 }
 
 // answerApproval lets one waiting request run or refuses it; the tray, the CLI and the window all end here. For a copilot
