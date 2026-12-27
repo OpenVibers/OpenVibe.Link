@@ -226,14 +226,24 @@ class DeskModuleTest(unittest.TestCase):
 
         wanted = [True]
         desk = self.make(have=self.A11Y_TOOLS, run=self.registry(), accessibility=lambda: wanted[0])
-        st = desk.start()
+        # A temp folder whose name D-Bus must escape (a space and a comma, as a Windows runner's C:\ path has its own).
+        odd = tempfile.mkdtemp(prefix="ov fixture,tmp-")
+        self.addCleanup(shutil.rmtree, odd, True)
+        with mock.patch("openvibe_computer.desk.short_tmp_root", return_value=odd):
+            st = desk.start()
         self.assertTrue(st["accessibility"], st)
         self.assertEqual([os.path.basename(p.argv[0]) for p in self.started],
                          ["Xvfb", "dbus-daemon", "dbus-daemon", "at-spi2-registryd", "metacity"])
         env = desk.env()
         runtime = env["XDG_RUNTIME_DIR"]
-        own = "unix:path=%s,guid=%s" % (os.path.join(runtime, "a11y"), "a" * 32)
-        self.assertEqual(env["AT_SPI_BUS_ADDRESS"], own, "the desk's apps publish to the desk's own bus")
+        self.assertEqual(os.path.dirname(runtime), odd)
+        own = env["AT_SPI_BUS_ADDRESS"]
+        endpoint, guid = own.split(",")
+        # The desk's own socket, written as a D-Bus address: a byte that would end or split the value is escaped.
+        self.assertEqual(unquote(endpoint), "unix:path=" + os.path.join(runtime, "a11y"),
+                         "the desk's apps publish to the desk's own bus")
+        self.assertNotRegex(endpoint[len("unix:path="):], r"[\s,;=:\\]|%(?![0-9A-F]{2})", "escaped as D-Bus needs")
+        self.assertEqual(guid, "guid=" + "a" * 32)
         self.assertNotIn("NO_AT_BRIDGE", env)
         self.assertNotIn("ATSPI_BUS_ADDRESS", env, "never the owner's")
         registryd = self.started[3]
