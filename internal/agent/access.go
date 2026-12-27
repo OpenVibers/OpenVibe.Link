@@ -14,6 +14,7 @@ import (
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/access"
 	"github.com/OpenVibers/OpenVibe.Link/internal/localctl"
+	"github.com/OpenVibers/OpenVibe.Link/internal/mesh"
 	"github.com/OpenVibers/OpenVibe.Link/internal/mono"
 	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
 	"github.com/OpenVibers/OpenVibe.Link/internal/send"
@@ -1304,7 +1305,7 @@ func (n *Agent) accessControl(action string, raw json.RawMessage) localctl.Respo
 	if n.accessClient == nil {
 		return localctl.Response{Error: "pair this machine through OpenVibe.Network first"}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), localctl.AccessTimeout)
 	defer cancel()
 	var args struct {
 		Machine  string   `json:"machine"`
@@ -1329,6 +1330,34 @@ func (n *Agent) accessControl(action string, raw json.RawMessage) localctl.Respo
 		}
 		if err == nil {
 			return responseJSON(map[string]any{"requests": publicJSON(requests), "grants": publicJSON(grants)})
+		}
+	case "machines":
+		// `mesh preview` reads the owner's other machines and the grants between them and this one. Decoding into
+		// mesh.Directory keeps only id, name, online and the grant fields: no key, address or token goes on.
+		var machines, grants json.RawMessage
+		machines, err = n.accessClient.Machines(ctx)
+		if err == nil {
+			grants, err = n.accessClient.Grants(ctx)
+		}
+		if err == nil {
+			// Both lists must be there: an answer without one (an empty body, `{}`, `null`) is not "none", and a
+			// preview built on it would say that nothing connects this machine when Network did not say.
+			var listed struct {
+				Machines *[]mesh.Machine `json:"machines"`
+			}
+			var held struct {
+				Grants *[]mesh.Grant `json:"grants"`
+			}
+			if json.Unmarshal(machines, &listed) != nil || json.Unmarshal(grants, &held) != nil || listed.Machines == nil || held.Grants == nil {
+				return localctl.Response{Error: "Network returned an invalid machine list"}
+			}
+			// Network lists at most mesh.GrantListCap grants, the newest first and revoked ones too, with no next page:
+			// at the cap an older current grant may be left out, so the reply says the list may be incomplete.
+			dir := mesh.Directory{Machines: *listed.Machines, Grants: *held.Grants, GrantsIncomplete: len(*held.Grants) >= mesh.GrantListCap}
+			if n.opt.Creds != nil {
+				dir.Self = n.opt.Creds.Principal
+			}
+			return responseJSON(dir)
 		}
 	case "approve", "deny":
 		data, err = n.accessClient.Answer(ctx, args.ID, action == "approve", args.Scopes, args.Duration)

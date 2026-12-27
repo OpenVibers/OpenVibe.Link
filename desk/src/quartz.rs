@@ -118,7 +118,7 @@ pub use mac::Quartz;
 #[cfg(target_os = "macos")]
 mod mac {
     use super::{display_index, Kept, Rect};
-    use crate::display::shrink_bgrx;
+    use crate::pixels::shrink_bgrx;
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Condvar, Mutex, OnceLock};
