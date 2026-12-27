@@ -28,8 +28,9 @@ import (
 // computer plugin captures the frames (the same tools as `screen`, at the owner's level) and emits them as video
 // with stream "screen"; the core encodes and publishes them on a second WHIP session, apart from a robot's camera.
 //
-// A stream ends when its time is up, on stop, when the plugin says it ended, and at once when the local kill switch
-// or an stop latches; a start is refused while either is latched. One stream at a time: a new start replaces it.
+// A stream ends when its time is up, on stop, when the plugin says it ended (or, fed by its frames, its process goes
+// down), and at once when the local kill switch or an stop latches; a start is refused while either is latched. One
+// stream at a time: a new start replaces it.
 const (
 	ScreenDefaultSeconds = 600
 	ScreenMinSeconds     = 30
@@ -80,7 +81,22 @@ type screenState struct {
 	// screen, and a refused one must not end or unpublish anything). effectiveByMachine: that one was a grant's.
 	effective          uint64
 	effectiveByMachine bool
-	lastStart          uint64 // the seq of the newest start handed on
+	// pending are the starts handed on whose answers are not read yet; lastOK is the newest start the plugin itself
+	// said yes to (published or not): a capture older than it was replaced in the plugin.
+	pending map[uint64]bool
+	lastOK  uint64
+	// orphan is an unpublished capture of a plugin that does not say sid_scoped, waiting for its stop: such a plugin
+	// ends whatever runs on a stop, so the stop is sent only once no newer start can have replaced it, and never when
+	// one did (settleOrphan). A newer start the plugin refused (a stopped private desk) leaves it running.
+	orphan *screenOrphan
+}
+
+// screenOrphan is a capture that is not published and has not been told to stop yet.
+type screenOrphan struct {
+	seq       uint64
+	byMachine bool
+	id        string
+	p         *plugins.Plugin
 }
 
 // ScreenStatus is the screen stream in `openvibe-link status`.
@@ -319,7 +335,10 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 	n.screen.startMu.Lock()
 	n.screen.seq++
 	seq := n.screen.seq
-	n.screen.lastStart = seq
+	if n.screen.pending == nil {
+		n.screen.pending = map[uint64]bool{}
+	}
+	n.screen.pending[seq] = true
 	if !byMachine {
 		n.screen.took(seq, false) // the person's own start supersedes at once, as their stop does
 	}
@@ -340,30 +359,30 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 		}
 		// What is checked here and what is installed below happen before any newer start or stop reaches the plugin.
 		n.screen.startMu.Lock()
+		delete(n.screen.pending, seq)
+		if r.OK && seq > n.screen.lastOK {
+			n.screen.lastOK = seq // the plugin replaced every capture begun before this one
+		}
+		n.settleOrphan()
 		desk, named := start["desk"].(string)
 		st := n.latch.State()
 		// endCapture asks the plugin to end the capture this answer began, which is not published. One that is
 		// sid_scoped ends only that capture by its sid. An older one ignores a sid and ends whatever runs, so it is
-		// asked only while no newer start was handed on (that start replaced this capture, or, refused, left it to run
-		// out its time unpublished: its frames feed no stream). The stop carries a grant's "by": "machine" when this
-		// start or what superseded it was a grant's, so it never ends a live screen the person holds a desk from.
+		// asked only once every newer start handed on was answered and the plugin refused each (settleOrphan): one it
+		// said yes to replaced this capture, and its stop would end that one; one it refused left this capture running,
+		// and without the stop it would capture unpublished for up to 30 minutes. The stop carries a grant's "by":
+		// "machine" when this start or what superseded it was a grant's, so it never ends a live screen the person
+		// holds a desk from.
 		endCapture := func() {
 			if got.SID == "" && got.SIDScoped {
 				return
 			}
-			stop := map[string]string{"action": "stop"}
-			switch {
-			case got.SIDScoped:
-				stop["sid"] = got.SID
-			case n.screen.lastStart != seq:
+			if !got.SIDScoped {
+				n.screen.orphan = &screenOrphan{seq: seq, byMachine: byMachine, id: c.ID + ":stop", p: p}
+				n.settleOrphan()
 				return
 			}
-			if byMachine || (n.screen.effective > seq && n.screen.effectiveByMachine) {
-				stop["by"] = "machine"
-			}
-			b, _ := json.Marshal(stop)
-			end := p.Begin(n.ctx, c.ID+":stop", protocol.KindScreenStream, b, 5000)
-			go end()
+			n.endCaptureNow(p, c.ID+":stop", seq, byMachine, got.SID)
 		}
 		if r.OK && (n.screen.effective > seq || st.Local || st.Computer || st.Remote) {
 			// A newer start or stop took effect before this answer was read, or a stop latched while it was awaited:
@@ -531,6 +550,42 @@ func (n *Agent) stopScreen(why string) bool {
 	return true
 }
 
+// endCaptureNow tells plugin p to end the unpublished capture its start seq began: by its sid when the plugin is
+// sid_scoped, else whatever runs. Called holding startMu, so no newer start or stop reaches the plugin before it.
+func (n *Agent) endCaptureNow(p *plugins.Plugin, id string, seq uint64, byMachine bool, sid string) {
+	stop := map[string]string{"action": "stop"}
+	if sid != "" {
+		stop["sid"] = sid
+	}
+	if byMachine || (n.screen.effective > seq && n.screen.effectiveByMachine) {
+		stop["by"] = "machine"
+	}
+	b, _ := json.Marshal(stop)
+	end := p.Begin(n.ctx, id, protocol.KindScreenStream, b, 5000)
+	go end()
+}
+
+// settleOrphan stops the unpublished capture of a plugin that ignores a stop's sid once that is safe: no start newer
+// than it is still awaited and the plugin refused every one (so it still runs it). One the plugin said yes to replaced
+// it: nothing is sent, as that stop would end the newer capture. Called holding startMu.
+func (n *Agent) settleOrphan() {
+	o := n.screen.orphan
+	if o == nil {
+		return
+	}
+	if n.screen.lastOK > o.seq {
+		n.screen.orphan = nil
+		return
+	}
+	for s := range n.screen.pending {
+		if s > o.seq {
+			return
+		}
+	}
+	n.screen.orphan = nil
+	n.endCaptureNow(o.p, o.id, o.seq, o.byMachine, "")
+}
+
 // took marks the screen_stream command seq as having taken effect (byMachine: another machine's grant's). Called
 // holding startMu.
 func (s *screenState) took(seq uint64, byMachine bool) {
@@ -546,6 +601,36 @@ func (n *Agent) screenEnded(plugin, sid string) {
 	n.screen.mu.Unlock()
 	if s != nil && s.from == plugin && s.sid != "" && s.sid == sid {
 		n.endScreen(s, "the plugin ended it")
+	}
+}
+
+// screenPluginState ends a live screen fed by a plugin's frames once that plugin's process is not running (down,
+// starting again, stopped). Its capture died with the process, which never says it ended, and the new process's frames
+// are not that stream's: from a plugin that tags no frame, the first capture it is started on (the person's own
+// screen) would feed the stream still published for a private desk before that start's answer is read. ov-desk's own
+// stream (native) is run by the core, not the plugin, and keeps to its time.
+func (n *Agent) screenPluginState(o plugins.Output) {
+	if state, _ := o.Data["state"].(string); state != plugins.StateReady && state != plugins.StateFaulted {
+		n.screenPluginGone(o.Plugin)
+	}
+}
+
+// screenPluginFault is the plugin going down between state reports (plugin_down): the same.
+func (n *Agent) screenPluginFault(o plugins.Output) {
+	if code, _ := o.Data["fault_code"].(string); code == protocol.FaultPluginDown {
+		n.screenPluginGone(o.Plugin)
+	}
+}
+
+func (n *Agent) screenPluginGone(plugin string) {
+	n.screen.mu.Lock()
+	s := n.screen.cur
+	n.screen.mu.Unlock()
+	if s == nil || s.from != plugin {
+		return
+	}
+	if _, frames := s.src.(framePusher); frames {
+		n.endScreen(s, "the plugin stopped")
 	}
 }
 

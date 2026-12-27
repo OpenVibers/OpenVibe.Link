@@ -370,8 +370,10 @@ You can watch your machine's screen live on openvibe.bot (**Your machines** → 
   while that deadline lasts.
 - **You are told.** The desktop says when it starts ("Your screen is live on OpenVibe"), and `openvibe-link status`
   shows `Screen: live … until …` while it runs.
-- **It ends** when its time is up, when you press Stop, when capturing fails five times in a row, and at once on
-  `openvibe-link stop` or an stop. While a stop is latched, a new start is refused.
+- **It ends** when its time is up, when you press Stop, when capturing fails five times in a row, when the computer
+  plugin's process goes down (a stream of its frames: the capture died with it), and at once on `openvibe-link stop`
+  or an stop. While a stop is latched, a new start is refused. A start superseded before its answer came is told to
+  stop once no newer start the plugin said yes to replaced it, so a refused newer start never leaves it capturing.
 - **Levels.** It runs at every level, like a screenshot. To never offer it, set `allow_screen_stream: false`.
 - **Without Pillow** the capture tool must write JPEG itself: `screencapture`, `grim`, `import` and `scrot` do;
   `gnome-screenshot` does not.

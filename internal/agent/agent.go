@@ -1554,9 +1554,11 @@ func (n *Agent) output(o plugins.Output) {
 	case plugins.OutState:
 		n.retireTelemetry(o)
 		n.deskPluginState(o)
+		n.screenPluginState(o)
 		n.sendStatus()
 	case plugins.OutFault:
 		n.deskPluginFault(o)
+		n.screenPluginFault(o)
 		n.sendStatus()
 	}
 }

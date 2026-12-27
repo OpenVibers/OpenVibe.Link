@@ -317,6 +317,9 @@ func TestScreenStreamPublishesADeskOnlyWhenThePluginNamesIt(t *testing.T) {
 // publishes. With $RACE_LEGACY it answers as the computer plugin before plan item 13 does (no sid_scoped: a stop's sid
 // means nothing to it) and writes every stop; with $RACE_HELD it refuses, and writes, every start and stop marked as
 // another machine's grant's, as the computer plugin does while the person holds a desk from the live screen.
+// $RACE_HOLD names the desks (main, private) whose first start it holds in place of the private desk's; with
+// $RACE_REFUSE_PRIVATE it refuses a private desk start as not_ready, as for a desk that is stopped (held too when
+// private is in $RACE_HOLD). A released line "go" answers the oldest start held, any other line the one of that id.
 const racingScreenPlugin = `import json, os, sys, threading
 from openvibe_computer.link_egress import LinkComputer
 from openvibe_plugin import run, Deferred, Fault
@@ -324,8 +327,28 @@ def tell(v):
     fd = os.open(os.environ["RACE_STOPS"], os.O_WRONLY | os.O_NONBLOCK)
     os.write(fd, (json.dumps(v, sort_keys=True) + "\n").encode())
     os.close(fd)
+HOLD = os.environ.get("RACE_HOLD", "private").split(",")
 class Racing(LinkComputer):
-    held = False
+    held = ()
+    waiting = None
+    def hold(self, cid, done):
+        if self.waiting is None:
+            self.waiting, self.order, self.lock = {}, [], threading.Lock()
+            threading.Thread(target=self.release, daemon=True).start()
+        with self.lock:
+            self.waiting[cid] = done
+            self.order.append(cid)
+        tell({"held": cid})
+        raise Deferred()
+    def release(self):
+        with open(os.environ["RACE_RELEASE"]) as f:
+            while True:
+                name = f.readline().strip()
+                with self.lock:
+                    cid = self.order[0] if name == "go" else name
+                    self.order.remove(cid)
+                    done = self.waiting.pop(cid)
+                done()
     def handle(self, cmd):
         v = cmd.value or {}
         if cmd.kind == "screen_stream" and v.get("by") == "machine" and os.environ.get("RACE_HELD"):
@@ -333,20 +356,20 @@ class Racing(LinkComputer):
             raise Fault("not_allowed", "the person took over a desk from this live screen")
         if cmd.kind == "screen_stream" and v.get("action") == "start":
             desk = v.get("desk") or "main"
+            hold = desk in HOLD and desk not in self.held
+            if hold:
+                self.held = self.held + (desk,)
+            if desk == "private" and os.environ.get("RACE_REFUSE_PRIVATE"):
+                if hold:
+                    self.hold(cmd.id, lambda: self.fail(cmd.id, "not_ready", "start the private desk first (desk start)"))
+                raise Fault("not_ready", "start the private desk first (desk start)")
             out = {"streaming": True, "sid": desk + "-" + cmd.id, "seconds": v.get("seconds"), "fps": v.get("fps"),
                    "tool": "grim", "desk": desk}
             if not os.environ.get("RACE_LEGACY"):
                 out["sid_scoped"] = True
-            if desk != "private" or self.held:
+            if not hold:
                 return out
-            self.held = True
-            def answer():
-                with open(os.environ["RACE_RELEASE"]) as f:
-                    f.readline()
-                self.complete(cmd.id, out)
-            threading.Thread(target=answer, daemon=True).start()
-            tell({"held": cmd.id})
-            raise Deferred()
+            self.hold(cmd.id, lambda: self.complete(cmd.id, out))
         if cmd.kind == "screen_stream" and v.get("action") == "stop":
             if v.get("sid") or v.get("by") or os.environ.get("RACE_LEGACY"):
                 tell(v)
@@ -648,6 +671,134 @@ func TestScreenStreamNeverStopsTheNewerCaptureOfAPluginThatIgnoresTheSid(t *test
 	dataOf(t, e.computerCmd("lm1-stop", protocol.KindScreenStream, map[string]any{"action": "stop"}, 10*time.Second))
 	if got := nextTold(t, stops, stopsFile); got != `{"action": "stop"}` {
 		t.Fatalf("the plugin was told to stop the newer capture first: %s", got)
+	}
+}
+
+// A main-screen start is awaited when the person asks for a private desk that is stopped; the plugin refuses that one
+// and still captures the main screen (review of 66c04515). The private desk's start advanced the newest start, so the
+// main one's late answer (expired: the private one superseded it) skipped its stop, and a plugin that ignores a stop's
+// sid wrote screenshots nobody published for up to 30 minutes. Its stop is sent once every newer start was answered and
+// refused, in either order of the two answers; when the plugin said yes to the newer one, none is (it replaced it).
+func TestScreenStreamStopsASupersededCaptureWhenTheNewerStartIsRefused(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		env     []string
+		refused bool
+		order   []string // the starts the plugin answers, in this order
+	}{
+		{"refused, its answer read first", []string{"RACE_HOLD=main", "RACE_REFUSE_PRIVATE=1"}, true, []string{"m1"}},
+		{"refused, its answer read last", []string{"RACE_HOLD=main,private", "RACE_REFUSE_PRIVATE=1"}, true, []string{"m1", "p1"}},
+		{"accepted, its answer read last", []string{"RACE_HOLD=main,private"}, false, []string{"m1", "p1"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e, release, stops, stopsFile := racingScreenNode(t, append([]string{"RACE_LEGACY=1"}, c.env...)...)
+			_, mainURL := screenWHIP(t)
+			privWHIP, privURL := screenWHIP(t)
+			main, _ := json.Marshal(map[string]any{"action": "start", "whip_url": mainURL, "publish_key": "ork_screen_test_key", "seconds": 60})
+			if err := e.conn.Command(protocol.Command{ID: "m1", Kind: protocol.KindScreenStream, Value: main}, 20000); err != nil {
+				t.Fatal(err)
+			}
+			if got := nextTold(t, stops, stopsFile); got != `{"held": "m1"}` {
+				t.Fatalf("the plugin did not hold the main start: %s", got)
+			}
+			private, _ := json.Marshal(map[string]any{"action": "start", "desk": "private", "whip_url": privURL, "publish_key": "ork_screen_test_key", "seconds": 60})
+			if err := e.conn.Command(protocol.Command{ID: "p1", Kind: protocol.KindScreenStream, Value: private}, 20000); err != nil {
+				t.Fatal(err)
+			}
+			if len(c.order) == 1 {
+				if r, err := e.conn.Reply("p1", 20*time.Second); err != nil || nackCode(r) != protocol.FaultNotReady {
+					t.Fatalf("the stopped private desk's start: %#v %v", r, err)
+				}
+			} else if got := nextTold(t, stops, stopsFile); got != `{"held": "p1"}` {
+				t.Fatalf("the plugin did not hold the private start: %s", got)
+			}
+			for _, id := range c.order {
+				if _, err := release.WriteString(id + "\n"); err != nil {
+					t.Fatal(err)
+				}
+				r, err := e.conn.Reply(id, 20*time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				switch {
+				case id == "m1":
+					if n := nackOf(t, r); n.FaultCode != protocol.FaultExpired {
+						t.Fatalf("the main start answered after the private one: %+v", n)
+					}
+				case c.refused:
+					if nackCode(r) != protocol.FaultNotReady {
+						t.Fatalf("the stopped private desk's start: %#v", r)
+					}
+				default:
+					if d := dataOf(t, r); d["streaming"] != true {
+						t.Fatalf("the private desk's start: %+v", d)
+					}
+				}
+			}
+			// A grant's stop marks where the core's own stops end: what the plugin is told before it is what the core
+			// sent for the superseded capture.
+			g, _ := json.Marshal(map[string]any{"action": "stop"})
+			if err := e.conn.Command(protocol.Command{ID: "g1", Kind: protocol.KindScreenStream, Value: g, Operator: &protocol.Operator{Subject: "lnk_peer", Role: "machine"}}, 20000); err != nil {
+				t.Fatal(err)
+			}
+			want := `{"action": "stop", "by": "machine"}`
+			if c.refused {
+				if got := nextTold(t, stops, stopsFile); got != `{"action": "stop"}` {
+					t.Fatalf("the main capture the plugin still runs was not told to stop: %s", got)
+				}
+			}
+			if got := nextTold(t, stops, stopsFile); got != want {
+				t.Fatalf("the plugin was told, before the grant's stop: %s", got)
+			}
+			if _, err := e.conn.Reply("g1", 10*time.Second); err != nil {
+				t.Fatal(err)
+			}
+			if c.refused && (e.node.Status().Screen.State != video.StateOff || privWHIP.Packets.Load() != 0) {
+				t.Fatalf("something was published: %+v, %d packets", e.node.Status().Screen, privWHIP.Packets.Load())
+			}
+		})
+	}
+}
+
+// The plugin crashes while it shows a private desk through frames that name no capture, and starts again. Its capture
+// died with it, but its stream stayed published: the restarted plugin's first capture (the person's own screen) fed the
+// private desk's viewer until that start's answer was read (review of 66c04515). A stream fed by a plugin's frames
+// ends when that plugin's process does.
+func TestScreenStreamFedByFramesEndsWhenItsPluginGoesDown(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	e := startScreenNode(t, "observe", func(pc *config.PluginConfig) {
+		pc.Command = []string{py, "-c", mainScreenPlugin}
+	})
+	_, url := screenWHIP(t)
+	if d := dataOf(t, e.computerCmd("pc1", protocol.KindScreenStream, map[string]any{"action": "start", "desk": "private", "whip_url": url, "publish_key": "ork_screen_test_key", "seconds": 60}, 20*time.Second)); d["streaming"] != true {
+		t.Fatalf("a private desk start: %+v", d)
+	}
+	e.node.screen.mu.Lock()
+	was := e.node.screen.cur
+	e.node.screen.mu.Unlock()
+	if was == nil || was.desk != "private" || was.scoped {
+		t.Fatalf("the running stream: %+v", was)
+	}
+	pid := e.node.mgr.Get("computer").Info().PID
+	if pid <= 0 {
+		t.Fatal("no plugin process")
+	}
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-was.done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the private desk's stream outlived the plugin process that captured it")
+	}
+	e.node.screen.mu.Lock()
+	cur := e.node.screen.cur
+	e.node.screen.mu.Unlock()
+	if cur != nil {
+		t.Fatalf("a stream still runs after its plugin went down: %+v", cur)
 	}
 }
 
