@@ -2732,13 +2732,22 @@ class Computer(Plugin):
         def admit():
             nonlocal ticket
             ticket = self.desk_frames.life(desk)
+            # A worker that never starts must not displace the look before it.
+            return lambda: self.desk_frames.withdraw(desk, ticket)
 
         def read():
             if not self.desk_frames.wanted(desk, ticket):
                 raise Fault("expired", "this desk picture is no longer requested")
             return self.desk_frames.note(desk, take(), ticket)
 
-        self._thread(cmd.id, self._authorized(read, cmd.deadline, clock=self._deadline_clock()), admit)
+        try:
+            self._thread(cmd.id, self._authorized(read, cmd.deadline, clock=self._deadline_clock()), admit)
+        except Fault:
+            raise
+        except Exception as e:
+            # Nothing ran and the earlier look is current again: refuse like a busy
+            # slot, not as a handler error, whose stop would fence that look too.
+            raise Fault("not_ready", "could not start a worker for this desk picture: %s" % e)
         raise Deferred()
 
     def _thread(self, cid, run, on_admit=None):
@@ -2754,12 +2763,17 @@ class Computer(Plugin):
             finally:
                 self._release()
 
+        undo = None
         try:
             if on_admit is not None:
-                on_admit()
+                undo = on_admit()
             threading.Thread(target=work, name="computer-%s" % cid, daemon=True).start()
         except Exception:
-            self._release()
+            try:
+                if undo is not None:
+                    undo()
+            finally:
+                self._release()
             raise
 
     # ---- exec ------------------------------------------------------------------------------------------------------

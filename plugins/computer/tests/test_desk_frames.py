@@ -189,6 +189,41 @@ class FramesTest(FromOne):
             self.assertGreater(fresh, seq)
             self.assertEqual(f.aimed("desk-a", fresh), (320 + n, 200))
 
+    def test_evicted_size_stays_stale(self):
+        # Review of ee92d066: a size pushed out of the known sizes was not refused after a picture that
+        # could not be compared, so an old picture at it still passed as current.
+        f = frames.Frames()
+        sizes = [(320 + 10 * n, 200) for n in range(frames.MAX_SIZES + 1)]
+        with mock.patch.object(frames, "_decode", return_value=(None, None)):
+            for size in sizes:
+                seq = f.note("desk-a", shot(b"same", size=size))["frame"]["seq"]
+            old = sizes[0]
+            ambiguous = f.note("desk-a", shot(b"other", size=old))["frame"]
+            self.assertEqual(ambiguous["seq"], seq)
+            self.assertNotIn("changed", ambiguous)
+            for size in (old, sizes[-1]):
+                with self.assertRaises(frames.Stale):
+                    f.aimed("desk-a", seq, *size)
+            again = f.note("desk-a", shot(b"same", size=sizes[-1]))["frame"]
+            self.assertEqual(again["seq"], seq)
+            with self.assertRaises(frames.Stale):
+                f.aimed("desk-a", seq, *old)   # still stale: no definite new version yet
+            fresh = f.note("desk-a", shot(b"new", size=sizes[-1]))["frame"]
+            self.assertTrue(fresh["changed"])
+            self.assertGreater(fresh["seq"], seq)
+            self.assertEqual(f.aimed("desk-a", fresh["seq"]), sizes[-1])
+
+    def test_withdrawn_ticket_restores_the_one_before(self):
+        f = frames.Frames()
+        a = f.life("desk-a")
+        b = f.life("desk-a")
+        f.withdraw("desk-a", a)   # not the newest: nothing changes
+        self.assertTrue(f.wanted("desk-a", b))
+        f.withdraw("desk-a", b)
+        self.assertTrue(f.wanted("desk-a", a))
+        f.withdraw("desk-b", a)   # no such desk: no record is made
+        self.assertNotIn("desk-b", f.last)
+
     def test_another_size_or_format_of_the_same_picture_is_not_fresh(self):
         # Review of 8d62a7f: the counter followed the bytes, so the same page asked at another max_width, re-encoded at
         # another quality or sent as PNG counted as a new picture.
@@ -335,6 +370,37 @@ class DeskScreenFramesTest(FromOne):
             pending.pop().run()
             self.assertEqual(reply(self.out, late)["fault_code"], "expired")
             self.assertEqual(take.call_count, 1, "retired desk must not be captured")
+
+    def test_failed_start_preserves_pending(self):
+        # Review of ee92d066: B took a ticket and then its worker failed to start, so B errored and A
+        # expired: neither returned a picture.
+        self.boot("trusted")
+        self.assertEqual(reply(self.out, self.cmd("desk", {"action": "start"}))["op"], "ack")
+        pending, broken = [], []
+
+        def start(thread):
+            if broken:
+                raise RuntimeError("can't start new thread")
+            pending.append(thread)
+
+        with mock.patch.object(threading.Thread, "start", start), \
+             mock.patch.object(self.plugin, "_screen", return_value=shot(b"fixture")) as take:
+            a = self.cmd("screen", {"desk": "private", "max_width": 320})
+            broken.append(True)
+            b = self.cmd("screen", {"desk": "private", "max_width": 640})
+            failed = reply(self.out, b)
+            self.assertEqual(failed["op"], "nack")
+            self.assertEqual(failed["fault_code"], "not_ready")
+            self.assertIn("could not start", failed["message"])
+            self.assertEqual(self.plugin.running, 1, "the failed start gave its slot back")
+            broken.clear()
+            self.assertEqual(len(pending), 1)
+            pending.pop().run()
+            answer = reply(self.out, a)
+            self.assertEqual(answer["op"], "ack", answer)
+            self.assertEqual(take.call_count, 1)
+            self.assertEqual(take.call_args.args[1], 320)
+            self.assertEqual(self.plugin.running, 0)
 
     def test_a_browser_desk_says_white_then_fresh_content(self):
         self.boot("trusted", max_desks=1)

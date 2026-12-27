@@ -138,12 +138,13 @@ def blank(data):
 
 
 class _Seen:
-    __slots__ = ("life", "seq", "form", "digest", "grid", "flat", "data", "asked", "forms", "sizes", "doubt")
+    __slots__ = ("life", "seq", "form", "digest", "grid", "flat", "data", "asked", "forms", "sizes", "doubt", "lost")
 
     def __init__(self, life, seq=0):
         self.life, self.seq, self.form, self.digest, self.grid, self.flat = life, seq, None, None, None, None
         self.sizes = []               # (width, height) the current picture was answered at, oldest first
         self.doubt = set()            # sizes handed out under an uncertain seq; None if too many to keep
+        self.lost = False             # a size handed out under this seq fell out of ``sizes`` (more than MAX_SIZES)
         self.data = None              # the last picture's bytes, when it shows something and is small (see KEEP_BYTES)
         self.asked = 0                # latest admitted request in this run
         self.forms = OrderedDict()    # encoding -> (digest, seq) of the last picture at it (at most FORMS)
@@ -181,6 +182,13 @@ class Frames:
         with self.mu:
             seen = self.last.get(desk)
             return seen is not None and ticket == (seen.life, seen.asked)
+
+    def withdraw(self, desk, ticket):
+        """A look admitted by ``life`` that never started: the one admitted before it is the newest again."""
+        with self.mu:
+            seen = self.last.get(desk)
+            if seen is not None and ticket == (seen.life, seen.asked):
+                seen.asked -= 1
 
     def note(self, desk, shot, life=None):
         """Add ``frame`` to a picture answer ({content_b64, ...}) of a desk and return it.
@@ -235,9 +243,13 @@ class Frames:
             if changed:
                 seen.seq += 1
                 self.top = max(self.top, seen.seq)
-                seen.sizes, seen.doubt = [], set()
+                seen.sizes, seen.doubt, seen.lost = [], set(), False
             elif changed is None:
                 # It may be another picture under the same number: what was handed out before it may not be this.
+                if seen.lost:
+                    # A size handed out under this seq is no longer listed, so it cannot be refused
+                    # by name: refuse every size until a known change.
+                    seen.doubt = None
                 if seen.doubt is not None:
                     seen.doubt.update(seen.sizes)
                     if len(seen.doubt) > MAX_SIZES:
@@ -248,7 +260,9 @@ class Frames:
             if size is not None:
                 if size in seen.sizes:
                     seen.sizes.remove(size)
-                seen.sizes = (seen.sizes + [size])[-MAX_SIZES:]
+                seen.sizes = seen.sizes + [size]
+                if len(seen.sizes) > MAX_SIZES:
+                    seen.sizes, seen.lost = seen.sizes[-MAX_SIZES:], True
             seen.form, seen.digest, seen.grid, seen.flat = form, digest, grid, flat
             seen.data = data if flat is False and len(data) <= KEEP_BYTES else None
             seen.forms.pop(form, None)
