@@ -43,6 +43,7 @@ type Machine struct {
 	OS       string `json:"os,omitempty"`
 	Online   bool   `json:"online"`
 	Paused   bool   `json:"paused"`
+	Voice    string `json:"voice,omitempty"`
 	NeedsYou int    `json:"needs_you,omitempty"`
 }
 
