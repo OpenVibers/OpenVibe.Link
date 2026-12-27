@@ -3,7 +3,7 @@
 Chromium is started on the first command with ``--remote-debugging-pipe``: it reads Chrome DevTools Protocol commands
 from file descriptor 3 and writes answers and events to 4, each message JSON ended by a NUL byte. No port is opened,
 so nothing else on the machine can drive it. The profile is a folder of its own (``browser_profile``, by default
-``~/.local/share/openvibe-link/browser``): the agent never sees the owner's own browser sessions unless the owner points
+``browser`` in the platform's data folder, node_data_place): the agent never sees the owner's own browser sessions unless the owner points
 that setting at one.
 
     Browser(binary, profile, headless).open(url) / read() / click(selector|text) / fill(selector, text) / press(key)
@@ -28,6 +28,9 @@ import threading
 import time
 
 from openvibe_computer.fence import cap_text, fence as fence_text, parse_fenced
+from openvibe_computer.guide import (CHECKING as GUIDE_CHECKING, DECODE_S as GUIDE_DECODE_S, GUIDE_CHECK_JS, GUIDE_END_JS,
+                                    GUIDE_FIELD_JS, GUIDE_FIND_JS, GUIDE_SAY_JS, GUIDE_SHOW_JS, STYLE as GUIDE_STYLE,
+                                    holds_sign_in, verdict as guide_verdict)
 from openvibe_computer.origins import origin_of, split_origin
 from openvibe_computer.watching import page as _watching_page
 
@@ -283,47 +286,124 @@ def receipt(before, after):
     gone = len([l for l in old_set if l not in new_set])
     return {"url_changed": before.get("url") != after.get("url"), "appeared": appeared, "gone": gone}
 
-CLICK_JS = """((selector, text) => {
-  let el = null;
-  if (selector) el = document.querySelector(selector);
+# The element a click acts on (the click and the origins gate below pick it the same way): by selector, or the button
+# or link whose words match. Among several matches the first one shown on the page wins, so a hidden twin (a closed
+# phone menu's copy of a link) is not clicked in its place; when none is shown, the first match is reported hidden.
+PICK_JS = """
+  const shown = (e) => { const r = e.getClientRects(); if (!r.length) return false; const cs = getComputedStyle(e); return cs.visibility !== 'hidden' && cs.display !== 'none'; };
+  let found = [];
+  if (selector) found = [...document.querySelectorAll(selector)];
   else {
     const want = text.trim().toLowerCase();
     const items = [...document.querySelectorAll('a, button, [role=button], input[type=submit], input[type=button], summary, label')];
-    el = items.find((e) => (e.innerText || e.value || e.getAttribute('aria-label') || '').trim().toLowerCase() === want)
-      || items.find((e) => (e.innerText || e.value || e.getAttribute('aria-label') || '').trim().toLowerCase().includes(want));
+    const words = (e) => (e.innerText || e.value || e.getAttribute('aria-label') || '').trim().toLowerCase();
+    found = items.filter((e) => words(e) === want);
+    if (!found.length) found = items.filter((e) => words(e).includes(want));
   }
-  if (!el) return false;
+  const el = found.find(shown) || found[0] || null;
+"""
+
+# The checks before an action touches an element (plan item 23: act on the intended control or say why not). A person
+# cannot press a disabled control, one that is not shown, or one under something else (an open autocomplete list or a
+# dialog over the Save button); el.click() and a focused field would still report done. Each answer names the state.
+STATE_JS = """
+  const blocked = (e) => (e.matches(':disabled') || e.closest('[inert]') || e.closest('[aria-disabled="true"]')) ? 'disabled'
+    : (shown(e) ? '' : 'hidden');
+  // On top when a person's pointer reaches it at the middle of any of its boxes: a link that wraps onto a second line
+  // has two boxes, and the middle of both together is often the plain words between them.
+  const onTop = (e) => {
+    const mine = (top) => { const label = top && top.closest ? top.closest('label') : null;
+      return top === e || (top && e.contains(top)) || (label && label.control === e); };
+    let first;
+    for (const r of [...e.getClientRects()].slice(0, 16).concat([e.getBoundingClientRect()])) {
+      if (r.right <= 0 || r.bottom <= 0 || r.left >= innerWidth || r.top >= innerHeight) continue;
+      const top = document.elementFromPoint((Math.max(0, r.left) + Math.min(innerWidth, r.right)) / 2, (Math.max(0, r.top) + Math.min(innerHeight, r.bottom)) / 2);
+      if (mine(top)) return null;
+      if (first === undefined) first = top;
+    }
+    return first ? { tag: first.tagName.toLowerCase(), role: first.getAttribute('role') || '' } : { tag: '', role: '' };   // nothing there: off the page
+  };
+"""
+
+CLICK_JS = """((selector, text) => {""" + PICK_JS + STATE_JS + """
+  if (!el) return { state: 'not_found' };
+  const no = blocked(el);
+  if (no) return { state: no };
   el.scrollIntoView({ block: 'center' });
+  const over = onTop(el);
+  if (over) return over.tag ? { state: 'covered', by: over } : { state: 'hidden' };
   el.click();
-  return true;
+  return { state: 'done' };
 })(%s, %s)"""
 
-FOCUS_JS = """((selector) => {
-  const el = document.querySelector(selector);
-  if (!el) return false;
+# A field takes typed words only when it is shown, enabled, editable, and holds the keyboard focus once focused: typed
+# words go wherever the focus is, so a field that did not take it would send them to another field. It is picked the way
+# a click picks (the first shown match). A custom element (a design system's <sl-input> or <md-filled-text-field>) hands
+# its focus to a field inside it: that inner field is the one checked and cleared, since it takes the words.
+FOCUS_JS = """((selector) => { const text = '';""" + PICK_JS + STATE_JS + """
+  if (!el) return { state: 'not_found' };
+  const no = blocked(el);
+  if (no) return { state: no };
+  const typed = (e) => e.isContentEditable || e.tagName === 'TEXTAREA'
+    || (e.tagName === 'INPUT' && !['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'image', 'range', 'color', 'hidden'].includes(e.type));
+  const custom = el.tagName.includes('-');
+  if (!custom && !typed(el)) return { state: 'not_text' };
+  if (!custom && el.readOnly) return { state: 'read_only' };
   el.scrollIntoView({ block: 'center' });
   el.focus();
-  if ('value' in el) { el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); }
-  else if (el.isContentEditable) el.textContent = '';
-  return true;
+  let at = document.activeElement;
+  while (at && at.shadowRoot && at.shadowRoot.activeElement) at = at.shadowRoot.activeElement;
+  const within = (n) => { for (; n; n = n.parentNode || n.host) if (n === el) return true; return false; };
+  if (!within(at)) return { state: 'not_focused' };
+  // Inside a custom element: the focused inner field, unless its inside is closed to the page (then the element itself).
+  const field = custom && at !== el ? at : el;
+  if (field !== el) {
+    if (field.matches(':disabled')) return { state: 'disabled' };
+    if (!typed(field)) return { state: 'not_text' };
+    if (field.readOnly) return { state: 'read_only' };
+  }
+  if ('value' in field) { field.value = ''; field.dispatchEvent(new Event('input', { bubbles: true, composed: true })); }
+  else if (field.isContentEditable) field.textContent = '';   // never a custom element's own children
+  return { state: 'done' };
 })(%s)"""
 
-# What a click would follow, read before it is clicked (the origins gate): the same match as CLICK_JS,
-# then the nearest link's address, or null when the target is no link. Read-only: nothing is clicked.
-TARGET_JS = """((selector, text) => {
-  let el = null;
-  if (selector) el = document.querySelector(selector);
-  else {
-    const want = text.trim().toLowerCase();
-    const items = [...document.querySelectorAll('a, button, [role=button], input[type=submit], input[type=button], summary, label')];
-    el = items.find((e) => (e.innerText || e.value || e.getAttribute('aria-label') || '').trim().toLowerCase() === want)
-      || items.find((e) => (e.innerText || e.value || e.getAttribute('aria-label') || '').trim().toLowerCase().includes(want));
-  }
+# What a click would follow, read before it is clicked (the origins gate): the same pick as CLICK_JS, then the nearest
+# link's address, or null when the target is no link. Read-only: nothing is clicked.
+TARGET_JS = """((selector, text) => {""" + PICK_JS + """
   if (!el) return null;
   const link = el.closest ? el.closest('a[href]') : null;
   const href = (link && link.href) || null;
   return href && /^https?:/.test(href) ? href : null;
 })(%s, %s)"""
+
+# Each refusal in the person's words; the state leads the message so a caller can tell them apart.
+REFUSED = {
+    "disabled": "is turned off (disabled) on the page",
+    "hidden": "is not shown on the page",
+    "covered": "is under another element%s: close that first",
+    "not_text": "is not a field that takes typed words",
+    "read_only": "is read-only",
+    "not_focused": "did not take the keyboard focus",
+}
+
+
+def refused(answer, target, done_word):
+    """The BrowserError for a click or fill the page refused, or None when it was done. A covering element is named by
+    its tag and role only (page words never go in the message)."""
+    state = answer.get("state") if isinstance(answer, dict) else None
+    if state == "done":
+        return None
+    if state not in REFUSED:
+        return BrowserError("bad_value", "nothing on the page matches %s" % target)
+    words = REFUSED[state]
+    if state == "covered":
+        by = answer.get("by") if isinstance(answer.get("by"), dict) else {}
+        tag, role = str(by.get("tag") or ""), str(by.get("role") or "")
+        name = tag if re.fullmatch(r"[a-z][a-z0-9-]{0,31}", tag) else ""
+        if name and re.fullmatch(r"[a-z]{1,20}", role):
+            name += " (%s)" % role
+        words = words % (" (%s)" % name if name else "")
+    return BrowserError("bad_value", "%s: %s %s; nothing was %s" % (state, target, words, done_word))
 
 
 # The page check's measure (plan §AD.25, Design's eyes; the owner, 11-17: "analyze interfaces and designs and improve and
@@ -611,10 +691,13 @@ class Browser:
             self._spawn_and_attach_pipes()
             generation = self.generation
         # Do not hold the spawn lock while waiting for Chrome's first reply. A local stop can close the pipes.
-        target = self.call("Target.createTarget", {"url": "about:blank"}, session=False, timeout_s=max(self.timeout_s, STARTUP_S))["targetId"]
+        # One cold-start budget covers the first page as well: Page.enable waits for its renderer, which on a cold
+        # runner starts well after createTarget answered (CI, 12-26: Page.enable unanswered after 15 s).
+        deadline = time.monotonic() + max(self.timeout_s, STARTUP_S)
+        target = self.call("Target.createTarget", {"url": "about:blank"}, session=False, timeout_s=self._left(deadline))["targetId"]
         self.target, self.behind = target, []
         self._reserve(target, "main", generation=generation)
-        self._attach(target)
+        self._attach(target, deadline)
         # Pages this page opens (a sign-in popup, a link to a new tab) are followed: see _follow.
         self.call("Target.setDiscoverTargets", {"discover": True}, session=False)
         self._apply_download_policy()
@@ -682,21 +765,28 @@ class Browser:
         self.tabs[target] = tab
         return tab
 
-    def _attach(self, target):
+    def _left(self, deadline):
+        """What is left of a start's deadline for one call, never less than the usual answer time; None without one."""
+        return None if deadline is None else max(self.timeout_s, deadline - time.monotonic())
+
+    def _attach(self, target, deadline=None):
         """Drive that page: a session of its own, its events on, and a browser desk's exact size. Only a tab reserved
-        for this agent (_reserve) in the running browser process is attached."""
+        for this agent (_reserve) in the running browser process is attached. deadline: the first start's (_start),
+        whose first page may still be starting; a popup's attach has the usual answer time."""
         tab = self.tabs.get(target)
         if tab is None or tab.get("gen") != self.generation:
             raise BrowserError("not_allowed", "that tab is not this agent's")
-        session = self.call("Target.attachToTarget", {"targetId": target, "flatten": True}, session=False)["sessionId"]
+        session = self.call("Target.attachToTarget", {"targetId": target, "flatten": True}, session=False,
+                            timeout_s=self._left(deadline))["sessionId"]
         if tab.get("gen") != self.generation:
             raise BrowserError("not_ready", "the browser restarted")   # a closed process's tab is never the page in front
         self.session = session
-        self.call("Page.enable")
-        self.call("Runtime.enable")
+        self.call("Page.enable", timeout_s=self._left(deadline))
+        self.call("Runtime.enable", timeout_s=self._left(deadline))
         if self.page_size:
             self.call("Emulation.setDeviceMetricsOverride", {"width": self.page_size[0], "height": self.page_size[1],
-                                                              "deviceScaleFactor": 1, "mobile": False})
+                                                              "deviceScaleFactor": 1, "mobile": False},
+                      timeout_s=self._left(deadline))
 
     def _follow(self):
         """Keep the page in front in front: a page this page opened (a sign-in popup, a link that opens a new tab)
@@ -1325,16 +1415,19 @@ class Browser:
         self._need()
         before = self._before()
         acting = self._mark()
-        if not self._eval(CLICK_JS % (json.dumps(selector), json.dumps(text or "")), gesture=True, session=acting):
-            raise BrowserError("bad_value", "nothing on the page matches %s" % (selector or repr(text)))
+        no = refused(self._eval(CLICK_JS % (json.dumps(selector), json.dumps(text or "")), gesture=True, session=acting),
+                     selector or repr(text), "clicked")
+        if no:
+            raise no
         self._settle(2.0, acting)
         return self._with_receipt(before)
 
     def fill(self, selector, text):
         self._need()
         acting = self._mark()
-        if not self._eval(FOCUS_JS % json.dumps(selector), session=acting):
-            raise BrowserError("bad_value", "nothing on the page matches %s" % selector)
+        no = refused(self._eval(FOCUS_JS % json.dumps(selector), session=acting), selector, "typed")
+        if no:
+            raise no
         self.call("Input.insertText", {"text": text}, target_session=acting)
         # Report dispatch, not whether the page accepted or saved the value. Do not read back even visible content:
         # script on the page may echo the filled value or update the active field with private information.
@@ -1364,6 +1457,188 @@ class Browser:
         self._eval("history.back()", session=acting)
         self._settle(2.0, acting)
         return self._with_receipt(before)
+
+    # ---- a person's takeover, guided to one field (plan item 24, guide.py) ------------------------------------------
+    GUIDE_REFUSALS = {
+        "sign-in field": ("not_allowed", "a sign-in or code field is not guided here: hand the whole sign-in to the person"),
+        "other-site frame": ("not_allowed", "that holds a frame from another site, which cannot be checked for a sign-in "
+                                            "field: guide the one field itself"),
+        "hidden field": ("bad_value", "the person cannot see that field (hidden, see-through or off the page): guide the one they use"),
+        "disabled field": ("bad_value", "that field is turned off (disabled) on the page, so the person cannot use it: "
+                                        "guide one they can"),
+        "covered field": ("bad_value", "something on the page covers that field: have it closed first"),
+        "page changed": ("not_ready", "the page changed while that field was checked: guide again"),
+    }
+    guide_decode_s = GUIDE_DECODE_S
+    guide_show_share = 0.8   # a show still runs only within this share of the wait, so it is answered before the wait ends
+    _guide = None   # {session, world, expect} of the one guide shown, or None
+    GUIDE_BUSY = object()   # the page did not answer in time: it is busy, not gone
+
+    def _guide_eval(self, expression, where):
+        """Run in the guide's own isolated world on its own page; None when that page or world is gone, GUIDE_BUSY when
+        the page did not answer in time (its scripts hold it: the field and the guide are still there)."""
+        try:
+            r = self.call("Runtime.evaluate", {"expression": expression, "returnByValue": True, "awaitPromise": True,
+                                               "contextId": where["world"]}, target_session=where["session"])
+        except BrowserError as e:
+            return self.GUIDE_BUSY if e.code == "expired" else None
+        if r.get("exceptionDetails"):
+            return None
+        return r.get("result", {}).get("value")
+
+    def _guide_world(self, session):
+        """A fresh isolated world on that page (the tab the command is bound to, _on): the page's scripts can neither read
+        nor change the guide."""
+        frame_id = self.call("Page.getFrameTree", target_session=session).get("frameTree", {}).get("frame", {}).get("id")
+        world = self.call("Page.createIsolatedWorld", {"frameId": frame_id, "worldName": "openvibe-guide",
+                                                        "grantUniveralAccess": False}, target_session=session) if frame_id else {}
+        if not world.get("executionContextId"):
+            raise BrowserError("bad_value", "the browser refused the page script")
+        return {"session": session, "world": world["executionContextId"]}
+
+    def _guide_tab(self, g):
+        """A later command's check or end of guide g (plan item 22): it runs on the guide's own tab, by the session the
+        guide was drawn on (refused once that browser process ended), never on the page in front. A command naming another
+        tab is refused with not_ready; the answer names the guide's tab as the tab read."""
+        cmd = self._command()
+        pin, on = getattr(cmd, "pin", None), g.get("on")
+        if pin is not None and (on is None or (pin[0], pin[1]) != (on["gen"], on["target"])):
+            raise BrowserError("not_ready", "%s does not show this guide%s: nothing was done"
+                               % (pin[3], " (%s does)" % on["tab"]["id"] if on and on.get("tab") else ""))
+        if on is not None and getattr(cmd, "on", False):
+            cmd.read = dict(on)
+
+    def _guide_sign_in(self, selector, where, expression=None, then=None):
+        """holds_sign_in for the one element the selector names (or the expression answers), read from the browser's own
+        tree (closed shadow roots and frames included); "" when the expression answers no element, the lookup's reason
+        when the selector names none or more, None when the page or world is gone, GUIDE_BUSY when the page did not
+        answer in time. then(handle), when given, runs on that very element once its tree is found clean, before the
+        handle is let go, and its answer is the answer: what is shown is what was checked, never a later lookup."""
+        group = {"objectGroup": "openvibe-guide"}
+        try:
+            r = self.call("Runtime.evaluate", dict(group, expression=expression or GUIDE_FIND_JS % json.dumps(selector),
+                                                   contextId=where["world"]), target_session=where["session"])
+            if r.get("exceptionDetails"):
+                return None
+            result = r.get("result", {})
+            handle = result.get("objectId")
+            if not handle:
+                reason = result.get("value")
+                return reason if isinstance(reason, str) else ""
+            node = self.call("DOM.describeNode", {"objectId": handle, "depth": -1, "pierce": True},
+                             target_session=where["session"]).get("node")
+            held = holds_sign_in(node) if isinstance(node, dict) else "sign-in field"   # an unread tree is not a clean one
+            out = held if held or then is None else then(handle)
+        except BrowserError as e:
+            return self.GUIDE_BUSY if e.code == "expired" else None
+        if out is not self.GUIDE_BUSY:   # a page that holds the show would hold this too: the next lookup lets it go
+            try:
+                self.call("Runtime.releaseObjectGroup", group, target_session=where["session"])
+            except BrowserError:
+                pass   # the page went: the handle went with it, the answer stands
+        return out
+
+    def _guide_show(self, selector, why, where, end=None):
+        """Check the named element for a sign-in anywhere under it, then show the guide on that same element in where's
+        world; the page's reason, "" when shown, None when the page or world is gone, GUIDE_BUSY when the page did not
+        answer in time. end: when its command's time is up (time.time(); it may have waited for the browser behind other
+        commands): the show draws nothing after that, nor after its share of the browser's wait."""
+        def show(handle):
+            at = time.time() + self.timeout_s * self.guide_show_share
+            deadline = int((at if end is None else min(at, end)) * 1000)
+            try:
+                r = self.call("Runtime.callFunctionOn", {
+                    "functionDeclaration": GUIDE_SHOW_JS, "objectId": handle, "returnByValue": True, "awaitPromise": True,
+                    "arguments": [{"objectId": handle}, {"value": selector}, {"value": why}, {"value": GUIDE_STYLE},
+                                  {"value": deadline}]}, target_session=where["session"])
+            except BrowserError as e:
+                return self.GUIDE_BUSY if e.code == "expired" else None
+            if r.get("exceptionDetails"):
+                return None
+            shown = r.get("result", {}).get("value")
+            return self.GUIDE_BUSY if shown == "late" else shown
+        return self._guide_sign_in(selector, where, then=show)
+
+    def _guide_drop(self, g):
+        """Take a guide's outline away (if its page is still there) and forget it."""
+        if self._guide is g:
+            self._guide = None
+        return self._guide_eval(GUIDE_END_JS, g) is True
+
+    def guide(self, selector, why, expect=None, left=None):
+        """Outline one field for the person and say why; answers its state at once (guide_check). A refused field leaves
+        an earlier guide as it was. left: the seconds its command still has, past which nothing is drawn."""
+        end = None if left is None else time.time() + left
+        self._need()
+        session = self._on()   # the tab this command is bound to: the field is looked up, checked and outlined there
+        on = getattr(self._command(), "read", None)
+        old = self._guide
+        here = reason = None
+        if old is not None and old["session"] == session and getattr(old["session"], "gen", None) == getattr(session, "gen", None):
+            here = old   # the same page: the new guide replaces the old one in its world, once it is accepted
+            reason = self._guide_show(selector, why, here, end)
+        if reason is None:   # no guide on this page yet, or its world went with a navigation
+            here = self._guide_world(session)
+            reason = self._guide_show(selector, why, here, end)
+            if reason is None:
+                raise BrowserError("bad_value", "the browser refused the page script")
+        if reason is self.GUIDE_BUSY:
+            raise BrowserError("expired", "the page is busy and did not answer in time: guide again")
+        if reason:
+            code, message = self.GUIDE_REFUSALS.get(reason, ("bad_value", "%s: %s" % (reason, selector)))
+            raise BrowserError(code, message)
+        if old is not None and (old["session"], old["world"]) != (here["session"], here["world"]):
+            self._guide_drop(old)   # one guide at a time: the one on another page or world goes
+        self._guide = {"session": here["session"], "world": here["world"], "expect": expect,
+                       "on": dict(on) if isinstance(on, dict) and on.get("tab") else None}
+        return dict(self.guide_check(), selector=selector)
+
+    def guide_check(self):
+        """How far the person got in the outlined field; the words on the page follow the state. An answer that a newer
+        check or a newer file overtook is read again; the page changing ends the guide."""
+        g = self._guide
+        if g is None:
+            return guide_verdict(None, None)
+        self._guide_tab(g)
+        # The page may have made the outlined field a sign-in since (a reused input, or one added under it in a closed
+        # shadow root or a frame): the guide ends before anything of the field is read (the check asks again itself).
+        held = self._guide_sign_in(None, g, GUIDE_FIELD_JS)
+        if held is self.GUIDE_BUSY:
+            return {"state": "checking", "say": GUIDE_CHECKING}
+        if held is None:   # the tree could not be read: an unchecked field is never read, the guide ends
+            self._guide_drop(g)
+            return guide_verdict(None, None)
+        if held:
+            self._guide_drop(g)
+            return guide_verdict({"sign_in": True}, None)
+        for _ in range(3):
+            seen = self._guide_eval(GUIDE_CHECK_JS % int(self.guide_decode_s * 1000), g)
+            if seen is self.GUIDE_BUSY:   # a busy page is not a changed one: the guide stays, ask again
+                return {"state": "checking", "say": GUIDE_CHECKING}
+            out = guide_verdict(seen, g["expect"])
+            if out["state"] == "gone":
+                self._guide_drop(g)
+                return out
+            seq = seen.get("seq")
+            painted = self._guide_eval(GUIDE_SAY_JS % (seq if isinstance(seq, int) and not isinstance(seq, bool) else -1,
+                                                       json.dumps(out["state"]), json.dumps(out["say"])), g)
+            if painted == "ok":
+                return out
+            if painted is self.GUIDE_BUSY:
+                return {"state": "checking", "say": GUIDE_CHECKING}
+            if painted != "stale":   # its place changed, the page turned the field off or made it a sign-in, while it was read
+                self._guide_drop(g)
+                return guide_verdict({"off": True} if painted == "off" else
+                                     ({"sign_in": True} if painted == "sign_in" else None), None)
+        return {"state": "checking", "say": GUIDE_CHECKING}
+
+    def guide_end(self):
+        """Take the outline away (the person handed back, or the agent moves on)."""
+        g = self._guide
+        if g is not None:
+            self._guide_tab(g)   # a command for another tab leaves this guide as it is
+        self._guide = None
+        return {"done": True, "was_shown": g is not None and self._guide_eval(GUIDE_END_JS, g) is True}
 
     def page_check(self, url, widths=(390, 1280), themes=("dark", "light"), shots=True):
         """A page as a phone and a desktop draw it, dark and light (plan §AD.25, Design's eyes): for each view its measured
@@ -1772,6 +2047,7 @@ class Browser:
                 proc = self.proc
                 self.session, self.target, self.behind, self.tabs, self.tab_events = None, None, [], {}, []
                 self.generation += 1   # what was reserved, or pinned by a command, in that process names nothing now
+                self._guide = None   # its outline went with the page
                 files = (self.out, self.inp)
                 self.out = self.inp = None
             for f in files:

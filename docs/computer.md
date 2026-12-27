@@ -99,6 +99,12 @@ acting actions until `openvibe-link resume`. `halt` kills what runs. An stop on 
 resume: the owner's remote clear (`estop` `latched:false`, or a config without `estop_latched`) releases the robot's remote
 latch, never this computer.
 
+**When the controller changes:** a `halt` (the turn ended: a release, a handoff, a timeout, an unbind) or the link to Bot
+dropping or restarting also kills what runs and denies what waits. A request it caught waiting for approval, or approved
+but not yet started, is answered `nack expired` ("its controller changed before it ran (halt): it never ran"). It never
+runs for the next controller, and it is not reported as a stop on the machine. When a stop on the machine came after the
+request was authorized, the answer stays `nack local_stop`.
+
 ## What it does
 
 | kind     | value                                                                                         | answer (`ack.data`) |
@@ -109,6 +115,15 @@ latch, never this computer.
 | `screen` | `max_width` (default 1280)                                                                    | `format` (`jpeg` with Pillow, else `png` ≤ 300 KB), `width`, `height`, `content_b64`; on a desk also `frame` (`seq`, `changed`, `blank`) |
 | `input`  | `action`: `move`, `click`, `double_click`, `right_click` (`x`, `y`), `scroll` (`dy` clicks, ±20), `type` (`text`, ≤ 2000), `key` (`keys`: one key or chord, `ctrl+s`, `Return`); `width`, `height`: the picture `x`, `y` are measured in; `seq` (on a desk): the picture's own `frame.seq`, see "What a desk's picture shows"; `copilot`: propose it first (see "Copilot") | `done`, `action`, and the real `x`, `y` it used |
 | `browser` | `action`: `open` (`url`, http or https), `click` (`selector`, or the `text` a button or link shows), `fill` (`selector`, `text` ≤ 2000), `press` (`key`: Enter, Tab, Escape, Backspace, Delete, arrows, PageUp, PageDown, Home, End, Space), `back`, `read`, `screenshot` (`max_width`), `close`; optional `tab` (run only on that tab) | a page: `url`, `title`, `text` (visible text, capped at 20,000 serialized bytes), `truncated`, `links` (up to 60); `screenshot`: `format`, `width`, `height`, `content_b64`; `fill`: `done`, `chars`; each names its `tab` and `front` |
+
+`probe`, `fs`, `input`, `screen` and `browser` take only the fields they read: those in the table, `desk` on `screen`,
+`input` and `browser`, plus `find` (`screen`), `target`, `receipt`, `copilot` and `seq` (`input`), and `copilot`,
+`page_check`'s, a routine's (`routine`, `inputs`, `resume`, `confirm`), a guide's (`why`, `expect`), the saved sign-ins'
+and the blind fill's fields (`browser`). Any other field, a misspelled one too, is refused with
+`bad_value` naming it, before the owner is asked or anything runs; it is never ignored.
+A computer action used from another machine (`machine_use`, scope `computer`) may still carry `level` in its data: the
+sending Link moves it beside the data, where the target checks it against its own level, and never passes it to the
+plugin.
 
 A program runs in its own process group with the Link account's rights, at most 2 at a time, and is killed at
 `timeout_s` (the owner's `timeout_s` is the cap). A write with `overwrite` replaces the file atomically. Screens come
@@ -186,6 +201,7 @@ it rather than type the agent's text.
 | edits      | the edited step's normal answer, plus `"edited": true` |
 | does not answer | as any approval: `nack not_allowed` "nobody answered on the machine in time", after `approval_timeout_s` (or the command's own deadline) |
 | stops (kill switch, remote stop) | `nack local_stop` |
+| the turn ends or the link drops (halt, link lost) | `nack expired`: it never ran |
 
 Each of the first three also carries `"outline": "not drawn: …"` when the place could not be outlined.
 
@@ -227,8 +243,9 @@ desk host for other people refuses the setting.
   again after the picture; if any changed, or you took the app off the list meanwhile, nothing is sent. A lookup that
   fails (no display, a window manager that does not say which window is active) is an error (`hardware`), never "not
   open".
-- **Not yet:** mouse, keyboard, a live view or the browser inside one app. `input`, `screen_stream` and `browser` with
-  `app` are refused (`unsupported`) rather than run on the whole screen.
+- **Not yet:** mouse, keyboard, a live view or the browser inside one app. `input` and `browser` with `app` are
+  refused as a field they do not take (`bad_value`), and `screen_stream` with `app` as `unsupported`, before anything
+  is asked or runs, rather than run on the whole screen.
 - The machine says what it allows in its capabilities: `attach: {apps, screen: true, input: false, stream: false,
   front_only: true}`, only when the list is not empty and the tools are there.
 
@@ -267,7 +284,7 @@ address: the page must already be on the routine's one exact `https` origin, ins
   `expect` (it goes on if it shows, holds again if not) and never sends it again.
 - **Held, then resumed:** the answer is `state` `done` or `held` with `hold` (`confirm`, `uncertain`, `not_found`,
   `ambiguous`, `disabled`, `covered`, `outside_origin`, `left_origin`, `context`, `stopped`, `level`, `expired`,
-  `lost`), the step `at`, the `checkpoint` (steps before it are verified or sent) and `resume`. The checkpoint is the
+  `lost`, `taken_over`), the step `at`, the `checkpoint` (steps before it are verified or sent) and `resume`. The checkpoint is the
   Link's: only `resume`, a token this Link issued for that revision, those inputs and that desk, resumes it, once,
   within an hour (`from` is refused).
 - **Confirmation is the person's:** a command whose `confirm` names a step asks the person at the machine first, at
@@ -316,6 +333,16 @@ You can watch your machine's screen live on openvibe.bot (**Your machines** → 
   When the screen moves, Rust's media path wins, and it always uses about a quarter less memory. The pure-Rust crypto
   backend won, and it is the build. The media path alone was raced on real recordings as well: splitting the frames,
   RTP and SRTP took 11–44% less CPU in Rust (webrtc-rs) than in Go (pion).
+- **Encoding on the GPU (plan 306, off by default).** `"screen": {"encoder": "vaapi"}` in this machine's config.json
+  makes the core start `ov-desk stream` and `ov-desk publish` with `-encoder vaapi`. ov-desk then encodes H.264 through
+  VA-API (ffmpeg's h264_vaapi on `/dev/dri/renderD128`), and uses OpenH264 where VA-API cannot run. Only the local
+  config turns it on; no network role or command can. The Link reads the setting when it starts, and an ov-desk
+  without `-encoder` ignores it. `openvibe-link desk check` encodes one test frame on the GPU and says whether VA-API
+  H.264 works on this machine, and which encoder the setting asks for.
+- **Skipping still frames (plan 306, off by default).** `"screen": {"skip_still": true}` in this machine's config.json
+  makes the core start `ov-desk stream` and `ov-desk publish` with `-skip-still`: ov-desk converts only the rows that
+  changed and sends a still screen 5 times a second instead of 15. Only the local config turns it on; no network role
+  or command does. An ov-desk without the flag ignores it.
 - **Screenshots of the screen through ov-desk (v0.78).** On X11, where ov-desk v0.78 or newer is installed,
   `screen` asks `ov-desk shot` for the picture: it is read through MIT-SHM, shrunk and encoded as JPEG by libjpeg-turbo
   in one process. Before, a forked `import` (or `scrot`) wrote a PNG that the plugin opened, shrank and encoded again
@@ -353,7 +380,7 @@ approval is asked, on X11 (xdotool would skip it or read it as a raw keycode), o
 the approval also shows what xdotool is given when it differs ("press cmd+enter (super+Return)").
 
 **The browser** (`browser`) is a Chromium-family browser (Chromium, Chrome, Edge or Brave) the agent drives:
-- **Its own profile.** It runs in a folder of its own (`browser_profile`, by default `~/.local/share/openvibe-link/browser`; on Windows `%LOCALAPPDATA%\openvibe-link\browser`), so the agent never sees the sessions of your own browser unless you point it at one. Sign it in to a site yourself (`browser_headless: false` shows its window) if you want the agent to work there as you.
+- **Its own profile.** It runs in a folder of its own (`browser_profile`, by default `browser` in the [data folder](#the-data-folder)), so the agent never sees the sessions of your own browser unless you point it at one. Sign it in to a site yourself (`browser_headless: false` shows its window) if you want the agent to work there as you.
 - **No port.** The Link starts it on the first command with `--remote-debugging-pipe`: it speaks the DevTools protocol over two file descriptors, so nothing else on the machine can drive it.
 - **Levels.** `read`, `screenshot` and `close` run at every level. `open`, `click`, `fill`, `press` and `back` are acting commands: refused at `observe`, approved one by one at `ask`. The approval says exactly what would happen: "open https://… in the browser", "type 5 characters into #q in the browser: 'hello'".
 - **Downloads.** Below level `full`, the browser is told to deny every download (a page, a click or a redirect cannot put a file anywhere on the machine). At `full` a desk downloads into its own folder, and only when that folder resolves inside `roots` (it is never used from outside them).
@@ -394,9 +421,75 @@ the approval also shows what xdotool is given when it differs ("press cmd+enter 
   - **Pictured.** With `shots` (the default), a JPEG of each view: a phone at its width, a desktop at most 900 px wide.
   - **Levels.** It opens a page, so it is an acting command like `open`: refused at `observe`, approved at `ask`. The
     egress guard and task origins apply.
+- **A guided takeover** (`guide`, plan item 24). When an agent hands its person one step on its browser, such as a
+  photo to upload, `{ "action": "guide", "selector", "why", "expect"? }` outlines that one field on the page and shows
+  `why` (one sentence, at most 160 characters) just above or below it.
+  - **Never covers it.** The ring sits just outside the field, the words stay on the screen (at 390 px as at 1280 px,
+    beside a field taller than the screen too), and neither takes a click. A file field the page hides behind its own
+    button is outlined at that button: its label, or the one visible element that holds it and no other field. A field
+    the person cannot see (hidden, see-through, off the page or covered) is refused, not outlined somewhere else, and
+    so is one they cannot use: turned off (disabled, in a disabled fieldset, inert or aria-disabled), the field or the
+    label they would press, as a browser click or fill refuses it. Like a click, a field counts as reachable when the
+    middle of any of its boxes is on top, so a label that wraps onto a second line is outlined, not called covered.
+    The place is asked again at every frame and every check: when the page points that label at another field (or
+    the button comes to hold another field too), the ring moves to a place that still leads to the outlined field,
+    and with none the guide ends (`gone`), so the person is never sent to another slot. Every place it moves to is
+    asked the same: a label that wraps the field but whose `for` names another one (or anything inside or around such
+    a label) opens that other picker, so it is never the place, at the start or later. A place it moves to must also
+    pass the start's click check: one another control covers (or one off the screen) is not taken, and the guide ends
+    (`gone`) rather than ring a spot where a press opens something else. A field (or its label or
+    button) the page turns off after the guide began ends it the same way, as one turned off at the start is refused:
+    the ring goes at the next frame, no answer is painted on it, and the check says `gone` with the words "The page
+    turned this field off" (a frame that ends the guide between the check and its words leaves that reason too, as it
+    does for a field made a sign-in).
+  - **Readable.** Amber with dark words while waiting, green when ready and red when something is wrong, each at least
+    4.5:1; the ring has a dark edge so it shows on light and dark pages.
+  - **The checks.** `expect` (`{ "image"?, "aspect"?: "1:1", "min_width"?, "min_height"? }`) is what the slot should
+    hold; a shape within 2 % fits, the boundary included. `guide_check` answers `waiting`, `checking` (a picture is
+    still being read, the person is still changing it, or the page is busy: ask again), `ready`, `wrong_crop` (with the picture's size),
+    `not_image`, `unreadable` (an image file this browser cannot open, so it is never `ready`), `other_slot` (a file
+    went into, or replaced one in, another file field while the outlined slot is empty or still holds what it held
+    when the guide began, so an earlier picture there is never taken for the new one) or `gone` (the page changed). An answer is only shown for the
+    file it was read from: when the person picks another file while one is read, the new one is read. The other file
+    fields are read as they are when the answer is given (after the picture is read) and must still be so when it is
+    shown, so a file put in another slot meanwhile is never painted over with `ready`. When a picture is asked for
+    (any `expect` but `{"image": false}`), a field that shows none (text typed, a box ticked) stays `waiting`, never `ready`.
+  - **Ending it.** `guide_end` takes the outline away. When the field leaves the page the outline goes with it and the
+    check answers `gone`; a refused new `guide` leaves the earlier one as it was; closing the browser ends it, and
+    `guide_check`/`guide_end` never start a browser. A task bound to other `origins` than the browser's is not given its
+    guide: its `guide_check` answers `gone` and its `guide_end` `was_shown: false`, nothing read or ended.
+  - **Its tab.** A `guide` is drawn on the tab its command is bound to (the `tab` it names, else the agent's tab in
+    front). `guide_check` and `guide_end` read that tab's own page, even when a popup came forward meanwhile, and their
+    answer's `tab` names it; one that names another tab is refused with `not_ready` and leaves the guide as it was.
+  - **What it reads.** Only facts: whether a file is there, whether it is a picture, and its pixel size. Never a file
+    name, the file's contents or a typed value. It runs in its own isolated world, so the page's scripts can neither
+    read the agent's words nor change what the check reports.
+  - **What it refuses.** Password and one-time-code fields, also named by their label or by what holds them (their
+    form, a shadow root, closed ones too, or a frame: read from the browser's own tree, which the page cannot hide from),
+    and anything holding a frame from another site, which cannot be looked into: sign-ins are handed over whole, not
+    guided. That holds for the whole guide: when the page later turns the outlined field into one (a reused input) or
+    puts one under it, the outline goes at once and the next check answers `gone` ("The page made this a sign-in or
+    code field") without reading whether anything was typed there. When the browser's tree of the field cannot be read
+    at a check, the field is not known to be clean: the guide ends the same way (`gone`). A box to tick is `ready` only once it is ticked.
+  - **A busy page.** A `guide` the page holds past the wait is answered `expired` ("guide again") and is never drawn
+    later: the guide shown before stays as it was. So is one that waited behind another browser command past its own
+    deadline: what its command has left bounds the drawing, not a fresh wait.
+  - **What is drawn is what was checked.** The outline goes on the very element whose tree was checked for a sign-in;
+    a page that swapped it since (a rerender) is answered `not_ready` ("guide again") and the guide shown stays.
+  - **Levels.** Guiding draws but does not act on the site, so it runs at every level without an approval. The core
+    still refuses it while the stop is latched.
 - **Receipts.** `click`, `press` and `back` answer with a `receipt` of what they changed: `url_changed`, the first lines
   that `appeared` (up to 8) and how many lines are `gone`. An agent knows at once whether its click did anything,
   without another read.
+- **The intended control, or why not** (plan item 23). Before `click` and `fill` touch an element, they check it the
+  way a person would meet it. A control that is turned off, not shown, or under something else (an open suggestion
+  list or a dialog over the Save button) is refused with `bad_value`. So is a field that is read-only, takes no typed
+  words, or does not take the keyboard focus, since typed words go wherever the focus is. Nothing is clicked or typed.
+  The message starts with the state: `disabled`, `hidden`, `covered` (with the covering element's tag and role, never
+  its words), `read_only`, `not_text` or `not_focused`. Among several matches, the first one shown is the target, for
+  `click` and `fill` alike. The origins check picks the same one. A control counts as on top when any of its boxes is
+  (a link that wraps onto a second line has two), and a custom field that hands its focus to an input inside it is
+  checked by that input.
 - **Popups and new tabs** (Link v0.24.0). A page the page opens, such as a "Sign in with Google" popup or a link to a
   new tab, comes to the front. The agent reads and acts on it, and a browser desk shows it, with `"page": "opened"` in
   the receipt. When it closes (a sign-in popup closes itself), the page it came from is in front again
@@ -458,12 +551,23 @@ browser steps. Nothing of the machine's own session, screen or input is describe
 
 An agent can work on a desk of its own instead of your screen (plan track K: Vibe's agent mode):
 - **What it is.** An Xvfb display on your machine with a window manager (metacity, openbox, xfwm4 or fluxbox, whichever
-  is installed) and a D-Bus session of its own, so apps opened there open there, not on your screen. Linux named
+  is installed) and a D-Bus session of its own, so apps opened there open there, not on your screen. `desk start`
+  answers once that window manager takes windows (a probe window mapped on the desk gets `WM_STATE`; at most 5 s, and
+  one that never says so does not fail the start): a window mapped while it is still starting can stay unshown for good. Linux named
   desks give their child programs a private, per-start runtime directory instead of inheriting the signed-in
   desktop's Wayland, accessibility or audio endpoints. A whole desk uses only the D-Bus socket it started; when
   the bus is unavailable it doesn't look for another. The Linux headless browser desk does not start a bus.
   This keeps ordinary child programs from discovering the signed-in desktop by default. It is not a filesystem
   or same-user process sandbox, and it does not enable a Wayland or AT-SPI desk.
+- **What stop removes.** Stopping a desk removes its runtime and temp folders. If an app there mounted something in
+  them (gvfs puts a FUSE mount at `gvfs` in the runtime folder), stop unmounts it with `fusermount3 -u -z` (or
+  `fusermount`). It never deletes through a mount or a symlink, the folder's own name included (a link put in its place
+  goes, not what it points to). A read-only folder there goes too. A mount that won't come off stays, and the stop
+  answer names it in `left` (at most 20 paths; the folder stands for the rest). Stop itself doesn't fail because of it.
+- **Ready means ready for windows.** `start` answers once the window manager takes windows: a 1×1 window mapped on
+  the desk gets `WM_STATE` from it. openbox claims the screen before it reads map requests, and a window opened in
+  between stayed unmapped for good (about one fresh desk in six lost its first app's window, 12-26). The wait is at
+  most 5 s and never fails the start; a window manager that ends, or a machine without libX11, costs none.
 - **Using it.** `desk` `{"action": "start", "width"?, "height"?}` (1280×800 by default), `stop` or `status`. Then
   `screen`, `screen_stream`, `input` and `browser` take `"desk": "private"`: screenshots and the live screen of the desk,
   the mouse and keyboard on the desk (points scale to the desk's own size), and the agent's browser shown on the desk
@@ -509,7 +613,7 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   mid-task ends by itself. `max_desks` caps how many run at once (by default one per
   2 GiB of memory, 1 to 8); one more is refused (`not_ready`), never queued. Stopping a desk ends only its processes,
   and the kill switch stops them all. The desks' own folders are under `desk_dir`
-  (`~/.local/share/openvibe-link/desks`).
+  (`desks` in the [data folder](#the-data-folder)).
 - **Levels.** Starting and stopping a desk are acting commands (refused at `observe`, approved one by one at `ask`);
   `status` and `list` run at every level. What runs on the desk keeps its own rules: input and the browser still act.
 - **Watching and taking over.** Start the live screen with `"desk": "private"` (your desktop is not told, since nothing of
@@ -518,6 +622,35 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   handle, never by name.
 - **Needs** Linux with `Xvfb` (Debian/Ubuntu: `apt install xvfb`), `xdotool` for input and ImageMagick `import` or `scrot`
   for screenshots. Not offered elsewhere; `allow_desk: false` turns it off.
+- **Before setup** (`openvibe-link desk check [--json]`), the Link says which routes this Linux computer can offer. It
+  is read-only: it looks at the session's variables and for programs on PATH (the PATH in the plugin's own `env`
+  entries when it has one, since that is where the plugin looks), and installs and writes nothing; the only program it
+  starts is ffmpeg, for the GPU's one test frame (see *Encoding on the GPU*), which goes nowhere. When the
+  Link runs as a system service (the installer's `--computer`; its unit names the same `--home`, or none), the plugin
+  gets the service's environment, not your terminal's: no `DISPLAY` or `WAYLAND_DISPLAY` unless its `env` names them,
+  and systemd's PATH. The check reads it that way, so your own screen is `unsupported` there until you do.
+  - **The routes.** It names the desktop and its compositor (Cinnamon's Muffin, GNOME's Mutter, KDE's KWin, sway…)
+    and lists three routes, each `ready`, `needs setup`, `unsupported`, `unknown` or `off`. The state is what an agent
+    gets now: the computer's prerequisites (`machine`) and the Link's own config (`policy`) together, and each route
+    also shows both apart. No computer plugin (or a disabled one, or a config the plugin refuses at setup: any field, such
+    as a `copilot` that is not true or false or a `browser_egress` it does not know) offers nothing, so
+    every route is `off` while the computer's own readiness still shows. At level `observe` (the plugin's default) or
+    with a stop latched the screen is `watch only` and the private desk is off (starting one acts); `allow_input: false`
+    makes both `watch only`:
+    - `private`, the private desk: Xvfb, a window manager, `import` or `scrot`, `xdotool`;
+    - `screen`, your own screen: X11 under any window manager, or Wayland only on a wlroots compositor (`grim`, watch
+      only). Cinnamon, GNOME and KDE on Wayland are unsupported; a compositor it does not know, or a session whose
+      variables it cannot verify (`XDG_SESSION_TYPE` with no matching `DISPLAY`/`WAYLAND_DISPLAY`, read with the
+      plugin's own `env` entries over this shell's), is `unknown`;
+    - `greeter`, the login screen: always off. It needs root, and the check gives no recipe for it.
+  - **What comes first.** The private desk is first wherever it can run and is offered, on Cinnamon too, so an agent
+    never shares your windows, mouse or keyboard. When the config offers no route, nothing is first, and the setup line
+    says which route would be.
+  - **What is left.** It ends with the `apt install` line for what is missing, and says when the computer plugin is not
+    configured or `allow_desk` is false. The global `--home` and `--log-level` may come before `desk` too.
+  - **The encoder.** After the routes it says whether VA-API H.264 encoded its test frame on this machine (or why
+    not), and which encoder `screen.encoder` asks for; `--json` gives the same as `vaapi` and `encoder` beside the
+    routes. A config that cannot be read is an error, never the default.
 
 ### Browser desks (`"kind": "browser"`, Link v0.23.0)
 
@@ -567,6 +700,27 @@ window manager.
   changed (a receipt, as in the browser kind). `screen_stream` sends frames of the page, so you can watch a browser desk
   live and take it over like any desk. All of it goes through the browser's pipe: no display, no capture tool, no
   Pillow.
+- **Taking one over** (plan item 22). From a desk's live screen, the person can take that desk over:
+  `screen_stream` `{"action": "take", "desk": "desk-<name>"}` (or `private`), and `{"action": "give", ...}` to hand it
+  back. Only the person's own live screen sends these: Bot sends `screen_stream` only for the owner's live screen, and
+  the Link refuses them from another machine's grant. While the person has the desk:
+  - the agent's `browser` steps on it are refused with `not_ready`, including `close`, so its browser is never closed
+    under them, and so is `desk stop`; the desk is not stopped for being idle either;
+  - a step sent before the takeover, still waiting for an approval or for the browser, is refused too, even after
+    the hand back: the page may have changed under it;
+  - the person's own mouse and keyboard on the live screen still reach the page (Bot holds the agent's input off a
+    screen a person is using);
+  - a routine already running there holds (`taken_over`) before its next click, fill or key: the guard asked before
+    every effect looks at the takeover too. Its `resume` goes on from that checkpoint once the desk is given back;
+  - another machine's grant (`machine_use`) cannot end or replace that live screen (`not_allowed`): a start or stop
+    from it would end the hold with the live screen. The person's own stop and start still do. Its `input` on that
+    desk is refused too (`not_ready`), one that waited for an approval meanwhile included: a grant comes through the
+    access relay, not Bot, which holds an agent's input off the desk;
+  - other desks and the agent's work there go on as before; `desk status` says `"held": true`.
+
+  The hold ends when the person gives the desk back, or when that live screen ends (stopped, time up, replaced, or the
+  desk stopped by the kill switch). A take is refused unless the live screen shows that very desk now. The core also
+  passes a start's `desk` to the plugin, so a desk's live screen shows that desk and never the person's own screen.
 - **Like any desk.** It has its own profile (`browser_profile` + `-<name>`), downloads (at level `full`) and temp folder, and nothing of
   your session (no `DISPLAY`, session bus or X cookie). `browser` drives its page, and its page is exactly the desk's
   size (1280×800 by default).
@@ -618,6 +772,39 @@ person's desktop:
 
 ```sh
 OPENVIBE_EXPECT_X11=1 python3 plugins/computer/tests/test_native_fixture.py -v RealNativeFixtureTest
+```
+
+**More outcomes of the same window (DESK-02, a test fixture only).** `plugins/computer/tests/native_outcomes.py` writes
+one `link.desk-native-outcome@1` record for each outcome below, each on a fresh desk. A click "the owner must accept"
+is a `copilot: true` click: it waits as a proposal, as on a real machine.
+
+| `outcome` | what happens on the desk | what a measured record shows |
+|---|---|---|
+| `no_change` | a click with `receipt: true` on the window, which never changes | `changed` (the whole desk's receipt) and `window_changed: false` |
+| `pending` | a click the owner must accept; they accept after 2.5 s | `held: true` (nothing happened while it waited), then `landed_on: "fixture"` |
+| `refusal` | the owner skips the click | `answer: "skipped"`, `landed_on: null` |
+| `deadline` | nobody answers within the 1.5 s deadline; an accept comes later | `answer: "not_allowed"`, `landed_on: null` |
+| `offline` | the core goes quiet while the click waits, then comes back; an accept comes later | `answer: "local_stop"`, `answers: 1`, `windows_ended: true`, `landed_on: null` |
+| `owner_focus` | a second window, standing for the owner's work, holds the focus; the agent clicks the fixture | `focus_kept`: whether the owner's window still has the focus |
+| `accessibility` | the desk is asked for the window's name and box | `name`, `box`, `box_exact`, `box_shows_fixture`; `tree: "unsupported"` |
+
+- A click that should not run but reached the window makes the record `failed`.
+- `answers` counts what the machine answered for a click the owner must accept. More than one makes the record
+  `failed`: something ran after the first answer. After `offline` the stop has ended the window, so a late
+  accept that runs can no longer land on it. Only its second answer shows that it ran.
+- What nothing confirmed is `unknown`.
+- `window_changed` asks whether the change reaches inside the window. A window manager that focuses the window on a
+  click repaints its frame, which is a change on the desk, not in the window. A window that moved during the click
+  makes the record `unknown`.
+- The window logs where it is (`placed`) each time a window manager frames or moves it. Each outcome waits until the
+  window has stayed still for 1 s.
+- On metacity, an agent's click takes the focus (`focus_kept: false`). `xdotool getwindowgeometry` gave a box that
+  is not the window's own (`box_exact: false`), but it still shows the window.
+- A private desk runs no AT-SPI, so there is no tree of roles and states.
+- `owner_focus` uses a stand-in window on the desk: the owner's own screen is never used.
+
+```sh
+OPENVIBE_EXPECT_X11=1 python3 plugins/computer/tests/test_native_outcomes.py -v RealOutcomesTest
 ```
 
 ### Kept profiles (`"profile": "<name>"`, Link v0.24.0)
@@ -777,7 +964,7 @@ only where both are on.
 | `allow_desk`         | `true`         | `false`: never start a private desk (no `desk` capability) |
 | `max_desks`          | memory / 2 GiB, 1 to 8 | how many whole desks run at once (1 to 10); a browser desk counts as half |
 | `desk_idle_s`        | `900`          | a desk no command used this long is stopped (60 to 86400) |
-| `desk_dir`           | `~/.local/share/openvibe-link/desks` (Windows: `%LOCALAPPDATA%\openvibe-link\desks`) | each desk's own temp and downloads folders |
+| `desk_dir`           | `desks` in the [data folder](#the-data-folder) | each desk's own temp and downloads folders |
 | `desk_profile_max_mb` | `256`         | a kept profile larger than this is not saved (16 to 4096) |
 | `desk_isolation`     | `none`         | `sandbox`: a desk host for other people: browser desks only, each in its own sandbox, nothing of the machine offered (Linux, the Link as root with its worker on) |
 | `desk_memory_mb`     | `1024`         | with `sandbox`: each desk's memory (256 to 16384; swap off) |
@@ -793,7 +980,7 @@ only where both are on.
 | `allow_browser`      | `true`         | `false`: no browser (no `browser` capability) |
 | `allow_screen_stream` | `true`        | `false`: never show the screen live (`screen.stream` is false) |
 | `browser_path`       | found on PATH  | the browser to drive (Chromium, Chrome, Edge or Brave) |
-| `browser_profile`    | `~/.local/share/openvibe-link/browser` (Windows: `%LOCALAPPDATA%\openvibe-link\browser`) | its profile folder: the agent's own, unless you choose another |
+| `browser_profile`    | `browser` in the [data folder](#the-data-folder) | its profile folder: the agent's own, unless you choose another |
 | `browser_egress`     | `public`       | `public`: every agent browser goes through the egress guard (never your own network below level `full`); `open`: no guard |
 | `browser_headless`   | `true`         | `false`: show its window |
 | `browser_headless_shell` | `auto`     | `auto`: chrome-headless-shell for a headless browser where it is installed; `off`; or its path |
@@ -804,3 +991,22 @@ telemetry carries the sensors `computer_level` (observe while a stop is latched)
 `computer_running` and `computer_screen_stream` (`live` or `off`). `screen.stream` says whether the live screen is
 offered.
 Every request is logged by the Link (`journalctl -u openvibe-link`), with what it would do, approved or denied.
+
+### The data folder
+
+The agent's browser profile (with its desk and kept profiles beside it) and the desks' folders live in the platform's
+own data folder (computer plugin 0.16.0):
+
+| OS      | Folder |
+| ------- | ------ |
+| Linux   | `$XDG_DATA_HOME/openvibe-link`, or `~/.local/share/openvibe-link` when it is not set |
+| macOS   | `~/Library/Application Support/openvibe-link` (before 0.16.0: `~/.local/share/openvibe-link`) |
+| Windows | `%LOCALAPPDATA%\openvibe-link` (before Link 0.31: `~/.local/share/openvibe-link`) |
+
+A machine whose old `~/.local/share/openvibe-link` holds a profile or desks, while the new folder holds none, keeps
+the old one, so its sign-ins are not lost. The platform's folder is never used when it is the Link's own config or
+state folder: a Link run in your own session on macOS keeps those in `~/Library/Application Support/openvibe-link`
+too, and the file API refuses everything there (a desk's downloads could not be read), so that Mac keeps the old
+folder. Nothing is moved. `describe` says which is in use as
+`browser.profile_folder`: `platform`, `old` or `configured` (you set `browser_profile`). It names no path. The old
+folder stays supported until no Link in use reports `old`.

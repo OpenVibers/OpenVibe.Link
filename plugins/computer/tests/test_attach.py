@@ -310,10 +310,14 @@ class AttachTest(unittest.TestCase):
 
     def test_input_and_live_views_never_fall_back_to_the_whole_screen(self):
         self.boot("trusted", attach_apps=["firefox"])
+        self.assert_nack(self.cmd("screen_stream", {"action": "start", "app": "firefox"}), "unsupported", "not here yet")
+        # input and browser do not read app: main's field check (plan item 13) refuses it before anything is asked or
+        # runs, while screen reads app and apps (the attach tests above get past it).
         for kind, v in (("input", {"action": "click", "x": 5, "y": 5, "app": "firefox"}),
-                        ("screen_stream", {"action": "start", "app": "firefox"}),
                         ("browser", {"action": "read", "app": "firefox"})):
-            self.assert_nack(self.cmd(kind, v), "unsupported", "not here yet")
+            self.assert_nack(self.cmd(kind, v), "bad_value", "%s does not take app" % kind)
+        Computer._known_fields("screen", {"app": "firefox", "max_width": 640})
+        Computer._known_fields("screen", {"apps": True})
         self.assert_nack(self.cmd("screen", {"app": "firefox", "desk": "private"}), "bad_value")
         self.assert_nack(self.cmd("screen", {"app": "firefox", "find": "Save"}), "bad_value")
         self.assert_nack(self.cmd("screen", {"app": "firefox", "apps": True}), "bad_value")
