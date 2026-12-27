@@ -20,8 +20,10 @@ import platform
 import secrets
 import shutil
 import statistics
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -198,6 +200,31 @@ class AttendedTest(unittest.TestCase):
         if group is not None:
             self.assertGreaterEqual(group, serve.YIELD_NICE, "its session group is lowered too")
         self.assertGreaterEqual(mine, MIN_RATIO * worker, "the person gets the CPU before the model's work does")
+
+    @unittest.skipUnless(autogroup_nice(os.getpid()) is not None, "Linux's autogroup is off here")
+    def test_its_session_group_is_lowered_when_another_start_took_the_kernels_slot(self):
+        # The kernel takes one autogroup change per 0.1 s from the whole machine, and the plugin provisions its models on
+        # threads of their own: a second model starting just after the first must not keep the person's group priority.
+        binary = os.path.join(self.root, "llama-server")
+        with open(binary, "w") as f:
+            f.write("#!/bin/sh\nexec sleep 30\n")
+        os.chmod(binary, 0o755)
+        other = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        self.assertTrue(serve.yield_group(other.pid), "the other start lowered its group")
+        probed, asked = threading.Event(), []
+        spec = serve.spec_of({"alias": "second", "url": "https://test.invalid/m.gguf", "sha256": "0" * 64})
+
+        def ready(_):
+            asked.append(1)
+            if len(asked) >= 2:   # the watch loop has come round once: past the kernel's slot
+                probed.set()
+            return False
+        running = serve.Served(spec, binary, os.path.join(self.root, "m.gguf"), ready=ready).start()
+        self.addCleanup(running.stop)
+        self.assertTrue(probed.wait(10), "the server is watched")
+        self.assertGreaterEqual(autogroup_nice(running.proc.pid), serve.YIELD_NICE, "its session group is lowered too")
 
 
 if __name__ == "__main__":
