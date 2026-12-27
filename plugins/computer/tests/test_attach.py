@@ -84,8 +84,11 @@ class FakeX:
             ids = [w for w, k in self.windows.items() if k.lower() == want and w not in self.hidden]
             return done(0, "".join(w + "\n" for w in ids)) if ids else done(1)
         if argv[0] == "xprop":
-            k = self.windows.get(argv[2])
-            return done(0, 'WM_CLASS(STRING) = "inst", "%s"\n' % k) if k else done(1)
+            if argv[2] not in self.windows:   # a window that closed, as X answers it
+                return done(1, "WM_CLASS", "X Error of failed request:  BadWindow (invalid Window parameter)\n"
+                                           "  Major opcode of failed request:  20 (X_GetProperty)\n")
+            k = self.windows[argv[2]]
+            return done(0, 'WM_CLASS(STRING) = "inst", "%s"\n' % k) if k else done(0, "WM_CLASS:  not found.\n")
         if argv[:3] == ["xwininfo", "-root", "-children"]:
             tops = self._tops()
             lines = ["", "xwininfo: Window id: 0x1 (the root window) (has no name)", "",
@@ -308,6 +311,23 @@ class AttachTest(unittest.TestCase):
         self.x.front = ""         # nothing has focus: that is an answer, not a failure
         self.assert_nack(self.cmd("screen", {"app": "firefox"}), "not_ready", "not in front")
 
+    def test_a_window_whose_app_cannot_be_read_is_an_error_not_not_open(self):
+        # xprop alone fails (the display went away between two looks, a tool that crashed): that is not "another app"
+        # in front, so it is never answered as not open or not in front.
+        self.boot(attach_apps=["firefox"])
+        self.x.fail = "xprop"
+        self.assert_nack(self.cmd("screen", {"app": "firefox"}), "hardware", "could not find firefox's window")
+        self.assertEqual(self.shots, [])
+        self.x.fail = None
+        # It fails on the look after the picture: an error, and the picture taken is not sent.
+        self.x.on_front = [lambda: None, lambda: setattr(self.x, "fail", "xprop")]
+        self.assert_nack(self.cmd("screen", {"app": "firefox"}), "hardware")
+        self.assertEqual(self.shots, ["101"], "the picture was taken, and not sent")
+        self.x.fail = None
+        # A window that closed while its picture was taken is an answer (X says BadWindow), and nothing is sent.
+        self.x.on_front = [lambda: None, lambda: self.x.windows.pop("101")]
+        self.assert_nack(self.cmd("screen", {"app": "firefox"}), "not_ready", "nothing was sent")
+
     def test_input_and_live_views_never_fall_back_to_the_whole_screen(self):
         self.boot("trusted", attach_apps=["firefox"])
         self.assert_nack(self.cmd("screen_stream", {"action": "start", "app": "firefox"}), "unsupported", "not here yet")
@@ -334,6 +354,26 @@ class AttachHelpersTest(unittest.TestCase):
         seen = []
         attach.windows(lambda argv, **k: seen.append(argv) or none(argv), {}, "org.gimp")
         self.assertEqual(seen[0][-1], "^org\\.gimp$")
+
+    def test_xprop_answers_that_are_not_a_window_s_app_are_errors(self):
+        ran = lambda rc, out="", err="": (lambda argv, **k: subprocess.CompletedProcess(argv, rc, out, err))
+        self.assertEqual(attach.app_of(ran(0, 'WM_CLASS(STRING) = "Navigator", "Firefox"\n'), {}, "1"), "firefox")
+        self.assertEqual(attach.app_of(ran(0, 'WM_CLASS(STRING) = "a \\"b\\"", "Code"\n'), {}, "1"), "code")
+        self.assertEqual(attach.app_of(ran(0, "WM_CLASS:  not found.\n"), {}, "1"), "", "a window with no class")
+        gone = ran(1, "WM_CLASS", "X Error of failed request:  BadWindow (invalid Window parameter)\n")
+        self.assertEqual(attach.app_of(gone, {}, "1"), "", "a window that closed")
+        # As xprop prints them on this machine: no display, a crash, a signal, an empty or odd answer.
+        for bad in (ran(1, "", "xprop:  unable to open display ''\n"), ran(1), ran(2), ran(-9), ran(0),
+                    ran(0, "garbage\n"), ran(-9, "WM_CLASS", "BadWindow (invalid Window parameter)\n")):
+            with self.assertRaises(attach.AttachError):
+                attach.app_of(bad, {}, "1")
+
+    def test_xdotool_getactivewindow_killed_is_an_error_not_nothing_in_front(self):
+        ran = lambda rc, err="": (lambda argv, **k: subprocess.CompletedProcess(argv, rc, "", err))
+        self.assertEqual(attach.front(ran(1, attach.NO_FOCUS + " (code=1)\n"), {}), "")
+        for bad in (ran(-9), ran(2), ran(-15, attach.NO_FOCUS + "\n")):
+            with self.assertRaises(attach.AttachError):
+                attach.front(bad, {})
 
     def test_xwininfo_answers_that_cannot_be_read_are_errors(self):
         x = FakeX({"101": "firefox"}, front="101")

@@ -21,6 +21,10 @@ MAX_DEPTH = 8
 NO_FOCUS = "XGetWindowProperty[_NET_ACTIVE_WINDOW] failed"
 _ROOT_CHILD = re.compile(r"^\s+(0x[0-9a-fA-F]+)\s.*\s(\d+)x(\d+)\+-?\d+\+-?\d+\s+\+(-?\d+)\+(-?\d+)\s*$")
 _CHILDREN = re.compile(r"^\s+(\d+) child(?:ren)?[:.]")
+_BAD_WINDOW = "BadWindow (invalid Window parameter)"
+_NO_CLASS = re.compile(r"^WM_CLASS:\s+not found\.$")
+_QUOTED = r'"((?:[^"\\]|\\.)*)"'   # xprop escapes a quote or backslash inside a name
+_CLASS = re.compile(r"^WM_CLASS\(\w+\) = %s(?:, %s)*$" % (_QUOTED, _QUOTED))
 
 
 class AttachError(Exception):
@@ -65,8 +69,9 @@ def front(run, env):
     if out.returncode != 0:
         # Nothing has focus: the window manager's _NET_ACTIVE_WINDOW is empty. Anything else (no display, a window
         # manager that does not say which window is active) is a lookup that failed, not "nothing in front".
+        # xdotool says that with exit 1; another exit (a signal, a crash) is a failure whatever it printed.
         err = (out.stderr or "").strip()
-        if not err or NO_FOCUS in err:
+        if out.returncode == 1 and (not err or NO_FOCUS in err):
             return ""
         raise AttachError("xdotool getactivewindow answered %s: %s" % (out.returncode, _said(out)))
     if not wid.isdigit():
@@ -75,12 +80,21 @@ def front(run, env):
 
 
 def app_of(run, env, wid):
-    """The app a window belongs to: its WM_CLASS class, lowercased ("" when it has none or the window is gone)."""
+    """The app a window belongs to: its WM_CLASS class, lowercased, or "" when it has none or the window is gone (both
+    answers). A lookup that failed (no display, an answer it cannot read) is an AttachError, never "another app": read
+    as one, a display that cannot be reached would come back as "not open" or "not in front"."""
     out = _run(run, ["xprop", "-id", wid, "WM_CLASS"], env)
     if out.returncode != 0:
+        # The window closed since it was found: X answers BadWindow (exit 1). Anything else failed to look.
+        if out.returncode == 1 and _BAD_WINDOW in (out.stderr or ""):
+            return ""
+        raise AttachError("xprop answered %s: %s" % (out.returncode, _said(out)))
+    text = (out.stdout or "").strip()
+    if _NO_CLASS.match(text):
         return ""
-    names = re.findall(r'"([^"]*)"', out.stdout or "")
-    return names[-1].lower() if names else ""
+    if not _CLASS.match(text):
+        raise AttachError("xprop answered %r" % text[:40])
+    return re.findall(_QUOTED, text)[-1].lower()
 
 
 def _xwininfo(run, env, args):

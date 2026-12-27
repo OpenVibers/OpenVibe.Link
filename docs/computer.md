@@ -241,8 +241,8 @@ desk host for other people refuses the setting.
   windows), because X11 puts whatever lies over a window in its picture: otherwise `not_ready` ("open but not in
   front", "another window lies over it", or "not open"). The front window, its app and what lies over it are read
   again after the picture; if any changed, or you took the app off the list meanwhile, nothing is sent. A lookup that
-  fails (no display, a window manager that does not say which window is active) is an error (`hardware`), never "not
-  open".
+  fails (no display, a window manager that does not say which window is active, a window's app that cannot be read)
+  is an error (`hardware`), never "not open" or "not in front", and after the picture nothing is sent.
 - **Not yet:** mouse, keyboard, a live view or the browser inside one app. `input` and `browser` with `app` are
   refused as a field they do not take (`bad_value`), and `screen_stream` with `app` as `unsupported`, before anything
   is asked or runs, rather than run on the whole screen.
