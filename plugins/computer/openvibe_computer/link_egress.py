@@ -3,7 +3,7 @@
 Only a desk name crosses the process boundary. The Node reads its assigned session from Network;
 credentials stay in the Node's proxy process and never enter Chrome's arguments or the model's tools.
 """
-import select
+import threading
 import time
 
 from openvibe_computer import Computer
@@ -80,22 +80,43 @@ class LinkComputer(Computer):
 
 def bind_late(proc, desk, timeout_s=None):
     """Name the cloud desk that took a warm browser to its desk-sandbox (one line on its stdin) and wait for "bound";
-    anything else, or nothing within timeout_s, is False. Both pipes are closed after: one desk, once."""
+    anything else, or nothing within timeout_s, is False. Both pipes are closed after: one desk, once.
+
+    The answer is read on a thread of its own, not with select: Windows selects only sockets, so there every bind was
+    refused (an OSError) and no warm browser ever served a cloud desk. Its stdout is closed by that thread once the read
+    ends (the answer, or the sandbox ended): closing it here while the read waits would wait for the read."""
     stdin, stdout = getattr(proc, "stdin", None), getattr(proc, "stdout", None)
     timeout_s = BIND_S if timeout_s is None else timeout_s
+    if stdin is None or stdout is None:
+        _close(stdin, stdout)
+        return False
     try:
-        if stdin is None or stdout is None:
-            return False
         stdin.write((desk + "\n").encode("ascii"))
         stdin.flush()
-        ready, _, _ = select.select([stdout], [], [], timeout_s)
-        return bool(ready) and stdout.readline(16).strip() == b"bound"
     except (OSError, ValueError):
+        _close(stdout)
         return False
     finally:
-        for pipe in (stdin, stdout):
-            try:
-                if pipe is not None:
-                    pipe.close()
-            except OSError:
-                pass
+        _close(stdin)
+    answer = []
+
+    def read():
+        try:
+            answer.append(stdout.readline(16))
+        except (OSError, ValueError):
+            pass
+        finally:
+            _close(stdout)
+    reader = threading.Thread(target=read, name="computer-egress-bind", daemon=True)
+    reader.start()
+    reader.join(timeout_s)
+    return bool(answer) and answer[0].strip() == b"bound"
+
+
+def _close(*pipes):
+    for pipe in pipes:
+        try:
+            if pipe is not None:
+                pipe.close()
+        except (OSError, ValueError):
+            pass

@@ -70,6 +70,18 @@ class BindLateTest(unittest.TestCase):
         self.assertTrue(done.stdin.closed and done.stdout.closed, "one desk, once: both pipes are closed after")
         self.assertFalse(bind_late(done, CLOUD), "never bound a second time")
 
+    def test_bound_where_pipes_cannot_be_selected(self):
+        # Windows' select takes only sockets (WinError 10038 on a pipe): the bind waited on select there, so every bind
+        # was refused and the review's Windows jobs failed the test above. Here select fails as it does on Windows.
+        echo = ("import sys; d = sys.stdin.readline().strip(); "
+                "sys.stdout.write('bound\\n' if d == %r else 'refused\\n'); sys.stdout.flush()" % CLOUD)
+        import select
+        with mock.patch.object(select, "select", side_effect=OSError(10038, "not a socket")):
+            self.assertTrue(bind_late(self.sandbox(echo), CLOUD))
+            self.assertFalse(bind_late(self.sandbox(echo), "desk-s00000000000000ff"))
+            silent = "import sys, time; sys.stdin.readline(); time.sleep(30)"
+            self.assertFalse(bind_late(self.sandbox(silent), CLOUD, timeout_s=0.2), "no answer in time is no bind")
+
     def test_only_a_late_browsers_sandbox_gets_pipes(self):
         seen = []
 
