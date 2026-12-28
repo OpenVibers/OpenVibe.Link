@@ -169,6 +169,10 @@ LEVELS = ("observe", "ask", "trusted", "full")
 RANK = {name: i for i, name in enumerate(LEVELS)}
 READ_OPS = frozenset({"list", "stat", "read"})
 WRITE_OPS = frozenset({"write", "mkdir"})
+# fs send (Link plan 129, bot.command@1 1.3.0) reaches this plugin only from the core (internal/agent/filesend.go), with
+# "to" the receiving machine as the core found it on the owner's own list. It acts: refused at observe, approved one by
+# one at ask, because the file leaves this machine; the plugin reads the whole file and hands its bytes to the core.
+SEND_OP = "send"
 MAX_ARGS = 64
 MAX_ARG_LEN = 4096
 MAX_STDIN = 64 * 1024
@@ -309,7 +313,7 @@ SHARED_DESK_KINDS = frozenset({"screen", "input", "browser"})
 # this plugin's own, sent by the core or a local caller. A routine's "from" is not one: it is refused here like any other unknown field.
 KNOWN_FIELDS = {
     "probe": frozenset({"target", "timeout_s"}),
-    "fs": frozenset({"op", "path", "offset", "length", "content_b64", "mode"}),
+    "fs": frozenset({"op", "path", "offset", "length", "content_b64", "mode", "to"}),
     "screen": frozenset({"max_width", "find", "desk"}),
     "input": frozenset({"action", "x", "y", "width", "height", "dy", "text", "keys", "target", "receipt", "copilot", "desk",
                         "seq"}),
@@ -1403,10 +1407,15 @@ class Computer(Plugin):
             return self._desk_stream_op(cmd, v, level)
         if cmd.kind == "fs":
             op = v.get("op")
+            if op == SEND_OP:
+                run, summary = self._fs_send_op(v, level)
+                return self._act(cmd, level, run, summary, threaded=False)
+            if "to" in v:
+                raise Fault("bad_value", "to is for op send only")
             if op in READ_OPS:
                 return self._fs_read_op(op, v, level)
             if op not in WRITE_OPS:
-                raise Fault("bad_value", "op is list, stat, read, write or mkdir")
+                raise Fault("bad_value", "op is list, stat, read, write, mkdir or send")
             run, summary = self._fs_write_op(op, v, level)
             return self._act(cmd, level, run, summary, threaded=False)
         if cmd.kind == "probe":
@@ -3262,6 +3271,35 @@ class Computer(Plugin):
         return {"path": target.path, "size": size, "offset": offset, "length": len(data),
                 "truncated": offset + len(data) < size, "content_b64": base64.b64encode(data).decode("ascii"),
                 "watching": watching.file(target.path)}
+
+    def _fs_send_op(self, v, level):
+        """fs send's part on this machine: the whole file, read once before the owner is asked, so the bytes the
+        approval names (size and sha256) are the bytes the core seals and sends. A file larger than max_read_bytes is
+        refused before anyone is asked: part of a file is never sent."""
+        for k in ("offset", "length", "content_b64", "mode"):
+            if k in v:
+                raise Fault("bad_value", "send takes a path and the machine to send it to, and nothing else")
+        to = v.get("to")
+        if not isinstance(to, str) or not to.strip() or len(to) > 256:
+            raise Fault("bad_value", "send needs the machine to send the file to")
+        self._refuse_below_ask(level)
+        target = self._path(v.get("path"), level)
+        st = target.stat()
+        if not stat.S_ISREG(st.st_mode):
+            raise Fault("bad_value", "%s is not a file" % target.path)
+        data, size = target.read(0, self.max_read + 1)
+        if len(data) != size or size > self.max_read:
+            raise Fault("bad_value", "%s is larger than one read on this computer allows (max_read_bytes %d); nothing was sent"
+                        % (target.path, self.max_read))
+
+        def run():
+            self._check_identity()
+            self._desk_stream_saw_path(target.path)
+            return {"path": target.path, "size": size, "offset": 0, "length": len(data), "truncated": False,
+                    "content_b64": base64.b64encode(data).decode("ascii")}
+
+        return run, "send %s (%d bytes, sha256 %s) to your machine %s" % (
+            _plain(target.path), len(data), _digest(data), _plain(to.strip()))
 
     def _fs_write_op(self, op, v, level):
         target = self._path(v.get("path"), level, create="any" if op == "mkdir" else "parent")
