@@ -259,10 +259,13 @@ address: the page must already be on the routine's one exact `https` origin, ins
   most once: `retries` only look for the element again, and a resume at an uncertain step only looks for its
   `expect` (it goes on if it shows, holds again if not) and never sends it again.
 - **Held, then resumed:** the answer is `state` `done` or `held` with `hold` (`confirm`, `uncertain`, `not_found`,
-  `ambiguous`, `disabled`, `covered`, `outside_origin`, `left_origin`, `context`, `stopped`, `level`, `expired`,
-  `lost`, `taken_over`), the step `at`, the `checkpoint` (steps before it are verified or sent) and `resume`. The checkpoint is the
-  Link's: only `resume`, a token this Link issued for that revision, those inputs and that desk, resumes it, once,
-  within an hour (`from` is refused).
+  `ambiguous`, `disabled`, `covered`, `outside_origin`, `left_origin`, `context`, `not_allowed`, `stopped`, `level`,
+  `expired`, `lost`, `taken_over`), the step `at`, the `checkpoint` (steps before it are verified or sent) and `resume`.
+  The checkpoint is the Link's: only `resume`, a token this Link issued for that revision, those inputs and that desk,
+  resumes it, once, within an hour (`from` is refused).
+- **No typing into a sign-in:** a routine's `fill` and a `press` that types (`Space`) get the sign-in check below
+  (plan 315): a fill's element before it is focused and cleared, the focus again right before the words or the key go.
+  A sign-in field, or one the check cannot see, holds the routine (`not_allowed`) with nothing typed.
 - **Confirmation is the person's:** a command whose `confirm` names a step asks the person at the machine first, at
   every level (`ask`, `trusted` and `full`); observe refuses routines.
 - **Masked receipt:** `steps` lists each done step's `id`, `do`, `tries`, `outcome` (`verified` or `sent`), the
@@ -359,6 +362,7 @@ the approval also shows what xdotool is given when it differs ("press cmd+enter 
 - **Its own profile.** It runs in a folder of its own (`browser_profile`, by default `browser` in the [data folder](#the-data-folder)), so the agent never sees the sessions of your own browser unless you point it at one. Sign it in to a site yourself (`browser_headless: false` shows its window) if you want the agent to work there as you.
 - **No port.** The Link starts it on the first command with `--remote-debugging-pipe`: it speaks the DevTools protocol over two file descriptors, so nothing else on the machine can drive it.
 - **Levels.** `read`, `screenshot` and `close` run at every level. `open`, `click`, `fill`, `press` and `back` are acting commands: refused at `observe`, approved one by one at `ask`. The approval says exactly what would happen: "open https://… in the browser", "type 5 characters into #q in the browser: 'hello'".
+- **No typing into a sign-in** (plan 315). The agent never types a password or a one-time code. `fill`, an approved routine's `fill` or `press Space`, a browser desk's `type`, a key that types (`press Space`, `key a`) or pastes (`ctrl+v`, `shift+Insert`) are refused with `not_allowed` when the words would go into a password field, a field marked `current-password`, `new-password` or `one-time-code`, or a field named like one (an input, a `textarea` or an editable element: a `textarea` marked `one-time-code` is one). The check looks into open shadow roots and frames from the same site. A frame from another site, a frame still loading its page, or a closed component (also a closed shadow root in a `div`, a `span` or the body) can't be checked, so typing there is refused too, as is a check that fails. `fill` checks its field before focusing it, so a password you typed is not cleared, asks again in the same page step that focuses and clears it (a page that put a sign-in field there meanwhile is refused, nothing cleared), and checks the focus again just before typing. The field it checks is the one it picks (the first shown match); for a custom field (`<sl-input>`) that is every field in its open inside, and a custom field closed to scripts is refused. The words and keys then go to the page that was checked, even if another page comes to the front meanwhile. The check runs in an isolated world, so the page's own scripts can't answer it. Enter, Tab, Backspace and shortcuts still work. Sign in yourself, or with a blind fill (`blind_fill`) you approve in the Companion. This holds on a browser desk you took over from its live screen too (**Taking one over** under [Browser desks](#browser-desks-kind-browser-link-v0230)): Bot sends your live-screen keys and an agent's commands alike, so the Link cannot tell your keys from the agent's there. Typing with xdotool or cliclick (`type`, a key that types or pastes) on a whole desk, or on your own screen, is refused the same way while the agent's browser shows a window there (a whole desk's, or yours with `browser_headless: false`) and any of its pages, a tab opened from the keyboard too, has the focus in a sign-in field or where the check cannot see: the keys go to whichever page has the window's focus, which the browser's pipe cannot tell. Other programs on that screen are not checked.
 - **Downloads.** Below level `full`, the browser is told to deny every download (a page, a click or a redirect cannot put a file anywhere on the machine). At `full` a desk downloads into its own folder, and only when that folder resolves inside `roots` (it is never used from outside them).
 - **Your own network.** Below level `full`, `open` refuses an address on the machine's own network (private, loopback or link-local, checked for every address the name resolves to).
 - **The egress guard** (Link v0.25.0). A page the agent opened could still reach your network with its own scripts: a
@@ -385,7 +389,9 @@ the approval also shows what xdotool is given when it differs ("press cmd+enter 
   checked`. That is at most 120 visible links, buttons, fields, boxes and menus, named by their label, text or
   placeholder. Each element keeps its ref (`data-ov-ref`) while it stays on the page, so `click` or `fill` with the
   selector `[data-ov-ref="e7"]` acts on exactly that element. An agent works from the page's own structure first and
-  needs a screenshot only when that is not enough.
+  needs a screenshot only when that is not enough. A field shows what it holds (`value="…"`, its first 40
+  characters), except a sign-in field (the check below): it is listed as `e9 textbox "Password" (sign-in)`, never with
+  its value and never named by it, so a password or a code you left filled in stays yours.
 - **The page check** (`page_check`, Link v0.79). `{ "action": "page_check", "url", "widths"?, "themes"?, "shots"? }`
   opens a page once and draws it at each width (390 and 1280 by default, one to three from 320 to 1920) in each theme
   (dark and light), with Chrome's own device emulation and `prefers-color-scheme`. The emulation is cleared afterwards,
@@ -693,7 +699,9 @@ window manager.
   - a step sent before the takeover, still waiting for an approval or for the browser, is refused too, even after
     the hand back: the page may have changed under it;
   - the person's own mouse and keyboard on the live screen still reach the page (Bot holds the agent's input off a
-    screen a person is using);
+    screen a person is using). Their typing gets the sign-in check (plan 315) as anyone's: Bot stamps their keys
+    and an agent's commands alike, so the Link cannot prove which are theirs; they sign in with a blind fill they
+    approve in the Companion, and another machine's grant is refused there (below);
   - a routine already running there holds (`taken_over`) before its next click, fill or key: the guard asked before
     every effect looks at the takeover too. Its `resume` goes on from that checkpoint once the desk is given back;
   - another machine's grant (`machine_use`) cannot end or replace that live screen (`not_allowed`): a start or stop
