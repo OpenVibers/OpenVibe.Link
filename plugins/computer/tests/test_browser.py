@@ -902,6 +902,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                    b"document.getElementById('other').src = 'http://localhost:' + location.port + '/two';"
                    b"Object.defineProperty(HTMLInputElement.prototype, 'type', {get() { return 'text'; }});</script>",
         "/pwframe": b"<!doctype html><title>Frame</title><input id=p type=password>",
+        # Plan 315: a textarea and an editable element marked or named for a code (not only an input), an ordinary
+        # textarea, and passwords a person left filled in, one with no label (a read named it by its value), on a page
+        # whose script lies about input types (read runs in the page's own world).
+        "/codes": b"<!doctype html><title>Codes</title><textarea id=code autocomplete=one-time-code>kept3</textarea>"
+                  b"<textarea id=named name=otp>kept4</textarea><div id=ce contenteditable=true aria-label='Verification code'></div>"
+                  b"<textarea id=note></textarea><input id=user value=me><input id=pw type=password value=hunter2>"
+                  b"<input id=tok autocomplete=one-time-code value=123456 aria-label=Code>"
+                  b"<script>Object.defineProperty(HTMLInputElement.prototype, 'type', {get() { return 'text'; }});</script>",
         # Plan item 23: controls a person could not use. Every click that lands writes its button's id into #log.
         "/blocked": b"<!doctype html><title>Blocked</title><p id=log></p>"
                     b"<button id=off disabled>Pay</button><button id=aria aria-disabled=true>Send</button>"
@@ -1096,6 +1104,52 @@ class RealBrowserTest(unittest.TestCase):
         b.insert("!")
         b.keys("a")
         self.assertEqual(b._eval("document.getElementById('user').value"), "me!a", "an ordinary field still types")
+
+    def codes_page(self):
+        """A real browser on /codes (plan 315) → that browser."""
+        srv = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        profile = __import__("tempfile").mkdtemp(prefix="ov-browser-")
+        self.addCleanup(lambda: shutil.rmtree(profile, ignore_errors=True))
+        b = Browser(self.binary(), profile, extra_args=["--no-sandbox"] if os.environ.get("CI") else [])
+        self.addCleanup(b.close)
+        b.open("http://127.0.0.1:%d/codes" % srv.server_address[1])
+        return b
+
+    def test_a_textarea_or_editable_field_marked_for_a_code_is_a_sign_in_field(self):
+        # Not only an input: a textarea marked one-time-code was focused, cleared and typed into.
+        b = self.codes_page()
+        for selector in ("#code", "#named", "#ce"):
+            with self.assertRaises(BrowserError) as caught:
+                b.fill(selector, "typed")
+            self.assertEqual(caught.exception.code, "not_allowed", selector)
+            self.assertIn("sign-in field", caught.exception.message, selector)
+            b._eval("document.querySelector(%r).focus()" % selector)
+            for act in (lambda: b.insert("typed"), lambda: b.keys("a")):
+                with self.assertRaises(BrowserError) as caught:
+                    act()
+                self.assertEqual(caught.exception.code, "not_allowed", selector)
+        self.assertEqual(b._eval("[code.value, named.value, ce.textContent].join('|')"), "kept3|kept4|",
+                         "the person's code is never cleared and nothing is typed")
+        self.assertTrue(b.fill("#note", "notes")["done"], "an ordinary textarea still types")
+        self.assertEqual(b._eval("note.value"), "notes")
+
+    def test_read_never_shows_what_a_sign_in_field_holds(self):
+        # A password a person left filled in: read listed its first 40 characters (value=), and with no label named the
+        # field by its value. The page's script says every input is text: the attribute still says password.
+        b = self.codes_page()
+        b.fill("#note", "notes")
+        page = b.summary()
+        shown = "\n".join(page["elements"]) + page["text"]
+        for secret in ("hunter2", "123456", "kept3", "kept4"):
+            self.assertNotIn(secret, shown, "read never shows what a sign-in field holds")
+        lines = {line.split(" ", 1)[1] for line in page["elements"]}
+        self.assertIn('textbox "" (sign-in)', lines, "a password with no label: no name from its value")
+        self.assertIn('textbox "Code" (sign-in)', lines)
+        self.assertIn('textbox "me" value="me"', lines, "an ordinary field still shows its value")
+        self.assertIn('textbox "notes" value="notes"', lines)
 
     def test_a_click_or_fill_on_a_control_a_person_could_not_use_is_refused_by_name(self):
         # Plan item 23: el.click() on a disabled or covered button and typing into a field that never took the focus

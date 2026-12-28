@@ -234,11 +234,22 @@ MAC_APPS = ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
             "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
             "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser")
 
+# A sign-in field (plan 315): a password input, any field marked current-password, new-password or one-time-code (an
+# input, a textarea or an editable element: the mark is the page saying so), or a field that takes words named like
+# one. fill, the typing keys and routines refuse to type into it (SIGNIN_JS), and read never shows what it holds.
+SIGNIN_FIELD_JS = """
+  const words = /passw(or)?d|passcode|one.?time.?(code|password)|\\botp\\b|verification.?code/i;
+  const signin = (e) => (e.localName === 'input' && (e.type === 'password' || (e.getAttribute('type') || '').toLowerCase() === 'password'))
+    || /(^|\\s)(current-password|new-password|one-time-code)(\\s|$)/i.test(e.getAttribute('autocomplete') || '')
+    || ((e.localName === 'input' || e.localName === 'textarea' || e.isContentEditable)
+      && words.test(['name', 'id', 'placeholder', 'aria-label'].map((a) => e.getAttribute(a) || '').join(' ')));
+"""
+
 # The page as text, its links, and its interactive elements as refs (Desks plan D3: act on refs from the page's own
 # structure before ever reaching for a screenshot). An element keeps its ref (data-ov-ref) for as long as it stays on
 # the page, so a ref from one read still names the same element after the page changed around it. Each element is one
 # compact line, `e7 button "Sign in"`, which costs a model a fraction of a screenshot.
-SUMMARY_JS = """(() => {
+SUMMARY_JS = ("""(() => {""" + SIGNIN_FIELD_JS + """
   const text = (document.body ? document.body.innerText : '').replace(/\\n{3,}/g, '\\n\\n');
   const links = [...document.querySelectorAll('a[href]')]
     .filter((a) => /^https?:/.test(a.href))
@@ -251,7 +262,8 @@ SUMMARY_JS = """(() => {
     || (el.tagName === 'INPUT' ? ({ checkbox: 'checkbox', radio: 'radio', submit: 'button', button: 'button', reset: 'button', range: 'slider', file: 'file' })[el.type] || 'textbox' : 'textbox');
   const labelOf = (el) => (el.labels && el.labels.length ? el.labels[0].innerText : '');
   const valueName = (el) => (['checkbox', 'radio'].includes(el.type) ? '' : el.value);
-  const nameOf = (el) => (el.getAttribute('aria-label') || labelOf(el) || el.innerText || valueName(el) || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || el.getAttribute('name') || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
+  // A sign-in field is never named by what it holds (a password with no label would be named by its value).
+  const nameOf = (el, secret) => (el.getAttribute('aria-label') || labelOf(el) || (secret ? '' : el.innerText || valueName(el)) || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || el.getAttribute('name') || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
   window.__ovRef = window.__ovRef || 0;
   const elements = [];
   for (const el of document.querySelectorAll(SEL)) {
@@ -259,15 +271,17 @@ SUMMARY_JS = """(() => {
     if (!shown(el)) continue;
     if (!el.dataset.ovRef) el.dataset.ovRef = 'e' + (++window.__ovRef);
     const role = roleOf(el);
-    let line = el.dataset.ovRef + ' ' + role + ' ' + JSON.stringify(nameOf(el));
+    const secret = signin(el);
+    let line = el.dataset.ovRef + ' ' + role + ' ' + JSON.stringify(nameOf(el, secret));
     if (role === 'textbox' && el.tagName === 'INPUT' && el.type && el.type !== 'text') line += ' (' + el.type + ')';
     if (el.checked) line += ' checked';
     if (el.disabled) line += ' disabled';
-    if (role === 'textbox' && el.value) line += ' value=' + JSON.stringify(String(el.value).slice(0, 40));
+    if (secret) line += ' (sign-in)';   // what a person typed there stays theirs: never its value
+    else if (role === 'textbox' && el.value) line += ' value=' + JSON.stringify(String(el.value).slice(0, 40));
     elements.push(line);
   }
   return { url: location.href, title: document.title, text: text.slice(0, %d), truncated: text.length > %d, links, elements };
-})()""" % (MAX_LINKS, MAX_ELEMENTS, MAX_TEXT, MAX_TEXT)
+})()""") % (MAX_LINKS, MAX_ELEMENTS, MAX_TEXT, MAX_TEXT)
 
 # What the page says before an action, to tell what the action changed (its receipt).
 BEFORE_JS = """(() => ({ url: location.href, text: (document.body ? document.body.innerText : '').slice(0, 60000) }))()"""
@@ -375,11 +389,7 @@ FOCUS_JS = """((selector) => { const text = '';""" + PICK_JS + STATE_JS + """
 # span, the body...) may hold a closed one that script cannot see: that element itself is the answer, and the browser
 # is asked whether it holds one (DOM.describeNode). Run in an isolated world, so the page's own script cannot answer.
 SIGNIN_JS = """((selector) => {
-  const hosts = /^(article|aside|blockquote|body|div|footer|h[1-6]|header|main|nav|p|section|span)$/;
-  const words = /passw(or)?d|passcode|one.?time.?(code|password)|\\botp\\b|verification.?code/i;
-  const signin = (e) => e.localName === 'input' && (e.type === 'password'
-    || /(^|\\s)(current-password|new-password|one-time-code)(\\s|$)/i.test(e.getAttribute('autocomplete') || '')
-    || words.test(['name', 'id', 'placeholder', 'aria-label'].map((a) => e.getAttribute(a) || '').join(' ')));
+  const hosts = /^(article|aside|blockquote|body|div|footer|h[1-6]|header|main|nav|p|section|span)$/;""" + SIGNIN_FIELD_JS + """
   if (selector !== null) {
     // A custom element (<sl-input>) hands the focus, and fill's clearing, to a field inside it: a sign-in field in its
     // open inside is the answer, and an inside closed to script cannot be checked.
@@ -1527,10 +1537,12 @@ class Browser:
         raise BrowserError("not_allowed", "nothing was typed: this cannot check the field the words would go to "
                            "(a frame from another site, or a closed part of the page)")
 
-    def _type(self, text, acting):
+    def _type(self, text, acting, person=False):
         """Type text where the focus is, after the sign-in check (the twin of fill's: right before the words go), on the
-        tab the command acts on (_mark), the page that was checked."""
-        self._signin_guard(session=acting)
+        tab the command acts on (_mark), the page that was checked. person: the words are the person's own, typed on the
+        live screen of a desk they took over (the computer plugin decides that): their sign-in is theirs to type."""
+        if not person:
+            self._signin_guard(session=acting)
         self.call("Input.insertText", {"text": text}, target_session=acting)
 
     def fill(self, selector, text):
@@ -1864,14 +1876,15 @@ class Browser:
         time.sleep(0.2)
         return {"done": True}
 
-    def insert(self, text):
-        """Type text where the page's focus is."""
+    def insert(self, text, person=False):
+        """Type text where the page's focus is. person: as _type (the person's own words on a desk they took over)."""
         self.page()
-        self._type(text, self._mark())
+        self._type(text, self._mark(), person=person)
         return {"done": True}
 
-    def keys(self, chord):
-        """One key or chord in xdotool's names (Return, ctrl+a, shift+Tab, F5), pressed on the page."""
+    def keys(self, chord, person=False):
+        """One key or chord in xdotool's names (Return, ctrl+a, shift+Tab, F5), pressed on the page. person: as _type
+        (the person's own keys on a desk they took over are not checked for a sign-in)."""
         parts = chord.split("+")
         mods, bits, key = page_chord(chord)
         self.page()
@@ -1879,7 +1892,7 @@ class Browser:
         pastes = (name == "v" and bits & 6) or (name == "insert" and bits & 8)   # ctrl/cmd+v, shift+Insert
         before = self._before()
         acting = self._mark()   # the keys go to this tab, the page that is checked
-        if (key[3] and key[3].isprintable() and not bits & 7) or pastes:
+        if not person and ((key[3] and key[3].isprintable() and not bits & 7) or pastes):
             # A key that types words, or a paste (words the agent typed and cut elsewhere), checked before any key goes down
             self._signin_guard(session=acting)
         held = 0

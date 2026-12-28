@@ -1390,8 +1390,14 @@ class Computer(Plugin):
             if not tool:
                 raise Fault("unsupported", "no input tool on this machine (xdotool on X11, cliclick on macOS)")
             copilot = self._copilot_wanted(v)
-            run, summary = self._input_op(tool, v, env=desk_env, desk=desk_name)   # every check, before any proposal
-            if desk_name and (cmd.operator or {}).get("role") == "machine":
+            machine = (cmd.operator or {}).get("role") == "machine"
+            # The person's own keys (plan 315 beside plan item 22): on a browser desk they took over, Bot holds the
+            # agent's input off its live screen, so input from Bot there is the person's, and their sign-in is theirs
+            # to type. Never a proposal (the agent's) nor another machine's grant; and only while that same hold lasts.
+            person = (desk_name, self._desk_epoch(desk_name)) if (
+                tool == "page" and desk_name and not copilot and not machine and self._desk_held(desk_name)) else None
+            run, summary = self._input_op(tool, v, env=desk_env, desk=desk_name, person=person)   # every check, before any proposal
+            if desk_name and machine:
                 # Bot holds an agent's input off a desk the person took over; another machine's grant comes through the
                 # access relay, not Bot, so it is held here: refused now, and checked again once its approval came.
                 epoch = self._desk_epoch(desk_name)
@@ -3594,10 +3600,11 @@ class Computer(Plugin):
             return "xdotool"
         return None
 
-    def _input_op(self, tool, v, env=None, desk=None, lent=None):
+    def _input_op(self, tool, v, env=None, desk=None, lent=None, person=None):
         """(run, summary) for one input action; nothing touches the screen until run() (after approval at ask). With env,
         on a desk (its display; points scale to the desk's own size). tool "page": a browser desk's page, through the
-        browser's pipe (points scale to the page's size)."""
+        browser's pipe (points scale to the page's size). person: (desk, epoch) when the person had taken that browser
+        desk over as this was sent: their keys skip the sign-in check while that same hold still lasts as they go."""
         action = v.get("action")
         if action not in INPUT_ACTIONS:
             raise Fault("bad_value", "action is one of %s" % ", ".join(sorted(INPUT_ACTIONS)))
@@ -3666,7 +3673,9 @@ class Computer(Plugin):
             if seq is not None:
                 self._aimed(desk, seq, *point[2:])   # still the desk's picture now (after any wait for approval)?
             if tool == "page":
-                return self._on_page(desk, lambda b: self._page_input(b, action, point, v), env=env)
+                # Asked under the desk's lock, right before the keys go: a hold given back (or taken anew) meanwhile ends it.
+                return self._on_page(desk, lambda b: self._page_input(b, action, point, v, person=self._still_held(person)),
+                                     env=env)
             if lent is None and (target is not None or receipt):
                 shot_tool = self._x11_tool() if env else self._screen_tool()
                 if target is not None:
@@ -3771,10 +3780,15 @@ class Computer(Plugin):
             return x, y
         return min(st["width"] - 1, round(x * st["width"] / w)), min(st["height"] - 1, round(y * st["height"] / h))
 
+    def _still_held(self, person):
+        """True while the hold person names, (desk, epoch), still lasts: the same take, its live screen still running."""
+        return person is not None and self._desk_held(person[0]) and self._desk_epoch(person[0]) == person[1]
+
     @staticmethod
-    def _page_input(b, action, point, v):
+    def _page_input(b, action, point, v, person=False):
         """One input action on a browser desk's page. A point in a picture of the page scales to the page's own size;
-        a scroll without a point is at the page's middle."""
+        a scroll without a point is at the page's middle. person: the person's own keys on a desk they took over (no
+        sign-in check: their sign-in is theirs); every other typing is checked (plan 315)."""
         vw, vh = b.viewport()
         if point:
             x, y, w, h = point
@@ -3788,9 +3802,9 @@ class Computer(Plugin):
         elif action == "scroll":
             out = b.wheel(x, y, v["dy"])
         elif action == "type":
-            out = b.insert(v["text"])
+            out = b.insert(v["text"], person=person) if person else b.insert(v["text"])
         else:
-            out = b.keys(v["keys"])
+            out = b.keys(v["keys"], person=person) if person else b.keys(v["keys"])
         out = dict(out, action=action)
         if point:
             out["x"], out["y"] = x, y
