@@ -638,6 +638,25 @@ class SignInTest(unittest.TestCase):
         self.assertEqual(self.chrome.effects(), [("Runtime.evaluate", "S-T5")], "no words were typed")
         self.assertEqual(self.checks(), [SIGNIN_JS % json.dumps(["#note"]), SIGNIN_JS % "null"])
 
+    def test_sign_in_a_field_turned_into_a_sign_in_before_its_fill_is_not_cleared(self):
+        # The page puts a sign-in field where the routine's element was, after the check of that element and before the
+        # page step focuses and clears it: the page step asks again itself, in the same step as the clearing, and holds
+        # (not_allowed), never not_found, with no words typed.
+        inner = self.b.call
+
+        def call(method, params=None, session=True, timeout_s=None, target_session=None):
+            if method == "Runtime.evaluate" and params["expression"].startswith(ACT_HEAD):
+                self.chrome.sent.append((method, target_session, params))
+                return {"result": {"type": "string", "value": "not_allowed"}}   # what the page step says then
+            return inner(method, params, session, timeout_s, target_session=target_session)
+        self.b.call = call
+        out = self.run_routine()
+        self.assertEqual((out["state"], out["hold"], out["at"]), ("held", "not_allowed", "type"))
+        self.assertNotIn("Input.insertText", [m for m, s, p in self.chrome.sent], "no words were typed")
+        act = ROUTINE_ACT_JS
+        self.assertLess(act.index("if (how === 'fill' && verdict(el) !== 'ok') return 'not_allowed';"), act.index("el.focus()"),
+                        "asked before the element is focused and cleared, in the same page step")
+
     def test_sign_in_a_key_that_types_is_checked_and_others_are_not(self):
         for key, checked in (("Space", True), ("Enter", False), ("Tab", False)):
             with self.subTest(key=key):
@@ -774,6 +793,22 @@ class RealPageTest(unittest.TestCase):
         space = {"id": "k", "do": "press", "key": "Space", "match": [["#pw"]]}
         self.assertEqual(d.act(space, 0, base, None), "not_allowed")
         self.assertEqual(values(), start, "no sign-in field was cleared or typed into")
+        # The page turns the routine's field into a password a person typed, after its check and before the page step
+        # focuses and clears it: the page step asks again and holds, the person's password kept.
+        check = d._may_type
+
+        def swapped(candidate, acting):
+            ok = check(candidate, acting)
+            if candidate is not None:
+                b._eval("(() => { const u = document.getElementById('user'); u.setAttribute('type', 'password');"
+                        " u.value = 'typed-again'; })()", session=d._bound())
+            return ok
+        d._may_type = swapped
+        self.assertEqual(d.act(dict(fill, match=[["#user"]]), 0, base, "four"), "not_allowed")
+        self.assertIn("user=typed-again", values(), "the field that became a sign-in was not cleared")
+        d._may_type = check
+        b._eval("(() => { const u = document.getElementById('user'); u.setAttribute('type', 'text'); u.value = ''; })()",
+                session=d._bound())
         self.assertEqual(d.act(dict(fill, match=[["#user"]]), 0, base, "four"), "ok")
         self.assertIn("user=four", values(), "an ordinary field still takes a routine's fill")
 

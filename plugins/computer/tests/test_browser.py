@@ -17,7 +17,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 sys.path.insert(0, HERE)
 
 from openvibe_computer import Computer  # noqa: E402
-from openvibe_computer.browser import Browser, BrowserError, find_binary, find_headless_shell, is_headless_shell  # noqa: E402
+from openvibe_computer.browser import (FOCUS_JS, Browser, BrowserError, find_binary, find_headless_shell,  # noqa: E402
+                                       is_headless_shell)
 from openvibe_plugin import Runtime  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
 
@@ -645,6 +646,15 @@ class SignInGuardTest(unittest.TestCase):
         self.assertTrue(b.fill("#name", "words")["done"])
         self.assertEqual(self.sent.count("Input.insertText"), 1)
 
+    def test_fill_never_clears_a_field_that_became_a_sign_in(self):
+        # The page puts a sign-in field where fill's field was, after fill's first check and before its focus step: the
+        # focus step asks again itself, before it focuses and before it clears, so a person's typed password stays.
+        b = self.browser(["ok", {"state": "signin"}])
+        self.assertIn("nothing was cleared", self.refused(lambda: b.fill("#name", "words")))
+        self.assertLess(FOCUS_JS.index("if (verdict(el) !== 'ok') return { state: 'signin' };"), FOCUS_JS.index("el.focus()"))
+        self.assertLess(FOCUS_JS.index("if (signin(field)) return { state: 'signin' };"), FOCUS_JS.index("field.value = ''"),
+                        "the field the focus went to is asked right before it is cleared, in the same page step")
+
     def test_keys_that_type_words_are_checked_and_others_are_not(self):
         b = self.browser(["signin"])
         b._before = lambda: {}
@@ -1104,6 +1114,51 @@ class RealBrowserTest(unittest.TestCase):
         b.insert("!")
         b.keys("a")
         self.assertEqual(b._eval("document.getElementById('user').value"), "me!a", "an ordinary field still types")
+
+    def test_fill_never_clears_a_field_the_page_turned_into_a_sign_in(self):
+        # The page turns fill's field into a password a person typed, after fill's first check and before its focus
+        # step (its script lies that every input is text): the focus step asks again, and the password stays.
+        b = self.codes_page()
+        check = b._signin_guard
+
+        def swapped(selector=None, **kw):
+            check(selector, **kw)
+            if selector == "#user":
+                b._eval("(() => { const u = document.getElementById('user'); u.setAttribute('type', 'password');"
+                        " u.value = 'typed-by-person'; })()")
+        b._signin_guard = swapped
+        with self.assertRaises(BrowserError) as caught:
+            b.fill("#user", "words")
+        self.assertEqual(caught.exception.code, "not_allowed")
+        self.assertEqual(b._eval("document.getElementById('user').value"), "typed-by-person", "not cleared, not typed")
+        b._signin_guard = check
+        b._eval("(() => { const u = document.getElementById('user'); u.setAttribute('type', 'text'); u.value = ''; })()")
+        self.assertTrue(b.fill("#user", "me")["done"])
+        self.assertEqual(b._eval("document.getElementById('user').value"), "me", "an ordinary field still fills")
+
+    def test_keys_from_the_keyboard_are_checked_on_every_page_of_the_browser(self):
+        # Plan 315 for xdotool or cliclick on a screen the browser shows on: the keys go to whichever page has the
+        # window's focus, so every page is asked, a tab opened from the keyboard (not one this agent drives) too.
+        b = self.codes_page()
+        b.signin_anywhere()   # the agent's page: no field has the focus
+        other = b.call("Target.createTarget", {"url": "about:blank"}, session=False)["targetId"]
+        self.assertNotIn(other, b.tabs, "a tab this agent does not drive")
+        sid = b.call("Target.attachToTarget", {"targetId": other, "flatten": True}, session=False)["sessionId"]
+        b.call("Runtime.evaluate", {"expression": "document.body.innerHTML = '<input id=p type=password>';"
+                                                  " document.getElementById('p').focus()"}, target_session=sid)
+        b.call("Target.detachFromTarget", {"sessionId": sid}, session=False)
+        with self.assertRaises(BrowserError) as caught:
+            b.signin_anywhere()
+        self.assertEqual(caught.exception.code, "not_allowed")
+        b._eval("document.getElementById('user').focus()")
+        with self.assertRaises(BrowserError):
+            b.signin_anywhere()   # the other tab still has its focus in the password
+        b.call("Target.closeTarget", {"targetId": other}, session=False)
+        b._eval("document.getElementById('pw').focus()")
+        with self.assertRaises(BrowserError):
+            b.signin_anywhere()   # and the agent's own page now
+        b._eval("document.getElementById('user').focus()")
+        b.signin_anywhere()
 
     def codes_page(self):
         """A real browser on /codes (plan 315) → that browser."""

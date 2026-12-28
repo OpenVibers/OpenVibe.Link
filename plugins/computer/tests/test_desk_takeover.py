@@ -1,7 +1,8 @@
 """A person takes over a desk from its live screen (plan item 22, "Keep each browser tab under one controller"):
 screen_stream take/give names the desk the live screen shows. While the person has it, the agent's browser steps and
 desk stop there are refused, a step sent before the takeover never acts (even after the hand back), and the hold ends
-with the hand back or with that live screen. The person's own input on the desk still goes through."""
+with the hand back or with that live screen. The person's own input on the desk still goes through, its typing checked
+for a sign-in as anyone's (plan 315: no input from Bot is proven to be the person's)."""
 import io
 import os
 import shutil
@@ -348,28 +349,27 @@ class DeskTakeoverTest(unittest.TestCase):
         self.assertEqual(self.open("desk-a")["op"], "ack")
         return self.made[-1]
 
-    def test_the_persons_own_keys_on_a_desk_they_took_over_type_their_sign_in(self):
-        # The live screen's keyboard (plan item 22) beside plan 315: the agent's input never types into a sign-in
-        # field, but the person who took the desk over signs in there themselves, from its live screen.
+    def test_input_from_bot_on_a_desk_the_person_took_over_is_checked_for_a_sign_in(self):
+        # Plan 315 beside the live screen's keyboard (plan item 22): Bot stamps the person's live-screen keys and an
+        # agent's commands alike (operator role owner) and holds an agent off a person's screen only for a few seconds
+        # after their last input, so an agent's type during a longer pause (a person waiting for a code) arrives as any
+        # input from Bot does. No input is proven the person's: on a desk they took over, typing is checked too.
         a = self.signin_page()
         keys = ({"action": "type", "text": "hunter2"}, {"action": "key", "keys": "a"}, {"action": "key", "keys": "ctrl+v"})
-        for value in keys:
-            r = self.cmd("input", desk="desk-a", **value)
-            self.assertEqual((r["op"], r.get("fault_code")), ("nack", "not_allowed"), value)
-        self.assertEqual(a.typed, [], "the agent's input typed nothing into the password field")
-        self.take()
-        for value in keys:
-            r = self.cmd("input", desk="desk-a", **value)
-            self.assertEqual(r["op"], "ack", (value, r))
-        self.assertIn("hunter2", a.typed, "the person's own words reached their sign-in")
-        self.assertIn("a", a.typed)
-        # Given back: the desk is the agent's again, and its typing is checked again.
-        self.cmd("screen_stream", action="give", desk="desk-a")
-        a.typed.clear()
-        for value in keys:
-            r = self.cmd("input", desk="desk-a", **value)
-            self.assertEqual((r["op"], r.get("fault_code")), ("nack", "not_allowed"), value)
-        self.assertEqual(a.typed, [])
+        for held in (False, True):
+            if held:
+                self.take()
+            for value in keys:
+                self.rt.dispatch({"op": "command", "id": "k%d" % self.n, "kind": "input", "deadline_ms": 30000,
+                                  "operator": {"subject": "usr_owner", "role": "owner"}, "value": dict(value, desk="desk-a")})
+                r = reply(self.out, "k%d" % self.n)
+                self.n += 1
+                self.assertEqual((r["op"], r.get("fault_code")), ("nack", "not_allowed"), (held, value, r))
+        self.assertEqual(a.typed, [], "nothing reached the password field, held or not")
+        # Keys that type no words still go, to a desk the person has too.
+        r = self.cmd("input", desk="desk-a", action="key", keys="Tab")
+        self.assertEqual(r["op"], "ack", r)
+        self.assertEqual(set(a.typed), {"Tab"})
 
     def test_keys_sent_while_held_are_checked_when_the_hold_ended_before_they_go(self):
         # Sent while the person had the desk, then waiting for an approval while the desk is given back (or given back

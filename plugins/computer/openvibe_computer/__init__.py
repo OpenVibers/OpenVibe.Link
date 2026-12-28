@@ -337,6 +337,26 @@ def _x11_chord(keys):
     return "+".join(mods + [named])
 
 
+# Keys that never type words (plan 315): they move, send, delete or name a modifier. Every other key a chord ends with
+# types (a letter, a digit, space, minus...), unless ctrl, cmd or super is held; alt is not enough (option+a types å).
+QUIET_KEYS = frozenset({"return", "enter", "kp_enter", "tab", "backspace", "escape", "esc", "delete", "insert", "home",
+                        "end", "left", "up", "right", "down", "page_up", "prior", "page_down", "next", "menu", "print",
+                        "pause", "caps_lock", "num_lock", "scroll_lock", "xf86audiomute", "xf86audioraisevolume",
+                        "xf86audiolowervolume", "xf86audioplay", "xf86audionext", "xf86audioprev"}
+                       | {"f%d" % i for i in range(1, 25)} | set(MODIFIERS))
+
+
+def _key_types(keys):
+    """Whether a key or chord for xdotool or cliclick puts words where the focus is: a key that types, or a paste
+    (ctrl+v, cmd+v, shift+Insert: words the agent typed and cut elsewhere)."""
+    parts = keys.split("+")
+    mods = {MODIFIERS.get(p.lower()) for p in parts[:-1]}
+    key = parts[-1].lower()
+    if (key == "v" and mods & {"ctrl", "cmd", "super"}) or (key == "insert" and "shift" in mods):
+        return True
+    return not mods & {"ctrl", "cmd", "super"} and key not in QUIET_KEYS
+
+
 def _parse_notify_send(out):
     """notify-send --wait prints the name of the button pressed; nothing when the notification just closed."""
     lines = (out or "").strip().splitlines()
@@ -1390,14 +1410,10 @@ class Computer(Plugin):
             if not tool:
                 raise Fault("unsupported", "no input tool on this machine (xdotool on X11, cliclick on macOS)")
             copilot = self._copilot_wanted(v)
-            machine = (cmd.operator or {}).get("role") == "machine"
-            # The person's own keys (plan 315 beside plan item 22): on a browser desk they took over, Bot holds the
-            # agent's input off its live screen, so input from Bot there is the person's, and their sign-in is theirs
-            # to type. Never a proposal (the agent's) nor another machine's grant; and only while that same hold lasts.
-            person = (desk_name, self._desk_epoch(desk_name)) if (
-                tool == "page" and desk_name and not copilot and not machine and self._desk_held(desk_name)) else None
-            run, summary = self._input_op(tool, v, env=desk_env, desk=desk_name, person=person)   # every check, before any proposal
-            if desk_name and machine:
+            # Every typing here is checked for a sign-in (plan 315), on a desk the person took over too: Bot stamps the
+            # person's live-screen keys and an agent's commands alike (operator role owner), so no input is proven theirs.
+            run, summary = self._input_op(tool, v, env=desk_env, desk=desk_name)   # every check, before any proposal
+            if desk_name and (cmd.operator or {}).get("role") == "machine":
                 # Bot holds an agent's input off a desk the person took over; another machine's grant comes through the
                 # access relay, not Bot, so it is held here: refused now, and checked again once its approval came.
                 epoch = self._desk_epoch(desk_name)
@@ -3600,11 +3616,10 @@ class Computer(Plugin):
             return "xdotool"
         return None
 
-    def _input_op(self, tool, v, env=None, desk=None, lent=None, person=None):
+    def _input_op(self, tool, v, env=None, desk=None, lent=None):
         """(run, summary) for one input action; nothing touches the screen until run() (after approval at ask). With env,
         on a desk (its display; points scale to the desk's own size). tool "page": a browser desk's page, through the
-        browser's pipe (points scale to the page's size). person: (desk, epoch) when the person had taken that browser
-        desk over as this was sent: their keys skip the sign-in check while that same hold still lasts as they go."""
+        browser's pipe (points scale to the page's size)."""
         action = v.get("action")
         if action not in INPUT_ACTIONS:
             raise Fault("bad_value", "action is one of %s" % ", ".join(sorted(INPUT_ACTIONS)))
@@ -3673,9 +3688,7 @@ class Computer(Plugin):
             if seq is not None:
                 self._aimed(desk, seq, *point[2:])   # still the desk's picture now (after any wait for approval)?
             if tool == "page":
-                # Asked under the desk's lock, right before the keys go: a hold given back (or taken anew) meanwhile ends it.
-                return self._on_page(desk, lambda b: self._page_input(b, action, point, v, person=self._still_held(person)),
-                                     env=env)
+                return self._on_page(desk, lambda b: self._page_input(b, action, point, v), env=env)
             if lent is None and (target is not None or receipt):
                 shot_tool = self._x11_tool() if env else self._screen_tool()
                 if target is not None:
@@ -3711,6 +3724,8 @@ class Computer(Plugin):
                 return out
             if not env:
                 self._person_first()   # the person's own screen: never while they are using it
+            if action == "type" or (action == "key" and _key_types(v["keys"])):
+                self._signin_on_screen((desk or "private") if env else None)
             at = (self._desk_scale(point, desk) if env else self._scale(tool, point)) if point else None
             argv = self._input_argv(tool, action, at, v)
             proc = self._spawn(argv, kind="input", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -3763,6 +3778,27 @@ class Computer(Plugin):
             summary += ", with a receipt"
         return run, summary
 
+    def _signin_on_screen(self, desk):
+        """Plan 315 for keys typed with xdotool or cliclick: the agent's browser shown on that screen (a whole desk's,
+        desk; the person's own screen, None) never gets them in a sign-in field. They go to whichever of its pages has
+        the window's focus, which its pipe cannot tell, so every page it has is asked (Browser.signin_anywhere); a
+        sign-in field there, or a check that cannot see or fails, refuses the keys before any goes. A headless browser
+        has no window for them, and no browser is nothing to check. Other programs on that screen are not checked."""
+        with self.mu:
+            b = self.desk_browsers.get(desk) if desk else self.browser
+        if b is None or getattr(b, "headless", True) or not b.alive():
+            return
+        check = getattr(b, "signin_anywhere", None)
+        try:
+            if check is None:
+                raise BrowserError("not_allowed", "this browser cannot be checked for a sign-in field")
+            check()
+        except BrowserError as e:
+            raise Fault("not_allowed", "nothing was typed: the agent's browser on this screen %s" % (
+                "has the focus in a sign-in field (a password or a one-time code), or where the check cannot see; sign "
+                "in yourself, or with a blind fill you approve in the Companion" if e.code == "not_allowed"
+                else "could not be checked for a sign-in field (%s)" % e.code))
+
     def _aimed(self, desk, seq, width, height):
         """The size of picture seq of a desk, or a Fault: expired when the desk shows another picture now."""
         try:
@@ -3780,15 +3816,10 @@ class Computer(Plugin):
             return x, y
         return min(st["width"] - 1, round(x * st["width"] / w)), min(st["height"] - 1, round(y * st["height"] / h))
 
-    def _still_held(self, person):
-        """True while the hold person names, (desk, epoch), still lasts: the same take, its live screen still running."""
-        return person is not None and self._desk_held(person[0]) and self._desk_epoch(person[0]) == person[1]
-
     @staticmethod
-    def _page_input(b, action, point, v, person=False):
+    def _page_input(b, action, point, v):
         """One input action on a browser desk's page. A point in a picture of the page scales to the page's own size;
-        a scroll without a point is at the page's middle. person: the person's own keys on a desk they took over (no
-        sign-in check: their sign-in is theirs); every other typing is checked (plan 315)."""
+        a scroll without a point is at the page's middle. Its typing is checked for a sign-in (plan 315)."""
         vw, vh = b.viewport()
         if point:
             x, y, w, h = point
@@ -3802,9 +3833,9 @@ class Computer(Plugin):
         elif action == "scroll":
             out = b.wheel(x, y, v["dy"])
         elif action == "type":
-            out = b.insert(v["text"], person=person) if person else b.insert(v["text"])
+            out = b.insert(v["text"])
         else:
-            out = b.keys(v["keys"], person=person) if person else b.keys(v["keys"])
+            out = b.keys(v["keys"])
         out = dict(out, action=action)
         if point:
             out["x"], out["y"] = x, y

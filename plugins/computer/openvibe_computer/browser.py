@@ -245,6 +245,20 @@ SIGNIN_FIELD_JS = """
       && words.test(['name', 'id', 'placeholder', 'aria-label'].map((a) => e.getAttribute(a) || '').join(' ')));
 """
 
+# The answer for one element about to be focused or cleared: 'signin', 'ok', 'none' or 'unknown'. A custom element
+# (<sl-input>) hands the focus, and fill's clearing, to a field inside it: a sign-in field in its open inside is the
+# answer, and an inside closed to script cannot be checked.
+SIGNIN_VERDICT_JS = SIGNIN_FIELD_JS + """
+  const inside = (root, depth) => depth < 16 && [...root.querySelectorAll('*')].some((e) => signin(e)
+    || (e.shadowRoot && inside(e.shadowRoot, depth + 1)));
+  const verdict = (el) => !el ? 'none' : signin(el) ? 'signin'
+    : !el.localName.includes('-') || el.isContentEditable ? 'ok'
+    : !el.shadowRoot ? 'unknown' : inside(el.shadowRoot, 0) ? 'signin' : 'ok';
+"""
+
+SIGNIN_REFUSED = ("that is a sign-in field (a password or a one-time code): the agent does not type there. Sign in "
+                  "yourself, or with a blind fill you approve in the Companion")
+
 # The page as text, its links, and its interactive elements as refs (Desks plan D3: act on refs from the page's own
 # structure before ever reaching for a screenshot). An element keeps its ref (data-ov-ref) for as long as it stays on
 # the page, so a ref from one read still names the same element after the page changed around it. Each element is one
@@ -354,10 +368,13 @@ CLICK_JS = """((selector, text) => {""" + PICK_JS + STATE_JS + """
 # words go wherever the focus is, so a field that did not take it would send them to another field. It is picked the way
 # a click picks (the first shown match). A custom element (a design system's <sl-input> or <md-filled-text-field>) hands
 # its focus to a field inside it: that inner field is the one checked and cleared, since it takes the words.
-FOCUS_JS = """((selector) => { const text = '';""" + PICK_JS + STATE_JS + """
+FOCUS_JS = """((selector) => { const text = '';""" + PICK_JS + STATE_JS + SIGNIN_VERDICT_JS + """
   if (!el) return { state: 'not_found' };
   const no = blocked(el);
   if (no) return { state: no };
+  // Asked again in this same step, before the focus and the clearing (plan 315): the page may have put a sign-in field
+  // there since the check fill made first, and a password a person typed there is never cleared.
+  if (verdict(el) !== 'ok') return { state: 'signin' };
   const typed = (e) => e.isContentEditable || e.tagName === 'TEXTAREA'
     || (e.tagName === 'INPUT' && !['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'image', 'range', 'color', 'hidden'].includes(e.type));
   const custom = el.tagName.includes('-');
@@ -376,6 +393,7 @@ FOCUS_JS = """((selector) => { const text = '';""" + PICK_JS + STATE_JS + """
     if (!typed(field)) return { state: 'not_text' };
     if (field.readOnly) return { state: 'read_only' };
   }
+  if (signin(field)) return { state: 'signin' };   // the field the focus went to, right before it is cleared
   if ('value' in field) { field.value = ''; field.dispatchEvent(new Event('input', { bubbles: true, composed: true })); }
   else if (field.isContentEditable) field.textContent = '';   // never a custom element's own children
   return { state: 'done' };
@@ -389,15 +407,8 @@ FOCUS_JS = """((selector) => { const text = '';""" + PICK_JS + STATE_JS + """
 # span, the body...) may hold a closed one that script cannot see: that element itself is the answer, and the browser
 # is asked whether it holds one (DOM.describeNode). Run in an isolated world, so the page's own script cannot answer.
 SIGNIN_JS = """((selector) => {
-  const hosts = /^(article|aside|blockquote|body|div|footer|h[1-6]|header|main|nav|p|section|span)$/;""" + SIGNIN_FIELD_JS + """
+  const hosts = /^(article|aside|blockquote|body|div|footer|h[1-6]|header|main|nav|p|section|span)$/;""" + SIGNIN_VERDICT_JS + """
   if (selector !== null) {
-    // A custom element (<sl-input>) hands the focus, and fill's clearing, to a field inside it: a sign-in field in its
-    // open inside is the answer, and an inside closed to script cannot be checked.
-    const inside = (root, depth) => depth < 16 && [...root.querySelectorAll('*')].some((e) => signin(e)
-      || (e.shadowRoot && inside(e.shadowRoot, depth + 1)));
-    const verdict = (el) => !el ? 'none' : signin(el) ? 'signin'
-      : !el.localName.includes('-') || el.isContentEditable ? 'ok'
-      : !el.shadowRoot ? 'unknown' : inside(el.shadowRoot, 0) ? 'signin' : 'ok';
     if (Array.isArray(selector)) {   // a routine's candidate: the one element its selectors all fit
       let els = [];
       try { els = [...document.querySelectorAll(selector[0])].filter((e) => selector.every((s) => e.matches(s))); } catch (_) {}
@@ -497,7 +508,7 @@ ROUTINE_LOCATE_JS = """((cands) => cands.map((c) => {
   try { return [...document.querySelectorAll(c[0])].filter((el) => c.every((s) => el.matches(s))).length; } catch (e) { return -1; }
 }))(%s)"""
 
-ROUTINE_ACT_JS = """((c, how, origin) => {
+ROUTINE_ACT_JS = """((c, how, origin) => {""" + SIGNIN_VERDICT_JS + """
   if (location.origin !== origin) return 'left_origin';
   let els;
   try { els = [...document.querySelectorAll(c[0])].filter((el) => c.every((s) => el.matches(s))); } catch (e) { return 'not_found'; }
@@ -514,6 +525,9 @@ ROUTINE_ACT_JS = """((c, how, origin) => {
     el.click();
     return 'ok';
   }
+  // A fill asks again in this same step, before the focus and the clearing (plan 315): the page may have put a sign-in
+  // field there since the routine's check, and a password a person typed there is never cleared.
+  if (how === 'fill' && verdict(el) !== 'ok') return 'not_allowed';
   el.focus();
   if (how === 'fill') {
     if ('value' in el) { el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); } else if (el.isContentEditable) el.textContent = '';
@@ -601,7 +615,7 @@ class RoutineDriver:
             got = self.b._eval(ROUTINE_ACT_JS % (json.dumps(step["match"][pick]), json.dumps(step["do"]), json.dumps(origin)),
                                gesture=step["do"] == "click", session=acting, timeout_s=self._t(self.b.timeout_s))
             if got != "ok":
-                return got if got in ROUTINE_HOLDS else "not_found"
+                return got if got in ROUTINE_HOLDS + ("not_allowed",) else "not_found"
         if typing and not self._may_type(None, acting):
             return "not_allowed"   # the focus is in a sign-in field (or where the check cannot see): nothing is typed
         if step["do"] == "fill":
@@ -1532,24 +1546,55 @@ class Browser:
         if answer in ("ok", "none"):
             return
         if answer == "signin":
-            raise BrowserError("not_allowed", "that is a sign-in field (a password or a one-time code): the agent does "
-                               "not type there. Sign in yourself, or with a blind fill you approve in the Companion")
+            raise BrowserError("not_allowed", SIGNIN_REFUSED)
         raise BrowserError("not_allowed", "nothing was typed: this cannot check the field the words would go to "
                            "(a frame from another site, or a closed part of the page)")
 
-    def _type(self, text, acting, person=False):
+    def signin_anywhere(self):
+        """The sign-in check (_signin_guard) for keys that reach this browser's window from the machine's keyboard
+        (xdotool or cliclick), not through its pipe: they go to whichever page has the window's focus, which the pipe
+        cannot tell, so every page of this browser is asked, a tab opened from the keyboard too. A page this agent
+        drives is asked on its own session; any other on a session attached for the question only, and detached after.
+        Refuses (not_allowed) when one has the focus in a sign-in field or where the check cannot see; any failure
+        refuses too."""
+        with self.follow_mu:
+            known = dict(self.behind)
+            if self.target:
+                known[self.target] = self.session
+        try:
+            pages = [t for t in self.call("Target.getTargets", session=False).get("targetInfos") or []
+                     if t.get("type") == "page"]
+            for info in pages:
+                sid, temporary = known.get(info["targetId"]), None
+                if not sid:
+                    sid = temporary = self.call("Target.attachToTarget", {"targetId": info["targetId"], "flatten": True},
+                                                session=False)["sessionId"]
+                try:
+                    self._signin_guard(session=sid)
+                finally:
+                    if temporary:
+                        try:
+                            self.call("Target.detachFromTarget", {"sessionId": temporary}, session=False)
+                        except BrowserError:
+                            pass
+        except (KeyError, AttributeError, TypeError):
+            raise BrowserError("not_allowed", "nothing was typed: this browser's pages could not be checked")
+
+    def _type(self, text, acting):
         """Type text where the focus is, after the sign-in check (the twin of fill's: right before the words go), on the
-        tab the command acts on (_mark), the page that was checked. person: the words are the person's own, typed on the
-        live screen of a desk they took over (the computer plugin decides that): their sign-in is theirs to type."""
-        if not person:
-            self._signin_guard(session=acting)
+        tab the command acts on (_mark), the page that was checked. Every typing is checked: no input is proven to be the
+        person's own (Bot stamps a person's live-screen keys and an agent's alike)."""
+        self._signin_guard(session=acting)
         self.call("Input.insertText", {"text": text}, target_session=acting)
 
     def fill(self, selector, text):
         self._need()
         acting = self._mark()
         self._signin_guard(selector, session=acting)   # before it is focused and cleared: a person's typed password stays
-        no = refused(self._eval(FOCUS_JS % json.dumps(selector), session=acting), selector, "typed")
+        got = self._eval(FOCUS_JS % json.dumps(selector), session=acting)
+        if isinstance(got, dict) and got.get("state") == "signin":
+            raise BrowserError("not_allowed", SIGNIN_REFUSED + "; nothing was cleared or typed")
+        no = refused(got, selector, "typed")
         if no:
             raise no
         self._type(text, acting)
@@ -1876,15 +1921,15 @@ class Browser:
         time.sleep(0.2)
         return {"done": True}
 
-    def insert(self, text, person=False):
-        """Type text where the page's focus is. person: as _type (the person's own words on a desk they took over)."""
+    def insert(self, text):
+        """Type text where the page's focus is, after the sign-in check (_type)."""
         self.page()
-        self._type(text, self._mark(), person=person)
+        self._type(text, self._mark())
         return {"done": True}
 
-    def keys(self, chord, person=False):
-        """One key or chord in xdotool's names (Return, ctrl+a, shift+Tab, F5), pressed on the page. person: as _type
-        (the person's own keys on a desk they took over are not checked for a sign-in)."""
+    def keys(self, chord):
+        """One key or chord in xdotool's names (Return, ctrl+a, shift+Tab, F5), pressed on the page. A key that types
+        or pastes is checked for a sign-in first (plan 315)."""
         parts = chord.split("+")
         mods, bits, key = page_chord(chord)
         self.page()
@@ -1892,7 +1937,7 @@ class Browser:
         pastes = (name == "v" and bits & 6) or (name == "insert" and bits & 8)   # ctrl/cmd+v, shift+Insert
         before = self._before()
         acting = self._mark()   # the keys go to this tab, the page that is checked
-        if not person and ((key[3] and key[3].isprintable() and not bits & 7) or pastes):
+        if (key[3] and key[3].isprintable() and not bits & 7) or pastes:
             # A key that types words, or a paste (words the agent typed and cut elsewhere), checked before any key goes down
             self._signin_guard(session=acting)
         held = 0
