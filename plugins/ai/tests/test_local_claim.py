@@ -319,6 +319,98 @@ class LocalClaimTest(unittest.TestCase):
         self.assertEqual(other_seen, [], "the prompt never went to the other server")
         self.assertEqual(self.local(self.serve_cfg)["says"], privacy.SAYS_NONE)
 
+    def started(self, review=None):
+        """The plugin as Link starts it: hello (describe is made before setup starts any model), then setup, with no
+        model ready yet, and a clock that moves on. What Link receives is every line the runtime writes."""
+        self.opener = Sentinel()
+        self.out = Out()
+        self.p = Ai(opener=self.opener)
+        self.p.log = lambda *a: None
+        if review is not None:
+            self.p.review = review
+        self.addCleanup(self.p.close)
+        self.clock = [100.0]
+        self.rt = Runtime(self.p, infile=io.StringIO(""), outfile=self.out, clock=lambda: self.clock[0], heartbeat_timeout_s=10 ** 6)
+        self.rt.feed_line(json.dumps({"op": "hello", "config": self.serve_cfg}))
+
+    def received(self):
+        return [json.loads(line)["capabilities"]["ai"] for line in self.out.getvalue().splitlines()
+                if json.loads(line).get("op") == "describe"]
+
+    def later(self):
+        self.clock[0] += 1
+        self.rt.tick()
+
+    def test_link_hears_the_claim_again_once_a_served_model_becomes_ready(self):
+        self.assertIsNone(privacy.REVIEW, "a review is recorded now: name it in this test")
+        self.started()
+        first = self.received()
+        self.assertEqual(len(first), 1)
+        self.assertEqual((first[0]["models"], first[0]["ready"], first[0]["local"]["says"]), ([], False, privacy.SAYS_NONE))
+        # Setup fetches and starts the model: it is starting, then its llama-server answers (the fixture).
+        self.p.served["tiny"] = FakeServed(self.spec, self.url)
+        self.p.served["tiny"].ready = False
+        self.later()
+        self.assertEqual(self.received()[-1]["local"]["says"], privacy.SAYS_NONE, "still nothing answers")
+        self.p.served["tiny"].ready = True
+        self.later()
+        now = self.received()[-1]
+        self.assertEqual((now["models"], now["ready"]), (["tiny"], True))
+        self.assertEqual(now["local"], {"confirmed": False, "models": [], "not_confirmed": {"tiny": "no_review"}, "review": "none",
+                                        "says": privacy.SAYS_NOT_CONFIRMED})
+        self.assertEqual(self.ask()["data"]["message"]["content"], self.word, "what Link was told answers here")
+        # Nothing changed: nothing is sent again (status is not flooded).
+        sent = len(self.received())
+        for _ in range(3):
+            self.later()
+        self.assertEqual(len(self.received()), sent)
+
+    def test_link_hears_a_confirmation_only_while_the_reviewed_model_is_ready(self):
+        self.started(review=current_review())
+        self.assertEqual(self.received()[-1]["local"]["confirmed"], False, "nothing is ready at start")
+        self.p.served["tiny"] = FakeServed(self.spec, self.url)
+        self.later()
+        local = self.received()[-1]["local"]
+        self.assertEqual((local["confirmed"], local["models"], local["review"]), (True, ["tiny"], "current"))
+        # Its llama-server stops: the confirmation Link holds is taken back at the next poll, not left standing.
+        self.p.served["tiny"].ready = False
+        self.later()
+        local = self.received()[-1]["local"]
+        self.assertEqual((local["confirmed"], local["models"], local["says"]), (False, [], privacy.SAYS_NONE))
+        # It is ready again: confirmed again.
+        self.p.served["tiny"] = FakeServed(self.spec, self.url)
+        self.later()
+        self.assertTrue(self.received()[-1]["local"]["confirmed"])
+        # A proxy that would now carry the request (this transport is not the plugin's proxy-free one) takes it back too.
+        os.environ["http_proxy"] = "http://203.0.113.9:3128"   # documentation address: nothing is contacted
+        self.later()
+        self.assertEqual(self.received()[-1]["local"]["not_confirmed"], {"tiny": "proxy"})
+
+    def test_a_model_ready_while_describe_is_made_is_described_again(self):
+        # The llama-server answers between the moment describe reads the models and the end of describe (served models
+        # are watched on threads of their own): the line sent missed it, so the next poll must still send another.
+        self.started()
+        self.p.served["tiny"] = FakeServed(self.spec, self.url)
+        self.p.served["tiny"].ready = False
+        view = self.p._serve_view
+
+        def becomes_ready():
+            self.p.served["tiny"].ready = True
+            return view()
+        self.p._serve_view = becomes_ready
+        self.later()
+        self.assertEqual(self.received()[-1]["models"], [], "this line was made before it was ready")
+        self.p._serve_view = view
+        self.later()
+        self.assertEqual(self.received()[-1]["models"], ["tiny"], "Link would keep a line that says nothing answers")
+
+    def test_a_readiness_that_cannot_be_read_describes_again(self):
+        self.started()
+        sent = len(self.received())
+        self.p._readiness = mock.Mock(side_effect=RuntimeError("cannot read it"))
+        self.later()
+        self.assertEqual(len(self.received()), sent + 1, "unknown counts as changed")
+
     def test_no_page_here_says_prompts_stay_before_a_review(self):
         if privacy.REVIEW is not None:
             self.skipTest("a review is recorded")

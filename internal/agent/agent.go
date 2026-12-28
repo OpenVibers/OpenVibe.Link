@@ -1545,6 +1545,10 @@ func (n *Agent) output(o plugins.Output) {
 	case plugins.OutFault:
 		n.deskPluginFault(o)
 		n.sendStatus()
+	case plugins.OutDescribe:
+		// Status carries each plugin's describe: one that changed (an ai model became ready) is said at once, not at
+		// the next state change or the half-hourly machine read.
+		n.sendStatus()
 	}
 }
 

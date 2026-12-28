@@ -458,6 +458,7 @@ Reviewed by the same authors against v0.18.0 for Windows 10 (2026-10-27, `399ef8
 | op          | fields                                                                                      |
 |-------------|---------------------------------------------------------------------------------------------|
 | `describe`  | `driver`, `version`, `protocol` (1), `capabilities` {…}, `motion_kinds` [kinds], `timing`? (`strict`, 0.30: the core refuses motion it cannot stamp with `expires_at_mono_ns`) |
+| `describe` again | the same fields, sent later (the SDK's `describe_again()`) when what the plugin offers has changed, such as an ai model that became ready after hello: the core replaces only `capabilities` (driver, version, `timing` and `motion_kinds` stay those of the first describe) and, when they changed, sends a status at once |
 | `ready`     | — setup finished, every actuator stopped                                                    |
 | `fault`     | `fault_code`, `message` — the plugin runs but cannot drive (commands get this code as nack); `ready` again when it can (the robot came back) ends the fault |
 | `ack`       | `id`                                                                                        |

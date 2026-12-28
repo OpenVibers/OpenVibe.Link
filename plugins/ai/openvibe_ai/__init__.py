@@ -20,7 +20,8 @@ visible to this machine, so only requests that opt in ever come here, and every 
 
 Three separate things (AW-03): ``describe`` reports the owner's own use, sharing (the offer) and the desktop/browser
 apart, as ``ai.uses.own``, ``ai.uses.sharing`` and ``ai.uses.desktop``, each with its own words; what own use and
-sharing are doing now is in every telemetry (``ai_own``, ``ai_sharing``), since describe is read once, at start. One
+sharing are doing now is in every telemetry (``ai_own``, ``ai_sharing``), since describe goes out at start and again
+only when a model's readiness changes. One
 never turns on or implies another, and this plugin never grants the screen, keyboard, files or browser.
 
 Config (the plugin's block in config.json):
@@ -576,6 +577,9 @@ class Ai(Plugin):
         self.nice_scope = served_models.nice_scope   # where a served model's nice counts (AW-03)
         # The privacy review that lets describe say a prompt stays on this machine (privacy.REVIEW: none yet).
         self.review = privacy.REVIEW
+        # What the last describe was made from (_readiness): when it changes, poll sends describe again, so status never
+        # keeps saying what was true at start (no model, or a confirmation for a model that has stopped).
+        self.described_as = None
 
     # ---- the model server -----------------------------------------------------------------------------------------
     def _open(self, req, timeout):
@@ -1163,11 +1167,33 @@ class Ai(Plugin):
             running.stop()
         self.served.clear()
 
+    def _readiness(self):
+        """What describe's models, ready and ai.local follow, read without asking any server: each served model's
+        readiness and address, the models and server found, the pool's state, read-aloud, the review and, for each
+        model, where a prompt goes now and whether a proxy would carry it. A change means the published describe is out
+        of date."""
+        runtime = self.pool_runtime
+        speech = self.speech
+        served = tuple(sorted((a, bool(s.ready), str(s.endpoint)) for a, s in list(self.served.items())))
+        models = list(self.models) + ([speech["model"]] if speech else [])
+        routes = tuple((m, self._local_route(m)) for m in models)
+        return (served, tuple(self.models), bool(self.reachable), self.endpoint, tuple(sorted(getattr(self, "extra", {}).items())),
+                (bool(runtime), bool(runtime and runtime.paused), self._pool_serving(), self.pool_killed.is_set()),
+                speech and (speech["model"], speech["endpoint"]), repr(self.review),
+                tuple((m, kind, url, privacy._safe(self._proxied, url) if url else None) for m, (kind, url) in routes))
+
     def describe(self, config):
         try:
             self._configure(config, start=False)
         except Fault:
+            self.described_as = None
             return {}
+        # What this describe is made from, read before it is made: a model that becomes ready (or stops) while it is
+        # made then differs from it at the next poll, which describes again, instead of matching a line that missed it.
+        try:
+            made_from = self._readiness()
+        except Exception:
+            made_from = None   # unknown: poll describes again
         offer = self._offer_view()
         out = {"ai": {"models": self.models, "ready": self.reachable and bool(self.models),
                       "max_tokens": self.max_tokens, "tools": True, "embed": True,
@@ -1194,6 +1220,7 @@ class Ai(Plugin):
                                  # Its engine's priority as the system reports it while it serves (AW-03): never beside
                                  # "paused" or "stopped", even while a paused head still keeps its engine alive.
                                  **(runtime.engine_priority() if runtime and state == "serving" else {})}
+        self.described_as = made_from
         return out
 
     def setup(self, config):
@@ -1462,8 +1489,13 @@ class Ai(Plugin):
             served = dict(self.community)
             current = self._current_speed()
             last = self.last_model
+        try:
+            self._describe_if_changed()
+        except Exception as e:   # the sensors still go out
+            self.log("describe again failed: %r" % (e,))
         sensors = {"ai_busy": busy}
-        # What own use and sharing are doing now (AW-03): describe is read once, at start, so it cannot say this.
+        # What own use and sharing are doing now (AW-03): describe goes out at start and again only when a model's
+        # readiness changes, so it cannot say this.
         sensors["ai_own"], sensors["ai_sharing"] = self._use_states(self._offer_view())
         if last is not None and last in current:
             sensors["ai_model"] = last[:120]
@@ -1473,6 +1505,20 @@ class Ai(Plugin):
             sensors["ai_community_tokens_in"] = served["tokens_in"]
             sensors["ai_community_tokens_out"] = served["tokens_out"]
         return {"sensors": sensors}
+
+    def _describe_if_changed(self):
+        """Send describe again once what it was made from has changed (a served model became ready or stopped, the
+        server or pool came or went). Status reports the last describe Link received, and the first is made before setup
+        starts any model: without this it would say "No model answers on this machine now" while one does, and keep a
+        confirmation for a model that has stopped. A readiness that cannot be read counts as changed."""
+        try:
+            now = self._readiness()
+        except Exception:
+            now = None
+        if now is None or now != self.described_as:
+            again = getattr(self, "describe_again", None)   # an SDK from before describe_again has none
+            if again is not None:
+                again()
 
     def _configure_again(self):
         try:

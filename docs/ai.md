@@ -178,9 +178,9 @@ buy queue priority and a bigger free limit, never cash. Cash payouts are a separ
 
 Using your own models, sharing them with the network and letting an agent use the screen or browser are three
 different choices. Turning one on never turns on another. `status.capabilities.ai` reports each one apart, as
-`ai.uses`, with a plain sentence (`says`) a screen can show as it is. Describe is read once, when the plugin starts, so
-it holds only what the configuration fixes; what own use and sharing are doing now is in every telemetry, as `ai_own`
-and `ai_sharing`, and `ai.uses.own.states` / `ai.uses.sharing.states` give the sentence for each state:
+`ai.uses`, with a plain sentence (`says`) a screen can show as it is. Describe is sent when the plugin starts and again
+only when a model's readiness changes, so it holds only what the configuration fixes; what own use and sharing are doing
+now is in every telemetry, as `ai_own` and `ai_sharing`, and `ai.uses.own.states` / `ai.uses.sharing.states` give the sentence for each state:
 
 | key | `on` | states (telemetry) |
 |---|---|---|
@@ -244,6 +244,11 @@ and llama.cpp build it reviewed; another version or build is `not_current`. Thes
 
 No review is recorded yet, so today `ai.local.confirmed` is `false` on every machine. A Link from before this (no
 `ai.local`) confirms nothing either. While a served model restarts, its requests fail; they never go to another server.
+
+`ai.local` follows the model as it starts and stops. The first describe is made before setup starts a served model, so
+it says "No model answers on this machine now"; within a second of the model answering, the plugin describes itself
+again and Link sends a status with the new `ai.models`, `ai.ready` and `ai.local`. When the model stops, the next
+status takes back what it said, a confirmation too. Anything the plugin cannot read about this counts as changed.
 
 ## The command
 
