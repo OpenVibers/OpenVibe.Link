@@ -326,6 +326,10 @@ class Plugin:
         for the next ttl_s seconds unless told again. A plugin that notifies the desktop itself can stay quiet then.
         Sent only to the plugin that handles computer kinds."""
 
+    def on_takeover(self, taken):
+        """The person took over the agent's browser in Link's window (taken true), or gave it back (false). Sent only
+        to the plugin that handles computer kinds, and only from the Node itself: no command from the network sets it."""
+
     # Helpers for drivers.
     def complete(self, cid, data=None):
         """Answer a deferred command with ack (and its data). Safe from any thread."""
@@ -531,6 +535,11 @@ class Runtime:
                 self.plugin.on_tray(msg.get("attached") is True, msg.get("ttl_s"))
             except Exception as e:
                 self.plugin.log("tray handler failed: %r", e)
+        elif op == "takeover":
+            try:
+                self.plugin.on_takeover(msg.get("taken") is True)
+            except Exception as e:
+                self.plugin.log("takeover handler failed: %r", e)
         elif op == "voice":
             try:
                 self.plugin.on_voice(msg.get("on") is True, str(msg.get("call_word") or ""))

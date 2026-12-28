@@ -17,6 +17,7 @@ first links, and ``watching`` naming the page for the Now card (``watching.py``)
 """
 
 import base64
+import contextlib
 import itertools
 import json
 import os
@@ -698,6 +699,13 @@ def find_binary(which, platform, configured=None):
     return None
 
 
+class _StepSent:
+    """How many messages one of the agent's steps sent to the browser (Browser.step)."""
+
+    def __init__(self):
+        self.messages = 0
+
+
 class Browser:
     def __init__(self, binary, profile, headless=True, timeout_s=15.0, popen=subprocess.Popen, extra_args=(), env=None,
                  sandbox=None, relay=None):
@@ -757,6 +765,66 @@ class Browser:
         self.opened = False        # a page was opened in this process: only the first open is tried twice
         self.allowed_origins = None  # fixed for this browser process; a new task gets a new proxy and process
         self.task_egress = None
+        self._step = threading.local()   # the check of the agent's step on this thread (step), or none
+
+    @contextlib.contextmanager
+    def step(self, check):
+        """Run one of the agent's steps on this thread with check() called before every message it sends to the
+        browser: a check that raises (the person took over the browser) stops the step at its next message, so work
+        already running cannot act again. The live view and closing the browser are not steps. It yields the step's
+        count of messages sent (messages): a step stopped after its first may already have acted."""
+        sent = _StepSent()
+        self._step.check, self._step.sent = check, sent
+        try:
+            yield sent
+        finally:
+            self._step.check = self._step.sent = None
+
+    @contextlib.contextmanager
+    def _undoing(self):
+        """Undo what the agent's own step set on its tab (a phone emulation, a storage initializer) even when the person
+        took the browser over mid-step: the step's check is off for these messages only, so the person gets the tab back
+        as it was before the step. Nothing new is done on the page."""
+        check = getattr(self._step, "check", None)
+        self._step.check = None
+        try:
+            yield
+        finally:
+            self._step.check = check
+
+    def agent_tabs(self):
+        """How many tabs the agent works in: the page in front and the pages it was opened from (0: not running)."""
+        return 1 + len(self.behind) if self.target and self.alive() else 0
+
+    def agent_pages(self):
+        """The addresses of the agent's tabs, oldest first (the pages the one in front was opened from, then it): what a
+        window shows the person who takes a headless browser over (reopen). Only web pages; nothing of the page itself."""
+        infos = self.call("Target.getTargets", {}, session=False).get("targetInfos") or []
+        url = {i.get("targetId"): i.get("url") for i in infos if isinstance(i, dict)}
+        order = [t for t, _ in self.behind] + [self.target]
+        return [url[t] for t in order if t and isinstance(url.get(t), str) and url[t].startswith(("https://", "http://"))]
+
+    def all_cookies(self):
+        """The browser's cookies, its session ones too, for the same profile's next process (reopen)."""
+        return self.call("Storage.getCookies", {}, session=False).get("cookies") or []
+
+    def reopen(self, pages, cookies):
+        """In this browser just started: the cookies back in (a session cookie is not on disk), then each page, oldest
+        first, as the agent's tabs: the first in its first tab, each next one in a tab of its own kept as the tab it was
+        opened from keeps a popup (_follow), the last in front."""
+        cookies = [{k: c[k] for k in COOKIE_FIELDS if k in c} for c in cookies if isinstance(c, dict)]
+        if cookies:
+            self.call("Storage.setCookies", {"cookies": cookies}, session=False)
+        for i, url in enumerate(pages[-(MAX_FOLLOWED + 1):]):
+            if i == 0:
+                self.call("Page.navigate", {"url": url})
+                continue
+            was = (self.target, self.session)
+            target = self.call("Target.createTarget", {"url": url}, session=False)["targetId"]
+            self._reserve(target, "popup", was[0])
+            self.target = target
+            self._attach(target)
+            self.behind.append(was)
 
     # ---- the process and the pipe ------------------------------------------------------------------------------------
     def alive(self):
@@ -1011,6 +1079,9 @@ class Browser:
         return target_session
 
     def call(self, method, params=None, session=True, timeout_s=None, *, target_session=None):
+        check = getattr(self._step, "check", None)
+        if check is not None and method != "Browser.close":
+            check()
         sid = self._address(session, target_session)
         stale = getattr(target_session, "gen", None) if session else None
         with self.mu:
@@ -1021,11 +1092,14 @@ class Browser:
         msg = {"id": mid, "method": method, "params": params or {}}
         if sid:
             msg["sessionId"] = sid
+        sent = getattr(self._step, "sent", None) if check is not None else None
         try:
             try:
                 with self.write_mu:
                     if self.retired and method != "Browser.close":
                         raise BrowserError("not_ready", "this browser was stopped")
+                    if sent is not None:
+                        sent.messages += 1   # counted before the write: a write that fails part way may have arrived
                     self.out.write(json.dumps(msg).encode("utf-8") + b"\0")
             except (OSError, ValueError, AttributeError):
                 raise BrowserError("hardware", "the browser is not running")
@@ -1386,7 +1460,8 @@ class Browser:
         finally:
             if staged:
                 try:
-                    self.call("Page.removeScriptToEvaluateOnNewDocument", {"identifier": staged[3]}, target_session=staged[1])
+                    with self._undoing():   # a takeover mid-open still clears it, and never closes the person's browser
+                        self.call("Page.removeScriptToEvaluateOnNewDocument", {"identifier": staged[3]}, target_session=staged[1])
                 except BrowserError:
                     # An unconfirmed cleanup must not leave a storage initializer armed for later pages.
                     # If this target already closed, closing the dedicated browser is also safe.
@@ -1849,12 +1924,19 @@ class Browser:
                         view["screenshot"] = self.screenshot(min(int(w), 900), session=checked)
                     views.append(view)
         finally:
-            for method, params in (("Emulation.clearDeviceMetricsOverride", {}), ("Emulation.setEmulatedMedia", {"features": []}),
-                                   ("Emulation.setTouchEmulationEnabled", {"enabled": False})):
-                try:
-                    self.call(method, params, target_session=checked)
-                except Exception:
-                    pass
+            # Set back even when the person took the browser over mid-check (_undoing): their tab is never left drawn as a
+            # phone. A restore that failed on a check that otherwise ended is said, never answered as a clean check.
+            failed = []
+            with self._undoing():
+                for method, params in (("Emulation.clearDeviceMetricsOverride", {}), ("Emulation.setEmulatedMedia", {"features": []}),
+                                       ("Emulation.setTouchEmulationEnabled", {"enabled": False})):
+                    try:
+                        self.call(method, params, target_session=checked)
+                    except Exception:
+                        failed.append(method)
+        if failed:
+            raise BrowserError("hardware", "the page was checked, but its tab could not be set back to its own size, theme "
+                               "and touch: close the browser before using that tab")
         first = views[0]["metrics"] if views else {}
         return {"url": url, "title": str(first.get("title", ""))[:200], "views": views}
 
