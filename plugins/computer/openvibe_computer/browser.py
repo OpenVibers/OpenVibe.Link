@@ -53,6 +53,7 @@ class _Bound(str):
 
 MAX_TEXT = 20000
 MAX_PAGE_BYTES = 48 * 1024
+FIRST_OPEN_RETRY_S = 1.0   # the pause before a browser's first page is tried once more
 STARTUP_S = 90.0   # a first start in a cold sandbox (CI runners took over 45 s on 2026-11-02)
 MAX_LINKS = 60
 MAX_ELEMENTS = 120
@@ -752,6 +753,8 @@ class Browser:
         self._owner_profile_pending = {}
         self._owner_profile_omitted = set()
         self.after_start = None    # called once the browser runs (a kept profile's session cookies go back in)
+        self.start_s = None        # how long its last start took, in s (the desk's log says it)
+        self.opened = False        # a page was opened in this process: only the first open is tried twice
         self.allowed_origins = None  # fixed for this browser process; a new task gets a new proxy and process
         self.task_egress = None
 
@@ -775,6 +778,8 @@ class Browser:
             self.generation += 1   # the last process's tabs, and any command pinned to one of them, are void
             # Nothing of the last process is in front while the new one starts: a read in between finds no page.
             self.tabs, self.tab_events, self.target, self.session, self.behind = {}, [], None, None, []
+            t0 = time.monotonic()
+            self.opened = False
             self._spawn_and_attach_pipes()
             generation = self.generation
         # Do not hold the spawn lock while waiting for Chrome's first reply. A local stop can close the pipes.
@@ -788,6 +793,7 @@ class Browser:
         # Pages this page opens (a sign-in popup, a link to a new tab) are followed: see _follow.
         self.call("Target.setDiscoverTargets", {"discover": True}, session=False)
         self._apply_download_policy()
+        self.start_s = time.monotonic() - t0
         if self.after_start:
             hook, self.after_start = self.after_start, None
             hook()
@@ -1365,6 +1371,12 @@ class Browser:
         staged = self._stage_owner_profile_open(url, acting)
         try:
             r = self.call("Page.navigate", {"url": url}, target_session=acting)
+            first, self.opened = not self.opened, True
+            if r.get("errorText") and first:
+                # A browser's first page can fail while its sandbox's network comes up (seen once right after a restart
+                # of the Link): it is tried once more before the command answers.
+                time.sleep(FIRST_OPEN_RETRY_S)
+                r = self.call("Page.navigate", {"url": url}, target_session=acting)
             if r.get("errorText"):
                 raise BrowserError("hardware", "could not open %s: %s" % (url, r["errorText"]))
             self._wait_for(("Page.loadEventFired",), self.timeout_s, acting)
@@ -1890,6 +1902,13 @@ class Browser:
         self.start()
         self.used_at = time.monotonic()
         self._follow()
+
+    def resize(self, width, height):
+        """A browser desk's page at another size: a warm browser (warm.py) taken by a desk asked for another one."""
+        self.window = self.page_size = (width, height)
+        if self.alive() and self.session:
+            self.call("Emulation.setDeviceMetricsOverride", {"width": width, "height": height, "deviceScaleFactor": 1,
+                                                              "mobile": False})
 
     def viewport(self, session=None):
         """The page's size in CSS pixels, which mouse events use: of the tab the command is bound to (a point scaled on
