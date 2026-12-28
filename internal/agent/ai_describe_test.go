@@ -1,3 +1,8 @@
+//go:build linux
+
+// Linux only: served models run llama.cpp's Linux builds, the test stops one with syscall.Kill, and startWithPlugin
+// is not built on Windows.
+
 package agent
 
 import (
@@ -8,7 +13,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -55,9 +59,6 @@ func aiLocal(s protocol.Status) (models string, local map[string]any) {
 // status kept "No model answers on this machine now" for as long as the plugin ran, and a confirmation could never
 // appear through a normal start, or would stay after the model stopped.
 func TestAServedModelReadyAfterHelloReachesBotsStatus(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("served models run llama.cpp's Linux builds")
-	}
 	py, err := exec.LookPath("python3")
 	if err != nil {
 		t.Skip("python3 not installed")
