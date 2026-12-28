@@ -32,6 +32,7 @@ import (
 	"github.com/OpenVibers/OpenVibe.Link/internal/config"
 	"github.com/OpenVibers/OpenVibe.Link/internal/connect"
 	"github.com/OpenVibers/OpenVibe.Link/internal/credentials"
+	"github.com/OpenVibers/OpenVibe.Link/internal/egress"
 	"github.com/OpenVibers/OpenVibe.Link/internal/firstrun"
 	"github.com/OpenVibers/OpenVibe.Link/internal/fleet"
 	"github.com/OpenVibers/OpenVibe.Link/internal/link"
@@ -74,6 +75,8 @@ type Options struct {
 	LatchPoll         time.Duration
 	// CodesAgents replaces the probe of this machine's coding-agent CLIs (for tests).
 	CodesAgents func() []panel.CodesAgent
+	// FileSendRelay replaces this machine's Link Send client for fs send (for tests).
+	FileSendRelay FileSendRelay
 }
 
 // Agent is a running device agent.
@@ -103,6 +106,8 @@ type Agent struct {
 	camWHIP   string
 	camKey    credentials.Secret
 	camNative atomic.Pointer[video.NativePublisher]
+	// browsing is what this Agent's own browsing exit carried (plan 386); nil until startPanel offers its connection.
+	browsing atomic.Pointer[egress.Activity]
 	// screen is the owner's live view of the machine's screen (screen.go), apart from a robot's camera.
 	screen screenState
 	// deskStream is the agent's desk stream (stream.go, Agent Streams S1); one at a time.
@@ -166,6 +171,8 @@ type Agent struct {
 	// the mouse or keyboard and for InputGuard after, so an approved click cannot press another request's Approve.
 	inputs     map[string]bool
 	inputEnded time.Time
+	// fileSendStops ends each fs send upload in flight the moment a stop is latched (onLatch), not on a later poll.
+	fileSendStops map[*fileSendStop]bool
 	// headlightAt: the last accepted headlight instants on this machine (at most HeadlightPerSecond), for the shared
 	// 2 requests/second budget. It is one budget for Bot's commands and the owner's local controls.
 	headlightAt []mono.Instant
@@ -1184,17 +1191,8 @@ func (n *Agent) computer(c protocol.Command, entry *safety.Entry, sentMS int64, 
 		return
 	}
 	if protocol.ComputerActs(c.Kind, c.Value) {
-		st := n.latch.State()
-		if st.Local {
-			nack(protocol.FaultLocalStop, "stopped on the machine with `openvibe-link stop`: observe only")
-			return
-		}
-		if st.Computer {
-			nack(protocol.FaultLocalStop, "the stop on this computer needs a local `openvibe-link resume`: observe only")
-			return
-		}
-		if st.Remote {
-			nack(protocol.FaultEstopped, st.RemoteReason)
+		if code, msg := n.actingStopped(); code != "" {
+			nack(code, msg)
 			return
 		}
 	}
@@ -1210,6 +1208,10 @@ func (n *Agent) computer(c protocol.Command, entry *safety.Entry, sentMS int64, 
 	p := n.mgr.Route(c.Kind, c.Target, "")
 	if p == nil {
 		nack(protocol.FaultUnsupported, "no driver on this device handles "+c.Kind+" (the computer plugin is off)")
+		return
+	}
+	if c.Kind == protocol.KindFS && fsOp(c.Value) == "send" {
+		n.fileSend(c, entry, p, int(window), nack)
 		return
 	}
 	if c.Kind == protocol.KindInput {
@@ -1254,6 +1256,24 @@ func (n *Agent) computer(c protocol.Command, entry *safety.Entry, sentMS int64, 
 		n.dedup.Complete(entry, msg)
 		n.send(msg)
 	}()
+}
+
+// actingStopped is the fault a computer command that changes the machine gets while a stop is latched ("" when none).
+func (n *Agent) actingStopped() (code, msg string) {
+	return actingStopFault(n.latch.State())
+}
+
+// actingStopFault is actingStopped for one latch state.
+func actingStopFault(st safety.LatchState) (code, msg string) {
+	switch {
+	case st.Local:
+		return protocol.FaultLocalStop, "stopped on the machine with `openvibe-link stop`: observe only"
+	case st.Computer:
+		return protocol.FaultLocalStop, "the stop on this computer needs a local `openvibe-link resume`: observe only"
+	case st.Remote:
+		return protocol.FaultEstopped, st.RemoteReason
+	}
+	return "", ""
 }
 
 // skippedStep: the answer to an input is a copilot proposal the person skipped, so nothing touched the mouse or keyboard
@@ -1398,6 +1418,7 @@ func (n *Agent) onLatch(st safety.LatchState) {
 		n.stopDeskStream(true) // Revoke before the plugin's ordinary capture-ended event can arrive.
 	}
 	n.applyPluginLatch(st, true)
+	n.endFileSends(st)
 	n.tellVoice(nil) // a stop closes the voice plugins' microphone; a resume reopens it only while the owner's switch is on
 
 	n.sendEstopState()
@@ -1544,6 +1565,10 @@ func (n *Agent) output(o plugins.Output) {
 		n.sendStatus()
 	case plugins.OutFault:
 		n.deskPluginFault(o)
+		n.sendStatus()
+	case plugins.OutDescribe:
+		// Status carries each plugin's describe: one that changed (an ai model became ready) is said at once, not at
+		// the next state change or the half-hourly machine read.
 		n.sendStatus()
 	}
 }
@@ -1846,6 +1871,9 @@ type Status struct {
 	// Shares are the OpenVibe Connect shares this Agent keeps up (CON-4): their port, address, whether the tunnel is
 	// up and how many requests the app answered. Empty when the Agent serves none.
 	Shares []connect.Status `json:"shares,omitempty"`
+	// Browsing is what this computer's browsing exit really carried for its owner's cloud desks (plan 386); absent
+	// when it does not offer its connection.
+	Browsing *egress.ActivityStatus `json:"browsing,omitempty"`
 }
 
 type LinkStatus struct {
@@ -1905,6 +1933,7 @@ func (n *Agent) Status() Status {
 	s.Screen = n.screenStatus()
 	s.DeskStream = n.deskStreamStatus()
 	s.Shares = connect.LiveShares()
+	s.Browsing = n.browsingStatus()
 	s.Video.State = video.StateOff
 	if np := n.camNative.Load(); np != nil {
 		s.Video.State, s.Video.Frames, s.Video.LastError = np.State(), np.Frames(), np.LastError()
@@ -1912,6 +1941,19 @@ func (n *Agent) Status() Status {
 		s.Video.State, s.Video.Frames, s.Video.LastError = n.pub.State(), n.pub.Frames(), n.pub.LastError()
 	}
 	return s
+}
+
+// browsingStatus is what this computer's browsing exit carried; a shared desk host says it is off (startPanel never
+// starts the exit there), a machine that never offered its connection shows nothing.
+func (n *Agent) browsingStatus() *egress.ActivityStatus {
+	if a := n.browsing.Load(); a != nil {
+		b := a.Status()
+		return &b
+	}
+	if n.sharesDesks() {
+		return &egress.ActivityStatus{State: "off", Problem: "a shared desk host never offers its connection"}
+	}
+	return nil
 }
 
 // localVoiceLabel reports only what Link knows locally. A ready plugin is not

@@ -403,6 +403,53 @@ class ComputerTest(unittest.TestCase):
         self.assertEqual((r["fault_code"], r["message"]), ("not_allowed", "the owner denied it on the machine"))
         self.assertFalse(os.path.exists(os.path.join(self.dir, "denied.txt")))
 
+    def test_fs_send_acts_and_hands_over_the_approved_bytes(self):
+        # fs send (bot.command@1 1.3.0) acts: the file leaves this machine. The core sends this op with "to" as the
+        # machine it found on the owner's own list.
+        self.boot("observe")
+        notes = os.path.join(self.dir, "notes.txt")
+        r = reply(self.out, self.cmd("fs", {"op": "send", "path": notes, "to": "Laptop"}))
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_allowed"), "observe refuses a send")
+        self.assertFalse([m for m in self.out.msgs() if m.get("name") == "approval"])
+        r = reply(self.out, self.cmd("fs", {"op": "read", "path": notes, "to": "Laptop"}))
+        self.assertEqual(r["fault_code"], "bad_value", "to belongs to send only")
+
+        self.boot("ask", max_read_bytes=1024)
+        notes = os.path.join(self.dir, "notes.txt")
+        data = b"hello computer\n"
+        cid = self.cmd("fs", {"op": "send", "path": notes, "to": "Laptop\x1b[2J"})
+        ev = self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
+        for part in ("send " + os.path.realpath(notes), "%d bytes" % len(data), hashlib.sha256(data).hexdigest()[:16],
+                     "to your machine Laptop"):
+            self.assertIn(part, ev["summary"])
+        self.assertNotIn("\x1b", ev["summary"])
+        self.assertFalse([m for m in self.out.msgs() if m.get("id") == cid and m.get("op") in ("ack", "nack")])
+        with open(notes, "wb") as f:
+            f.write(b"changed while it waited")
+        self.rt.dispatch({"op": "approval", "id": cid, "approved": True})
+        d = reply(self.out, cid)["data"]
+        self.assertEqual((base64.b64decode(d["content_b64"]), d["size"], d["truncated"]), (data, len(data), False),
+                         "the bytes the approval named, not the file as it is now")
+        cid = self.cmd("fs", {"op": "send", "path": notes, "to": "Laptop"})
+        self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
+        self.rt.dispatch({"op": "approval", "id": cid, "approved": False})
+        self.assertEqual(reply(self.out, cid)["fault_code"], "not_allowed")
+
+        big = os.path.join(self.dir, "big.bin")
+        with open(big, "wb") as f:
+            f.write(b"x" * 1025)
+        cid = self.cmd("fs", {"op": "send", "path": big, "to": "Laptop"})
+        self.assertEqual(reply(self.out, cid)["fault_code"], "bad_value", "part of a file is never sent")
+        self.assertFalse([m for m in self.out.msgs() if m.get("name") == "approval" and m.get("id") == cid],
+                         "refused before anyone is asked")
+        for extra in ({"offset": 0}, {"length": 4}, {"mode": "create"}, {"to": ""}):
+            r = reply(self.out, self.cmd("fs", {"op": "send", "path": notes, "to": "Laptop", **extra}))
+            self.assertEqual(r["fault_code"], "bad_value", extra)
+
+        self.boot("trusted")
+        r = reply(self.out, self.cmd("fs", {"op": "send", "path": os.path.join(self.dir, "notes.txt"), "to": "Laptop"}))
+        self.assertEqual(base64.b64decode(r["data"]["content_b64"]), b"hello computer\n", "trusted sends without asking")
+
     def test_a_waiting_request_notifies_the_desktop(self):
         self.boot("ask")
         calls = []
