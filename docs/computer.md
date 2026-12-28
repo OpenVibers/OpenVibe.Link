@@ -110,7 +110,7 @@ request was authorized, the answer stays `nack local_stop`.
 | kind     | value                                                                                         | answer (`ack.data`) |
 |----------|-----------------------------------------------------------------------------------------------|---------------------|
 | `exec`   | `argv` (a program and its arguments, 1 to 64 non-empty strings of at most 4096 characters: never a shell line), `cwd` (an absolute folder as written: no `~`, no relative name), `timeout_s` (a whole number, 1 to 600), `stdin` (at most 64 KB: 65,536 bytes once encoded as UTF-8), `desk` (`main`, `private` or `desk-<name>`), `detach` (true or false) (Link v0.26.0: see "Programs on a desk"). These are `bot.command@1`'s fields, checked as OpenVibe.Bot checks them, each one before an approval is asked; a wrong one, a null, or any other field (`timeout` too) is refused with `bad_value`, never ignored. Link refuses beyond the contract only what no program can take: a NUL byte or a lone surrogate (a JSON `\ud800`, not UTF-8 text) in `argv` or `cwd`, a `cwd` not absolute as written, and `stdin` over 65,536 bytes (the contract counts characters, so accented text or emoji reaches the limit sooner) | `exit_code`, `stdout`, `stderr` (each cut at `max_output_bytes`), `truncated`, `timed_out`, `duration_ms`; detached: `started`, `pid`, `desk` |
-| `fs`     | `op` `list` / `stat` / `read` (`offset`, `length`) / `write` (`content_b64`, `mode` `create`, `overwrite` or `append`) / `mkdir`, and an absolute `path` | `entries` (≤ 1000), the stat, `content_b64` (≤ `max_read_bytes`), `written`, `created` |
+| `fs`     | `op` `list` / `stat` / `read` (`offset`, `length`) / `write` (`content_b64`, `mode` `create`, `overwrite` or `append`) / `mkdir`, and an absolute `path`; `send` (`path`, `to`: see "Sending a file to your other machine") | `entries` (≤ 1000), the stat, `content_b64` (≤ `max_read_bytes`), `written`, `created`; `send`: `item`, `to`, `name`, `bytes` |
 | `probe`  | `target`: `http(s)://…` (one GET, no redirect followed) or `tcp://host:port`; `timeout_s` | `status`, `content_type`, `etag`, `last_modified`, `body` (≤ 64 KB), `ms`; or `open`, `ms` |
 | `screen` | `max_width` (default 1280)                                                                    | `format` (`jpeg` with Pillow, else `png` ≤ 300 KB), `width`, `height`, `content_b64`; on a desk also `frame` (`seq`, `changed`, `blank`) |
 | `input`  | `action`: `move`, `click`, `double_click`, `right_click` (`x`, `y`), `scroll` (`dy` clicks, ±20), `type` (`text`, ≤ 2000), `key` (`keys`: one key or chord, `ctrl+s`, `Return`); `width`, `height`: the picture `x`, `y` are measured in; `seq` (on a desk): the picture's own `frame.seq`, see "What a desk's picture shows"; `copilot`: propose it first (see "Copilot") | `done`, `action`, and the real `x`, `y` it used |
@@ -130,6 +130,19 @@ A program runs in its own process group with the Link account's rights, at most 
 from `screencapture` (macOS), `grim` (Wayland) or `import`, `scrot` or `gnome-screenshot` (X11), so the Link must run in
 your graphical session for `screen`; without one the plugin simply does not offer it.
 
+### Sending a file to your other machine
+
+`{"op": "send", "path", "to"}` hands one file to another of your own machines through Link Send. It is off until you
+set `"file_send": true` in Link's config on this computer. `to` is the machine's Link id (`lnk_…`), the only form
+OpenVibe.Bot carries (`bot.command@1` 1.3.0); any other machine, this one, or a list that could not be read is refused
+and nothing is sent. It acts, because the file leaves this computer: at `observe` it is refused, at `ask` you approve
+each one (the request names the file, its size and sha256, and the machine it goes to), and the bytes sent are the bytes
+you approved. Your folders apply and only whole files of at most `max_read_bytes` are sent. The machine list is read
+again right before sending (the same machine, by its id), and the item is sealed for that machine's key, as the
+window's Send does: it arrives in that machine's Send inbox (or Downloads, when it saves your own machines' items by
+itself). A stop refuses it and a stop during the upload ends it. A machine using an access grant cannot send your files
+on. The answer names the `item`, the machine it went `to`, the file's `name` and its `bytes`.
+
 ### The person always wins (Link automations step 2)
 
 Input on the person's own screen (not a desk) waits until their keyboard and mouse have been still for
@@ -137,6 +150,58 @@ Input on the person's own screen (not a desk) waits until their keyboard and mou
 ("the person is using the computer right now"), rather than fight them for the mouse. Link's own last input does not
 count as theirs. X11 reads the XScreenSaver idle time, macOS the HID system's; a machine that cannot tell is guarded by
 the approval and the tray as before. Desks and lent desktops are not gated (nobody types there).
+
+### Taking over the agent's browser (plan item 22)
+
+Link's window lists the agent's browser on this machine under Running now, with how many tabs it works in. **Take
+over** makes those tabs the person's:
+
+- every new `browser` step on this machine's own browser is refused with `not_ready` ("the person took over this
+  browser"), `close` too, and the idle close waits, so the browser is never closed under them (its idle time counts
+  again from the hand back);
+- a step already running stops at its next message to the browser, so it cannot click or type again, and one waiting
+  to replace the browser for another task's origins leaves it alone. When it had already sent something (a click, a
+  key, a navigation) it answers `local_stop` "it may have acted", never "send it again": the agent reads the page
+  after the hand back before it repeats anything;
+- a step sent before the takeover or during it (waiting for its approval, or for the browser) is refused even after
+  the hand back, a copilot proposal accepted with an edit too: the agent sends it again, against the page as the
+  person left it;
+- a `routine` (many effects under one command) holds before its next effect with `hold: "taken_over"` and still answers
+  its receipt and resume token, without reading the tabs again; the resume is refused while the person has the
+  browser, and after the hand back it runs from the step it held at (a step that may have happened is only looked at,
+  as for every hold);
+- a browser without a window (`browser_headless`, the default) opens again in one on this screen, so the person has
+  the agent's tabs to use: the same profile (asked to quit first, so the sites' storage is on disk), its cookies (session
+  ones too), the task's origins, and its pages in the same order, the last one in front. It waits for a step still
+  running to reach its fence, and does nothing when the person gave the browser back meanwhile; a stop while it starts
+  closes it. Where no window can open (no display) the same pages come back without one. After the hand back the agent
+  goes on in that window; a browser with a window is the person's as it is;
+- a step that changed how its tab draws (a page check's phone width, theme and touch) sets it back even when the
+  takeover stopped it, and an open that staged saved storage still takes its script away: the person never gets a tab
+  left drawn as a phone, nor a browser closed for it. A page check whose tab could not be set back says so.
+
+**Give back** lets new steps run. Like an approval, it is refused while the agent drives the mouse or keyboard and for
+two seconds after (`InputGuard`), so the agent's own click on the open window cannot take the person's tabs back; Take
+over is never held off. The window sends the takeover to the plugin as the Node's own `takeover` message,
+never as a command, so nothing from the network can take the browser over or give it back without the person's yes
+on this machine (see From Actor below). The plugin's sensors carry only the tab count and who has it
+(`computer_browser_tabs`, `computer_browser_held`). Desks are not affected: a person takes a desk over through its live
+screen.
+
+**From Actor.** Actor's Take over and Give it back send a `browser` command, `{"action": "take"}` or
+`{"action": "give"}`. It is the same takeover as the window's, but the network cannot make it happen on its own:
+
+- it always waits for the person's yes on this machine (the tray, the notification, Link's window or
+  `openvibe-link approve`), at every level, `trusted` and `full` too; a no answers `not_allowed`, and a yes after the
+  request's time is up answers `expired`;
+- at the yes it is checked again: if the browser already has that owner the answer is `changed: false`, and a take
+  whose browser closed while it waited is refused with `not_ready`;
+- a request that would change nothing answers at once with `changed: false` and asks nothing; a take with no browser
+  open is refused with `not_ready`; only one take or give waits at a time;
+- it is refused at `observe`, from another machine's grant (`not_allowed`), for a desk and with `copilot`
+  (`bad_value`), and while the stop is on.
+
+The answer is `{held, tabs, changed}`: who has the browser now, how many tabs, and whether this request changed it.
 
 ### Copilot: the agent proposes each step, you accept, edit or skip it (Link automations step 2)
 
@@ -935,6 +1000,19 @@ curl -fsSL https://openvibe.link/install | sudo sh -s -- --network … --pairing
   under `/usr` or `/opt` (Google Chrome's .deb on amd64, Debian's Chromium on ARM; a snap cannot run sandboxed),
   nftables, iproute2 and IPv4 forwarding. The installer adds them, sizes `max_desks` to the machine (a desk may use
   1 GiB; a browser desk counts half) and keeps your own sizes on a second run.
+- **A browser kept warm** (`desk_warm`, v0.95.0). A browser's cold start in a fresh sandbox takes 3 to 16 s, and the
+  first page waited for it. The host keeps `desk_warm` browsers (0 to 2; 1 by default where it lends browser desks and
+  `max_desks` is 2 or more, 0 everywhere else: never on Windows or macOS, where `sandbox` is refused) started ahead, blank and unused, each in its own sandbox with a fresh
+  profile, at 1280×800 and the default egress. A new browser desk takes one, resized to what it asked for; it is that
+  desk's alone and ends with it, and the next one starts in the background a few seconds later. A warm browser counts
+  as a browser desk against `max_desks`, gives way to a desk that needs its room (it has ended, a starting one too,
+  before that desk starts), does not start while the machine has less than a desk's memory and 512 MB to spare, and
+  shows in no list. A cloud desk (its egress through the Network) never takes one: it starts its own browser, with its
+  egress, as before. One whose end cannot be confirmed still counts, and is ended again at the next poll or stop. It is
+  renewed after an hour and after a browser update; one that dies is replaced, after 5, 10, 20 … s (at most 10 minutes)
+  if it keeps dying. Each browser desk's start is in the log: `its browser was ready in … (warm …)` or `its browser
+  started in … (cold)`. A browser's first page that could not open is tried once more, a second later, before the
+  command answers.
 
 ### Lending whole desktops too (`--desktops`, Link v0.65.0)
 
@@ -1032,6 +1110,7 @@ only where both are on.
 | `desk_pids`          | `512`          | with `sandbox`: each desk's processes and threads (64 to 8192) |
 | `desk_egress`        | `public`       | with `sandbox`: `public` (the public internet only) or `none` |
 | `desk_shared_kinds`  | `["browser"]`  | with `sandbox` (v0.65.0): what it lends, `browser` and/or `desktop` (whole desktops, each in its own sandbox) |
+| `desk_warm`          | `1` where it lends browsers and `max_desks` ≥ 2, else `0` | with `sandbox` (v0.95.0): browsers started ahead for new browser desks (0 to 2; see "A browser kept warm") |
 | `desk_desktop_memory_mb` | `2048`     | with `desktop` lent: each desktop's memory (512 to 32768; swap off) |
 | `desk_desktop_cpu_millis` | `2000`    | with `desktop` lent: each desktop's CPU in thousandths of a core (100 to 16000) |
 | `desk_desktop_disk_mb` | `1024`       | with `desktop` lent: each desktop's private `/tmp` (128 to 32768) |

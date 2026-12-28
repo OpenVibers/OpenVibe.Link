@@ -132,6 +132,13 @@ func TestRoleFeatures(t *testing.T) {
 	if plain.sharesDesks() {
 		t.Error("a machine without the computer plugin shares no desks")
 	}
+	// Its status says browsing through it is off, rather than showing nothing (plan 386).
+	if b := (&Agent{opt: Options{Config: shared}}).browsingStatus(); b == nil || b.State != "off" {
+		t.Errorf("a shared desk host's browsing status: %+v", b)
+	}
+	if b := plain.browsingStatus(); b != nil {
+		t.Errorf("a machine that never offered its connection shows browsing: %+v", b)
+	}
 	if plain.hasDeskHost() || plain.hasAIHost() {
 		t.Error("a machine with neither plugin has neither feature")
 	}

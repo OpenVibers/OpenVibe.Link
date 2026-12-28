@@ -255,6 +255,7 @@ func TestDeskCheckAConfigThePluginRefusesOffersNothing(t *testing.T) {
 		`{"level": "ask", "timeout_s": "30"}`,
 		`{"level": "ask", "max_desks": true}`,
 		`{"level": "ask", "desk_pids": [512]}`,
+		`{"level": "ask", "desk_warm": "1"}`,
 		`{"level": "ask", "browser_egress": "direct"}`,
 		`{"level": "ask", "desk_egress": "open"}`,
 		`{"level": "ask", "browser_headless_shell": "chromium"}`,

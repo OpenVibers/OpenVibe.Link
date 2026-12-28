@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/config"
 	"github.com/OpenVibers/OpenVibe.Link/internal/connect"
@@ -619,6 +620,74 @@ func TestShareAddWithoutAMachineIsRefused(t *testing.T) {
 	n.shares = newShareSet(context.Background(), dir, connect.Options{})
 	if _, err := n.shareAdd(3000); err == nil || !strings.Contains(err.Error(), "not paired") {
 		t.Fatalf("share without pairing: %v", err)
+	}
+}
+
+// The agent's browser is a row of its own: how many tabs it works in, and a Take over button; once the person took it
+// over, the same tabs are theirs and the button gives it back. Without a browser for agents, nothing is taken.
+func TestPanelShowsTheAgentsBrowserAndWhoHasIt(t *testing.T) {
+	if _, ok := panelBrowser(map[string]any{"computer_browser_tabs": float64(0), "computer_browser_held": false}); ok {
+		t.Fatal("a row for a browser that is not running")
+	}
+	r, ok := panelBrowser(map[string]any{"computer_browser_tabs": float64(2), "computer_browser_held": false})
+	if !ok || r.ID != "browser:take" || r.Action != "take" || r.Title != "The agent's browser" || !strings.HasPrefix(r.Detail, "2 tabs") {
+		t.Fatalf("the agent has it: %+v", r)
+	}
+	r, ok = panelBrowser(map[string]any{"computer_browser_tabs": float64(1), "computer_browser_held": true})
+	if !ok || r.ID != "browser:give" || r.Action != "give" || !strings.HasPrefix(r.Detail, "1 tab ") {
+		t.Fatalf("the person has it: %+v", r)
+	}
+	dir, err := os.MkdirTemp("", "ovp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	n := panelTestNode(t, config.HomePaths(dir))
+	if err := n.panelStop("browser:take"); err == nil || !strings.Contains(err.Error(), "no browser for agents") {
+		t.Fatalf("take over with no computer plugin: %v", err)
+	}
+}
+
+// Give back hands the person's tabs to the agent, so the agent's own click on the open window must not be able to press
+// it: while an input command runs, and for InputGuard after one, it is refused before anything reaches the plugin, as
+// an approval is. Take over stays open then: it only takes power away from the agent.
+func TestPanelGiveBackWaitsOutTheAgentsMouse(t *testing.T) {
+	dir, err := os.MkdirTemp("", "ovp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	n := panelTestNode(t, config.HomePaths(dir))
+	n.mu.Lock()
+	before := len(n.activity)
+	n.mu.Unlock()
+	n.mu.Lock()
+	n.inputEnded = time.Now() // a click just ran
+	n.mu.Unlock()
+	if err := n.panelStop("browser:give"); err == nil || !strings.Contains(err.Error(), "mouse or keyboard") {
+		t.Fatalf("give back right after the agent's click: %v", err)
+	}
+	if err := n.panelStop("browser:take"); err == nil || strings.Contains(err.Error(), "mouse or keyboard") {
+		t.Fatalf("take over is never held off by the agent's input: %v", err)
+	}
+	n.mu.Lock()
+	n.inputs["i1"] = true // an input command in flight, not waiting for approval
+	n.inputEnded = time.Now().Add(-InputGuard - time.Second)
+	n.mu.Unlock()
+	if err := n.panelStop("browser:give"); err == nil || !strings.Contains(err.Error(), "mouse or keyboard") {
+		t.Fatalf("give back while the agent's input runs: %v", err)
+	}
+	n.mu.Lock()
+	delete(n.inputs, "i1")
+	n.mu.Unlock()
+	if err := n.panelStop("browser:give"); err == nil || !strings.Contains(err.Error(), "no browser for agents") {
+		t.Fatalf("give back once the agent's input is over goes on to the plugin: %v", err)
+	}
+	n.mu.Lock()
+	after := len(n.activity)
+	n.mu.Unlock()
+	if after != before {
+		t.Fatal("a refused give back was recorded as done")
 	}
 }
 
