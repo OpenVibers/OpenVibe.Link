@@ -1,7 +1,8 @@
 """A harmless native X11 window for desk fixtures: one solid colour, no files, no network, no input of its own.
 
 It writes what happened to it as JSON lines to --log: "drawn" (its first Expose, with where it is on the screen),
-"click", "unmapped" and "mapped", each with time.monotonic_ns() (CLOCK_MONOTONIC, the same clock as the harness).
+"placed" (where it is after a window manager framed or moved it), "click", "unmapped" and "mapped", each with
+time.monotonic_ns() (CLOCK_MONOTONIC, the same clock as the harness).
 It ends when its display goes away, or after --ttl seconds whatever happens. libX11 through ctypes: no Python package.
 """
 import argparse
@@ -13,7 +14,7 @@ import sys
 import time
 from ctypes import POINTER, Structure, Union, byref, c_char_p, c_int, c_long, c_uint, c_ulong, c_void_p
 
-BUTTON_PRESS, EXPOSE, UNMAP_NOTIFY, MAP_NOTIFY = 4, 12, 18, 19
+BUTTON_PRESS, EXPOSE, UNMAP_NOTIFY, MAP_NOTIFY, REPARENT_NOTIFY, CONFIGURE_NOTIFY = 4, 12, 18, 19, 21, 22
 BUTTON_PRESS_MASK, EXPOSURE_MASK, STRUCTURE_NOTIFY_MASK = 1 << 2, 1 << 15, 1 << 17
 
 
@@ -78,14 +79,19 @@ def main(argv=None):
             log.write(json.dumps(dict(fields, event=event, t=time.monotonic_ns())) + "\n")
             log.flush()
 
+        def where():
+            ax, ay, child = c_int(), c_int(), c_ulong()
+            x11.XTranslateCoordinates(dpy, win, root, 0, 0, byref(ax), byref(ay), byref(child))
+            return {"x": ax.value, "y": ay.value, "w": w, "h": h}
+
         ev, drawn = XEvent(), False
         while True:
             x11.XNextEvent(dpy, byref(ev))   # a lost display ends the process (libX11's I/O error handler)
             if ev.type == EXPOSE and not drawn:
                 drawn = True
-                ax, ay, child = c_int(), c_int(), c_ulong()
-                x11.XTranslateCoordinates(dpy, win, root, 0, 0, byref(ax), byref(ay), byref(child))
-                note("drawn", window=win, x=ax.value, y=ay.value, w=w, h=h)
+                note("drawn", window=win, **where())
+            elif ev.type in (REPARENT_NOTIFY, CONFIGURE_NOTIFY) and drawn:
+                note("placed", **where())   # the size is fixed: the fixture never asks for another
             elif ev.type == BUTTON_PRESS:
                 note("click", x=ev.xbutton.x_root, y=ev.xbutton.y_root)
             elif ev.type in (UNMAP_NOTIFY, MAP_NOTIFY):

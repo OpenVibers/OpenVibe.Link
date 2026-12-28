@@ -55,8 +55,10 @@ characters, `x-max-bytes` and every `*_bytes` count UTF-8 bytes) and gives, for 
   (`platform.job@1` for a worker `run`, `live.agent-stream@1` for `desk.stream`);
 - `switch`: the target switch that refuses it (a test holds each one to the switch the target really checks);
 - `policy`: what the target checks, per operation and per action inside it. `screen_stream` and `desk.stream` start
-  with no level check (they run at `observe` without asking the owner); `screen_stream` always streams the target's main
-  screen (it takes no `desk`), publishes to the `whip_url` in `data` and replaces any running screen stream; `desk.stream` opens a stream on OpenVibe.Live with the visibility in
+  with no level check (they run at `observe` without asking the owner); `screen_stream` streams the target's main
+  screen, or the running desk its `desk` names (a desk that does not run is refused, never shown as the main screen;
+  `take` and `give` are refused from a grant), publishes to the `whip_url` in `data` and replaces any running screen stream, except one the person took a desk
+  over from (then a grant's start and stop are refused, `not_allowed`); `desk.stream` opens a stream on OpenVibe.Live with the visibility in
   `data` (`private` unless it says `unlisted` or `public`);
 - `limits` and the scope's `transport`, each saying what it counts: the call's JSON-RPC line at most 1,048,576 bytes,
   data's JSON at most 1,048,576 bytes, the request sent to the target at most 262,144 bytes of JSON, the answer's data
@@ -75,7 +77,8 @@ characters, `x-max-bytes` and every `*_bytes` count UTF-8 bytes) and gives, for 
 - `kept`: what stays behind and where, each with `expires` (when it stops counting) apart from `retained` (when it is
   really deleted): an activity line on each machine (in memory, the newest 30); the target's answer cache for screen,
   desk and computer operations (the whole answer, data included: it expires 10 minutes after the request, but stays in
-  memory until the next command reaches the target, the newest 4,096); a one-line summary of each acting command in the
+  memory until the next command reaches the target, the newest 4,096; after that the request id alone stays in memory,
+  among the newest 16,384 forgotten ids, so the same id is answered as already handled and not run again); a one-line summary of each acting command in the
   target's log; an agent task in the target's inbox (it expires after 24 hours, but stays on disk until the inbox is
   next written); a sealed item in the target's memory until its owner answers; a worker job's `job_exit`, result
   included, in the target's memory (the newest 1,024), its output frames sent to OpenVibe.Bot and, for a Codes job, a
