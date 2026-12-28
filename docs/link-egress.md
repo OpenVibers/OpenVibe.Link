@@ -17,9 +17,27 @@ session assigned to its own machine, and gets a fresh credential kept in its pro
 that credential. Its namespace reaches one gateway proxy socket only; all direct forwarding is refused. Chrome
 also disables direct DNS, QUIC and non-proxied WebRTC UDP, with the loopback bypass disabled.
 
+A browser a desk host keeps warm for cloud desks runs the same way with `--link-egress-late` instead of a desk name:
+its bridge is in place and refuses everything, dialing neither the relay nor a site, until the plugin names the one
+cloud desk that took it on the sandbox's stdin. The Link then reads that desk's plan as above and binds it, once
+(a second bind is refused); it answers `bound`, or `refused` and ends the browser. Bytes are counted against that
+session from the first one, and nothing of the browser went out before.
+
 The device persists bandwidth reservations before forwarding bytes, shared across its sessions and directions.
 Reservations may overcount after a failed write or crash; restarting Link does not reopen the monthly allowance.
 The allowance is per Link device. A damaged usage file refuses service until repaired by the owner.
+
+## Did a page really come through this computer?
+
+An online machine, a checked switch and the installed release do not prove it. `openvibe-link status` on the owner's
+computer has a `Browsing:` line (and `browsing` in `status --json`) with what its exit did since Link started:
+`ready` when OpenVibe's relay reaches it and OpenVibe's network took its address (or `not ready` and why), how many
+connections a site answered through it and when the last one was, and how many were refused, with the last reason
+(OpenVibe did not confirm the session; paused on battery or a metered connection; the month's limit is used; the
+site is not allowed or did not answer). A connection counts as carried once the site's first bytes come back through
+it, before they reach the desk. If a cloud desk loads a page while the count stays the same, the page came another
+way: OpenVibe's address (the offline choice) or a site exception. The line names no session, credential or site, and
+the counts start again when Link restarts. A shared desk host says `off`.
 
 Run must renew authorization within two minutes and revoke it when ending the desk. A missing or unavailable
 Network never means direct fallback. The saved offline choice applies when the Link connection cannot be made:

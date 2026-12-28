@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 
 from openvibe_computer import Computer  # noqa: E402
-from openvibe_computer.browser import BrowserError  # noqa: E402
+from openvibe_computer.browser import Browser, BrowserError  # noqa: E402
 from openvibe_computer.desk import BrowserDesk, Desks, PrivateDesk, default_max_desks  # noqa: E402
 from openvibe_plugin import Fault, Runtime  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
@@ -69,7 +69,8 @@ class FakeProc:
 
 
 class DeskModuleTest(unittest.TestCase):
-    def make(self, have=("Xvfb", "dbus-daemon", "metacity"), displays=range(90, 100), bus_address=None, break_wm=False):
+    def make(self, have=("Xvfb", "dbus-daemon", "metacity"), displays=range(90, 100), bus_address=None, break_wm=False,
+             **kw):
         self.started = []
         sockets = set()
 
@@ -85,7 +86,8 @@ class DeskModuleTest(unittest.TestCase):
                 p.stdout = io.StringIO(bus_address(address) + "\n")
             return p
         desk = PrivateDesk(which=lambda n: "/usr/bin/" + n if n in have else None, popen=popen, sleep=lambda s: None,
-                           exists=lambda path: path in sockets, base_env=HOST_SESSION, displays=displays)
+                           exists=lambda path: path in sockets, base_env=HOST_SESSION, displays=displays,
+                           **{"wm_ready": lambda n: True, **kw})
         desk._kill = lambda proc: setattr(proc, "code", -15)
         self.addCleanup(desk.stop)
         return desk
@@ -126,6 +128,46 @@ class DeskModuleTest(unittest.TestCase):
         st = desk.start()
         self.assertIsNone(st["window_manager"])
         self.assertEqual(desk.env()["DBUS_SESSION_BUS_ADDRESS"], "disabled:", "no host discovery when the desk has no bus")
+
+    def test_a_start_returns_once_its_window_manager_takes_windows(self):
+        # A desk handed out before its window manager read events: openbox (Ubuntu 24.04) never managed about one in
+        # four windows mapped in its first milliseconds, and the native fixture's covered run never drew. The start now
+        # waits until the window manager takes windows.
+        asked = []
+
+        def wm_ready(n):
+            asked.append((n, [os.path.basename(p.argv[0]) for p in self.started]))
+            return len(asked) == 3
+        st = self.make(wm_ready=wm_ready).start()
+        self.assertEqual(st["window_manager"], "metacity")
+        self.assertEqual(asked, [(90, ["Xvfb", "dbus-daemon", "metacity"])] * 3,
+                         "asked about its own display, after the window manager started, until it said so")
+
+    def test_a_window_manager_that_never_says_so_costs_a_bounded_wait_not_the_start(self):
+        from openvibe_computer import desk as desk_module
+        now = [0.0]
+        never = self.make(wm_ready=lambda n: False, clock=lambda: now[0])
+        never.sleep = lambda s: now.__setitem__(0, now[0] + s)
+        self.assertTrue(never.start()["running"])
+        self.assertGreaterEqual(now[0], desk_module.WM_READY_S)
+        self.assertLess(now[0], desk_module.WM_READY_S + 1)
+        never.stop()
+        asked = []
+        ended = self.make(wm_ready=lambda n: asked.append(n) or False)
+        real_popen = ended.popen
+
+        def popen(argv, **kw):
+            p = real_popen(argv, **kw)
+            if argv[0] == "metacity":
+                p.code = 1   # the window manager ended as it started
+            return p
+        ended.popen = popen
+        self.assertTrue(ended.start()["running"])
+        self.assertEqual(asked, [], "a window manager that ended is not waited for")
+        ended.stop()
+        self.make(have=("Xvfb", "dbus-daemon"), wm_ready=lambda n: self.fail("no window manager: nothing to wait for")).start()
+        with mock.patch("ctypes.CDLL", side_effect=OSError("no libX11")):
+            self.assertTrue(desk_module._wm_ready(90), "nothing to ask with: never a wait")
 
     def test_rejects_foreign_bus_and_cleans_up_start_failure(self):
         for publish in (lambda _: "tcp:host=fixture-only.invalid", lambda _: "unix:path=/fixture/host/bus",
@@ -348,6 +390,34 @@ class ProfileBrowser:
 
     def close(self, graceful=False):
         self.on, self.graceful = False, graceful
+
+
+class SignInWindowBrowser(FakePageBrowser):
+    """The agent's browser shown in a window (a whole desk's, or the person's screen with browser_headless off), for the
+    sign-in check of keys typed with xdotool or cliclick (plan 315). Its check is the real Browser's, over a pipe that
+    lists two pages, the one the agent drives and a tab opened from the keyboard, and answers each page's focus."""
+    signin_anywhere, _signin_guard = Browser.signin_anywhere, Browser._signin_guard
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.follow_mu = threading.Lock()
+        self.target, self.session, self.behind = "T-ours", "S-ours", []
+        self.focus = {"S-ours": "ok", "S-other": "signin"}
+        self.asked, self.detached = [], []
+
+    def call(self, method, params=None, session=True, timeout_s=None, target_session=None):
+        if method == "Target.getTargets":
+            return {"targetInfos": [{"targetId": "T-ours", "type": "page"}, {"targetId": "T-other", "type": "page"},
+                                    {"targetId": "T-worker", "type": "service_worker"}]}
+        if method == "Target.attachToTarget":
+            return {"sessionId": "S-other"}
+        if method == "Target.detachFromTarget":
+            self.detached.append(params["sessionId"])
+            return {}
+        if method == "Runtime.evaluate":
+            self.asked.append(target_session)
+            return {"result": {"type": "string", "value": self.focus[target_session]}}
+        return {"frameTree": {"frame": {"id": "top"}}, "executionContextId": 5}
 
 
 class DeskPluginTest(unittest.TestCase):
@@ -606,6 +676,85 @@ class DeskPluginTest(unittest.TestCase):
         self.assertEqual(reply(self.out, self.cmd("desk", {"action": "start", "desk": "desk-z", "kind": "vm"}))["fault_code"], "bad_value")
         self.plugin.stop()
         self.assertFalse(made[1].alive())
+
+    def test_keys_typed_on_a_whole_desk_never_reach_its_browsers_sign_in(self):
+        # Plan 315: a whole desk shows the agent's browser in a window, and xdotool types where its focus is. Every page
+        # of that browser is asked first, a tab the agent opened from the keyboard too (on a session attached for the
+        # question and detached after): a sign-in field in one refuses the words, a paste and a key that types; keys
+        # that type no words still go. The person's own screen is checked the same way when the browser shows there.
+        self.boot("trusted", max_desks=1)
+        made = []
+        self.plugin.browser_factory = lambda binary, profile, headless, env=None: made.append(
+            SignInWindowBrowser(binary, profile, headless, env)) or made[-1]
+        self.assertEqual(reply(self.out, self.cmd("desk", {"action": "start", "desk": "desk-a", "width": 1000, "height": 500}))["op"], "ack")
+        typed = lambda: [argv for argv, _ in self.calls if argv[:1] == ["xdotool"] and argv[1] in ("type", "key")]
+        words = ({"action": "type", "text": "hunter2"}, {"action": "key", "keys": "a"}, {"action": "key", "keys": "space"},
+                 {"action": "key", "keys": "ctrl+v"}, {"action": "key", "keys": "shift+Insert"}, {"action": "key", "keys": "alt+a"})
+        for value in words:   # no browser on the desk yet: nothing to check, the keys go
+            self.assertEqual(reply(self.out, self.cmd("input", dict(value, desk="desk-a")))["op"], "ack", value)
+        self.assertEqual(len(typed()), len(words))
+        self.calls.clear()
+        self.assertEqual(reply(self.out, self.cmd("browser", {"action": "open", "url": "https://example.org/", "desk": "desk-a"}))["op"], "ack")
+        b = made[-1]
+        self.assertFalse(b.headless, "a whole desk shows its browser")
+        for value in words:
+            r = reply(self.out, self.cmd("input", dict(value, desk="desk-a")))
+            self.assertEqual((r["op"], r.get("fault_code")), ("nack", "not_allowed"), value)
+            self.assertIn("sign-in field", r["message"])
+        self.assertEqual(typed(), [], "nothing typed while a page of its browser has the focus in a sign-in field")
+        self.assertIn("S-other", b.asked, "the tab the agent did not open is asked too")
+        self.assertEqual(set(b.detached), {"S-other"}, "and let go after")
+        for keys in ("Return", "Tab", "BackSpace", "ctrl+a", "ctrl+c", "Escape"):
+            self.assertEqual(reply(self.out, self.cmd("input", {"action": "key", "keys": keys, "desk": "desk-a"}))["op"], "ack", keys)
+        self.assertEqual(len(typed()), 6)
+        b.focus["S-other"] = "unknown"   # a frame from another site has the focus: it cannot be checked
+        r = reply(self.out, self.cmd("input", {"action": "type", "text": "words", "desk": "desk-a"}))
+        self.assertEqual((r["op"], r.get("fault_code")), ("nack", "not_allowed"))
+        b.focus["S-other"] = "ok"
+        self.assertEqual(reply(self.out, self.cmd("input", {"action": "type", "text": "words", "desk": "desk-a"}))["op"], "ack")
+        self.assertEqual(typed()[-1], ["xdotool", "type", "--delay", "12", "--", "words"])
+        b.call = lambda *a, **kw: (_ for _ in ()).throw(BrowserError("hardware", "the pipe closed"))
+        r = reply(self.out, self.cmd("input", {"action": "type", "text": "words", "desk": "desk-a"}))
+        self.assertEqual((r["op"], r.get("fault_code")), ("nack", "not_allowed"), "a check that fails refuses")
+        # The person's own screen: the agent's browser shown there (browser_headless off) is checked too; headless, it
+        # has no window the keys could reach.
+        for headless, refused in ((False, True), (True, False)):
+            main = SignInWindowBrowser("chromium", "/p", headless)
+            self.plugin.browser = main
+            self.calls.clear()
+            r = reply(self.out, self.cmd("input", {"action": "type", "text": "hunter2"}))
+            self.assertEqual((r["op"], r.get("fault_code")), ("nack", "not_allowed") if refused else ("ack", None), headless)
+            self.assertEqual(typed() == [], refused)
+
+    def test_a_browser_desk_refuses_an_unknown_key_before_approval(self):
+        # A page presses only the keys it has. A name it has not ("Hello", "12", F20, hyper+s) is refused before the
+        # owner is asked, as on X11 and macOS, never approved and then refused; a key it has still asks first.
+        self.boot("ask", max_desks=1)
+        made = []
+
+        def factory(binary, profile, headless, env=None):
+            b = FakePageBrowser(binary, profile, headless, env)
+            made.append(b)
+            return b
+        self.plugin.browser_factory = factory
+        approvals = lambda: [m for m in self.out.msgs() if m.get("op") == "event" and m.get("name") == "approval"]
+        cid = self.cmd("desk", {"action": "start", "desk": "desk-a", "kind": "browser", "width": 1000, "height": 500})
+        if approvals():
+            self.plugin.on_approval(cid, True)
+        self.assertEqual(reply(self.out, cid)["op"], "ack")
+        asked = len(approvals())
+        for keys, code in [("Hello", "unsupported"), ("12", "unsupported"), ("F20", "unsupported"), ("hyper+s", "bad_value"),
+                           ("alt+alt+w", "bad_value"), ("cmd+meta+a", "bad_value")]:
+            r = reply(self.out, self.cmd("input", {"action": "key", "keys": keys, "desk": "desk-a"}))
+            self.assertEqual((r["op"], r["fault_code"]), ("nack", code), keys)
+        self.assertEqual(len(approvals()), asked, "refused before any approval")
+        self.assertEqual([c for b in made for c in b.calls if c[0] == "keys"], [], "nothing pressed")
+        cid = self.cmd("input", {"action": "key", "keys": "ctrl+Return", "desk": "desk-a"})
+        ev = self.out.wait_for(lambda m: m.get("op") == "event" and m.get("name") == "approval" and m.get("id") == cid)
+        self.assertIn("press ctrl+Return", ev["summary"])
+        self.plugin.on_approval(cid, True)
+        self.assertEqual(reply(self.out, cid)["op"], "ack")
+        self.assertEqual([c for b in made for c in b.calls if c[0] == "keys"], [("keys", "ctrl+Return")])
 
     def test_a_named_desk_scales_points_to_its_own_size(self):
         # A click on desk-a scales to desk-a's size, not to the private desk's (which may not even run).
@@ -1104,6 +1253,19 @@ def _pillow():
         return True
     except ImportError:
         return False
+
+
+@unittest.skipUnless(shutil.which("Xvfb") and sys.platform.startswith("linux") and PrivateDesk().window_manager(),
+                     "needs Xvfb and a window manager")
+class RealDeskWindowManagerTest(unittest.TestCase):
+    def test_the_window_manager_takes_windows_when_start_returns(self):
+        # Before 2026-12-24 start returned as the window manager was launched, and the first app mapped into its start
+        # could lose its window (openbox: 12 in 40). Once start returns, a window mapped at once is managed.
+        from openvibe_computer.desk import _wm_ready
+        desk = PrivateDesk()
+        self.addCleanup(desk.stop)
+        self.assertTrue(desk.start(800, 600)["window_manager"])
+        self.assertTrue(_wm_ready(int(desk.env()["DISPLAY"].lstrip(":"))), "a probe window mapped now gets WM_STATE")
 
 
 # The screen's size comes from Pillow (without it a capture is a bare PNG): the real-desk tests need it like CI has it.

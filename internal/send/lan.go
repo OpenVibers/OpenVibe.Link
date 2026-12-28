@@ -317,9 +317,8 @@ func random(n int) []byte {
 
 // sendLAN tries the target's advertised local endpoints. Any failure (not on the network, a timeout, an old secret)
 // falls back to the relay by returning an error.
-func (c *Client) sendLAN(ctx context.Context, target, envelope string) error {
-	_, err := c.sendLANWithGrant(ctx, target, envelope, "")
-	return err
+func (c *Client) sendLAN(ctx context.Context, target, envelope string) (string, error) {
+	return c.sendLANWithGrant(ctx, target, envelope, "")
 }
 
 // SendGrantedLAN attempts the same-owner LAN hand-over with a signed send

@@ -130,3 +130,27 @@ JPEG frames reaching the FIFO, and the plugin's start/status/stop/refuse path.
 * The AT-SPI detector sees the accessibility stack of the Link's session; on a private Xvfb desk the desk's own
   `at-spi2-registryd` must be running for it to see the desk's apps.
 * Simulcast (S2) and the owner's page (Live's part) are the next pieces.
+
+### Measuring the motor denoiser locally
+
+When the microphone already has the motor filter, Link logs **motor denoiser cost since microphone start**
+once a minute and when that capture ends. Nothing enables a microphone, moves a motor or sends these
+numbers to Bot or Live. Each capture starts its own counters. The plain-filter fallback has no motor
+filter session and emits no such report.
+
+* `motor_command_active` means a drive deadline is still current; `motor_idle` includes spin-down and
+  fade-out. This is the Link's observed command state, not a physical wheel sensor. Boundaries are
+  sampled by the existing controller, not hardware timestamps.
+* `mix_on_ms` counts a confirmed positive mix (including a fade), `mix_off_ms` confirmed zero.
+  In-flight commands, failed replies and lost acknowledgements count as `mix_unknown_ms` until the
+  next confirmed mix. Zero mix is **not** proof that FFmpeg skipped the filter's computation.
+* `ffmpeg_cpu_pct_one_core` is user + system CPU for the entire microphone FFmpeg child divided by
+  observed wall time (100% = one core); `cpu_coverage_ms` is the denominator. No samples gives null,
+  not zero. Linux proc data is optional. This share includes capture, other filters and encoding;
+  it cannot isolate RNNoise by itself.
+
+For a no-device estimate of incremental **filter** cost on the same machine, run
+`go test ./internal/video -run '^$' -bench '^BenchmarkMotorDenoiserCPU$' -benchtime=3x` with FFmpeg
+built with arnndn and libopus. It compares the same fixed 4 s synthetic noise, ordinary mic chain and
+encoder three ways: no RNNoise, mix 0 and mix 1. Reported CPU is per second of audio at real time;
+each minus-plain figure is the difference in percentage points, not a live measurement or a guarantee.

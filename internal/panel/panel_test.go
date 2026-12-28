@@ -3,6 +3,7 @@ package panel
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"math"
 	"net"
@@ -370,6 +371,103 @@ func TestIncomingItemsNeedAnExplicitAcceptOrDecline(t *testing.T) {
 	}
 }
 
+// The window pauses clipboard sync around a manual clipboard transfer and renews the pause while it works; renewing or
+// ending a pause that already ended is a 404, and a call without the token is refused like every other call.
+func TestClipboardHoldStartsAndEndsOnlyItsOwnPause(t *testing.T) {
+	holds, renewed := map[string]bool{}, 0
+	srv := testServer(t, Options{
+		SendClipboardHold: func() (string, error) { holds["clh_one"] = true; return "clh_one", nil },
+		SendClipboardRenew: func(id string) bool {
+			if holds[id] {
+				renewed++
+			}
+			return holds[id]
+		},
+		SendClipboardRelease: func(id string) bool {
+			ok := holds[id]
+			delete(holds, id)
+			return ok
+		},
+	})
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold", "", "", "{}"); w.Code != http.StatusForbidden || len(holds) != 0 {
+		t.Fatalf("a hold without the token: %d", w.Code)
+	}
+	w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold", testToken, "", "{}")
+	if w.Code != http.StatusCreated || !strings.Contains(w.Body.String(), `"hold":"clh_one"`) || !holds["clh_one"] {
+		t.Fatalf("hold: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, srv, http.MethodDelete, "/panel/api/send/clipboard-hold/clh_other", testToken, "", ""); w.Code != http.StatusNotFound || !holds["clh_one"] {
+		t.Fatalf("another id ended the pause: %d", w.Code)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one", "", "", "{}"); w.Code != http.StatusForbidden || renewed != 0 {
+		t.Fatalf("a renewal without the token: %d", w.Code)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one", testToken, "", "{}"); w.Code != http.StatusNoContent || renewed != 1 {
+		t.Fatalf("renew: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_other", testToken, "", "{}"); w.Code != http.StatusNotFound || holds["clh_other"] {
+		t.Fatalf("renewing another id: %d", w.Code)
+	}
+	if w := do(t, srv, http.MethodDelete, "/panel/api/send/clipboard-hold/clh_one", testToken, "", ""); w.Code != http.StatusNoContent || holds["clh_one"] {
+		t.Fatalf("release: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, srv, http.MethodDelete, "/panel/api/send/clipboard-hold/clh_one", testToken, "", ""); w.Code != http.StatusNotFound {
+		t.Fatalf("a late release: %d", w.Code)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one", testToken, "", "{}"); w.Code != http.StatusNotFound {
+		t.Fatalf("a renewal after the release: %d", w.Code)
+	}
+	if w := do(t, testServer(t, Options{}), http.MethodPost, "/panel/api/send/clipboard-hold", testToken, "", "{}"); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("a Link without Send: %d", w.Code)
+	}
+}
+
+// The window's Accept announces its clipboard write in its hold and asks whether it landed; only a 200 with
+// "landed": true lets it finish the item. An ended hold is a 404 before the write and a 409 after it, never a yes.
+func TestClipboardWriteIsCheckedInItsHold(t *testing.T) {
+	marked, landed := map[string]bool{}, false
+	srv := testServer(t, Options{
+		SendClipboardBefore: func(id string) error {
+			if id != "clh_one" {
+				return errors.New("this clipboard transfer already ended")
+			}
+			marked[id] = true
+			return nil
+		},
+		SendClipboardLanded: func(id, text string) (bool, error) {
+			if !marked[id] {
+				return false, errors.New("this clipboard transfer already ended")
+			}
+			return landed && text == "hello", nil
+		},
+	})
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one/before", "", "", "{}"); w.Code != http.StatusForbidden || marked["clh_one"] {
+		t.Fatalf("before without the token: %d", w.Code)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_old/before", testToken, "", "{}"); w.Code != http.StatusNotFound {
+		t.Fatalf("before in an ended hold: %d", w.Code)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one/before", testToken, "", "{}"); w.Code != http.StatusNoContent || !marked["clh_one"] {
+		t.Fatalf("before: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one/landed", testToken, "", "{}"); w.Code != http.StatusBadRequest {
+		t.Fatalf("landed without text: %d", w.Code)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one/landed", testToken, "", `{"text":"hello"}`); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"landed":false`) {
+		t.Fatalf("a write that did not land: %d %s", w.Code, w.Body)
+	}
+	landed = true
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one/landed", testToken, "", `{"text":"hello"}`); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"landed":true`) {
+		t.Fatalf("a write that landed: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_old/landed", testToken, "", `{"text":"hello"}`); w.Code != http.StatusConflict || strings.Contains(w.Body.String(), "landed") {
+		t.Fatalf("a check in an ended hold: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, testServer(t, Options{}), http.MethodPost, "/panel/api/send/clipboard-hold/clh_one/landed", testToken, "", `{"text":"hello"}`); w.Code != http.StatusNotFound {
+		t.Fatalf("a Link without Send: %d", w.Code)
+	}
+}
+
 func TestAPIUnknownPathIs404(t *testing.T) {
 	srv := testServer(t, Options{})
 	if w := do(t, srv, http.MethodGet, "/panel/api/nope", testToken, "", ""); w.Code != http.StatusNotFound {
@@ -407,6 +505,26 @@ func TestTransferSwitchesStartOffAndCanBeTurnedOn(t *testing.T) {
 	}
 	if st := state(); !st.Clipboard || !st.AutoAccept {
 		t.Fatalf("the switches did not turn on: clipboard=%v auto_accept=%v", st.Clipboard, st.AutoAccept)
+	}
+}
+
+type uncheckedClipboard struct{}
+
+func (uncheckedClipboard) Error() string   { return "Link cannot read this computer's clipboard" }
+func (uncheckedClipboard) Unchecked() bool { return true }
+
+// When Link cannot look at this clipboard at all, landed says "checked": false (so the window saves the text as a
+// file), not a 409 that leaves the item waiting forever, and never "landed": true.
+func TestClipboardWriteLinkCannotCheckIsUnchecked(t *testing.T) {
+	srv := testServer(t, Options{
+		SendClipboardLanded: func(id, text string) (bool, error) { return false, fmt.Errorf("checking: %w", uncheckedClipboard{}) },
+	})
+	w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one/landed", testToken, "", `{"text":"hello"}`)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"checked":false`) || !strings.Contains(w.Body.String(), `"landed":false`) {
+		t.Fatalf("a write Link cannot check: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one/landed", "", "", `{"text":"hello"}`); w.Code != http.StatusForbidden {
+		t.Fatalf("without the token: %d", w.Code)
 	}
 }
 

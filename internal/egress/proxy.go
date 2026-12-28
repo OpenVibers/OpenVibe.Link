@@ -72,6 +72,8 @@ type Endpoint struct {
 	Budget *Budget
 	Dial   DialFunc
 	Pause  func() bool
+	// Activity (may be nil) counts what this exit carried and refused, for `openvibe-link status`.
+	Activity *Activity
 }
 
 func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -85,16 +87,19 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// and nothing on either machine said why). The session id only; never the credential.
 	if err != nil {
 		slog.Warn("browsing through this computer refused: OpenVibe did not confirm the session", "session", session, "err", err)
+		e.Activity.Refused(RefusedNotConfirmed)
 		http.Error(w, "refused", 403)
 		return
 	}
 	if e.Pause() {
 		slog.Warn("browsing through this computer refused: paused (on battery or a metered connection)", "session", session)
+		e.Activity.Refused(RefusedPaused)
 		http.Error(w, "refused", 403)
 		return
 	}
 	if e.Budget.Reserve(0, grant.Cap) != nil {
 		slog.Warn("browsing through this computer refused: the month's limit is used", "session", session)
+		e.Activity.Refused(RefusedLimit)
 		http.Error(w, "refused", 403)
 		return
 	}
@@ -186,13 +191,19 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer upstream.Close()
 	go func() { <-ctx.Done(); _ = upstream.Close() }()
 	_ = conn.SetReadDeadline(time.Time{})
-	copyBudget := func(dst net.Conn, src io.Reader) {
+	copyBudget := func(dst net.Conn, src io.Reader, answered func()) {
 		buf := make([]byte, 32<<10)
 		for {
 			n, err := src.Read(buf)
 			if n > 0 {
 				if e.Budget.Reserve(int64(n), currentCap.Load()) != nil {
 					return
+				}
+				if answered != nil {
+					// The site answered through this computer: count it before its bytes go back, so the desk can
+					// never have the page while `status` does not count it yet.
+					answered()
+					answered = nil
 				}
 				if _, werr := dst.Write(buf[:n]); werr != nil {
 					return
@@ -204,8 +215,8 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	done := make(chan struct{}, 1)
-	go func() { copyBudget(upstream, br); _ = upstream.Close(); _ = conn.Close(); done <- struct{}{} }()
-	copyBudget(conn, upstream)
+	go func() { copyBudget(upstream, br, nil); _ = upstream.Close(); _ = conn.Close(); done <- struct{}{} }()
+	copyBudget(conn, upstream, e.Activity.Carried)
 	_ = conn.Close()
 	_ = upstream.Close()
 	<-done
@@ -233,6 +244,7 @@ func (e *Endpoint) http(ctx context.Context, c net.Conn, br *bufio.Reader, sessi
 	}
 	upstream, err := dial(ctx, address)
 	if err != nil {
+		e.Activity.Refused(RefusedSite)
 		_, _ = io.WriteString(c, "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
 		return nil, br, err
 	}
@@ -342,6 +354,7 @@ func (e *Endpoint) socks(ctx context.Context, c net.Conn, br *bufio.Reader, sess
 	}
 	up, err := dial(ctx, net.JoinHostPort(host, strconv.Itoa(int(binary.BigEndian.Uint16(head)))))
 	if err != nil {
+		e.Activity.Refused(RefusedSite)
 		_, _ = c.Write([]byte{5, 2, 0, 1, 0, 0, 0, 0, 0, 0})
 		return nil, err
 	}
@@ -430,6 +443,9 @@ func statusOf(resp *http.Response) int {
 type planHolder struct {
 	mu   sync.Mutex
 	plan Plan
+	// unbound is a warm browser's bridge before a lease took it (LateBridge): it serves nothing and dials nothing
+	// until bind gives it the one plan it will carry.
+	unbound bool
 	// closed is set while the desk refuses or cannot be reached: no direct path of any kind (an
 	// excluded site, a direct route or main mode, the "use OpenVibe's address" fallback) is used
 	// until a plan Desk accepts arrives again. Link routes stay: the exit re-checks each of them
@@ -507,10 +523,21 @@ func stillServed(p Plan, closed bool, t tunnel) bool {
 	return false
 }
 
-func (h *planHolder) get() (Plan, bool) {
+func (h *planHolder) get() (Plan, bool, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.plan, h.closed
+	return h.plan, h.closed, h.unbound
+}
+
+// bind gives an unbound (warm) bridge its lease's plan, once: a second bind, for another lease, is refused.
+func (h *planHolder) bind(p Plan) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.unbound {
+		return errors.New("this desk's browsing plan is already bound")
+	}
+	h.plan, h.unbound = p, false
+	return nil
 }
 
 // track registers an open connection, checked against the plan held now rather than the one it
@@ -603,13 +630,48 @@ func bridgeWithTicks(ctx context.Context, listener net.Listener, p Plan, refresh
 	return bridge(ctx, listener, holder, testDial...)
 }
 
+// LateBridge is a warm browser's bridge (a desk host keeps one started before any lease): until bind gives
+// it the plan of the one cloud desk that took it, it refuses every request and dials nothing, neither the relay nor a
+// site. bind takes one plan, once: a second, for another lease, is refused, so two leases never share it.
+func LateBridge(ctx context.Context, listener net.Listener, testDial ...DialFunc) (*http.Server, func(Plan) error) {
+	holder := &planHolder{unbound: true}
+	return bridge(ctx, listener, holder, testDial...), holder.bind
+}
+
+// LateBridgeWithRefresh is LateBridge whose bound desk then follows its plan as a cold desk's BridgeWithRefresh
+// does: once bind(desk, plan) took the lease, refresh(desk) is asked every five seconds, so a removed, reassigned or
+// excluded route reaches a warm browser too. Nothing is asked before the bind.
+func LateBridgeWithRefresh(ctx context.Context, listener net.Listener, refresh func(desk string) (Plan, error), testDial ...DialFunc) (*http.Server, func(string, Plan) error) {
+	return lateBridgeWithTicks(ctx, listener, refresh, func() <-chan time.Time {
+		ticker := time.NewTicker(5 * time.Second)
+		go func() { <-ctx.Done(); ticker.Stop() }()
+		return ticker.C
+	}, testDial...)
+}
+
+func lateBridgeWithTicks(ctx context.Context, listener net.Listener, refresh func(desk string) (Plan, error), ticks func() <-chan time.Time, testDial ...DialFunc) (*http.Server, func(string, Plan) error) {
+	holder := &planHolder{unbound: true}
+	bind := func(desk string, p Plan) error {
+		if err := holder.bind(p); err != nil {
+			return err
+		}
+		go holder.refreshEvery(ctx, func() (Plan, error) { return refresh(desk) }, ticks())
+		return nil
+	}
+	return bridge(ctx, listener, holder, testDial...), bind
+}
+
 func bridge(ctx context.Context, listener net.Listener, holder *planHolder, testDial ...DialFunc) *http.Server {
 	directDial := PublicDial
 	if len(testDial) > 0 && testDial[0] != nil {
 		directDial = testDial[0]
 	}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		p, closed := holder.get()
+		p, closed, unbound := holder.get()
+		if unbound {
+			http.Error(w, "This desk is not taken yet.", 503)
+			return
+		}
 		var remote net.Conn
 		host := r.URL.Hostname()
 		if r.Method == "CONNECT" {

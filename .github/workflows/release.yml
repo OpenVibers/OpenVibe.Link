@@ -28,7 +28,7 @@ jobs:
           for p in sdk dryrun adeept_adr036 cozmo relay ros2 computer voice; do python -m pytest -q plugins/$p/tests; done
       # The packages are built on every tag, and CI already built them on the PR that made this commit: rpm is the
       # only tool Ubuntu does not ship.
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq rpm gcc-aarch64-linux-gnu g++-aarch64-linux-gnu nasm
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq rpm rpm2cpio cpio gcc-aarch64-linux-gnu g++-aarch64-linux-gnu nasm
       - run: rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
       - run: OV_DESK_REQUIRED=1 scripts/dist.sh "${GITHUB_REF_NAME}"
       # Every release must carry the installer OpenVibe.Bot's GET /install route and BOT_INSTALLER_SOURCE_URL are
@@ -51,6 +51,9 @@ jobs:
             dist/ov-desk-linux-amd64 dist/ov-desk-linux-arm64; do
             test -s "$f" || { echo "missing $f"; exit 1; }
           done
+      # Plan 54: what install.sh downloads on each platform (armv7 too), checksummed and for that OS and CPU, the same
+      # program in every package and tarball, and this tag's version from the one built for this runner.
+      - run: OV_DESK_REQUIRED=1 sh scripts/check-release-assets.sh dist "${GITHUB_REF_NAME}"
       # Task CL (12-17; the owner): free keyless release signing, no paid certificates. Every artifact in dist/
       # gets a Sigstore bundle (.sigstore.json), an SPDX JSON SBOM (.spdx.json) and GitHub build provenance;
       # they are published beside SHA256SUMS by the same release upload.

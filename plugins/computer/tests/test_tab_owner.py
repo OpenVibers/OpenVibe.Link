@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 sys.path.insert(0, HERE)
 
 from openvibe_computer import Computer  # noqa: E402
-from openvibe_computer.browser import SUMMARY_JS, TAB_HANDLE, Browser, BrowserError  # noqa: E402
+from openvibe_computer.browser import SIGNIN_JS, SUMMARY_JS, TAB_HANDLE, Browser, BrowserError  # noqa: E402
 from openvibe_plugin import Runtime  # noqa: E402
 from test_browser import PUBLIC, FakeBrowser  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
@@ -43,8 +43,10 @@ class Chrome:
         self.focus = {}            # session -> True / False (missing: the page will not say)
         self.closed = set()        # sessions whose page closed
         self.on_click = {}         # session -> called when a click lands there
+        self.states = {}           # session -> what its page says of a click or fill target (missing: done)
         self.on_frame_tree = None
         self.after = {}            # method -> called once, after the browser answered it
+        self.signin = {}           # session -> what the sign-in check (plan 315) says there (missing: 'ok')
 
     def browser(self):
         b = Browser("chromium", "/nonexistent")
@@ -73,11 +75,15 @@ class Chrome:
                 if expression == "document.hasFocus()":
                     focus = self.focus.get(sid)
                     return {"result": {"value": focus} if focus is not None else {"type": "undefined"}}
+                if expression.startswith(SIGNIN_JS.split("%s")[0]):   # asked in its isolated world, answered as Chrome does
+                    return {"result": {"type": "string", "value": self.signin.get(sid, "ok")}}
                 if "ov-click" in expression:
                     self.on_click.pop(sid, lambda: None)()
                 if expression == SUMMARY_JS:   # each page says which it is
                     return {"result": {"value": {"url": "https://example.org/" + sid, "title": sid, "text": "",
                                                  "links": [], "elements": []}}}
+                if "state: 'done'" in expression:   # CLICK_JS and FOCUS_JS answer with the state (plan item 23)
+                    return {"result": {"value": {"state": self.states.get(sid, "done")}}}
                 return {"result": {"value": {"ok": True} if "location.origin" in expression else True}}
             if method == "Page.getFrameTree":
                 if self.on_frame_tree:
@@ -233,6 +239,42 @@ class BoundCommandTest(unittest.TestCase):
         sessions = {s for m, s, p in chrome.sent if m in ("Page.getFrameTree", "Page.createIsolatedWorld")
                     or (m == "Runtime.evaluate" and "location.origin" in p["expression"])}
         self.assertEqual(sessions, {"S-T5"}, "origin check, world and fill all on the page it checked")
+
+    def test_the_sign_in_check_and_the_words_go_to_the_tab_the_command_acts_on(self):
+        # Plan 315 on the tab rule: a sign-in popup opens while the check runs and another caller (a desk's live view)
+        # follows it, its focus in a password field. The check, the focus and the words all go to the tab the command
+        # acts on (_mark), never to the popup, checked or not.
+        for act in (lambda b: b.fill("#name", "words"), lambda b: b.insert("words"), lambda b: b.keys("a"),
+                    lambda b: b.press("Space")):
+            chrome = Chrome(self)
+            b = chrome.browser()
+            chrome.signin["S-T6"] = "signin"
+            chrome.on_frame_tree = lambda: (b.tab_events.append(created("T6", opener="T5")), b._follow())
+            act(b)
+            self.assertEqual(b.session, "S-T6", "the popup came to the front meanwhile")
+            checked = {s for m, s, p in chrome.sent if m in ("Page.getFrameTree", "Page.createIsolatedWorld")
+                       or (m == "Runtime.evaluate" and p["expression"].startswith(SIGNIN_JS.split("%s")[0]))}
+            typed = {s for m, s, p in chrome.sent if m in ("Input.insertText", "Input.dispatchKeyEvent")}
+            self.assertEqual((checked, typed), ({"S-T5"}, {"S-T5"}))
+        # A command bound to its tab: the popup in front before it acts refuses it (not_ready) before any check or key.
+        chrome = Chrome(self)
+        b = chrome.browser()
+        b.begin_command(b.tab_receipt()["front"]["id"])
+        b.tab_events = [created("T6", opener="T5")]
+        b._follow()
+        with self.assertRaises(BrowserError) as e:
+            b.fill("#name", "words")
+        b.end_command()
+        self.assertEqual(e.exception.code, "not_ready")
+        self.assertEqual([m for m, s, p in chrome.sent if m in ("Page.getFrameTree", "Input.insertText")], [])
+        # The tab acted on is a sign-in: refused there, nothing typed anywhere.
+        chrome = Chrome(self)
+        b = chrome.browser()
+        chrome.signin["S-T5"] = "signin"
+        with self.assertRaises(BrowserError) as e:
+            b.insert("words")
+        self.assertEqual(e.exception.code, "not_allowed")
+        self.assertEqual(chrome.to("Input.insertText"), [])
 
     def test_a_blind_fill_for_a_named_tab_is_refused_once_another_is_in_front(self):
         b, chrome = self.b, self.chrome
@@ -434,6 +476,24 @@ class SettleTest(unittest.TestCase):
         b._settle = lambda *a: settled.append(a)
         click(b)
         self.assertEqual(settled, [(2.0, "S-T5")], "the click settles on the tab it clicked")
+
+    def test_a_refused_click_or_fill_is_checked_on_the_bound_tab_and_nothing_follows(self):
+        # Plan item 23 on plan item 22's binding: the target is checked in the acted-on tab's own page, and a refusal
+        # there neither settles nor types.
+        chrome = Chrome(self)
+        b = chrome.browser()
+        settled = []
+        b._settle = lambda *a: settled.append(a)
+        chrome.states["S-T5"] = "covered"
+        with self.assertRaises(BrowserError) as e:
+            click(b)
+        self.assertEqual((e.exception.code, str(e.exception).split(":")[0]), ("bad_value", "covered"))
+        self.assertEqual((chrome.clicks(), settled), (["S-T5"], []), "checked on its own tab; nothing settled")
+        chrome.states["S-T5"] = "not_focused"
+        with self.assertRaises(BrowserError) as e:
+            b.fill("#ov-click", "typed words")
+        self.assertTrue(str(e.exception).startswith("not_focused: #ov-click "), str(e.exception))
+        self.assertEqual(chrome.to("Input.insertText"), [], "nothing was typed")
 
 
 class ResultTest(unittest.TestCase):

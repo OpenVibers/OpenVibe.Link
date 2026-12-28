@@ -17,9 +17,42 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 sys.path.insert(0, HERE)
 
 from openvibe_computer import Computer  # noqa: E402
-from openvibe_computer.browser import Browser, BrowserError, find_binary, find_headless_shell, is_headless_shell  # noqa: E402
+from openvibe_computer.browser import (FOCUS_JS, Browser, BrowserError, find_binary, find_headless_shell,  # noqa: E402
+                                       is_headless_shell)
 from openvibe_plugin import Runtime  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
+
+
+class StartBudgetTest(unittest.TestCase):
+    def test_a_first_start_gives_its_first_page_the_cold_start_budget_and_a_popup_the_usual_time(self):
+        # CI, 12-26: on a cold runner the first page's Page.enable waits for its renderer, and was refused after the
+        # usual 15 s although createTarget had 90 s. The first page's attach shares the start's one deadline.
+        from openvibe_computer.browser import STARTUP_S
+        b = Browser("chromium", "/nonexistent")
+        b.page_size = (1000, 600)   # a browser desk: its page gets its size too
+        waits = []
+
+        def call(method, params=None, session=True, timeout_s=None, target_session=None):
+            waits.append((method, timeout_s))
+            if method == "Target.createTarget":
+                return {"targetId": "T%d" % len(waits)}
+            if method == "Target.attachToTarget":
+                return {"sessionId": "S-" + params["targetId"]}
+            return {}
+        b.call = call
+        b._spawn_and_attach_pipes = lambda: None
+        b._start()
+        first = {m: t for m, t in waits}
+        for method in ("Target.createTarget", "Target.attachToTarget", "Page.enable", "Runtime.enable",
+                       "Emulation.setDeviceMetricsOverride"):
+            self.assertGreater(first[method] or 0, b.timeout_s, method)
+            self.assertLessEqual(first[method], STARTUP_S, method)
+        del waits[:]
+        b._reserve("T9", "popup", b.target)
+        b._attach("T9")
+        self.assertEqual({m: t for m, t in waits}, dict.fromkeys(
+            ("Target.attachToTarget", "Page.enable", "Runtime.enable", "Emulation.setDeviceMetricsOverride")),
+            "a popup's page has the usual answer time")
 
 
 class BrowserRetirementTests(unittest.TestCase):
@@ -403,7 +436,7 @@ class BrowserKindTest(unittest.TestCase):
     def test_described_with_its_level(self):
         caps = self.boot("ask")[0]["capabilities"]
         self.assertEqual(caps["browser"], {"level": "ask", "browser": "chromium", "headless": True, "egress": "public",
-                                           "headless_shell": False})
+                                           "headless_shell": False, "profile_folder": "platform"})
         caps = self.boot("ask", allow_browser=False)[0]["capabilities"]
         self.assertNotIn("browser", caps)
 
@@ -556,6 +589,158 @@ class BlindFillCDPTest(unittest.TestCase):
         self.assertEqual(b.blind_fill("fr_01JAB2C3D4E5F6G7H8J9K0MNPQ","https://example.org","u","p"),{"outcome":"failed","reason":"origin_changed"})
 
 
+class SignInGuardTest(unittest.TestCase):
+    """Plan 315: the agent never types into a sign-in field. A check that fails or answers oddly refuses."""
+
+    def browser(self, answers):
+        # answers: what the check's script says ('ok', 'signin', ..., or an error), then fill's focus (True).
+        b = Browser.__new__(Browser)
+        b._need = b.start = b._follow = b._mark = lambda: None
+        b._before = lambda: {}   # main reads the page before it marks the tab it acts on; the check comes after the mark
+        b.used_at = 0
+        b.session = "page"
+        self.sent, self.evals = [], []
+
+        def call(method, params=None, **kw):
+            self.sent.append(method)
+            if method == "Runtime.evaluate":
+                self.evals.append((params["expression"][:40], {"context_id": params.get("contextId"), "by_value": params.get("returnByValue")}))
+                answer = answers.pop(0)
+                if isinstance(answer, Exception):
+                    raise answer
+                return {"result": {"type": "string", "value": answer} if isinstance(answer, str) else {"type": "object", "value": answer}}
+            return {"frameTree": {"frame": {"id": "top"}}, "executionContextId": 5}
+        b.call = call
+
+        def _eval(script, **kw):   # fill's focus, in the page's own world
+            self.evals.append((script[:40], kw))
+            return answers.pop(0)
+        b._eval = _eval
+        return b
+
+    def refused(self, fn):
+        with self.assertRaises(BrowserError) as caught:
+            fn()
+        self.assertEqual(caught.exception.code, "not_allowed")
+        self.assertNotIn("Input.insertText", self.sent, "nothing was typed")
+        return caught.exception.message
+
+    def test_a_failed_or_odd_check_refuses(self):
+        for answer in (BrowserError("bad_value", "the browser refused the page script"), None, "maybe", {"ok": True}):
+            b = self.browser([answer])
+            self.assertIn("cannot check", self.refused(lambda: b.insert("words")), answer)
+        b = self.browser(["ok"])
+        b.call = lambda method, params=None, **kw: self.sent.append(method) or {}
+        self.assertIn("cannot check", self.refused(lambda: b.insert("words")), "no frame or no isolated world")
+
+    def test_fill_asks_before_focusing_and_again_right_before_typing(self):
+        b = self.browser(["signin"])
+        self.assertIn("sign-in field", self.refused(lambda: b.fill("#pw", "words")))
+        self.assertEqual(len(self.evals), 1, "the field is never focused or cleared")
+        self.assertEqual(self.evals[0][1], {"context_id": 5, "by_value": False}, "asked in an isolated world")
+        # The field passes, then the focus moves to a password field: refused right before the words go.
+        done = {"state": "done"}   # FOCUS_JS's answer (plan item 23): the field took the focus and was cleared
+        b = self.browser(["ok", done, "signin"])
+        self.refused(lambda: b.fill("#name", "words"))
+        b = self.browser(["ok", done, "ok"])
+        self.assertTrue(b.fill("#name", "words")["done"])
+        self.assertEqual(self.sent.count("Input.insertText"), 1)
+
+    def test_fill_never_clears_a_field_that_became_a_sign_in(self):
+        # The page puts a sign-in field where fill's field was, after fill's first check and before its focus step: the
+        # focus step asks again itself, before it focuses and before it clears, so a person's typed password stays.
+        b = self.browser(["ok", {"state": "signin"}])
+        self.assertIn("nothing was cleared", self.refused(lambda: b.fill("#name", "words")))
+        self.assertLess(FOCUS_JS.index("if (verdict(el) !== 'ok') return { state: 'signin' };"), FOCUS_JS.index("el.focus()"))
+        self.assertLess(FOCUS_JS.index("if (signin(field)) return { state: 'signin' };"), FOCUS_JS.index("field.value = ''"),
+                        "the field the focus went to is asked right before it is cleared, in the same page step")
+
+    def test_keys_that_type_words_are_checked_and_others_are_not(self):
+        b = self.browser(["signin"])
+        b._before = lambda: {}
+        self.refused(lambda: b.press("Space"))
+        self.assertNotIn("Input.dispatchKeyEvent", self.sent)
+        self.refused(lambda: self.browser(["signin"]).keys("a"))
+        self.assertNotIn("Input.dispatchKeyEvent", self.sent, "no key went down, not even a modifier")
+        self.refused(lambda: self.browser(["signin"]).keys("shift+a"))
+        self.assertNotIn("Input.dispatchKeyEvent", self.sent)
+        for chord in ("ctrl+v", "cmd+v", "ctrl+shift+v", "shift+Insert"):   # pasting what the agent cut elsewhere
+            self.sent.clear()
+            self.refused(lambda: self.browser(["signin"]).keys(chord))
+            self.assertNotIn("Input.dispatchKeyEvent", self.sent, chord)
+        for chord in ("Return", "Tab", "BackSpace", "ctrl+a", "ctrl+c", "ctrl+Insert"):
+            b = self.browser([])
+            b._before, b._settle, b._receipt_only = (lambda: {}), (lambda *a: None), (lambda before: {"done": True})
+            b.keys(chord)
+            self.assertEqual(self.evals, [], chord + " types no words")
+
+    def test_a_closed_shadow_root_in_a_div_or_the_body_refuses(self):
+        # The focus is on a div (or the body): a closed shadow root in it, which no script can see, takes the words
+        # (a password field in it). The browser is asked; a plain div or body (Space scrolls the page) still types.
+        for roots, typed in (([{"shadowRootType": "closed"}], False), ([{"shadowRootType": "open"}], False),
+                             ([], True), ([{"shadowRootType": "user-agent"}], True), (None, True)):
+            b = self.browser([])
+            described = []
+
+            def call(method, params=None, _roots=roots, **kw):
+                self.sent.append(method)
+                if method == "Runtime.evaluate":
+                    return {"result": {"type": "object", "subtype": "node", "objectId": "div-1"}}
+                if method == "DOM.describeNode":
+                    described.append(params)
+                    return {"node": {"localName": "div"} if _roots is None else {"localName": "div", "shadowRoots": _roots}}
+                return {"frameTree": {"frame": {"id": "top"}}, "executionContextId": 5}
+            b.call = call
+            if typed:
+                self.assertEqual(b.insert("words"), {"done": True}, roots)
+                self.assertIn("Input.insertText", self.sent)
+            else:
+                self.assertIn("cannot check", self.refused(lambda: b.insert("words")), roots)
+            self.assertEqual(described, [{"objectId": "div-1", "depth": 0, "pierce": True}])
+        b = self.browser([])
+        b.call = lambda method, params=None, **kw: self.sent.append(method) or (
+            {"result": {"type": "object", "subtype": "node", "objectId": "div-1"}} if method == "Runtime.evaluate" else
+            (_ for _ in ()).throw(BrowserError("bad_value", "DOM.describeNode: refused")) if method == "DOM.describeNode" else
+            {"frameTree": {"frame": {"id": "top"}}, "executionContextId": 5})
+        self.assertIn("cannot check", self.refused(lambda: b.insert("words")), "a failed describe is no 'ok'")
+
+    def test_the_words_go_to_the_page_that_was_checked(self):
+        # A look at a browser desk (a frame, a screenshot) runs beside its type and follows a popup that just opened
+        # (a sign-in window, focus in its password field): the page in front changes between the check and the typing.
+        # The words and keys go to the page that was checked, never unchecked to the popup. Through the real call().
+        for act in (lambda b: b.insert("words"), lambda b: b.keys("a"), lambda b: b.press("Space"),
+                    lambda b: b.fill("#name", "words")):
+            b = Browser("chromium", "/nonexistent", timeout_s=5)
+            b.session, b.start, b._follow = "S-page", (lambda: None), (lambda: None)
+            b.proc = mock.Mock(poll=mock.Mock(return_value=None))
+            b._before, b._settle = (lambda: {}), (lambda *a: None)
+            b._receipt_only = b._with_receipt = lambda before: {"done": True}
+            sent = []
+
+            class Pipe:
+                def write(self, raw):
+                    msg = json.loads(raw.rstrip(b"\0"))
+                    sent.append((msg["method"], msg.get("sessionId")))
+                    result = {"frameTree": {"frame": {"id": "top"}}, "executionContextId": 5}
+                    if msg["method"] == "Runtime.evaluate":
+                        expression = msg["params"]["expression"]
+                        result = {"result": {"type": "object", "value": {"state": "done"}} if "focus()" in expression else {"type": "string", "value": "ok"}}
+                        if "activeElement" in expression and "(null)" in expression:
+                            b.session = "S-popup"   # what a concurrent _follow does when the popup comes to the front
+                    with b.mu:
+                        slot = b.waiting[msg["id"]]
+                    slot[1] = {"id": msg["id"], "result": result}
+                    slot[0].set()
+
+                def flush(self):
+                    pass
+            b.out = Pipe()
+            act(b)
+            typed = [sid for method, sid in sent if method in ("Input.insertText", "Input.dispatchKeyEvent")]
+            self.assertTrue(typed)
+            self.assertEqual(set(typed), {"S-page"}, sent)
+
+
 class DownloadPolicyTest(unittest.TestCase):
     def test_the_download_behavior_sent_to_the_browser(self):
         # F4: below full the browser's own download policy is replaced with deny; at full only a desk's own folder is used.
@@ -591,6 +776,17 @@ class ReceiptTest(unittest.TestCase):
         self.assertEqual(len(long["appeared"][0]), 160)
 
 
+class RefusedTest(unittest.TestCase):
+    def test_a_covering_element_is_named_only_when_its_tag_and_role_are_plain(self):
+        from openvibe_computer.browser import refused
+        self.assertIsNone(refused({"state": "done"}, "#a", "clicked"))
+        self.assertEqual(refused(None, "#a", "clicked").message, "nothing on the page matches #a", "an odd answer is no match, never done")
+        self.assertEqual(refused({"state": "covered", "by": {"tag": "my-pop", "role": "dialog"}}, "#a", "clicked").message,
+                         "covered: #a is under another element (my-pop (dialog)): close that first; nothing was clicked")
+        odd = refused({"state": "covered", "by": {"tag": "div onclick=x", "role": "a\nb"}}, "#a", "clicked").message
+        self.assertEqual(odd, "covered: #a is under another element: close that first; nothing was clicked")
+
+
 class PageKeysTest(unittest.TestCase):
     """A browser desk's keys (Desks plan D2): xdotool's names, pressed on the page as the browser's own key events."""
 
@@ -602,6 +798,7 @@ class PageKeysTest(unittest.TestCase):
         b.start = lambda: None
         b._eval = lambda expression, **kw: {"url": "https://a/", "text": ""}
         b._settle = lambda *a: None
+        b._signin_guard = lambda selector=None, session=None: None   # its own tests: SignInGuardTest
         return b
 
     def pressed(self):
@@ -624,6 +821,13 @@ class PageKeysTest(unittest.TestCase):
         for bad in ("hyper+a", "Menu"):
             with self.assertRaises(BrowserError):
                 b.keys(bad)
+        # A modifier named twice would add its bit twice: alt+alt+w would hold ctrl, cmd+meta+a shift. Refused, nothing sent.
+        self.sent.clear()
+        for bad in ("alt+alt+w", "cmd+meta+a", "ctrl+control+a", "shift+shift+a"):
+            with self.assertRaises(BrowserError) as e:
+                b.keys(bad)
+            self.assertEqual(e.exception.code, "bad_value", bad)
+        self.assertEqual(self.sent, [], "nothing pressed")
 
     def test_a_call_to_a_page_that_closed_fails_at_once(self):
         # A popup that closes itself: Chrome on macOS never answers a call still waiting on its session, which hung the
@@ -689,6 +893,56 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 b"<input type='email' placeholder='Email'><input type='checkbox' checked><a href='/two'>Second page</a>"
                 b"<button style='display:none'>Hidden</button><div id='rows'></div>"
                 b"<script>document.getElementById('go').onclick = () => { document.getElementById('rows').insertAdjacentHTML('beforeend', '<p>Row added</p>'); document.querySelector('p').remove(); };</script>",
+        # Plan 315: sign-in fields, one behind a focus thief, in shadow roots and in frames, on a page whose script
+        # lies about input types (the check runs in an isolated world).
+        "/signin": b"<!doctype html><title>Sign in</title><input id=user name=user><input id=pw type=password value=kept>"
+                   b"<input id=shown autocomplete=current-password><input id=otp autocomplete=one-time-code>"
+                   b"<input id=thief onfocus=\"document.getElementById('pw').focus()\"><div id=host></div><my-field id=closed></my-field><div id=dhost></div>"
+                   # fill picks the first shown match (plan item 23): a hidden twin before a password with one name, and
+                   # a custom field whose open inside holds a password the person typed.
+                   b"<div style=display:none><input name=secret></div><input name=secret type=password value=kept2><pw-field id=cpw></pw-field>"
+                   b"<iframe id=same src=/pwframe></iframe><iframe id=other></iframe><script>"
+                   b"document.getElementById('host').attachShadow({mode: 'open'}).innerHTML = '<input id=inner type=password>';"
+                   b"customElements.define('pw-field', class extends HTMLElement { constructor() { super();"
+                   b" this.attachShadow({mode: 'open', delegatesFocus: true}).innerHTML = '<input type=password value=kept>'; } });"
+                   b"customElements.define('my-field', class extends HTMLElement { constructor() { super();"
+                   b" this.attachShadow({mode: 'closed', delegatesFocus: true}).innerHTML = '<input>'; } });"
+                   b"const dr = document.getElementById('dhost').attachShadow({mode: 'closed', delegatesFocus: true});"
+                   b"dr.innerHTML = '<input id=dpw type=password>'; dr.getElementById('dpw').oninput = (e) => { window.got = e.target.value; };"
+                   b"document.getElementById('other').src = 'http://localhost:' + location.port + '/two';"
+                   b"Object.defineProperty(HTMLInputElement.prototype, 'type', {get() { return 'text'; }});</script>",
+        "/pwframe": b"<!doctype html><title>Frame</title><input id=p type=password>",
+        # Plan 315: a textarea and an editable element marked or named for a code (not only an input), an ordinary
+        # textarea, and passwords a person left filled in, one with no label (a read named it by its value), on a page
+        # whose script lies about input types (read runs in the page's own world).
+        "/codes": b"<!doctype html><title>Codes</title><textarea id=code autocomplete=one-time-code>kept3</textarea>"
+                  b"<textarea id=named name=otp>kept4</textarea><div id=ce contenteditable=true aria-label='Verification code'></div>"
+                  b"<textarea id=note></textarea><input id=user value=me><input id=pw type=password value=hunter2>"
+                  b"<input id=tok autocomplete=one-time-code value=123456 aria-label=Code>"
+                  b"<script>Object.defineProperty(HTMLInputElement.prototype, 'type', {get() { return 'text'; }});</script>",
+        # Plan item 23: controls a person could not use. Every click that lands writes its button's id into #log.
+        "/blocked": b"<!doctype html><title>Blocked</title><p id=log></p>"
+                    b"<button id=off disabled>Pay</button><button id=aria aria-disabled=true>Send</button>"
+                    b"<fieldset disabled><input id=inset></fieldset>"
+                    b"<div style='position:relative'><button id=save>Save</button>"
+                    b"<div role=listbox style='position:absolute;inset:-20px;background:#fff'>Suggestion secret-word</div></div>"
+                    b"<a id=far href='https://elsewhere.invalid/' style='display:none'>Next</a><a id=near href='/two'>Next</a>"
+                    b"<input id=ro readonly value=kept><input id=box type=checkbox>"
+                    b"<input id=thief><input id=other><input id=ok>"
+                    b"<script>for (const b of document.querySelectorAll('button')) b.addEventListener('click', () => { log.textContent += b.id + ' '; });"
+                    b"thief.addEventListener('focus', () => other.focus());</script>",
+        # Controls a person can use that the first checks refused: a link that wraps onto a second line (the middle of
+        # its two boxes together is the paragraph's own words), a field whose first match is a closed menu's hidden
+        # copy, and a design system's custom field that hands its focus to an input inside it.
+        "/reachable": b"<!doctype html><title>Reachable</title><p id=log></p>"
+                      b"<p style='width:20ch;font:16px/20px monospace;margin:0'>aaaaaaaaaaaaaa <a id=wrap href='#w' "
+                      b"onclick=\"log.textContent += 'wrap '; return false\">Open next page</a> bbbbbbbbbb</p>"
+                      b"<div style='display:none'><input name=email id=mob></div><input name=email id=desk>"
+                      b"<my-field id=cf></my-field><my-field id=cfro ro></my-field>"
+                      b"<script>customElements.define('my-field', class extends HTMLElement { connectedCallback() {"
+                      b" const r = this.attachShadow({ mode: 'open', delegatesFocus: true });"
+                      b" r.innerHTML = this.hasAttribute('ro') ? '<input readonly value=kept>' : '<input>'; }"
+                      b" get inner() { return this.shadowRoot.querySelector('input').value; } });</script>",
     }
 
     def do_GET(self):
@@ -786,6 +1040,237 @@ class RealBrowserTest(unittest.TestCase):
         b.close()
         self.assertFalse(b.alive())
 
+    def test_the_agent_never_types_into_a_sign_in_field(self):
+        # Plan 315: sign-ins are the person's or the Companion's blind fill. fill, typing and keys that type words are
+        # refused on a sign-in field, and where the check cannot see; nothing is typed and a typed password stays.
+        # A server thread per request: the page's frames load from two sites at once, and /loading never answers.
+        loading = threading.Event()
+
+        class Frames(Handler):
+            def do_GET(self):
+                if self.path == "/loading":
+                    loading.wait()
+                    return
+                Handler.do_GET(self)
+        srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Frames)
+        srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(loading.set)
+        profile = __import__("tempfile").mkdtemp(prefix="ov-browser-")
+        self.addCleanup(lambda: shutil.rmtree(profile, ignore_errors=True))
+        b = Browser(self.binary(), profile, extra_args=["--no-sandbox"] if os.environ.get("CI") else [])
+        self.addCleanup(b.close)
+        b.open("http://127.0.0.1:%d/signin" % srv.server_address[1])
+
+        def refused(fn, words):
+            with self.assertRaises(BrowserError) as caught:
+                fn()
+            self.assertEqual(caught.exception.code, "not_allowed")
+            self.assertIn(words, caught.exception.message)
+        for selector in ("#pw", "#shown", "#otp", "input[name=secret]", "#cpw"):
+            refused(lambda: b.fill(selector, "typed"), "sign-in field")
+        refused(lambda: b.fill("#closed", "typed"), "cannot check")   # a custom field closed to script: before its focus
+        # The field check (plan item 23) refuses these first: the thief's field never keeps the focus, and a div whose
+        # closed shadow root holds a password takes no typed words. Nothing is typed either way.
+        for selector, state in (("#thief", "not_focused"), ("#dhost", "not_text")):
+            with self.assertRaises(BrowserError) as caught:
+                b.fill(selector, "typed")
+            self.assertEqual((caught.exception.code, caught.exception.message.split(":")[0]), ("bad_value", state))
+        b._eval("document.getElementById('user').focus()")
+        b.insert("cut")
+        b.keys("ctrl+a")
+        b.keys("ctrl+x")   # words the agent typed and cut elsewhere are not pasted into a password field either
+        b._eval("document.getElementById('pw').focus()")
+        refused(lambda: b.keys("ctrl+v"), "sign-in field")
+        refused(lambda: b.keys("shift+Insert"), "sign-in field")
+        values = "[...document.querySelectorAll('input')].map(e => e.value).join('|')"
+        self.assertEqual(b._eval(values), "|kept|||||kept2", "nothing typed, the passwords the person typed are kept")
+        self.assertEqual(b._eval("document.getElementById('cpw').shadowRoot.querySelector('input').value"), "kept",
+                         "a custom field's inner password is checked before fill clears it")
+        self.assertTrue(b.fill("#user", "me")["done"])
+        # A frame still loading the page it names (here from the other site, never answered): its empty first page is
+        # what script sees, the page it loads may be a sign-in, so it cannot be checked.
+        b._eval("document.body.insertAdjacentHTML('beforeend', '<iframe id=late src=\"http://localhost:' + location.port"
+                " + '/loading\"></iframe>')")
+        for focus, words in (("document.getElementById('late')", "cannot check"),
+                             ("document.getElementById('host').shadowRoot.getElementById('inner')", "sign-in field"),
+                             ("document.getElementById('same').contentDocument.getElementById('p')", "sign-in field"),
+                             ("document.getElementById('closed')", "cannot check"),
+                             ("document.getElementById('dhost')", "cannot check"),
+                             ("document.getElementById('other')", "cannot check")):
+            b._eval(focus + ".focus()")
+            refused(lambda: b.insert("typed"), words)
+            refused(lambda: b.keys("a"), words)
+            refused(lambda: b.press("Space"), words)
+            refused(lambda: b.keys("ctrl+v"), words)
+            refused(lambda: b.keys("shift+Insert"), words)
+        self.assertEqual(b._eval("document.getElementById('host').shadowRoot.getElementById('inner').value + "
+                                 "document.getElementById('same').contentDocument.getElementById('p').value"), "")
+        self.assertIsNone(b._eval("window.got"), "nothing reached the password in the div's closed shadow root")
+        b._eval("document.activeElement.blur()")
+        self.assertIsInstance(b.press("Space"), dict, "Space on the page (no field, no shadow root) still scrolls")
+        b._eval("document.getElementById('user').focus()")
+        b.insert("!")
+        b.keys("a")
+        self.assertEqual(b._eval("document.getElementById('user').value"), "me!a", "an ordinary field still types")
+
+    def test_fill_never_clears_a_field_the_page_turned_into_a_sign_in(self):
+        # The page turns fill's field into a password a person typed, after fill's first check and before its focus
+        # step (its script lies that every input is text): the focus step asks again, and the password stays.
+        b = self.codes_page()
+        check = b._signin_guard
+
+        def swapped(selector=None, **kw):
+            check(selector, **kw)
+            if selector == "#user":
+                b._eval("(() => { const u = document.getElementById('user'); u.setAttribute('type', 'password');"
+                        " u.value = 'typed-by-person'; })()")
+        b._signin_guard = swapped
+        with self.assertRaises(BrowserError) as caught:
+            b.fill("#user", "words")
+        self.assertEqual(caught.exception.code, "not_allowed")
+        self.assertEqual(b._eval("document.getElementById('user').value"), "typed-by-person", "not cleared, not typed")
+        b._signin_guard = check
+        b._eval("(() => { const u = document.getElementById('user'); u.setAttribute('type', 'text'); u.value = ''; })()")
+        self.assertTrue(b.fill("#user", "me")["done"])
+        self.assertEqual(b._eval("document.getElementById('user').value"), "me", "an ordinary field still fills")
+
+    def test_keys_from_the_keyboard_are_checked_on_every_page_of_the_browser(self):
+        # Plan 315 for xdotool or cliclick on a screen the browser shows on: the keys go to whichever page has the
+        # window's focus, so every page is asked, a tab opened from the keyboard (not one this agent drives) too.
+        b = self.codes_page()
+        b.signin_anywhere()   # the agent's page: no field has the focus
+        other = b.call("Target.createTarget", {"url": "about:blank"}, session=False)["targetId"]
+        self.assertNotIn(other, b.tabs, "a tab this agent does not drive")
+        sid = b.call("Target.attachToTarget", {"targetId": other, "flatten": True}, session=False)["sessionId"]
+        b.call("Runtime.evaluate", {"expression": "document.body.innerHTML = '<input id=p type=password>';"
+                                                  " document.getElementById('p').focus()"}, target_session=sid)
+        b.call("Target.detachFromTarget", {"sessionId": sid}, session=False)
+        with self.assertRaises(BrowserError) as caught:
+            b.signin_anywhere()
+        self.assertEqual(caught.exception.code, "not_allowed")
+        b._eval("document.getElementById('user').focus()")
+        with self.assertRaises(BrowserError):
+            b.signin_anywhere()   # the other tab still has its focus in the password
+        b.call("Target.closeTarget", {"targetId": other}, session=False)
+        b._eval("document.getElementById('pw').focus()")
+        with self.assertRaises(BrowserError):
+            b.signin_anywhere()   # and the agent's own page now
+        b._eval("document.getElementById('user').focus()")
+        b.signin_anywhere()
+
+    def codes_page(self):
+        """A real browser on /codes (plan 315) → that browser."""
+        srv = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        profile = __import__("tempfile").mkdtemp(prefix="ov-browser-")
+        self.addCleanup(lambda: shutil.rmtree(profile, ignore_errors=True))
+        b = Browser(self.binary(), profile, extra_args=["--no-sandbox"] if os.environ.get("CI") else [])
+        self.addCleanup(b.close)
+        b.open("http://127.0.0.1:%d/codes" % srv.server_address[1])
+        return b
+
+    def test_a_textarea_or_editable_field_marked_for_a_code_is_a_sign_in_field(self):
+        # Not only an input: a textarea marked one-time-code was focused, cleared and typed into.
+        b = self.codes_page()
+        for selector in ("#code", "#named", "#ce"):
+            with self.assertRaises(BrowserError) as caught:
+                b.fill(selector, "typed")
+            self.assertEqual(caught.exception.code, "not_allowed", selector)
+            self.assertIn("sign-in field", caught.exception.message, selector)
+            b._eval("document.querySelector(%r).focus()" % selector)
+            for act in (lambda: b.insert("typed"), lambda: b.keys("a")):
+                with self.assertRaises(BrowserError) as caught:
+                    act()
+                self.assertEqual(caught.exception.code, "not_allowed", selector)
+        self.assertEqual(b._eval("[code.value, named.value, ce.textContent].join('|')"), "kept3|kept4|",
+                         "the person's code is never cleared and nothing is typed")
+        self.assertTrue(b.fill("#note", "notes")["done"], "an ordinary textarea still types")
+        self.assertEqual(b._eval("note.value"), "notes")
+
+    def test_read_never_shows_what_a_sign_in_field_holds(self):
+        # A password a person left filled in: read listed its first 40 characters (value=), and with no label named the
+        # field by its value. The page's script says every input is text: the attribute still says password.
+        b = self.codes_page()
+        b.fill("#note", "notes")
+        page = b.summary()
+        shown = "\n".join(page["elements"]) + page["text"]
+        for secret in ("hunter2", "123456", "kept3", "kept4"):
+            self.assertNotIn(secret, shown, "read never shows what a sign-in field holds")
+        lines = {line.split(" ", 1)[1] for line in page["elements"]}
+        self.assertIn('textbox "" (sign-in)', lines, "a password with no label: no name from its value")
+        self.assertIn('textbox "Code" (sign-in)', lines)
+        self.assertIn('textbox "me" value="me"', lines, "an ordinary field still shows its value")
+        self.assertIn('textbox "notes" value="notes"', lines)
+
+    def test_a_click_or_fill_on_a_control_a_person_could_not_use_is_refused_by_name(self):
+        # Plan item 23: el.click() on a disabled or covered button and typing into a field that never took the focus
+        # used to answer done. Each is now refused with its state first, and nothing happens on the page.
+        srv = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        base = "http://127.0.0.1:%d" % srv.server_address[1]
+        profile = __import__("tempfile").mkdtemp(prefix="ov-browser-")
+        self.addCleanup(lambda: shutil.rmtree(profile, ignore_errors=True))
+        b = Browser(self.binary(), profile, extra_args=["--no-sandbox"] if os.environ.get("CI") else [])
+        self.addCleanup(b.close)
+        b.open(base + "/blocked")
+
+        def refusal(act):
+            with self.assertRaises(BrowserError) as e:
+                act()
+            self.assertEqual(e.exception.code, "bad_value")
+            return e.exception.message
+
+        self.assertEqual(refusal(lambda: b.click(selector="#off")), "disabled: #off is turned off (disabled) on the page; nothing was clicked")
+        self.assertTrue(refusal(lambda: b.click(text="Send")).startswith("disabled: 'Send' "), "aria-disabled counts")
+        covered = refusal(lambda: b.click(selector="#save"))
+        self.assertEqual(covered, "covered: #save is under another element (div (listbox)): close that first; nothing was clicked")
+        self.assertNotIn("secret-word", covered, "the covering element is named by tag and role, never its words")
+        self.assertEqual(b._eval("log.textContent"), "", "no refused click reached the page")
+        self.assertTrue(refusal(lambda: b.click(selector="#far")).startswith("hidden: #far "))
+        # A hidden twin is passed over for the shown match, and the origins check picks that same link.
+        self.assertEqual(b.click_href(text="Next"), base + "/two")
+        for selector, state in (("#inset", "disabled"), ("#ro", "read_only"), ("#box", "not_text"), ("#thief", "not_focused")):
+            self.assertTrue(refusal(lambda: b.fill(selector, "typed words")).startswith(state + ": " + selector + " "), selector)
+        self.assertEqual(b._eval("[ro.value, other.value, thief.value]"), ["kept", "", ""], "no refused fill typed anywhere")
+        self.assertEqual(b.fill("#ok", "typed words")["receipt"], {"outcome": "input_sent"})
+        self.assertEqual(b._eval("ok.value"), "typed words")
+        self.assertEqual(refusal(lambda: b.click(selector="#none")), "nothing on the page matches #none")
+        b._eval("document.querySelector('[role=listbox]').remove()")
+        b.click(selector="#save")
+        self.assertEqual(b._eval("log.textContent"), "save ", "once uncovered, the same click lands")
+        self.assertEqual(b.click(text="Next")["title"], "Two", "a text click follows the shown link")
+
+    def test_a_control_a_person_can_use_is_not_refused(self):
+        # The checks above must not refuse what a person can use: a wrapped link (two boxes; the middle of both is the
+        # paragraph), the shown one of two fields with one selector (the docs: the first shown match is the target, as
+        # for a click), and a custom field whose focus goes to its inner input (its inner field is what is checked).
+        srv = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        base = "http://127.0.0.1:%d" % srv.server_address[1]
+        profile = __import__("tempfile").mkdtemp(prefix="ov-browser-")
+        self.addCleanup(lambda: shutil.rmtree(profile, ignore_errors=True))
+        b = Browser(self.binary(), profile, extra_args=["--no-sandbox"] if os.environ.get("CI") else [])
+        self.addCleanup(b.close)
+        b.open(base + "/reachable")
+        self.assertEqual(b._eval("wrap.getClientRects().length"), 2, "the fixture's link wraps onto a second line")
+        b.click(selector="#wrap")
+        b.click(text="Open next page")
+        self.assertEqual(b._eval("log.textContent"), "wrap wrap ", "a wrapped link is clicked, by selector and by text")
+        self.assertEqual(b.fill("input[name=email]", "a@b.example")["receipt"], {"outcome": "input_sent"})
+        self.assertEqual(b._eval("[mob.value, desk.value]"), ["", "a@b.example"], "the shown field took the words")
+        self.assertEqual(b.fill("my-field#cf", "hello")["receipt"], {"outcome": "input_sent"})
+        self.assertEqual(b._eval("cf.inner"), "hello")
+        with self.assertRaises(BrowserError) as e:
+            b.fill("my-field#cfro", "typed words")
+        self.assertTrue(e.exception.message.startswith("read_only: my-field#cfro "), e.exception.message)
+        self.assertEqual(b._eval("[cfro.inner, cfro.childNodes.length]"), ["kept", 0], "nothing typed, nothing cleared")
+
     def test_a_page_check_draws_the_page_as_a_phone_and_a_desktop(self):
         # Plan §AD.25 (Design's eyes): one page at 390 and 1280 px, dark and light: what sticks out, small targets on a
         # phone, small text, native controls, pictures without alt, and a picture of each view.
@@ -870,7 +1355,7 @@ class RealBrowserTest(unittest.TestCase):
             n[0] += 1
             rt.dispatch({"op": "command", "id": "b%d" % n[0], "kind": kind, "value": dict(value, desk="desk-t"), "deadline_ms": 60000})
             cid = "b%d" % n[0]
-            r = out.wait_for(lambda m: m.get("id") == cid and m.get("op") in ("ack", "nack"), timeout=60)   # a first start is slow
+            r = out.wait_for(lambda m: m.get("id") == cid and m.get("op") in ("ack", "nack"), timeout=120)   # the browser gets STARTUP_S (90 s) for a first start
             self.assertEqual(r["op"], "ack", r)
             return r["data"]
         self.assertEqual(cmd("desk", {"action": "start", "kind": "browser", "width": 1000, "height": 600})["kind"], "browser")

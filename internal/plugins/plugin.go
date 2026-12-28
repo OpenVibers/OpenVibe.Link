@@ -18,6 +18,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"reflect"
 	"sync"
 	"time"
 
@@ -58,7 +59,7 @@ type Spec struct {
 	StrictTiming bool
 }
 
-// Describe is the plugin's first message.
+// Describe is the plugin's first message (and, with new capabilities only, any later describe it sends).
 type Describe struct {
 	Driver       string         `json:"driver"`
 	Version      string         `json:"version"`
@@ -85,6 +86,8 @@ const (
 	OutVideo     = "video"
 	OutFault     = "fault"
 	OutState     = "state"
+	// OutDescribe: the plugin described itself again and what it offers changed; status reports it.
+	OutDescribe = "describe"
 	// OutLocalStop: the driver latched the Link's local stop (its own stop button, a sensor it trusts). Only
 	// `openvibe-link resume` on the machine releases it.
 	OutLocalStop = "local_stop"
@@ -445,6 +448,12 @@ func (p *Plugin) HasCapability(name string) bool {
 // Tray tells the plugin whether the Link's tray shows its approvals, for the next ttlS seconds unless told again.
 func (p *Plugin) Tray(on bool, ttlS int) error {
 	return p.send(map[string]any{"op": "tray", "attached": on, "ttl_s": ttlS})
+}
+
+// Takeover tells the plugin that handles computer kinds that the person took over the agent's browser in Link's window
+// (taken), or gave it back. Only the Node sends it: no command from the network does.
+func (p *Plugin) Takeover(taken bool) error {
+	return p.send(map[string]any{"op": "takeover", "taken": taken})
 }
 
 // Command sends a command and waits for the plugin's ack or nack.
@@ -916,13 +925,31 @@ func (p *Plugin) readStdout(r io.Reader, described chan struct{}) {
 			var d Describe
 			b, _ := json.Marshal(m)
 			_ = json.Unmarshal(b, &d)
+			if gotDescribe {
+				// Described again (the SDK's describe_again: a model became ready or stopped): what the plugin offers
+				// now replaces what it offered, and status goes out at once, since status reports the last describe. A
+				// refresh never changes how the plugin is driven: its driver, version, timing and motion kinds stay
+				// those of this process's first describe. A new value, never an edit: Info hands out the pointer.
+				p.mu.Lock()
+				changed := p.desc == nil || !reflect.DeepEqual(p.desc.Capabilities, d.Capabilities)
+				if p.desc != nil {
+					first := *p.desc
+					first.Capabilities = d.Capabilities
+					d = first
+				}
+				p.desc = &d
+				p.mu.Unlock()
+				if changed {
+					p.log.Info("plugin described itself again", "driver", d.Driver)
+					p.emit(Output{Kind: OutDescribe}, true)
+				}
+				continue
+			}
 			p.mu.Lock()
 			p.desc = &d
 			p.mu.Unlock()
-			if !gotDescribe {
-				gotDescribe = true
-				close(described)
-			}
+			gotDescribe = true
+			close(described)
 			p.log.Info("plugin described", "driver", d.Driver, "version", d.Version)
 		case "ready":
 			// Ready again after a fault (the robot came back): the fault is over, so status stops reporting it.
