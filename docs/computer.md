@@ -892,11 +892,14 @@ curl -fsSL https://openvibe.link/install | sudo sh -s -- --network … --pairing
   `max_desks` is 2 or more, 0 everywhere else) started ahead, blank and unused, each in its own sandbox with a fresh
   profile, at 1280×800 and the default egress. A new browser desk takes one, resized to what it asked for; it is that
   desk's alone and ends with it, and the next one starts in the background a few seconds later. A warm browser counts
-  as a browser desk against `max_desks`, gives way at once to a desk that needs its room, does not start while the
-  machine has less than a desk's memory and 512 MB to spare, and shows in no list. It is renewed after an hour and after
-  a browser update; one that dies is replaced, after 5, 10, 20 … s (at most 10 minutes) if it keeps dying. Each browser
-  desk's start is in the log: `its browser was ready in … (warm …)` or `its browser started in … (cold)`. A browser's
-  first page that could not open is tried once more, a second later, before the command answers.
+  as a browser desk against `max_desks`, gives way to a desk that needs its room (it has ended, a starting one too,
+  before that desk starts), does not start while the machine has less than a desk's memory and 512 MB to spare, and
+  shows in no list. A cloud desk (its egress through the Network) never takes one: it starts its own browser, with its
+  egress, as before. One whose end cannot be confirmed still counts, and is ended again at the next poll or stop. It is
+  renewed after an hour and after a browser update; one that dies is replaced, after 5, 10, 20 … s (at most 10 minutes)
+  if it keeps dying. Each browser desk's start is in the log: `its browser was ready in … (warm …)` or `its browser
+  started in … (cold)`. A browser's first page that could not open is tried once more, a second later, before the
+  command answers.
 
 ### Lending whole desktops too (`--desktops`, Link v0.65.0)
 

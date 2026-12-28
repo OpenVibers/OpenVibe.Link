@@ -1768,7 +1768,10 @@ class Computer(Plugin):
                         if new_claim:
                             self.profile_writers[profile] = claim
                     # A browser desk on a desk host takes a warm browser when one is ready: it is this desk's alone.
-                    warm = self.warm.take() if not active and kind == "browser" and self._shared() else None
+                    # Never one whose start differs from what this desk's own would be (_warm_fits: a cloud desk's
+                    # egress through the Network is in its sandbox's argv, fixed when the browser was spawned).
+                    warm = (self.warm.take() if not active and kind == "browser" and self._shared() and self._warm_fits(name)
+                            else None)
                     try:
                         st = self.desks.start(name, width, height, kind)
                         if not active:
@@ -1960,14 +1963,22 @@ class Computer(Plugin):
             return b
 
     # ---- warm browsers on a desk host (warm.py) ----------------------------------------------------------------------
-    def _start_warm(self):
-        """One browser desk's browser, started ahead: its own sandbox, a fresh profile in it, the default size and egress."""
+    def _warm_fits(self, desk):
+        """Whether a warm browser (started for no desk in particular) is what desk `desk`'s own would be; a subclass
+        that starts some desks' browsers differently (link_egress.LinkComputer: cloud desks) says no for those."""
+        return True
+
+    def _start_warm(self, made=None):
+        """One browser desk's browser, started ahead: its own sandbox, a fresh profile in it, the default size and egress.
+        made(browser), before it waits for the start: a give-way or stop meanwhile ends it at once (warm.py)."""
         binary = self._browser_binary()
         if not binary:
             raise Fault("unsupported", "no browser on this machine")
         b = self.browser_factory(binary, SANDBOX_PROFILE, True, env=dict(self.env))
         b.download_dir, b.allow_downloads = SANDBOX_DOWNLOADS, False
         b.window = b.page_size = (1280, 800)
+        if made is not None:
+            made(b)
         try:
             b.page()
         except BaseException:
@@ -1998,7 +2009,8 @@ class Computer(Plugin):
 
     def _adopt_warm(self, name, warm, width, height, generation):
         """Make a taken warm browser desk `name`'s, at the size asked for; a stop since, or one that fails to resize,
-        ends it, and the desk's first command starts its own."""
+        ends it, and the desk's first command starts its own. One that is not handed to the desk is ended through the
+        pool (warm.py), never raising: one whose end cannot be confirmed stays there, counted, for the next stop."""
         b, took = warm
         t0 = time.monotonic()
         try:
@@ -2009,14 +2021,17 @@ class Computer(Plugin):
                 b.window = b.page_size = (width, height)
         except BrowserError as e:
             self.log("desk %s: the warm browser could not be resized (%s): it starts its own", name, e.message)
-            self._retire_browser(b)
+            self.warm._end([b])
             return
+        except BaseException:
+            self.warm._end([b])
+            raise
         with self.mu:
             fresh = generation == self.generation and name not in self.desk_browsers
             if fresh:
                 self.desk_browsers[name] = b
         if not fresh:
-            self._retire_browser(b)
+            self.warm._end([b])
             return
         self.log("desk %s: its browser was ready in %.1f s (warm; its own start took %.1f s)", name,
                  time.monotonic() - t0, took)

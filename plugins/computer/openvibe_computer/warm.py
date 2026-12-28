@@ -9,6 +9,10 @@ browser desk against max_desks (``cost``), gives way at once when a real desk ne
 started while the machine is short of memory (the plugin's ``room``), is renewed after RENEW_S and after a browser
 update (``stamp`` changed), and when it dies or fails to start the next try waits 5, 10, 20 … s, at most PAUSE_MAX_S.
 It is no desk: no list shows it and no command reaches it.
+
+Giving way and stopping end what they free before they return, the one still starting too (``start`` hands it over
+through ``made`` before it waits for the browser): a desk that needs the room never runs beside a browser that holds it.
+One that will not end is kept (``stuck``): it still counts, and the next tick, give-way and stop try it again.
 """
 
 import threading
@@ -38,7 +42,8 @@ def _spawn(fn):
 
 
 class WarmBrowsers:
-    """start() -> a started browser (raises when it cannot); stamp() -> the browser binary as it is now (renewed when it
+    """start(made) -> a started browser (raises when it cannot; made(browser) is called before it waits for the start, so
+    a give-way or stop can end it meanwhile); stamp() -> the browser binary as it is now (renewed when it
     changes); room() -> whether one more may start now (the plugin's max_desks and memory rules, this one counted)."""
 
     def __init__(self, start, stamp, room, log, clock=time.monotonic, spawn=_spawn):
@@ -49,13 +54,15 @@ class WarmBrowsers:
         self.ready = []           # [browser, started at, stamp, took s]
         self.starting = False
         self.cancel = False       # the one starting gave way or was stopped: it is ended when it comes up
+        self.pending = None       # the one starting, once made: a give-way or stop ends it at once
+        self.stuck = []           # ones whose end could not be confirmed: counted, and tried again
         self.fails = 0
         self.not_before = 0.0
 
     def cost(self):
-        """Browser desks' worth held here: the ready ones and the one starting."""
+        """Browser desks' worth held here: the ready ones, the one starting and any that would not end."""
         with self.mu:
-            return len(self.ready) + (1 if self.starting and not self.cancel else 0)
+            return len(self.ready) + len(self.stuck) + (1 if self.starting and not self.cancel else 0)
 
     def take(self):
         """A warm browser for one desk, as (browser, its cold start in s), or None: it is that desk's from now on."""
@@ -75,29 +82,38 @@ class WarmBrowsers:
         return got
 
     def give_way(self, units):
-        """Free up to `units` browser desks' worth at once, for a real desk."""
+        """Free up to `units` browser desks' worth for a real desk, ended before this returns: the desk that needs the
+        room starts only after they are gone (cost() then says what is still held)."""
         with self.mu:
-            freed = self.ready[:units]
-            del self.ready[:units]
-            if len(freed) < units and self.starting:
-                self.cancel = True
-        if freed:
-            self.log("%d warm browser(s) gave way to a desk", len(freed))
-            self.spawn(lambda: self._end([f[0] for f in freed]))
+            stuck, self.stuck = self.stuck, []
+        units -= self._end(stuck)   # ones that would not end before: what ends now is room
+        with self.mu:
+            freed = self.ready[:max(0, units)]
+            del self.ready[:len(freed)]
+            pending = None
+            if len(freed) < units and self.starting and not self.cancel:
+                self.cancel, pending = True, self.pending
+        ended = [f[0] for f in freed] + ([pending] if pending is not None else [])
+        if ended:
+            self.log("%d warm browser(s) gave way to a desk", len(ended))
+        self._end(ended)
 
     def stop_all(self):
-        """End every warm browser now (a stop, a change of config): the next tick starts new ones."""
+        """End every warm browser now (a stop, a change of config), the one starting too: the next tick starts new ones."""
         with self.mu:
             gone, self.ready = self.ready, []
+            stuck, self.stuck = self.stuck, []
+            pending = None
             if self.starting:
-                self.cancel = True
-        self._end([g[0] for g in gone])
+                self.cancel, pending = True, self.pending
+        self._end(stuck + [g[0] for g in gone] + ([pending] if pending is not None else []))
 
     def tick(self):
         """Called from the plugin's poll: renew old ones, replace dead ones, and start one when one is missing."""
         now, stamp = self.clock(), self.stamp()
-        drop, died = [], 0
+        died = 0
         with self.mu:
+            drop, self.stuck = self.stuck, []   # tried again; one that still will not end stays counted
             keep = []
             for item in self.ready:
                 b, born, was, _ = item
@@ -125,21 +141,32 @@ class WarmBrowsers:
             return
         self.spawn(lambda: self._run(stamp))
 
+    def _made(self, b):
+        """The browser being started, before it waits for its start: a give-way or stop since ends it now."""
+        with self.mu:
+            self.pending = b
+            cancelled = self.cancel
+        if cancelled:
+            self._end([b])
+
     def _run(self, stamp):
         t0 = self.clock()
         try:
-            b = self.start()
+            b = self.start(self._made)
         except Exception as e:   # noqa: BLE001 - whatever stopped it, the next try waits longer
             with self.mu:
-                self.starting = False
-                self._failed(self.clock())
+                cancelled, self.starting, self.cancel, self.pending = self.cancel, False, False, None
+                if not cancelled:   # ended on purpose (a give-way or stop) is no failure
+                    self._failed(self.clock())
                 pause = self.not_before - self.clock()
-            self.log("a warm browser did not start (%s): the next try in %d s", getattr(e, "message", e), pause)
+            if not cancelled:
+                self.log("a warm browser did not start (%s): the next try in %d s", getattr(e, "message", e), pause)
             return
         took = self.clock() - t0
         with self.mu:
             keep = not self.cancel and len(self.ready) < self.want
             self.starting = self.cancel = False
+            self.pending = None
             if keep:
                 self.ready.append([b, self.clock(), stamp, took])
         if keep:
@@ -152,8 +179,16 @@ class WarmBrowsers:
         self.not_before = now + min(PAUSE_MAX_S, PAUSE_S * 2 ** min(self.fails - 1, 10))
 
     def _end(self, browsers):
+        """End each, and say how many ended; one whose end cannot be confirmed is kept in stuck (counted, tried again),
+        never forgotten."""
+        ended = 0
         for b in browsers:
             try:
                 (getattr(b, "retire", None) or b.close)()
+                ended += 1
             except Exception as e:   # noqa: BLE001 - one that will not end must not keep the others
                 self.log("a warm browser did not end: %s", getattr(e, "message", e))
+                with self.mu:
+                    if not any(s is b for s in self.stuck):
+                        self.stuck.append(b)
+        return ended

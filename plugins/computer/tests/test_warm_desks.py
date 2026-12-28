@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 from openvibe_computer import SANDBOX_DOWNLOADS, SANDBOX_PROFILE, Computer  # noqa: E402
 from openvibe_computer import browser as browser_module  # noqa: E402
 from openvibe_computer.browser import Browser, BrowserError  # noqa: E402
+from openvibe_computer.link_egress import LinkComputer  # noqa: E402
 from openvibe_computer.warm import NEXT_S, RENEW_S, WarmBrowsers  # noqa: E402
 from openvibe_plugin import Runtime  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
@@ -32,11 +33,21 @@ class Page(FakePageBrowser):
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
         self.sizes, self.after_start, self.start_s = [], None, 0.0
+        self.sandbox = None    # the desk-sandbox argv it runs under (the plugin's, as _new_browser gives it)
+        self.spawned = None    # that argv as it was when the process started: later changes reach no process
+        self.wont_end = False  # its exit cannot be confirmed (Browser.close's "browser exit could not be confirmed")
 
     def _started(self):   # the real one starts on its first page or open, then runs its hook once
+        if self.spawned is None:
+            self.spawned = list(self.sandbox or [])
         hook, self.after_start = self.after_start, None
         if hook:
             hook()
+
+    def close(self, graceful=False):
+        if self.wont_end:
+            raise BrowserError("hardware", "browser exit could not be confirmed")
+        super().close(graceful)
 
     def page(self):
         super().page()
@@ -52,7 +63,7 @@ class Page(FakePageBrowser):
 
 
 class WarmDeskTest(unittest.TestCase):
-    def boot(self, free_mb=64000, **config):
+    def boot(self, free_mb=64000, cls=Computer, **config):
         self.out = Out()
         self.desk_dir = tempfile.mkdtemp(prefix="ov-desks-")
         self.addCleanup(lambda: shutil.rmtree(self.desk_dir, ignore_errors=True))
@@ -63,6 +74,7 @@ class WarmDeskTest(unittest.TestCase):
 
         def factory(binary, profile, headless, env=None):
             b = Page(binary, profile, headless, env)
+            b.sandbox = self.plugin._sandbox_argv(binary)
             self.made.append(b)
             return b
 
@@ -70,7 +82,7 @@ class WarmDeskTest(unittest.TestCase):
             d = FakeLent()
             self.lent.append(d)
             return d
-        self.plugin = Computer(env={"OPENVIBE_LINK_EXE": NODE}, platform="linux", which=lambda n: "/usr/bin/" + n,
+        self.plugin = cls(env={"OPENVIBE_LINK_EXE": NODE}, platform="linux", which=lambda n: "/usr/bin/" + n,
                                browser_factory=factory, sandbox_desktop_factory=lent,
                                resolve=lambda host: ["93.184.216.34"])
         self.plugin.log = lambda fmt, *a: self.logs.append(fmt % a)
@@ -143,6 +155,62 @@ class WarmDeskTest(unittest.TestCase):
         self.later()
         self.assertEqual(len(self.made), 2, "room again: the next one starts")
 
+    def test_a_cloud_desk_never_takes_a_warm_browser_its_egress_is_in_its_own_start(self):
+        # The live plugin is LinkComputer (__main__.py): a cloud desk's browser is spawned with --link-egress-desk, so it
+        # browses through the Network's plan and caps. A warm one was spawned without it and would browse directly.
+        self.boot(cls=LinkComputer, max_desks=4)
+        self.plugin.poll()
+        [w1] = self.made
+        cloud = "desk-s0123456789abcdef"
+        self.start(cloud)
+        self.assertNotIn(cloud, self.plugin.desk_browsers, "no warm browser handed to a cloud desk")
+        self.assertEqual(self.cmd("browser", {"action": "open", "url": "https://a.example/", "desk": cloud})["op"], "ack")
+        b = self.plugin.desk_browsers[cloud]
+        self.assertIsNot(b, w1)
+        self.assertEqual(b.spawned[b.spawned.index("--link-egress-desk"):][:2], ["--link-egress-desk", cloud],
+                         "its own browser, spawned with the Network's egress")
+        self.assertNotIn("--link-egress-desk", w1.spawned)
+        self.assertTrue(w1.alive() and self.plugin.warm.cost() == 1, "the warm one stays for a desk it fits")
+        self.start("desk-a")   # not a cloud desk: its browser starts as a warm one did
+        self.assertIs(self.plugin.desk_browsers["desk-a"], w1)
+
+    def test_what_gives_way_has_ended_before_the_desk_that_needs_its_room_starts(self):
+        self.boot(max_desks=2, desk_shared_kinds=["browser", "desktop"])
+        later = []
+        self.plugin.warm.spawn = later.append   # in the background, as on a host: run only when the test says
+        self.plugin.poll()
+        later.pop()()
+        [w1] = self.made
+        seen = []
+        real = FakeLent.start
+
+        def start(lent, width=1280, height=800):
+            seen.append([b.alive() for b in self.made])
+            return real(lent, width, height)
+        with mock.patch.object(FakeLent, "start", start):
+            self.start("desk-d", kind="desktop")
+            self.start("desk-e", kind="desktop")   # 2 + 2 of 4: only without the warm one
+        self.assertEqual(seen, [[True], [False]], "the warm browser had ended when the second desktop started")
+        self.assertEqual(later, [], "nothing left to end in the background")
+
+    def test_a_taken_warm_browser_that_will_not_end_stays_counted_and_is_ended_later(self):
+        self.boot(max_desks=4)
+        self.plugin.poll()
+        [w1] = self.made
+        w1.wont_end = True
+
+        def resize(width, height):
+            raise BrowserError("hardware", "the page did not answer")
+        w1.resize = resize
+        self.start("desk-a", width=1000, height=600)   # the desk starts; its first command starts its own browser
+        self.assertNotIn("desk-a", self.plugin.desk_browsers)
+        self.assertEqual(self.plugin.warm.stuck, [w1], "not forgotten: the next stop reaches it")
+        self.assertEqual(self.plugin.warm.cost(), 1, "it still holds its share of the machine")
+        w1.wont_end = False
+        self.plugin.warm.stop_all()
+        self.assertFalse(w1.alive())
+        self.assertEqual((self.plugin.warm.stuck, self.plugin.warm.cost()), ([], 0))
+
     def test_none_starts_while_the_machine_is_short_of_memory(self):
         self.boot(free_mb=1024, max_desks=4)   # a desk's 1024 MB and the machine's spare do not fit
         self.plugin.poll()
@@ -175,7 +243,7 @@ class WarmPoolTest(unittest.TestCase):
     def pool(self):
         self.now, self.stamp, self.logs, self.made, self.fail = [0.0], ["v1"], [], [], [False]
 
-        def start():
+        def start(made):
             if self.fail[0]:
                 raise BrowserError("hardware", "it did not start")
             b = Page("/usr/bin/chromium", SANDBOX_PROFILE, True)
@@ -201,6 +269,34 @@ class WarmPoolTest(unittest.TestCase):
         p.tick()
         self.assertFalse(b2.alive(), "a browser update renews it")
         self.assertEqual(len(self.made), 3)
+
+    def test_one_still_starting_ends_at_once_when_it_gives_way_and_is_no_failure(self):
+        p = self.pool()
+        seen = []
+
+        def start(made):
+            b = Page("/usr/bin/chromium", SANDBOX_PROFILE, True)
+            made(b)
+            self.assertEqual(p.cost(), 1, "the one starting is counted")
+            p.give_way(1)   # a desk needs its room while it is still starting (another thread, on a host)
+            seen.append((b.alive(), p.cost()))
+            raise BrowserError("not_ready", "this browser was stopped")   # what its start answers once it was closed
+        p.start = start
+        p.tick()
+        self.assertEqual(seen, [(False, 0)], "ended before give_way returned, and no longer counted")
+        self.assertEqual((p.starting, p.fails, p.not_before), (False, 0, 0.0), "ended on purpose: no pause")
+        stopped = []
+
+        def start_then_stop(made):
+            b = Page("/usr/bin/chromium", SANDBOX_PROFILE, True)
+            made(b)
+            p.stop_all()
+            stopped.append(b.alive())
+            return b   # its start came up all the same
+        p.start = start_then_stop
+        p.tick()
+        self.assertEqual(stopped, [False], "a stop while it starts ends it at once too")
+        self.assertEqual((p.starting, p.cost(), p.ready, p.stuck), (False, 0, [], []))
 
     def test_one_that_keeps_dying_is_replaced_with_growing_pauses(self):
         p = self.pool()
