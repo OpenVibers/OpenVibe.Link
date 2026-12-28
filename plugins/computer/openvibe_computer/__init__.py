@@ -107,6 +107,8 @@ Command kinds and their answers (the ack's ``data``):
   With ``desk_shared_kinds: ["browser", "desktop"]`` (Node v0.65, ``sandbox_desk.py``) it lends whole desktops too: a
   display, a window manager, a browser and a terminal, all inside the desk's own sandbox, driven by ``screen`` and
   ``input`` through a helper there (``desk_desktop_*`` limits); never the machine's own display.
+  ``desk_warm`` (Link v0.95, ``warm.py``; 0 to 2, 1 by default with browser desks lent and ``max_desks`` 2 or more)
+  browsers are kept started ahead, each in its own sandbox: a new browser desk takes one, for itself alone.
 * ``probe`` ``{"target", "timeout_s"?}`` → for ``http(s)://…`` one GET, no redirect followed: ``{status, content_type,
   etag, last_modified, body, truncated, ms}``; for ``tcp://host:port``: ``{open, ms, error?}``. Read-only, so it runs at
   every level, and only towards the machine's own network: every address the name resolves to must be private,
@@ -150,6 +152,7 @@ from .curtain import (Curtain, EnvPrintDetector, Hotkey, PasswordFieldDetector, 
                       _active_window, install_sigusr1)
 from .desk import DESK_NAME, MAX_DESKS_CAP, BrowserDesk, Desks, PrivateDesk, default_max_desks
 from .sandbox_desk import SandboxDesktop
+from .warm import SPARE_MB, WarmBrowsers, mem_available_mb
 from .egress import EgressProxy, not_public
 from .stream import PageScreencast, capture_kinds, desktop_capture
 from .files import Files, Handles
@@ -649,6 +652,10 @@ class Computer(Plugin):
         self.desk = desk or self.desk_factory()   # the desk named private (the first one, as before v0.9.0)
         self.desks = Desks(self.desk_factory, private=self.desk, max_desks=default_max_desks(),
                            browser_factory=lambda: BrowserDesk(clock=time.time, base_env=self.env))
+        # Browsers started ahead on a desk host for other people (desk_warm, Link v0.95): a new browser desk takes one.
+        self.warm = WarmBrowsers(start=self._start_warm, stamp=self._warm_stamp, room=self._warm_room,
+                                 log=lambda *a: self.log(*a))
+        self.desks.spare = self.warm
         self.allow_desk = True
         self.desk_browsers = {}    # desk name -> the agent's browser on that desk (its own profile, shown there)
         self.desk_used = {}        # desk name -> when a command last used it (clock), for desk_idle_s
@@ -777,6 +784,10 @@ class Computer(Plugin):
                                "pids": _int(config.get("desk_desktop_pids"), "desk_desktop_pids", 128, 8192, 1024)}
         # A desk host that lends desktops builds each one in a sandbox of its own: never the machine's own display.
         self.desks.factory = self.sandbox_desktop_factory if self._lends("desktop") else self.desk_factory
+        # Browser desks started ahead: 1 by default on a desk host that lends them and has room for two desks, never
+        # anywhere else. A lower number ends the extra ones at the next poll.
+        warm = _int(config.get("desk_warm"), "desk_warm", 0, 2, 1 if self.desks.max_desks >= 2 else 0)
+        self.warm.want = warm if self._lends("browser") and self.allow_desk and self.allow_browser else 0
 
     def _shared(self):
         return self.desk_isolation == "sandbox"
@@ -941,6 +952,7 @@ class Computer(Plugin):
         self._end_stream("stopped on the machine")
         self._stop_desk_stream("stopped on the machine")
         errors.extend(self._close_desk_browsers())
+        self.warm.stop_all()
         self._end_desk_programs()
         self.desks.stop_all()
         self.desk_frames.forget_all()   # every desk's next run is a new count, above every number handed out
@@ -1191,6 +1203,8 @@ class Computer(Plugin):
         if b is not None and b.alive() and b.used_at and time.monotonic() - b.used_at > self.browser_idle_s:
             self._close_browser()
         self._retire_kept_shots(idle=True)   # its idle time is up here too, not only by its own clock
+        if self.warm.want or self.warm.cost():
+            self.warm.tick()
         # A desk no command used for desk_idle_s is stopped: an agent that crashed or restarted mid-task never ran its
         # own stop, and a desk left running would hold its share of the machine and its browser's sessions.
         for name in self.desks.running_names():
@@ -1753,6 +1767,8 @@ class Computer(Plugin):
                         new_claim = bool(profile and profile not in self.profile_writers)
                         if new_claim:
                             self.profile_writers[profile] = claim
+                    # A browser desk on a desk host takes a warm browser when one is ready: it is this desk's alone.
+                    warm = self.warm.take() if not active and kind == "browser" and self._shared() else None
                     try:
                         st = self.desks.start(name, width, height, kind)
                         if not active:
@@ -1765,8 +1781,13 @@ class Computer(Plugin):
                             if new_claim:
                                 self.desk_profiles[name] = profile
                                 self.desk_restored.discard(name)
+                        if warm is not None:
+                            warm, taken = None, warm
+                            self._adopt_warm(name, taken, width, height, claim[1])
                         return dict(st, profile=profile) if profile else st
                     except BaseException:
+                        if warm is not None:
+                            self.warm._end([warm[0]])   # never kept for another desk; one that will not end is logged
                         if new_claim:
                             self._release_writer(profile, name)
                         raise
@@ -1929,7 +1950,76 @@ class Computer(Plugin):
             if page:
                 st = self.desks.status(desk)
                 b.window = b.page_size = (st.get("width") or 1280, st.get("height") or 800)
+                hook = getattr(b, "after_start", None)
+
+                def started(b=b, hook=hook):
+                    self.log("desk %s: its browser started in %.1f s (cold)", desk, getattr(b, "start_s", None) or 0.0)
+                    if hook:
+                        hook()
+                b.after_start = started
             return b
+
+    # ---- warm browsers on a desk host (warm.py) ----------------------------------------------------------------------
+    def _start_warm(self):
+        """One browser desk's browser, started ahead: its own sandbox, a fresh profile in it, the default size and egress."""
+        binary = self._browser_binary()
+        if not binary:
+            raise Fault("unsupported", "no browser on this machine")
+        b = self.browser_factory(binary, SANDBOX_PROFILE, True, env=dict(self.env))
+        b.download_dir, b.allow_downloads = SANDBOX_DOWNLOADS, False
+        b.window = b.page_size = (1280, 800)
+        try:
+            b.page()
+        except BaseException:
+            self._retire_browser(b)   # half started: its sandbox ends with it
+            raise
+        return b
+
+    def _warm_stamp(self):
+        """The browser as installed now: a warm one started from another (an update) is renewed."""
+        binary = self._browser_binary()
+        if not binary:
+            return None
+        real = os.path.realpath(self._headless_binary(binary, True))
+        try:
+            return real, os.stat(real).st_mtime_ns
+        except OSError:
+            return real, None
+
+    def _warm_room(self, meminfo="/proc/meminfo"):
+        """Whether one more warm browser may start now: no stop latched, memory for a desk and the machine's spare, and
+        room under max_desks with every running desk and warm browser (this one too) counted."""
+        if self.runtime is not None and self.runtime.estopped:
+            return False
+        free = mem_available_mb(meminfo)
+        if free is not None and free < self.desk_limits["memory_mb"] + SPARE_MB:
+            return False
+        return self.desks.used() + self.warm.cost() <= 2 * self.desks.max_desks
+
+    def _adopt_warm(self, name, warm, width, height, generation):
+        """Make a taken warm browser desk `name`'s, at the size asked for; a stop since, or one that fails to resize,
+        ends it, and the desk's first command starts its own."""
+        b, took = warm
+        t0 = time.monotonic()
+        try:
+            resize = getattr(b, "resize", None)
+            if resize is not None:
+                resize(width, height)
+            else:
+                b.window = b.page_size = (width, height)
+        except BrowserError as e:
+            self.log("desk %s: the warm browser could not be resized (%s): it starts its own", name, e.message)
+            self._retire_browser(b)
+            return
+        with self.mu:
+            fresh = generation == self.generation and name not in self.desk_browsers
+            if fresh:
+                self.desk_browsers[name] = b
+        if not fresh:
+            self._retire_browser(b)
+            return
+        self.log("desk %s: its browser was ready in %.1f s (warm; its own start took %.1f s)", name,
+                 time.monotonic() - t0, took)
 
     def _set_downloads(self, browser, desk=None):
         """Keep a running browser's download policy with the level: deny as soon as it is not full, and deny a desk

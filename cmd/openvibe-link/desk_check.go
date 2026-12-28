@@ -419,7 +419,7 @@ func computerConfigProblem(c map[string]any, level string) string {
 			return "copilot needs a person at the machine to accept each step: a desk host for other people has none"
 		}
 	}
-	if bad := number("desk_memory_mb", "desk_cpu_millis", "desk_disk_mb", "desk_pids"); bad != "" {
+	if bad := number("desk_memory_mb", "desk_cpu_millis", "desk_disk_mb", "desk_pids", "desk_warm"); bad != "" {
 		return bad
 	}
 	if !word("desk_egress", "public", "public", "none") {

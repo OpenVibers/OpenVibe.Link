@@ -887,6 +887,16 @@ curl -fsSL https://openvibe.link/install | sudo sh -s -- --network … --pairing
   under `/usr` or `/opt` (Google Chrome's .deb on amd64, Debian's Chromium on ARM; a snap cannot run sandboxed),
   nftables, iproute2 and IPv4 forwarding. The installer adds them, sizes `max_desks` to the machine (a desk may use
   1 GiB; a browser desk counts half) and keeps your own sizes on a second run.
+- **A browser kept warm** (`desk_warm`, v0.95.0). A browser's cold start in a fresh sandbox takes 3 to 16 s, and the
+  first page waited for it. The host keeps `desk_warm` browsers (0 to 2; 1 by default where it lends browser desks and
+  `max_desks` is 2 or more, 0 everywhere else) started ahead, blank and unused, each in its own sandbox with a fresh
+  profile, at 1280×800 and the default egress. A new browser desk takes one, resized to what it asked for; it is that
+  desk's alone and ends with it, and the next one starts in the background a few seconds later. A warm browser counts
+  as a browser desk against `max_desks`, gives way at once to a desk that needs its room, does not start while the
+  machine has less than a desk's memory and 512 MB to spare, and shows in no list. It is renewed after an hour and after
+  a browser update; one that dies is replaced, after 5, 10, 20 … s (at most 10 minutes) if it keeps dying. Each browser
+  desk's start is in the log: `its browser was ready in … (warm …)` or `its browser started in … (cold)`. A browser's
+  first page that could not open is tried once more, a second later, before the command answers.
 
 ### Lending whole desktops too (`--desktops`, Link v0.65.0)
 
@@ -983,6 +993,7 @@ only where both are on.
 | `desk_pids`          | `512`          | with `sandbox`: each desk's processes and threads (64 to 8192) |
 | `desk_egress`        | `public`       | with `sandbox`: `public` (the public internet only) or `none` |
 | `desk_shared_kinds`  | `["browser"]`  | with `sandbox` (v0.65.0): what it lends, `browser` and/or `desktop` (whole desktops, each in its own sandbox) |
+| `desk_warm`          | `1` where it lends browsers and `max_desks` ≥ 2, else `0` | with `sandbox` (v0.95.0): browsers started ahead for new browser desks (0 to 2; see "A browser kept warm") |
 | `desk_desktop_memory_mb` | `2048`     | with `desktop` lent: each desktop's memory (512 to 32768; swap off) |
 | `desk_desktop_cpu_millis` | `2000`    | with `desktop` lent: each desktop's CPU in thousandths of a core (100 to 16000) |
 | `desk_desktop_disk_mb` | `1024`       | with `desktop` lent: each desktop's private `/tmp` (128 to 32768) |
