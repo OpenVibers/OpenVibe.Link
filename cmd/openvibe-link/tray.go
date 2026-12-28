@@ -66,7 +66,7 @@ type trayView struct {
 // viewOf builds the view from the Link's status and approvals; err is the socket error (the Link is not running).
 func viewOf(st *agent.Status, list []agent.Approval, err error) trayView {
 	if err != nil || st == nil {
-		return trayView{State: trayDown, Tooltip: "OpenVibe Link: not running", Header: "The Link is not running"}
+		return trayView{State: trayDown, Tooltip: "OpenVibe Link: not running", Header: "The Link is not running · Voice: unavailable"}
 	}
 	v := trayView{Waiting: list, Panel: panelURL(st.Server)}
 	if lv, ok := st.Telemetry.Sensors["computer_level"].(string); ok {
@@ -89,6 +89,9 @@ func viewOf(st *agent.Status, list []agent.Approval, err error) trayView {
 		v.Header = "OpenVibe Link: " + link
 	}
 	tip := []string{"OpenVibe Link: " + link}
+	voice := "Voice: " + voiceText(st.Voice)
+	v.Header += " · " + voice
+	tip = append(tip, voice)
 	if v.Level != "" {
 		tip = append(tip, "computer level "+v.Level)
 	}
@@ -100,6 +103,14 @@ func viewOf(st *agent.Status, list []agent.Approval, err error) trayView {
 	}
 	v.Tooltip = strings.Join(tip, ", ")
 	return v
+}
+
+// Old daemons do not report voice. Absence does not mean it is off.
+func voiceText(label string) string {
+	if label == "" {
+		return "unavailable"
+	}
+	return label
 }
 
 func plural(n int, one, many string) string {

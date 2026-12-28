@@ -27,14 +27,14 @@ func TestTrayViewStates(t *testing.T) {
 	st := &agent.Status{Server: "https://openvibe.bot", Link: agent.LinkStatus{Connected: true}}
 	st.Telemetry.Sensors = map[string]any{"computer_level": "ask"}
 	v := viewOf(st, nil, nil)
-	if v.State != trayOK || v.Level != "ask" || v.Panel != "https://openvibe.bot/machines" || v.Tooltip != "OpenVibe Link: online, computer level ask" {
+	if v.State != trayOK || v.Level != "ask" || v.Panel != "https://openvibe.bot/machines" || v.Tooltip != "OpenVibe Link: online, Voice: unavailable, computer level ask" {
 		t.Fatalf("all well: %+v", v)
 	}
 	v = viewOf(st, []agent.Approval{{ID: "a"}, {ID: "b"}}, nil)
-	if v.State != trayWaiting || v.Header != "2 requests wait for your answer" || !strings.HasSuffix(v.Tooltip, "2 waiting") {
+	if v.State != trayWaiting || v.Header != "2 requests wait for your answer · Voice: unavailable" || !strings.HasSuffix(v.Tooltip, "2 waiting") {
 		t.Fatalf("waiting: %+v", v)
 	}
-	if v = viewOf(st, []agent.Approval{{ID: "a"}}, nil); v.Header != "1 request waits for your answer" {
+	if v = viewOf(st, []agent.Approval{{ID: "a"}}, nil); v.Header != "1 request waits for your answer · Voice: unavailable" {
 		t.Fatalf("one waiting: %q", v.Header)
 	}
 	st.Latch = safety.LatchState{Local: true}
@@ -447,5 +447,22 @@ func TestTrayClickRetainsRenderedNonce(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("click lost")
+	}
+}
+
+func TestStatusAndTrayShowLocalVoiceWithoutAControl(t *testing.T) {
+	for _, label := range []string{"set to listen for “hey desk”", "paused by stop", "off", "not ready", "unavailable"} {
+		t.Run(label, func(t *testing.T) {
+			st := agent.Status{Voice: label}
+			v := viewOf(&st, nil, nil)
+			if !strings.Contains(v.Header, "Voice: "+label) || !strings.Contains(v.Tooltip, "Voice: "+label) {
+				t.Fatalf("tray header %q, tooltip %q", v.Header, v.Tooltip)
+			}
+			var out bytes.Buffer
+			writeRunningStatus(&out, st, "fixture")
+			if !strings.Contains(out.String(), "Voice:    "+label+"\n") {
+				t.Fatalf("status: %q", out.String())
+			}
+		})
 	}
 }

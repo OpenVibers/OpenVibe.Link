@@ -12,6 +12,8 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Version is the envelope version, the `v` field of every frame.
@@ -177,7 +179,10 @@ const (
 
 	// The machine's own computer (the `computer` plugin, docs/plugins.md): run a program, use a file, capture the
 	// screen. Their ack carries the answer in data; the owner's control level on the machine decides what runs.
-	KindExec   = "exec"
+	KindExec = "exec"
+	// KindFS uses a file or folder; op "send" (Link plan 129) hands a file to another of the owner's machines through
+	// Link Send, in the core (internal/agent/filesend.go), after the computer plugin's own send op read the file; it
+	// acts (bot.command@1 1.3.0): refused at observe, approved one by one at ask.
 	KindFS     = "fs"
 	KindScreen = "screen"
 	// KindProbe is a read-only check of something on the machine's own network (one GET or a TCP connect to a private,
@@ -539,6 +544,24 @@ var (
 
 // ValidJobID reports whether id is a job_<ULID>.
 func ValidJobID(id string) bool { return jobIDRe.MatchString(id) }
+
+// MaxCommandID is the longest command id, in characters: bot.command@1's maxLength (a relay's mrl_<32 hex> is 36).
+const MaxCommandID = 64
+
+// ValidCommandID reports whether id can be a command's id as bot.command@1 has it: 1 to MaxCommandID characters of
+// valid UTF-8, none of them a control character. Anything else never came from Bot or a relay and is neither
+// remembered nor run.
+func ValidCommandID(id string) bool {
+	if id == "" || !utf8.ValidString(id) || utf8.RuneCountInString(id) > MaxCommandID {
+		return false
+	}
+	for _, r := range id {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
 
 // ValidMediaID reports whether id is a Media object id, med_<ULID>.
 func ValidMediaID(id string) bool { return mediaIDRe.MatchString(id) }

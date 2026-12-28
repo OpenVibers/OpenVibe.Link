@@ -226,9 +226,9 @@ reading until the next one.
 | `point`    | `{"x": 0..1, "y": 0..1}` normalised click on the video, for the [`relay`](plugins.md) plugin              | guarded |
 | `halt`     | `{}` — stop every actuator now (not latched); always accepted                                           | —      |
 | `exec`     | `{"argv": ["prog", "arg"…], "cwd"?, "timeout_s"?, "stdin"?, "desk"?, "detach"?}`: run a program on the machine; any other field is refused ([computer.md](computer.md)) | computer |
-| `fs`       | `{"op": "list"\|"stat"\|"read"\|"write"\|"mkdir", "path", …}`: a file or folder on the machine                  | computer |
+| `fs`       | `{"op": "list"\|"stat"\|"read"\|"write"\|"mkdir", "path", …}`: a file or folder on the machine; `{"op": "send", "path", "to"}` sends a file to another of the owner's machines (off unless `file_send`) | computer |
 | `screen`   | `{"max_width"?}`: capture the machine's screen                                                          | computer |
-| `screen_stream` | `{"action": "start", "whip_url", "publish_key", "seconds"?, "fps"?}` or `{"action": "stop"}`: show the screen live on the machine's private stream (Bot fills in the URL and key) | computer |
+| `screen_stream` | `{"action": "start", "whip_url", "publish_key", "seconds"?, "fps"?, "desk"?}` or `{"action": "stop"}`: show the screen (or the desk named) live on the machine's private stream (Bot fills in the URL and key); `{"action": "take" \| "give", "desk"}`: the person takes over the desk that live screen shows, or gives it back (never from another machine's grant) | computer |
 | `probe`    | `{"target": "http(s)://…" \| "tcp://host:port", "timeout_s"?}`: a read-only check of the machine's own network | computer |
 
 Sign conventions: `throttle`/`x` positive = forward; `steer` positive = turn right; `y` positive = strafe left;
@@ -280,8 +280,14 @@ expiry on the shared clock, and Link's own clock bound):
 
 What the Link does with a command, in order:
 
-1. A repeated `id` is answered with the first result and never executed again (the cache lives for 10 minutes and
-   across reconnects).
+1. An `id` that is not 1 to 64 characters of valid UTF-8 without control characters is ignored: not answered, not
+   remembered, never run. A repeated `id` is answered with the first result and never executed again. The cache keeps
+   an id across reconnects for 10 minutes, and always until 10 s after its own `deadline_ms`, so a flood of later
+   commands cannot push out one whose deadline still lets it run. It keeps at most 4096 answers; when every one of them
+   is still running or inside its deadline, a new `id` gets `nack not_ready` instead of one being forgotten (a `halt`
+   still runs and is acked: it is only not remembered). A repeat
+   of an `id` whose answer was already forgotten (the last 16384 are listed) gets `nack expired` saying its outcome is
+   unknown, and it is not run again.
 2. Unknown kind → `nack unsupported`.
 3. `halt` → every plugin stops, `ack`.
 4. No `config` yet on this connection → `nack not_ready`. Kind not in `config.allowed_commands` → `nack not_allowed`.

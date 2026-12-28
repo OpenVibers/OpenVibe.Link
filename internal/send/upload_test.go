@@ -74,8 +74,12 @@ func TestSendResumesAfterDroppedPart(t *testing.T) {
 	defer server.Close()
 
 	c := &Client{BaseURL: server.URL, Tokens: staticToken("node-token"), HTTP: server.Client()}
-	if err := c.Send(context.Background(), "lnk_01JAB2C3D4E5F6G7H8J9K0MNPQ", envelope); err != nil {
+	item, err := c.SendItem(context.Background(), "lnk_01JAB2C3D4E5F6G7H8J9K0MNPQ", envelope)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if item != "snd_0123456789abcdef0123456789abcdef" {
+		t.Fatalf("SendItem named item %q, want the relay's snd_ id", item)
 	}
 	if !dropped || statusReads == 0 {
 		t.Fatalf("the test did not drop a part (dropped=%v statusReads=%d)", dropped, statusReads)
