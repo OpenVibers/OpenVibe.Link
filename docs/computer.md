@@ -436,6 +436,8 @@ the approval also shows what xdotool is given when it differs ("press cmd+enter 
     fields are read as they are when the answer is given (after the picture is read) and must still be so when it is
     shown, so a file put in another slot meanwhile is never painted over with `ready`. When a picture is asked for
     (any `expect` but `{"image": false}`), a field that shows none (text typed, a box ticked) stays `waiting`, never `ready`.
+    The words stay only while the slot holds what they are about: once the person picks another file, clears the field,
+    unticks the box or changes another file slot, the agent's own words come back (no colour) until the next check.
   - **Ending it.** `guide_end` takes the outline away. When the field leaves the page the outline goes with it and the
     check answers `gone`; a refused new `guide` leaves the earlier one as it was; closing the browser ends it, and
     `guide_check`/`guide_end` never start a browser. A task bound to other `origins` than the browser's is not given its
