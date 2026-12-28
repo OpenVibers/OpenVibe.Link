@@ -100,6 +100,7 @@
         if ($('[data-lk-auto-accept]')) $('[data-lk-auto-accept]').checked = settings.auto_accept;
         $('[data-lk-first]').hidden = !s.first_run;
         $('[data-lk-name]').textContent = m.name || 'This computer';
+        $('[data-lk-voice]').textContent = 'Voice: ' + (m.voice || 'unavailable');
         drawCodes(s.codes, m);
         $('[data-lk-status]').textContent = m.paused ? 'Paused: nothing runs until you resume'
             : m.needs_you ? (m.needs_you === 1 ? 'Online · something needs you' : 'Online · ' + m.needs_you + ' things need you')
@@ -163,7 +164,21 @@
 
         var act = Array.isArray(s.activity) ? s.activity.slice(0, 30) : [];
         $('[data-lk-activity]').replaceChildren.apply($('[data-lk-activity]'), act.map(function (a) {
-            var li = el('li'); var t = el('time', '', hhmm(a.at)); t.setAttribute('datetime', a.at || ''); li.append(t, el('span', '', a.text || '')); return li;
+            var li = el('li'); var t = el('time', '', hhmm(a.at)); t.setAttribute('datetime', a.at || ''); li.append(t, el('span', '', a.text || ''));
+            // An accepted job's receipt: Watch opens its Codes task, Stop (while it runs) stops the job that receipt accepted;
+            // the Link refuses it once a later job holds the same id.
+            var acts = el('span', 'lk-act-links');
+            if (a.watch && /^https:\/\/openvibe\.codes\//.test(a.watch)) {
+                var w = el('a', 'lk-btn', 'Watch'); w.href = a.watch; w.target = '_blank'; w.rel = 'noopener'; w.setAttribute('aria-label', 'Watch this job');
+                acts.append(w);
+            }
+            if (a.stop) {
+                var stop = el('button', 'lk-btn is-stop', 'Stop'); stop.type = 'button'; stop.setAttribute('aria-label', 'Stop this job');
+                stop.addEventListener('click', function () { stop.disabled = true; send('running/' + encodeURIComponent(a.stop) + '/stop').catch(function () { stop.disabled = false; }); });
+                acts.append(stop);
+            }
+            if (acts.childNodes.length) li.append(acts);
+            return li;
         }));
         $('[data-lk-activity-none]').hidden = act.length > 0;
 
@@ -175,6 +190,7 @@
         root.setAttribute('aria-busy', 'false');
         root.setAttribute('data-state', 'down');
         $('[data-lk-status]').textContent = 'Not connected';
+        $('[data-lk-voice]').textContent = 'Voice: unavailable';
         $('[data-lk-down]').hidden = false;
         drawRoles(lastRoles, true);
     }

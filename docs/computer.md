@@ -118,8 +118,8 @@ request was authorized, the answer stays `nack local_stop`.
 
 `probe`, `fs`, `input`, `screen` and `browser` take only the fields they read: those in the table, `desk` on `screen`,
 `input` and `browser`, plus `find` (`screen`), `target`, `receipt`, `copilot` and `seq` (`input`), and `copilot`,
-`page_check`'s, a routine's (`routine`, `inputs`, `resume`, `confirm`), the saved sign-ins' and the blind fill's fields
-(`browser`). Any other field, a misspelled one too, is refused with
+`page_check`'s, a routine's (`routine`, `inputs`, `resume`, `confirm`), a guide's (`why`, `expect`), the saved sign-ins'
+and the blind fill's fields (`browser`). Any other field, a misspelled one too, is refused with
 `bad_value` naming it, before the owner is asked or anything runs; it is never ignored.
 A computer action used from another machine (`machine_use`, scope `computer`) may still carry `level` in its data: the
 sending Link moves it beside the data, where the target checks it against its own level, and never passes it to the
@@ -401,6 +401,63 @@ the approval also shows what xdotool is given when it differs ("press cmd+enter 
   - **Pictured.** With `shots` (the default), a JPEG of each view: a phone at its width, a desktop at most 900 px wide.
   - **Levels.** It opens a page, so it is an acting command like `open`: refused at `observe`, approved at `ask`. The
     egress guard and task origins apply.
+- **A guided takeover** (`guide`, plan item 24). When an agent hands its person one step on its browser, such as a
+  photo to upload, `{ "action": "guide", "selector", "why", "expect"? }` outlines that one field on the page and shows
+  `why` (one sentence, at most 160 characters) just above or below it.
+  - **Never covers it.** The ring sits just outside the field, the words stay on the screen (at 390 px as at 1280 px,
+    beside a field taller than the screen too), and neither takes a click. A file field the page hides behind its own
+    button is outlined at that button: its label, or the one visible element that holds it and no other field. A field
+    the person cannot see (hidden, see-through, off the page or covered) is refused, not outlined somewhere else, and
+    so is one they cannot use: turned off (disabled, in a disabled fieldset, inert or aria-disabled), the field or the
+    label they would press, as a browser click or fill refuses it. Like a click, a field counts as reachable when the
+    middle of any of its boxes is on top, so a label that wraps onto a second line is outlined, not called covered.
+    The place is asked again at every frame and every check: when the page points that label at another field (or
+    the button comes to hold another field too), the ring moves to a place that still leads to the outlined field,
+    and with none the guide ends (`gone`), so the person is never sent to another slot. Every place it moves to is
+    asked the same: a label that wraps the field but whose `for` names another one (or anything inside or around such
+    a label) opens that other picker, so it is never the place, at the start or later. A place it moves to must also
+    pass the start's click check: one another control covers (or one off the screen) is not taken, and the guide ends
+    (`gone`) rather than ring a spot where a press opens something else. A field (or its label or
+    button) the page turns off after the guide began ends it the same way, as one turned off at the start is refused:
+    the ring goes at the next frame, no answer is painted on it, and the check says `gone` with the words "The page
+    turned this field off" (a frame that ends the guide between the check and its words leaves that reason too, as it
+    does for a field made a sign-in).
+  - **Readable.** Amber with dark words while waiting, green when ready and red when something is wrong, each at least
+    4.5:1; the ring has a dark edge so it shows on light and dark pages.
+  - **The checks.** `expect` (`{ "image"?, "aspect"?: "1:1", "min_width"?, "min_height"? }`) is what the slot should
+    hold; a shape within 2 % fits, the boundary included. `guide_check` answers `waiting`, `checking` (a picture is
+    still being read, the person is still changing it, or the page is busy: ask again), `ready`, `wrong_crop` (with the picture's size),
+    `not_image`, `unreadable` (an image file this browser cannot open, so it is never `ready`), `other_slot` (a file
+    went into, or replaced one in, another file field while the outlined slot is empty or still holds what it held
+    when the guide began, so an earlier picture there is never taken for the new one) or `gone` (the page changed). An answer is only shown for the
+    file it was read from: when the person picks another file while one is read, the new one is read. The other file
+    fields are read as they are when the answer is given (after the picture is read) and must still be so when it is
+    shown, so a file put in another slot meanwhile is never painted over with `ready`. When a picture is asked for
+    (any `expect` but `{"image": false}`), a field that shows none (text typed, a box ticked) stays `waiting`, never `ready`.
+  - **Ending it.** `guide_end` takes the outline away. When the field leaves the page the outline goes with it and the
+    check answers `gone`; a refused new `guide` leaves the earlier one as it was; closing the browser ends it, and
+    `guide_check`/`guide_end` never start a browser. A task bound to other `origins` than the browser's is not given its
+    guide: its `guide_check` answers `gone` and its `guide_end` `was_shown: false`, nothing read or ended.
+  - **Its tab.** A `guide` is drawn on the tab its command is bound to (the `tab` it names, else the agent's tab in
+    front). `guide_check` and `guide_end` read that tab's own page, even when a popup came forward meanwhile, and their
+    answer's `tab` names it; one that names another tab is refused with `not_ready` and leaves the guide as it was.
+  - **What it reads.** Only facts: whether a file is there, whether it is a picture, and its pixel size. Never a file
+    name, the file's contents or a typed value. It runs in its own isolated world, so the page's scripts can neither
+    read the agent's words nor change what the check reports.
+  - **What it refuses.** Password and one-time-code fields, also named by their label or by what holds them (their
+    form, a shadow root, closed ones too, or a frame: read from the browser's own tree, which the page cannot hide from),
+    and anything holding a frame from another site, which cannot be looked into: sign-ins are handed over whole, not
+    guided. That holds for the whole guide: when the page later turns the outlined field into one (a reused input) or
+    puts one under it, the outline goes at once and the next check answers `gone` ("The page made this a sign-in or
+    code field") without reading whether anything was typed there. When the browser's tree of the field cannot be read
+    at a check, the field is not known to be clean: the guide ends the same way (`gone`). A box to tick is `ready` only once it is ticked.
+  - **A busy page.** A `guide` the page holds past the wait is answered `expired` ("guide again") and is never drawn
+    later: the guide shown before stays as it was. So is one that waited behind another browser command past its own
+    deadline: what its command has left bounds the drawing, not a fresh wait.
+  - **What is drawn is what was checked.** The outline goes on the very element whose tree was checked for a sign-in;
+    a page that swapped it since (a rerender) is answered `not_ready` ("guide again") and the guide shown stays.
+  - **Levels.** Guiding draws but does not act on the site, so it runs at every level without an approval. The core
+    still refuses it while the stop is latched.
 - **Receipts.** `click`, `press` and `back` answer with a `receipt` of what they changed: `url_changed`, the first lines
   that `appeared` (up to 8) and how many lines are `gone`. An agent knows at once whether its click did anything,
   without another read.
@@ -510,9 +567,15 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   line, a dot) is lost when shrunk and encoded as it was: then two viewers at two widths do not see a fresh picture at
   every look; when that cannot be told, `changed` is left out and `seq` stays. Without Pillow a picture at another
   size or format cannot be compared, so `changed` is left out and `seq` stays. A picture taken as its desk stopped, or
-  one that comes back after a picture asked for later was counted (two looks at once), carries no `frame`. A viewer
+  one that comes back after a newer look was admitted (two looks at once), carries no `frame`. A viewer
   can then say "nothing has loaded yet" rather than paint a white box, and skip a still it already has. Your own
   screen's `screen` answer is unchanged.
+  A selected desk's still is pulled by a request, not by a timer. If another admitted look replaces one before it
+  starts, or the desk ends, the older look expires without taking a picture. A busy refusal cannot displace a look
+  already admitted, and neither can a look whose worker fails to start: a look is admitted only once its worker is
+  running, so one refused `not_ready` never was the newest, not even for a moment, and the look before it is taken. The machine's existing two worker slots still bound in-flight work; a picture already being taken
+  is not interrupted. When too many sizes may be stale under one number, or a size handed out under it has dropped
+  out of the four it remembers, none is safe to aim at after a picture that cannot be compared, until a known change.
 - **Input aimed at a picture** (plan item 170). An `input` with `x`, `y` on a desk may name the `seq` of the picture
   it was aimed at. The Link then maps the point with that picture's own size (it remembers the sizes it answered the
   picture at, up to four; give `width` and `height` only when it was answered at several), not a size the agent
@@ -696,6 +759,25 @@ person's desktop:
 ```sh
 OPENVIBE_EXPECT_X11=1 python3 plugins/computer/tests/test_native_fixture.py -v RealNativeFixtureTest
 ```
+
+**The same window on a lent desktop.** Each record says where it ran: `"surface": "private_desk"` (the machine's own
+desk) or `"surface": "lent_desktop"` (a desk host's desktop for other people, in its own `openvibe-link desk-sandbox`).
+A pass on one surface says nothing about the other. An agent on a lent desktop has no `exec`, so the fixture starts the
+window as that agent would: a click on the desktop's terminal, then the command typed there. It first waits (up to 60
+s) until the terminal is on the screen, and the browser too when the desktop has one, because the browser takes the
+keyboard when it shows. It types only after the click has given the terminal the keyboard; otherwise nothing is typed
+and the record is `unknown`, never "the fixture never drew". The window must be
+installed where the sandbox can see it (`/usr/local/lib/openvibe-desk-fixture/`). The harness reads the window's log
+through the desktop's helper and checks that stopping the desk ended the whole sandbox. A desktop that is gone in the
+middle of a state, or whose helper answers its logs with an error, makes that record `unknown`; neither is ever
+read as an empty log. A terminal gives no pid, so whether a window still runs is asked of the desktop's display
+(`xdotool getwindowgeometry` through its helper), and the typed `windowminimize` writes its exit code to the desktop's
+logs. openbox puts a new window under the pointer when the browser and the terminal fill the screen, so the fixture
+lands on the spot where the terminal was just clicked: each later click goes to the terminal's bottom line beside every
+window the fixture opened (where their logs place them, with room for their frames). A window across that whole line
+keeps the typing from the terminal: the minimize never runs, so that state is `unknown`, neither a pass nor
+`unsupported`. CI's root step runs it
+(`RealLentNativeFixtureTest`, which needs root, a delegated cgroup and the Node).
 
 **More outcomes of the same window (DESK-02, a test fixture only).** `plugins/computer/tests/native_outcomes.py` writes
 one `link.desk-native-outcome@1` record for each outcome below, each on a fresh desk. A click "the owner must accept"

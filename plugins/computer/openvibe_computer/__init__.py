@@ -60,8 +60,11 @@ Command kinds and their answers (the ack's ``data``):
   of its own (``browser_profile``), over a pipe (no port is opened). ``open`` a ``http(s)`` URL, ``click`` a CSS
   ``selector`` or the button or link whose ``text`` it shows, ``fill`` a field (``selector`` and ``text``), ``press`` a
   ``key`` (Enter, Tab, Escape, arrows …), ``back`` → ``{url, title, text, truncated, links}``; ``read`` the page the same
-  way; ``screenshot`` → ``{format, width, height, content_b64}``; ``close``. Reading, screenshots and closing run at every
-  level; the rest are acting commands. Below level full, ``open`` refuses an address on the machine's own network and
+  way; ``screenshot`` → ``{format, width, height, content_b64}``; ``close``. ``guide`` (``selector``, ``why``,
+  ``expect``?) outlines one field for the person who takes over and says why, ``guide_check`` answers how far they got
+  (waiting, checking, ready, wrong_crop, not_image, unreadable, other_slot, gone) and ``guide_end`` takes the outline
+  away (``guide.py``); neither starts a browser. Reading, screenshots, closing and guiding run at every level; the rest
+  are acting commands. Below level full, ``open`` refuses an address on the machine's own network and
   every download is denied; at full a desk's downloads folder is used only when it resolves inside the roots.
   Config ``allow_browser: false`` turns it off; ``browser_path``, ``browser_headless`` (default true);
   ``browser_headless_shell`` (``auto``, the default: chrome-headless-shell for a headless browser where it is installed
@@ -139,6 +142,7 @@ import urllib.parse
 from openvibe_plugin import Deferred, Fault, Plugin
 
 from . import support, watching
+from .guide import GuideError, clean_expect, clean_why, verdict as guide_verdict
 from .browser import (EXACT_HTTPS_ORIGIN, PROFILE_MAX_BYTES, KEY_CODES, TAB_HANDLE, Browser, BrowserError, find_binary,
                       find_headless_shell, page_chord, profile_bytes)
 from .origins import OriginError, allowed as origins_allow, parse_origins
@@ -238,7 +242,7 @@ RECEIPT_THRESHOLD = 24
 EXEC_FIELDS = ("argv", "cwd", "timeout_s", "stdin", "desk", "detach")
 EXEC_TIMEOUT_MAX = 600   # bot.command@1's timeout_s maximum; the owner's timeout_s caps it further
 INPUT_ACTIONS = frozenset({"move", "click", "double_click", "right_click", "scroll", "type", "key"})
-BROWSER_READS = frozenset({"read", "screenshot", "close", "active_origin"})
+BROWSER_READS = frozenset({"read", "screenshot", "close", "active_origin", "guide", "guide_check", "guide_end"})
 # page_check (plan §AD.25): opens a page like open does (so it is an act at level ask) and answers it as a phone and a
 # desktop draw it, dark and light, with measured faults and pictures.
 BROWSER_ACTS = frozenset({"open", "page_check", "click", "fill", "press", "back", "routine", "blind_fill", "profile_export", "profile_import", "profile_sign_out"})
@@ -298,8 +302,8 @@ SHARED_DESK_KINDS = frozenset({"screen", "input", "browser"})
 # checked further, asked about or run, never ignored: a misspelled "max_widht", an "offest" or a "copilot" on a kind
 # that has none would otherwise run with the default the caller meant to change. OpenVibe.Bot's bot.command@1 takes a
 # subset of each (browser's routine, inputs, resume and confirm too, plan item 310); the rest (find, target, receipt,
-# copilot, input's seq, page_check's, the profile and blind-fill fields, browser's tab) are this plugin's own, sent by
-# the core or a local caller. A routine's "from" is not one: it is refused here like any other unknown field.
+# copilot, input's seq, page_check's, the profile and blind-fill fields, browser's tab, a guide's why and expect) are
+# this plugin's own, sent by the core or a local caller. A routine's "from" is not one: it is refused here like any other unknown field.
 KNOWN_FIELDS = {
     "probe": frozenset({"target", "timeout_s"}),
     "fs": frozenset({"op", "path", "offset", "length", "content_b64", "mode"}),
@@ -308,7 +312,7 @@ KNOWN_FIELDS = {
                         "seq"}),
     "browser": frozenset({"action", "url", "origins", "selector", "text", "key", "max_width", "widths", "themes", "shots",
                           "profile", "site", "request_id", "origin", "username", "password", "code", "submit",
-                          "copilot", "desk", "tab", "routine", "inputs", "resume", "confirm"}),
+                          "copilot", "desk", "tab", "routine", "inputs", "resume", "confirm", "why", "expect"}),
 }
 
 
@@ -1343,8 +1347,7 @@ class Computer(Plugin):
         page = bool(desk_name) and self.desks.kind(desk_name) == "browser"   # a browser desk: its page is its screen
         if cmd.kind == "screen" and page:
             width = _int(v.get("max_width"), "max_width", 320, 3840, 1280)
-            life = self.desk_frames.life(desk_name)
-            return self._start(cmd, lambda: self.desk_frames.note(desk_name, self._page_shot(desk_name, width, env=desk_env), life))
+            return self._start_desk_still(cmd, desk_name, lambda: self._page_shot(desk_name, width, env=desk_env))
         if cmd.kind == "screen":
             tool = self._x11_tool() if desk_env else self._screen_tool()
             if not tool:
@@ -1358,8 +1361,7 @@ class Computer(Plugin):
             width = _int(v.get("max_width"), "max_width", 320, 3840, 1280)
             if desk_name:
                 # A desk's picture says whether it is new and whether it shows anything (plan item 170).
-                life = self.desk_frames.life(desk_name)
-                return self._start(cmd, lambda: self.desk_frames.note(desk_name, self._screen(tool, width, env=desk_env), life))
+                return self._start_desk_still(cmd, desk_name, lambda: self._screen(tool, width, env=desk_env))
             return self._start(cmd, lambda: self._screen(tool, width, env=desk_env))
         if cmd.kind == "screen_stream":
             return self._screen_stream(v, env=desk_env, desk=desk_name, page=page)
@@ -1523,8 +1525,7 @@ class Computer(Plugin):
         self.desk_used[name] = self.clock()
         if cmd.kind == "screen":
             width = _int(v.get("max_width"), "max_width", 320, 3840, 1280)
-            life = self.desk_frames.life(name)   # a lent desktop's picture says the same as any desk's (plan item 170)
-            return self._start(cmd, lambda: self.desk_frames.note(name, self._lent_shot(lent, width), life))
+            return self._start_desk_still(cmd, name, lambda: self._lent_shot(lent, width))
         if cmd.kind == "input":
             if not self.allow_input:
                 raise Fault("unsupported", "this machine does not allow mouse and keyboard input")
@@ -2723,11 +2724,44 @@ class Computer(Plugin):
         self._thread(cmd.id, self._authorized(run, cmd.deadline, generation, clock=self._deadline_clock()))
         raise Deferred()
 
-    def _thread(self, cid, run):
+    def _start_desk_still(self, cmd, desk, take):
+        # The request itself is demand. No timer, waiter or retained picture is needed. Its ticket is
+        # issued only once its worker is running: a look refused before that never was the newest, not
+        # even for a moment, so the look before it (perhaps being taken right then) is never expired by it.
+        ticket = None
+
+        def admit():
+            nonlocal ticket
+            ticket = self.desk_frames.life(desk)
+
+        def read():
+            if not self.desk_frames.wanted(desk, ticket):
+                raise Fault("expired", "this desk picture is no longer requested")
+            return self.desk_frames.note(desk, take(), ticket)
+
+        try:
+            self._thread(cmd.id, self._authorized(read, cmd.deadline, clock=self._deadline_clock()), admit)
+        except Fault:
+            raise
+        except Exception as e:
+            # Nothing ran and no ticket was issued: refuse like a busy slot, not as a handler
+            # error, whose stop would fence the earlier look too.
+            raise Fault("not_ready", "could not start a worker for this desk picture: %s" % e)
+        raise Deferred()
+
+    def _thread(self, cid, run, on_admit=None):
+        """Run ``run`` on a worker in one of the MAX_RUNNING slots. ``on_admit`` runs only after the worker has
+        started, and the worker waits for it: what it records is never seen for a worker that did not start."""
         self._reserve()   # raises not_ready to the caller before anything is started
+        go = threading.Event() if on_admit is not None else None
+        dropped = []
 
         def work():
             try:
+                if go is not None:
+                    go.wait()
+                    if dropped:
+                        return   # its admission failed: the caller answers it
                 self.complete(cid, run())
             except Fault as f:
                 self.fail(cid, f.code, f.message)
@@ -2736,7 +2770,19 @@ class Computer(Plugin):
             finally:
                 self._release()
 
-        threading.Thread(target=work, name="computer-%s" % cid, daemon=True).start()
+        try:
+            threading.Thread(target=work, name="computer-%s" % cid, daemon=True).start()
+        except Exception:
+            self._release()
+            raise
+        if go is not None:
+            try:
+                on_admit()
+            except Exception:
+                dropped.append(True)   # the worker gives its slot back
+                raise
+            finally:
+                go.set()
 
     # ---- exec ------------------------------------------------------------------------------------------------------
     def _exec_summary(self, argv, cwd, stdin, desk, detached=False):
@@ -3282,6 +3328,14 @@ class Computer(Plugin):
                 raise Fault("bad_value", "blind fill grant is invalid")
         if action == "press" and key not in KEY_CODES:
             raise Fault("bad_value", "key is one of %s" % ", ".join(sorted(KEY_CODES)))
+        why = expect = None
+        if action == "guide":
+            if not isinstance(selector, str) or not selector or len(selector) > MAX_SELECTOR:
+                raise Fault("bad_value", "guide takes the selector of the one field the person should use")
+            try:
+                why, expect = clean_why(v.get("why")), clean_expect(v.get("expect"))
+            except GuideError as e:
+                raise Fault("bad_value", str(e))
         resume, held, revision, fingerprint, person_first = None, None, None, None, False
         if action == "routine":   # plan item 310: an approved routine, replayed on the page in front without a model
             def origin_ok(o):
@@ -3372,7 +3426,17 @@ class Computer(Plugin):
                 else:
                     self._close_browser()
                 return {"done": True}
-            b = browser()
+            if action in ("guide_check", "guide_end"):
+                # These never start a browser: after a close (or before any guide) there is no outline to check or end.
+                with self.mu:
+                    b = self.desk_browsers.get(desk) if env else self.browser
+                # A browser scoped to other origins is another task's, as browser() and _desk_browser() hold: its guide
+                # (the field's state, an image's size) is not this task's to read or end.
+                if (b is None or not b.alive() or getattr(b, "retired", False)
+                        or (origins is not None and getattr(b, "allowed_origins", None) != tuple(origins))):
+                    return guide_verdict(None, None) if action == "guide_check" else {"done": True, "was_shown": False}
+            else:
+                b = browser()
             try:
                 # One action at a time in each browser; two desks' browsers act in parallel. The fence runs once the
                 # lock is held and before the command binds a tab: a step that waited for the lock while the person
@@ -3410,6 +3474,18 @@ class Computer(Plugin):
                             del value
                     elif action == "screenshot":
                         out = b.screenshot(width)
+                    elif action == "guide":
+                        # It may have waited for the lock behind another command: what its command really has left
+                        # now bounds the drawing, so a guide past its deadline never replaces the person's outline,
+                        # and one with under a second left (a routine's answer margin is not a guide's) still draws.
+                        left = None if deadline is None or deadline[0] is None else deadline[0] - deadline[1]()
+                        if left is not None and left <= 0:
+                            raise Fault("expired", "its deadline passed while it waited for the browser: nothing was drawn")
+                        out = b.guide(selector, why, expect, left=left)
+                    elif action == "guide_check":
+                        out = b.guide_check()
+                    elif action == "guide_end":
+                        out = b.guide_end()
                     elif action == "click":
                         out = b.click(selector=selector, text=None if selector else text)
                     elif action == "fill":
@@ -3491,6 +3567,8 @@ class Computer(Plugin):
             summary = "press %s in the browser%s" % (_plain(key), where)
         elif action == "back":
             summary = "go back in the browser%s" % where
+        elif action == "guide":
+            summary = "outline %s for the person in the browser%s: %s" % (_plain(selector)[:200], where, why)
         elif action == "routine":
             start, steps = held["start"] if held else 0, plan["steps"]
             typed = ", ".join("%s (%d characters)" % (n, len(t)) for n, t in sorted(v.get("inputs", {}).items()))

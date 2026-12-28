@@ -20,7 +20,7 @@ every picture of a desk (a browser desk, a display desk, a lent desktop) says, b
   Without Pillow a picture at another size or in another format cannot be compared either.
 * ``blank``: every pixel is the same colour (a white page, a black display). Only with Pillow; an answer without
   Pillow leaves it out rather than guessing.
-* A picture that comes back after a picture of the desk asked for later was counted (two looks at once), or after its
+* A picture that comes back after a picture of the desk asked for later was admitted (two looks at once), or after its
   run ended, carries no ``frame``: it is not newer than the one already counted.
 
 It is bounded: one record per desk (a digest, a 64 x 40 thumbnail, the sizes its current picture was handed out at
@@ -138,14 +138,15 @@ def blank(data):
 
 
 class _Seen:
-    __slots__ = ("life", "seq", "form", "digest", "grid", "flat", "data", "asked", "noted", "forms", "sizes", "doubt")
+    __slots__ = ("life", "seq", "form", "digest", "grid", "flat", "data", "asked", "forms", "sizes", "doubt", "lost")
 
     def __init__(self, life, seq=0):
         self.life, self.seq, self.form, self.digest, self.grid, self.flat = life, seq, None, None, None, None
         self.sizes = []               # (width, height) the current picture was answered at, oldest first
-        self.doubt = set()            # sizes handed out under this number before a picture that could not be compared
+        self.doubt = set()            # sizes handed out under an uncertain seq; None if too many to keep
+        self.lost = False             # a size handed out under this seq fell out of ``sizes`` (more than MAX_SIZES)
         self.data = None              # the last picture's bytes, when it shows something and is small (see KEEP_BYTES)
-        self.asked = self.noted = 0   # the pictures asked for in this run, and the latest one counted
+        self.asked = 0                # latest admitted request in this run
         self.forms = OrderedDict()    # encoding -> (digest, seq) of the last picture at it (at most FORMS)
 
 
@@ -169,20 +170,29 @@ class Frames:
         return seen
 
     def life(self, desk):
-        """A picture of a desk is asked for: its ticket (the desk's current run, and the picture's turn in it). It is
-        counted only if the desk is still in that run and no picture asked for after it was counted first."""
+        """A picture of a desk is asked for: its ticket in the current run. Only the newest
+        admitted ticket can still count a picture."""
         with self.mu:
             seen = self._seen(desk)
             seen.asked += 1
             return seen.life, seen.asked
 
+    def wanted(self, desk, ticket):
+        """The newest admitted request in this run; a check never creates a desk."""
+        with self.mu:
+            seen = self.last.get(desk)
+            return seen is not None and ticket == (seen.life, seen.asked)
+
     def note(self, desk, shot, life=None):
         """Add ``frame`` to a picture answer ({content_b64, ...}) of a desk and return it.
 
         ``life`` is the picture's ticket from ``life`` when it was asked for. A picture that comes back after its run
-        ended (the desk stopped, or stopped and started again), or after a picture asked for later was counted (two
-        looks at once, the older one slower), is returned as it is and not counted: it is not a newer picture."""
+        ended (the desk stopped, or stopped and started again), or after a newer look was admitted, is returned as it
+        is and not counted: it is not a newer picture."""
         if not isinstance(shot, dict) or not isinstance(shot.get("content_b64"), str):
+            return shot
+        # A desk may also be retired or another look admitted during decoding.
+        if life is not None and not self.wanted(desk, life):
             return shot
         try:
             data = base64.b64decode(shot["content_b64"], validate=True)
@@ -201,9 +211,8 @@ class Frames:
             else:
                 run, turn = life
                 seen = self.last.get(desk)
-                if seen is None or seen.life != run or turn < seen.noted:
+                if seen is None or seen.life != run or turn != seen.asked:
                     return shot
-                seen.noted = turn
             self.last.move_to_end(desk)
             if seen.digest is None:
                 changed = True
@@ -227,15 +236,26 @@ class Frames:
             if changed:
                 seen.seq += 1
                 self.top = max(self.top, seen.seq)
-                seen.sizes, seen.doubt = [], set()
+                seen.sizes, seen.doubt, seen.lost = [], set(), False
             elif changed is None:
                 # It may be another picture under the same number: what was handed out before it may not be this.
-                seen.doubt.update(seen.sizes)
+                if seen.lost:
+                    # A size handed out under this seq is no longer listed, so it cannot be refused
+                    # by name: refuse every size until a known change.
+                    seen.doubt = None
+                if seen.doubt is not None:
+                    seen.doubt.update(seen.sizes)
+                    if len(seen.doubt) > MAX_SIZES:
+                        # Many incomparable sizes under one seq: reject every
+                        # size until a known change instead of storing them all.
+                        seen.doubt = None
                 seen.sizes = []
             if size is not None:
                 if size in seen.sizes:
                     seen.sizes.remove(size)
-                seen.sizes = (seen.sizes + [size])[-MAX_SIZES:]
+                seen.sizes = seen.sizes + [size]
+                if len(seen.sizes) > MAX_SIZES:
+                    seen.sizes, seen.lost = seen.sizes[-MAX_SIZES:], True
             seen.form, seen.digest, seen.grid, seen.flat = form, digest, grid, flat
             seen.data = data if flat is False and len(data) <= KEEP_BYTES else None
             seen.forms.pop(form, None)
@@ -282,11 +302,13 @@ class Frames:
             # No picture of this run yet: a run starts above the numbers before it, so none of them is current.
             current = seen.seq if seen is not None and seen.digest is not None else 0
             sizes = list(seen.sizes) if seen is not None else []
-            doubt = set(seen.doubt) if seen is not None else set()
+            doubt = None if seen is None or seen.doubt is None else set(seen.doubt)
         if current == 0 or seq > current:
             raise Stale("this desk has shown no picture %d: take a picture (screen) and aim at it" % seq)
         if seq != current:
             raise Stale("picture %d is out of date: the desk shows picture %d now; take a new one" % (seq, current))
+        if doubt is None:
+            raise Stale("picture %d may be out of date at every size: take a new one" % seq)
         if width is not None or height is not None:
             if (width, height) in doubt:
                 raise Stale("picture %d at %s×%s may be out of date: take a new one" % (seq, width, height))

@@ -59,6 +59,7 @@ function windowUnderTest() {
     return {
         loads,
         roles,
+        voice: () => root.querySelector("[data-lk-voice]").textContent,
         rolesHidden: () => found.get('[data-lk-sec="roles"]').hidden,
         refresh: () => docListeners.visibilitychange.forEach((f) => f()),
     };
@@ -129,4 +130,26 @@ test('when Link stops answering, the last roles stay shown as unknown, not on', 
     w.loads[2].answer({ roles: [role('codes.worker', 'on', 'On here')] });
     await settle();
     assert.deepEqual(w.roles().map((r) => [r.state, r.on]), [['on', true]]);
+});
+
+test('voice status shows the local call word, replaces it on stop, and forgets it on disconnect', async () => {
+    const w = windowUnderTest();
+    w.loads[0].answer({ machine: { voice: 'set to listen for “hey desk”' } });
+    await settle();
+    assert.equal(w.voice(), 'Voice: set to listen for “hey desk”');
+    w.refresh();
+    w.refresh();
+    w.loads[2].answer({ machine: { voice: 'paused by stop' } });
+    await settle();
+    w.loads[1].answer({ machine: { voice: 'set to listen for “old word”' } });
+    await settle();
+    assert.equal(w.voice(), 'Voice: paused by stop');
+    w.refresh();
+    w.loads[3].fail();
+    await settle();
+    assert.equal(w.voice(), 'Voice: unavailable');
+    w.refresh();
+    w.loads[4].answer({ machine: {} }); // Older daemon supplies no voice state.
+    await settle();
+    assert.equal(w.voice(), 'Voice: unavailable');
 });
