@@ -32,6 +32,8 @@ can neither read the agent's words nor change what the check reports. The words 
   refused: no ring is left on a field the person cannot use.
 
 An answer is only shown for the file it was read from: a check that a newer check or a newer file overtook is read again.
+It stays only while the slot holds what it is about: another file, the field cleared, a box unticked or another
+file slot changed puts the agent's own words back until the next check.
 
 ``guide_end`` takes the outline away. The check reads facts, never content: whether a file is there, whether it is an
 image and its pixel size; never its name, its bytes or a typed value. Password and one-time-code fields are refused,
@@ -325,7 +327,7 @@ GUIDE_SHOW_JS = r"""function (field, selector, why, style, deadline) {
   box.append(ring, say); root.append(css, box);
   (doc.body || html).appendChild(host);
   let live = true, turnedOff = false;
-  const g = { field, target, base, why, seq: 0, checked: null, box, ring, words: say };
+  const g = { field, target, base, why, seq: 0, checked: null, stamp: null, said: null, box, ring, words: say };
   g.stop = () => { live = false; host.remove(); if (window.__ovGuide === g) delete window.__ovGuide; };
   // Became a sign-in field: the outline goes, and the next check says so without reading anything of the field.
   const signedIn = () => { if (!holdsSignIn()) return false; if (window.__ovGuide === g) window.__ovGuideSignIn = true; g.stop(); return true; };
@@ -356,6 +358,9 @@ GUIDE_SHOW_JS = r"""function (field, selector, why, style, deadline) {
     // for="cover"), or a button that now holds another field too, would send the person to the wrong slot. The place is
     // found again; with none the guide ends, as when its label leaves the page, and the next check says the page changed.
     if (!replaced()) return;
+    // The person changed the slot (or another file slot) since the words were shown: they are about what is no longer
+    // there, so the agent's own words come back, before the next paint, until a check answers for what it holds now.
+    if (g.said && !same(stamp(), g.said)) { g.said = null; box.className = 'box'; say.textContent = why; }
     if (!host.isConnected) (doc.body || html).appendChild(host);
     if (!shown(g.target)) { box.style.display = 'none'; requestAnimationFrame(place); return; }   // never a ring on nothing
     box.style.display = '';
@@ -383,9 +388,24 @@ GUIDE_SHOW_JS = r"""function (field, selector, why, style, deadline) {
     createImageBitmap(file).then((b) => { const s = { width: b.width, height: b.height }; b.close(); clearTimeout(timer); done(s); },
                                  () => { clearTimeout(timer); done({ width: 0, height: 0 }); });
   });
+  // Whether a field that holds no file or picture has the person's step in it (a box ticked, something typed).
+  const filled = () => {
+    if (field.tagName.toLowerCase() === 'input' && (type === 'checkbox' || type === 'radio')) return field.checked;
+    if (field.tagName.toLowerCase() === 'input' && /^(submit|button|reset|image)$/.test(type)) return false;
+    const value = 'value' in field ? String(field.value || '') : (field.isContentEditable ? field.textContent || '' : '');
+    return value.trim().length > 0;
+  };
+  // What an answer is about: the slot's own file and the other slots' new ones, the picture it shows, or whether it is
+  // filled in. Facts only, compared by identity, never read out.
+  const stamp = () => {
+    if (isFile) return [current(), othersFresh()];
+    const img = slotImg();
+    return img ? [current(), img.complete, img.naturalWidth, img.naturalHeight] : [filled()];
+  };
+  const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
   // Facts about the outlined field, never its content. An image's size comes from the file itself (a file field) or
   // from the picture the page shows in the slot (an <img>, or the slot's own <img> after the page's crop tool).
-  g.check = async (ms) => {
+  const read = async (ms) => {
     const seq = ++g.seq;
     if (!live || !field.isConnected) { g.stop(); return { found: false }; }
     if (signedIn()) return { found: false, sign_in: true };
@@ -416,21 +436,18 @@ GUIDE_SHOW_JS = r"""function (field, selector, why, style, deadline) {
       const has = !!(img.currentSrc || img.src) && img.complete && img.naturalWidth > 0;
       return { seq, found: true, kind: 'img', has_file: has, is_image: has, width: has ? img.naturalWidth : 0, height: has ? img.naturalHeight : 0 };
     }
-    if (field.tagName.toLowerCase() === 'input' && (type === 'checkbox' || type === 'radio')) {
-      return { seq, found: true, kind: 'text', has_value: field.checked };   // its value is there whether ticked or not
-    }
-    if (field.tagName.toLowerCase() === 'input' && /^(submit|button|reset|image)$/.test(type)) {
-      return { seq, found: true, kind: 'text', has_value: false };   // a button's value is its label, not the person's step
-    }
-    const value = 'value' in field ? String(field.value || '') : (field.isContentEditable ? field.textContent || '' : '');
-    return { seq, found: true, kind: 'text', has_value: value.trim().length > 0 };
+    // A box's value is there whether ticked or not, and a button's value is its label, not the person's step (filled).
+    return { seq, found: true, kind: 'text', has_value: filled() };
   };
-  // The words and the colour of a check's state, only while that check is the newest, its file still in the slot and
-  // the other file slots as it read them.
+  g.check = async (ms) => { const out = await read(ms); g.stamp = stamp(); return out; };
+  // The words and the colour of a check's state, only while that check is the newest, its file still in the slot, the
+  // other file slots as it read them and the field as filled in as it was read; place() takes them away once it is not.
   g.say = (seq, state, text) => {
     if (live && window.__ovGuide === g && signedIn()) return 'sign_in';   // made a sign-in while it was read
     if (!live || window.__ovGuide !== g || !replaced()) return turnedOff ? 'off' : 'gone';   // its place may have changed, or been turned off, while it was read
-    if (seq !== g.seq || current() !== g.checked || (isFile && othersFresh() !== g.others)) return 'stale';
+    if (seq !== g.seq || current() !== g.checked || (isFile && othersFresh() !== g.others)
+        || !g.stamp || !same(stamp(), g.stamp)) return 'stale';
+    g.said = g.stamp;
     box.className = 'box' + (state === 'ready' ? ' ready' : (state === 'waiting' || state === 'checking' ? '' : ' wrong'));
     say.textContent = text || why;
     return 'ok';

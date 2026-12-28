@@ -107,6 +107,8 @@ Command kinds and their answers (the ack's ``data``):
   With ``desk_shared_kinds: ["browser", "desktop"]`` (Node v0.65, ``sandbox_desk.py``) it lends whole desktops too: a
   display, a window manager, a browser and a terminal, all inside the desk's own sandbox, driven by ``screen`` and
   ``input`` through a helper there (``desk_desktop_*`` limits); never the machine's own display.
+  ``desk_warm`` (Link v0.95, ``warm.py``; 0 to 2, 1 by default with browser desks lent and ``max_desks`` 2 or more)
+  browsers are kept started ahead, each in its own sandbox: a new browser desk takes one, for itself alone.
 * ``probe`` ``{"target", "timeout_s"?}`` → for ``http(s)://…`` one GET, no redirect followed: ``{status, content_type,
   etag, last_modified, body, truncated, ms}``; for ``tcp://host:port``: ``{open, ms, error?}``. Read-only, so it runs at
   every level, and only towards the machine's own network: every address the name resolves to must be private,
@@ -151,6 +153,7 @@ from .curtain import (Curtain, EnvPrintDetector, Hotkey, PasswordFieldDetector, 
 from .desk import DESK_NAME, MAX_DESKS_CAP, BrowserDesk, Desks, PrivateDesk, default_max_desks
 from .sandbox_desk import SandboxDesktop
 from .method import method_for
+from .warm import SPARE_MB, WarmBrowsers, mem_available_mb
 from .egress import EgressProxy, not_public
 from .stream import PageScreencast, capture_kinds, desktop_capture
 from .files import Files, Handles
@@ -338,6 +341,26 @@ def _x11_chord(keys):
         if named is None:
             raise Fault("bad_value", "no key is named %s; to write text, use action type" % key)
     return "+".join(mods + [named])
+
+
+# Keys that never type words (plan 315): they move, send, delete or name a modifier. Every other key a chord ends with
+# types (a letter, a digit, space, minus...), unless ctrl, cmd or super is held; alt is not enough (option+a types å).
+QUIET_KEYS = frozenset({"return", "enter", "kp_enter", "tab", "backspace", "escape", "esc", "delete", "insert", "home",
+                        "end", "left", "up", "right", "down", "page_up", "prior", "page_down", "next", "menu", "print",
+                        "pause", "caps_lock", "num_lock", "scroll_lock", "xf86audiomute", "xf86audioraisevolume",
+                        "xf86audiolowervolume", "xf86audioplay", "xf86audionext", "xf86audioprev"}
+                       | {"f%d" % i for i in range(1, 25)} | set(MODIFIERS))
+
+
+def _key_types(keys):
+    """Whether a key or chord for xdotool or cliclick puts words where the focus is: a key that types, or a paste
+    (ctrl+v, cmd+v, shift+Insert: words the agent typed and cut elsewhere)."""
+    parts = keys.split("+")
+    mods = {MODIFIERS.get(p.lower()) for p in parts[:-1]}
+    key = parts[-1].lower()
+    if (key == "v" and mods & {"ctrl", "cmd", "super"}) or (key == "insert" and "shift" in mods):
+        return True
+    return not mods & {"ctrl", "cmd", "super"} and key not in QUIET_KEYS
 
 
 def _parse_notify_send(out):
@@ -632,6 +655,10 @@ class Computer(Plugin):
         self.desk = desk or self.desk_factory()   # the desk named private (the first one, as before v0.9.0)
         self.desks = Desks(self.desk_factory, private=self.desk, max_desks=default_max_desks(),
                            browser_factory=lambda: BrowserDesk(clock=time.time, base_env=self.env))
+        # Browsers started ahead on a desk host for other people (desk_warm, Link v0.95): a new browser desk takes one.
+        self.warm = WarmBrowsers(start=self._start_warm, stamp=self._warm_stamp, room=self._warm_room,
+                                 log=lambda *a: self.log(*a))
+        self.desks.spare = self.warm
         self.allow_desk = True
         self.desk_browsers = {}    # desk name -> the agent's browser on that desk (its own profile, shown there)
         self.desk_used = {}        # desk name -> when a command last used it (clock), for desk_idle_s
@@ -760,6 +787,10 @@ class Computer(Plugin):
                                "pids": _int(config.get("desk_desktop_pids"), "desk_desktop_pids", 128, 8192, 1024)}
         # A desk host that lends desktops builds each one in a sandbox of its own: never the machine's own display.
         self.desks.factory = self.sandbox_desktop_factory if self._lends("desktop") else self.desk_factory
+        # Browser desks started ahead: 1 by default on a desk host that lends them and has room for two desks, never
+        # anywhere else. A lower number ends the extra ones at the next poll.
+        warm = _int(config.get("desk_warm"), "desk_warm", 0, 2, 1 if self.desks.max_desks >= 2 else 0)
+        self.warm.want = warm if self._warm_possible() and self._lends("browser") and self.allow_desk and self.allow_browser else 0
 
     def _shared(self):
         return self.desk_isolation == "sandbox"
@@ -951,6 +982,7 @@ class Computer(Plugin):
         self._end_stream("stopped on the machine")
         self._stop_desk_stream("stopped on the machine")
         errors.extend(self._close_desk_browsers())
+        self.warm.stop_all()
         self._end_desk_programs()
         self.desks.stop_all()
         self.desk_frames.forget_all()   # every desk's next run is a new count, above every number handed out
@@ -1201,6 +1233,8 @@ class Computer(Plugin):
         if b is not None and b.alive() and b.used_at and time.monotonic() - b.used_at > self.browser_idle_s:
             self._close_browser()
         self._retire_kept_shots(idle=True)   # its idle time is up here too, not only by its own clock
+        if self.warm.want or self.warm.cost():
+            self.warm.tick()
         # A desk no command used for desk_idle_s is stopped: an agent that crashed or restarted mid-task never ran its
         # own stop, and a desk left running would hold its share of the machine and its browser's sessions.
         for name in self.desks.running_names():
@@ -1377,8 +1411,7 @@ class Computer(Plugin):
         page = bool(desk_name) and self.desks.kind(desk_name) == "browser"   # a browser desk: its page is its screen
         if cmd.kind == "screen" and page:
             width = _int(v.get("max_width"), "max_width", 320, 3840, 1280)
-            life = self.desk_frames.life(desk_name)
-            return self._start(cmd, lambda: self.desk_frames.note(desk_name, self._page_shot(desk_name, width, env=desk_env), life))
+            return self._start_desk_still(cmd, desk_name, lambda: self._page_shot(desk_name, width, env=desk_env))
         if cmd.kind == "screen":
             tool = self._x11_tool() if desk_env else self._screen_tool()
             if not tool:
@@ -1392,8 +1425,7 @@ class Computer(Plugin):
             width = _int(v.get("max_width"), "max_width", 320, 3840, 1280)
             if desk_name:
                 # A desk's picture says whether it is new and whether it shows anything (plan item 170).
-                life = self.desk_frames.life(desk_name)
-                return self._start(cmd, lambda: self.desk_frames.note(desk_name, self._screen(tool, width, env=desk_env), life))
+                return self._start_desk_still(cmd, desk_name, lambda: self._screen(tool, width, env=desk_env))
             return self._start(cmd, lambda: self._screen(tool, width, env=desk_env))
         if cmd.kind == "screen_stream":
             return self._screen_stream(v, env=desk_env, desk=desk_name, page=page)
@@ -1422,6 +1454,8 @@ class Computer(Plugin):
             if not tool:
                 raise Fault("unsupported", "no input tool on this machine (xdotool on X11, cliclick on macOS)")
             copilot = self._copilot_wanted(v)
+            # Every typing here is checked for a sign-in (plan 315), on a desk the person took over too: Bot stamps the
+            # person's live-screen keys and an agent's commands alike (operator role owner), so no input is proven theirs.
             run, summary = self._input_op(tool, v, env=desk_env, desk=desk_name)   # every check, before any proposal
             if desk_name and (cmd.operator or {}).get("role") == "machine":
                 # Bot holds an agent's input off a desk the person took over; another machine's grant comes through the
@@ -1557,8 +1591,7 @@ class Computer(Plugin):
         self.desk_used[name] = self.clock()
         if cmd.kind == "screen":
             width = _int(v.get("max_width"), "max_width", 320, 3840, 1280)
-            life = self.desk_frames.life(name)   # a lent desktop's picture says the same as any desk's (plan item 170)
-            return self._start(cmd, lambda: self.desk_frames.note(name, self._lent_shot(lent, width), life))
+            return self._start_desk_still(cmd, name, lambda: self._lent_shot(lent, width))
         if cmd.kind == "input":
             if not self.allow_input:
                 raise Fault("unsupported", "this machine does not allow mouse and keyboard input")
@@ -1764,6 +1797,11 @@ class Computer(Plugin):
                         new_claim = bool(profile and profile not in self.profile_writers)
                         if new_claim:
                             self.profile_writers[profile] = claim
+                    # A browser desk on a desk host takes a warm browser when one is ready: it is this desk's alone.
+                    # Never one whose start differs from what this desk's own would be (_warm_fits: a cloud desk's
+                    # egress through the Network is in its sandbox's argv, fixed when the browser was spawned).
+                    warm = (self.warm.take() if not active and kind == "browser" and self._shared() and self._warm_fits(name)
+                            else None)
                     try:
                         st = self.desks.start(name, width, height, kind)
                         if not active:
@@ -1776,8 +1814,13 @@ class Computer(Plugin):
                             if new_claim:
                                 self.desk_profiles[name] = profile
                                 self.desk_restored.discard(name)
+                        if warm is not None:
+                            warm, taken = None, warm
+                            self._adopt_warm(name, taken, width, height, claim[1])
                         return dict(st, profile=profile) if profile else st
                     except BaseException:
+                        if warm is not None:
+                            self.warm._end([warm[0]])   # never kept for another desk; one that will not end is logged
                         if new_claim:
                             self._release_writer(profile, name)
                         raise
@@ -1940,7 +1983,95 @@ class Computer(Plugin):
             if page:
                 st = self.desks.status(desk)
                 b.window = b.page_size = (st.get("width") or 1280, st.get("height") or 800)
+                hook = getattr(b, "after_start", None)
+
+                def started(b=b, hook=hook):
+                    self.log("desk %s: its browser started in %.1f s (cold)", desk, getattr(b, "start_s", None) or 0.0)
+                    if hook:
+                        hook()
+                b.after_start = started
             return b
+
+    # ---- warm browsers on a desk host (warm.py) ----------------------------------------------------------------------
+    def _warm_fits(self, desk):
+        """Whether a warm browser (started for no desk in particular) is what desk `desk`'s own would be; a subclass
+        that starts some desks' browsers differently (link_egress.LinkComputer: cloud desks) says no for those."""
+        return True
+
+    def _start_warm(self, made=None):
+        """One browser desk's browser, started ahead: its own sandbox, a fresh profile in it, the default size and egress.
+        made(browser), before it waits for the start: a give-way or stop meanwhile ends it at once (warm.py)."""
+        binary = self._browser_binary()
+        if not binary:
+            raise Fault("unsupported", "no browser on this machine")
+        b = self.browser_factory(binary, SANDBOX_PROFILE, True, env=dict(self.env))
+        b.download_dir, b.allow_downloads = SANDBOX_DOWNLOADS, False
+        b.window = b.page_size = (1280, 800)
+        if made is not None:
+            made(b)
+        try:
+            b.page()
+        except BaseException:
+            self._retire_browser(b)   # half started: its sandbox ends with it
+            raise
+        return b
+
+    def _warm_stamp(self):
+        """The browser as installed now: a warm one started from another (an update) is renewed."""
+        binary = self._browser_binary()
+        if not binary:
+            return None
+        real = os.path.realpath(self._headless_binary(binary, True))
+        try:
+            return real, os.stat(real).st_mtime_ns
+        except OSError:
+            return real, None
+
+    def _warm_possible(self):
+        """A warm browser is for a desk host with desk_isolation sandbox, and that is Linux only (namespaces, cgroup v2):
+        on Windows and macOS nothing warm ever starts, whatever else is set."""
+        return self.platform.startswith("linux") and self._shared()
+
+    def _warm_room(self, meminfo="/proc/meminfo"):
+        """Whether one more warm browser may start now: a Linux desk host, no stop latched, memory for a desk and the
+        machine's spare, and room under max_desks with every running desk and warm browser (this one too) counted."""
+        if not self._warm_possible():
+            return False
+        if self.runtime is not None and self.runtime.estopped:
+            return False
+        free = mem_available_mb(meminfo)
+        if free is not None and free < self.desk_limits["memory_mb"] + SPARE_MB:
+            return False
+        return self.desks.used() + self.warm.cost() <= 2 * self.desks.max_desks
+
+    def _adopt_warm(self, name, warm, width, height, generation):
+        """Make a taken warm browser desk `name`'s, at the size asked for; a stop since, or one that fails to resize,
+        ends it, and the desk's first command starts its own. One that is not handed to the desk is ended through the
+        pool (warm.py), never raising: one whose end cannot be confirmed stays there, counted, for the next stop."""
+        b, took = warm
+        t0 = time.monotonic()
+        try:
+            resize = getattr(b, "resize", None)
+            if resize is not None:
+                resize(width, height)
+            else:
+                b.window = b.page_size = (width, height)
+        except BrowserError as e:
+            self.log("desk %s: the warm browser could not be resized (%s): it starts its own", name, e.message)
+            self.warm._end([b])
+            return
+        except BaseException:
+            self.warm._end([b])
+            raise
+        with self.mu:
+            fresh = generation == self.generation and name not in self.desk_browsers
+            if fresh:
+                self.desk_browsers[name] = b
+        if not fresh:
+            self.warm._end([b])
+            return
+        self.log("desk %s: its browser was ready in %.1f s (warm; its own start took %.1f s)", name,
+                 time.monotonic() - t0, took)
 
     def _set_downloads(self, browser, desk=None):
         """Keep a running browser's download policy with the level: deny as soon as it is not full, and deny a desk
@@ -2757,11 +2888,44 @@ class Computer(Plugin):
         self._thread(cmd.id, self._authorized(run, cmd.deadline, generation, clock=self._deadline_clock()))
         raise Deferred()
 
-    def _thread(self, cid, run):
+    def _start_desk_still(self, cmd, desk, take):
+        # The request itself is demand. No timer, waiter or retained picture is needed. Its ticket is
+        # issued only once its worker is running: a look refused before that never was the newest, not
+        # even for a moment, so the look before it (perhaps being taken right then) is never expired by it.
+        ticket = None
+
+        def admit():
+            nonlocal ticket
+            ticket = self.desk_frames.life(desk)
+
+        def read():
+            if not self.desk_frames.wanted(desk, ticket):
+                raise Fault("expired", "this desk picture is no longer requested")
+            return self.desk_frames.note(desk, take(), ticket)
+
+        try:
+            self._thread(cmd.id, self._authorized(read, cmd.deadline, clock=self._deadline_clock()), admit)
+        except Fault:
+            raise
+        except Exception as e:
+            # Nothing ran and no ticket was issued: refuse like a busy slot, not as a handler
+            # error, whose stop would fence the earlier look too.
+            raise Fault("not_ready", "could not start a worker for this desk picture: %s" % e)
+        raise Deferred()
+
+    def _thread(self, cid, run, on_admit=None):
+        """Run ``run`` on a worker in one of the MAX_RUNNING slots. ``on_admit`` runs only after the worker has
+        started, and the worker waits for it: what it records is never seen for a worker that did not start."""
         self._reserve()   # raises not_ready to the caller before anything is started
+        go = threading.Event() if on_admit is not None else None
+        dropped = []
 
         def work():
             try:
+                if go is not None:
+                    go.wait()
+                    if dropped:
+                        return   # its admission failed: the caller answers it
                 self.complete(cid, run())
             except Fault as f:
                 self.fail(cid, f.code, f.message)
@@ -2770,7 +2934,19 @@ class Computer(Plugin):
             finally:
                 self._release()
 
-        threading.Thread(target=work, name="computer-%s" % cid, daemon=True).start()
+        try:
+            threading.Thread(target=work, name="computer-%s" % cid, daemon=True).start()
+        except Exception:
+            self._release()
+            raise
+        if go is not None:
+            try:
+                on_admit()
+            except Exception:
+                dropped.append(True)   # the worker gives its slot back
+                raise
+            finally:
+                go.set()
 
     # ---- exec ------------------------------------------------------------------------------------------------------
     def _exec_summary(self, argv, cwd, stdin, desk, detached=False):
@@ -3720,6 +3896,8 @@ class Computer(Plugin):
                 return out
             if not env:
                 self._person_first()   # the person's own screen: never while they are using it
+            if action == "type" or (action == "key" and _key_types(v["keys"])):
+                self._signin_on_screen((desk or "private") if env else None)
             at = (self._desk_scale(point, desk) if env else self._scale(tool, point)) if point else None
             argv = self._input_argv(tool, action, at, v)
             proc = self._spawn(argv, kind="input", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -3772,6 +3950,27 @@ class Computer(Plugin):
             summary += ", with a receipt"
         return run, summary
 
+    def _signin_on_screen(self, desk):
+        """Plan 315 for keys typed with xdotool or cliclick: the agent's browser shown on that screen (a whole desk's,
+        desk; the person's own screen, None) never gets them in a sign-in field. They go to whichever of its pages has
+        the window's focus, which its pipe cannot tell, so every page it has is asked (Browser.signin_anywhere); a
+        sign-in field there, or a check that cannot see or fails, refuses the keys before any goes. A headless browser
+        has no window for them, and no browser is nothing to check. Other programs on that screen are not checked."""
+        with self.mu:
+            b = self.desk_browsers.get(desk) if desk else self.browser
+        if b is None or getattr(b, "headless", True) or not b.alive():
+            return
+        check = getattr(b, "signin_anywhere", None)
+        try:
+            if check is None:
+                raise BrowserError("not_allowed", "this browser cannot be checked for a sign-in field")
+            check()
+        except BrowserError as e:
+            raise Fault("not_allowed", "nothing was typed: the agent's browser on this screen %s" % (
+                "has the focus in a sign-in field (a password or a one-time code), or where the check cannot see; sign "
+                "in yourself, or with a blind fill you approve in the Companion" if e.code == "not_allowed"
+                else "could not be checked for a sign-in field (%s)" % e.code))
+
     def _aimed(self, desk, seq, width, height):
         """The size of picture seq of a desk, or a Fault: expired when the desk shows another picture now."""
         try:
@@ -3792,7 +3991,7 @@ class Computer(Plugin):
     @staticmethod
     def _page_input(b, action, point, v):
         """One input action on a browser desk's page. A point in a picture of the page scales to the page's own size;
-        a scroll without a point is at the page's middle."""
+        a scroll without a point is at the page's middle. Its typing is checked for a sign-in (plan 315)."""
         vw, vh = b.viewport()
         if point:
             x, y, w, h = point

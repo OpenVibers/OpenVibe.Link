@@ -53,6 +53,7 @@ class _Bound(str):
 
 MAX_TEXT = 20000
 MAX_PAGE_BYTES = 48 * 1024
+FIRST_OPEN_RETRY_S = 1.0   # the pause before a browser's first page is tried once more
 STARTUP_S = 90.0   # a first start in a cold sandbox (CI runners took over 45 s on 2026-11-02)
 MAX_LINKS = 60
 MAX_ELEMENTS = 120
@@ -234,11 +235,36 @@ MAC_APPS = ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
             "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
             "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser")
 
+# A sign-in field (plan 315): a password input, any field marked current-password, new-password or one-time-code (an
+# input, a textarea or an editable element: the mark is the page saying so), or a field that takes words named like
+# one. fill, the typing keys and routines refuse to type into it (SIGNIN_JS), and read never shows what it holds.
+SIGNIN_FIELD_JS = """
+  const words = /passw(or)?d|passcode|one.?time.?(code|password)|\\botp\\b|verification.?code/i;
+  const signin = (e) => (e.localName === 'input' && (e.type === 'password' || (e.getAttribute('type') || '').toLowerCase() === 'password'))
+    || /(^|\\s)(current-password|new-password|one-time-code)(\\s|$)/i.test(e.getAttribute('autocomplete') || '')
+    || ((e.localName === 'input' || e.localName === 'textarea' || e.isContentEditable)
+      && words.test(['name', 'id', 'placeholder', 'aria-label'].map((a) => e.getAttribute(a) || '').join(' ')));
+"""
+
+# The answer for one element about to be focused or cleared: 'signin', 'ok', 'none' or 'unknown'. A custom element
+# (<sl-input>) hands the focus, and fill's clearing, to a field inside it: a sign-in field in its open inside is the
+# answer, and an inside closed to script cannot be checked.
+SIGNIN_VERDICT_JS = SIGNIN_FIELD_JS + """
+  const inside = (root, depth) => depth < 16 && [...root.querySelectorAll('*')].some((e) => signin(e)
+    || (e.shadowRoot && inside(e.shadowRoot, depth + 1)));
+  const verdict = (el) => !el ? 'none' : signin(el) ? 'signin'
+    : !el.localName.includes('-') || el.isContentEditable ? 'ok'
+    : !el.shadowRoot ? 'unknown' : inside(el.shadowRoot, 0) ? 'signin' : 'ok';
+"""
+
+SIGNIN_REFUSED = ("that is a sign-in field (a password or a one-time code): the agent does not type there. Sign in "
+                  "yourself, or with a blind fill you approve in the Companion")
+
 # The page as text, its links, and its interactive elements as refs (Desks plan D3: act on refs from the page's own
 # structure before ever reaching for a screenshot). An element keeps its ref (data-ov-ref) for as long as it stays on
 # the page, so a ref from one read still names the same element after the page changed around it. Each element is one
 # compact line, `e7 button "Sign in"`, which costs a model a fraction of a screenshot.
-SUMMARY_JS = """(() => {
+SUMMARY_JS = ("""(() => {""" + SIGNIN_FIELD_JS + """
   const text = (document.body ? document.body.innerText : '').replace(/\\n{3,}/g, '\\n\\n');
   const links = [...document.querySelectorAll('a[href]')]
     .filter((a) => /^https?:/.test(a.href))
@@ -251,7 +277,8 @@ SUMMARY_JS = """(() => {
     || (el.tagName === 'INPUT' ? ({ checkbox: 'checkbox', radio: 'radio', submit: 'button', button: 'button', reset: 'button', range: 'slider', file: 'file' })[el.type] || 'textbox' : 'textbox');
   const labelOf = (el) => (el.labels && el.labels.length ? el.labels[0].innerText : '');
   const valueName = (el) => (['checkbox', 'radio'].includes(el.type) ? '' : el.value);
-  const nameOf = (el) => (el.getAttribute('aria-label') || labelOf(el) || el.innerText || valueName(el) || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || el.getAttribute('name') || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
+  // A sign-in field is never named by what it holds (a password with no label would be named by its value).
+  const nameOf = (el, secret) => (el.getAttribute('aria-label') || labelOf(el) || (secret ? '' : el.innerText || valueName(el)) || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || el.getAttribute('name') || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
   window.__ovRef = window.__ovRef || 0;
   const elements = [];
   for (const el of document.querySelectorAll(SEL)) {
@@ -259,15 +286,17 @@ SUMMARY_JS = """(() => {
     if (!shown(el)) continue;
     if (!el.dataset.ovRef) el.dataset.ovRef = 'e' + (++window.__ovRef);
     const role = roleOf(el);
-    let line = el.dataset.ovRef + ' ' + role + ' ' + JSON.stringify(nameOf(el));
+    const secret = signin(el);
+    let line = el.dataset.ovRef + ' ' + role + ' ' + JSON.stringify(nameOf(el, secret));
     if (role === 'textbox' && el.tagName === 'INPUT' && el.type && el.type !== 'text') line += ' (' + el.type + ')';
     if (el.checked) line += ' checked';
     if (el.disabled) line += ' disabled';
-    if (role === 'textbox' && el.value) line += ' value=' + JSON.stringify(String(el.value).slice(0, 40));
+    if (secret) line += ' (sign-in)';   // what a person typed there stays theirs: never its value
+    else if (role === 'textbox' && el.value) line += ' value=' + JSON.stringify(String(el.value).slice(0, 40));
     elements.push(line);
   }
   return { url: location.href, title: document.title, text: text.slice(0, %d), truncated: text.length > %d, links, elements };
-})()""" % (MAX_LINKS, MAX_ELEMENTS, MAX_TEXT, MAX_TEXT)
+})()""") % (MAX_LINKS, MAX_ELEMENTS, MAX_TEXT, MAX_TEXT)
 
 # What the page says before an action, to tell what the action changed (its receipt).
 BEFORE_JS = """(() => ({ url: location.href, text: (document.body ? document.body.innerText : '').slice(0, 60000) }))()"""
@@ -340,10 +369,13 @@ CLICK_JS = """((selector, text) => {""" + PICK_JS + STATE_JS + """
 # words go wherever the focus is, so a field that did not take it would send them to another field. It is picked the way
 # a click picks (the first shown match). A custom element (a design system's <sl-input> or <md-filled-text-field>) hands
 # its focus to a field inside it: that inner field is the one checked and cleared, since it takes the words.
-FOCUS_JS = """((selector) => { const text = '';""" + PICK_JS + STATE_JS + """
+FOCUS_JS = """((selector) => { const text = '';""" + PICK_JS + STATE_JS + SIGNIN_VERDICT_JS + """
   if (!el) return { state: 'not_found' };
   const no = blocked(el);
   if (no) return { state: no };
+  // Asked again in this same step, before the focus and the clearing (plan 315): the page may have put a sign-in field
+  // there since the check fill made first, and a password a person typed there is never cleared.
+  if (verdict(el) !== 'ok') return { state: 'signin' };
   const typed = (e) => e.isContentEditable || e.tagName === 'TEXTAREA'
     || (e.tagName === 'INPUT' && !['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'image', 'range', 'color', 'hidden'].includes(e.type));
   const custom = el.tagName.includes('-');
@@ -362,9 +394,45 @@ FOCUS_JS = """((selector) => { const text = '';""" + PICK_JS + STATE_JS + """
     if (!typed(field)) return { state: 'not_text' };
     if (field.readOnly) return { state: 'read_only' };
   }
+  if (signin(field)) return { state: 'signin' };   // the field the focus went to, right before it is cleared
   if ('value' in field) { field.value = ''; field.dispatchEvent(new Event('input', { bubbles: true, composed: true })); }
   else if (field.isContentEditable) field.textContent = '';   // never a custom element's own children
   return { state: 'done' };
+})(%s)"""
+
+# Sign-ins are the person's or the Companion's (blind_fill), never the agent's typing (plan 315). With a selector: is
+# that field a sign-in field ('signin', 'ok', 'none' or 'unknown'), asked before it is focused or cleared. With null: where typed
+# words would go now, followed into open shadow roots and same-origin frames; a frame from another site or a closed
+# component cannot be read, so it is 'unknown', as is a frame still loading the page it names (its empty first page
+# would answer, and the page it loads could be a sign-in). A built-in element that can hold a shadow root (a div, a
+# span, the body...) may hold a closed one that script cannot see: that element itself is the answer, and the browser
+# is asked whether it holds one (DOM.describeNode). Run in an isolated world, so the page's own script cannot answer.
+SIGNIN_JS = """((selector) => {
+  const hosts = /^(article|aside|blockquote|body|div|footer|h[1-6]|header|main|nav|p|section|span)$/;""" + SIGNIN_VERDICT_JS + """
+  if (selector !== null) {
+    if (Array.isArray(selector)) {   // a routine's candidate: the one element its selectors all fit
+      let els = [];
+      try { els = [...document.querySelectorAll(selector[0])].filter((e) => selector.every((s) => e.matches(s))); } catch (_) {}
+      return verdict(els.length === 1 ? els[0] : null);
+    }
+    // fill's field, picked as fill picks it (PICK_JS: the first shown match), so the field checked is the one cleared.
+    try { const text = '';""" + PICK_JS + """    return verdict(el); } catch (_) { return 'none'; }
+  }
+  let el = document.activeElement;
+  for (let depth = 0; depth < 16; depth++) {
+    if (!el) return 'ok';
+    if (signin(el)) return 'signin';
+    if (el.shadowRoot) { if (!el.shadowRoot.activeElement) return 'ok'; el = el.shadowRoot.activeElement; continue; }
+    if (el.localName === 'iframe' || el.localName === 'frame') {
+      let doc = null; try { doc = el.contentDocument; } catch (_) {}
+      if (!doc) return 'unknown';
+      if (doc.URL === 'about:blank' && el.src && el.src !== 'about:blank') return 'unknown';   // still loading what it names
+      el = doc.activeElement; continue;
+    }
+    if (el.localName.includes('-') && !el.isContentEditable) return 'unknown';
+    return hosts.test(el.localName) ? el : 'ok';
+  }
+  return 'unknown';
 })(%s)"""
 
 # What a click would follow, read before it is clicked (the origins gate): the same pick as CLICK_JS, then the nearest
@@ -441,7 +509,7 @@ ROUTINE_LOCATE_JS = """((cands) => cands.map((c) => {
   try { return [...document.querySelectorAll(c[0])].filter((el) => c.every((s) => el.matches(s))).length; } catch (e) { return -1; }
 }))(%s)"""
 
-ROUTINE_ACT_JS = """((c, how, origin) => {
+ROUTINE_ACT_JS = """((c, how, origin) => {""" + SIGNIN_VERDICT_JS + """
   if (location.origin !== origin) return 'left_origin';
   let els;
   try { els = [...document.querySelectorAll(c[0])].filter((el) => c.every((s) => el.matches(s))); } catch (e) { return 'not_found'; }
@@ -458,6 +526,9 @@ ROUTINE_ACT_JS = """((c, how, origin) => {
     el.click();
     return 'ok';
   }
+  // A fill asks again in this same step, before the focus and the clearing (plan 315): the page may have put a sign-in
+  // field there since the routine's check, and a password a person typed there is never cleared.
+  if (how === 'fill' && verdict(el) !== 'ok') return 'not_allowed';
   el.focus();
   if (how === 'fill') {
     if ('value' in el) { el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); } else if (el.isContentEditable) el.textContent = '';
@@ -537,11 +608,17 @@ class RoutineDriver:
             return "context"   # _on refused: another tab is in front (or none); nothing was sent
         if str(acting) != str(page) or getattr(acting, "gen", None) != page.gen:
             return "context"   # the page in front is not the routine's tab: nothing is sent to either
+        keyed = KEY_CODES[step["key"]][1] if step["do"] == "press" else ""
+        typing = step["do"] == "fill" or (keyed != "" and keyed.isprintable())   # Space types words; Enter and Tab do not
+        if step["do"] == "fill" and pick is not None and not self._may_type(step["match"][pick], acting):
+            return "not_allowed"   # a sign-in field: checked before it is focused and cleared, so nothing was sent
         if pick is not None:
             got = self.b._eval(ROUTINE_ACT_JS % (json.dumps(step["match"][pick]), json.dumps(step["do"]), json.dumps(origin)),
                                gesture=step["do"] == "click", session=acting, timeout_s=self._t(self.b.timeout_s))
             if got != "ok":
-                return got if got in ROUTINE_HOLDS else "not_found"
+                return got if got in ROUTINE_HOLDS + ("not_allowed",) else "not_found"
+        if typing and not self._may_type(None, acting):
+            return "not_allowed"   # the focus is in a sign-in field (or where the check cannot see): nothing is typed
         if step["do"] == "fill":
             self.b.call("Input.insertText", {"text": value}, target_session=acting, timeout_s=self._t(self.b.timeout_s))
         elif step["do"] == "press":
@@ -551,6 +628,17 @@ class RoutineDriver:
             self.b._wait_for(("Page.loadEventFired",), self._t(self.b.timeout_s), acting)
         self.sleep(self._t(0.3))
         return "ok"
+
+    def _may_type(self, candidate, acting):
+        """Browser._signin_guard for a routine (plan 315): the agent's browser never types into a sign-in field, an
+        approved routine's fill or typing key included. candidate: the element about to be focused, else the focus."""
+        try:
+            self.b._signin_guard(candidate, session=acting, timeout_s=self._t(self.b.timeout_s))
+        except BrowserError as e:
+            if e.code == "not_allowed":
+                return False
+            raise
+        return True
 
     def seen(self, expect, tries=5):
         for n in range(tries):   # a page may answer a moment after the action: about two seconds at most
@@ -665,6 +753,8 @@ class Browser:
         self._owner_profile_pending = {}
         self._owner_profile_omitted = set()
         self.after_start = None    # called once the browser runs (a kept profile's session cookies go back in)
+        self.start_s = None        # how long its last start took, in s (the desk's log says it)
+        self.opened = False        # a page was opened in this process: only the first open is tried twice
         self.allowed_origins = None  # fixed for this browser process; a new task gets a new proxy and process
         self.task_egress = None
 
@@ -688,6 +778,8 @@ class Browser:
             self.generation += 1   # the last process's tabs, and any command pinned to one of them, are void
             # Nothing of the last process is in front while the new one starts: a read in between finds no page.
             self.tabs, self.tab_events, self.target, self.session, self.behind = {}, [], None, None, []
+            t0 = time.monotonic()
+            self.opened = False
             self._spawn_and_attach_pipes()
             generation = self.generation
         # Do not hold the spawn lock while waiting for Chrome's first reply. A local stop can close the pipes.
@@ -701,6 +793,7 @@ class Browser:
         # Pages this page opens (a sign-in popup, a link to a new tab) are followed: see _follow.
         self.call("Target.setDiscoverTargets", {"discover": True}, session=False)
         self._apply_download_policy()
+        self.start_s = time.monotonic() - t0
         if self.after_start:
             hook, self.after_start = self.after_start, None
             hook()
@@ -1278,6 +1371,12 @@ class Browser:
         staged = self._stage_owner_profile_open(url, acting)
         try:
             r = self.call("Page.navigate", {"url": url}, target_session=acting)
+            first, self.opened = not self.opened, True
+            if r.get("errorText") and first:
+                # A browser's first page can fail while its sandbox's network comes up (seen once right after a restart
+                # of the Link): it is tried once more before the command answers.
+                time.sleep(FIRST_OPEN_RETRY_S)
+                r = self.call("Page.navigate", {"url": url}, target_session=acting)
             if r.get("errorText"):
                 raise BrowserError("hardware", "could not open %s: %s" % (url, r["errorText"]))
             self._wait_for(("Page.loadEventFired",), self.timeout_s, acting)
@@ -1422,13 +1521,95 @@ class Browser:
         self._settle(2.0, acting)
         return self._with_receipt(before)
 
+    def _signin_guard(self, selector=None, session=None, timeout_s=None):
+        """Refuse (not_allowed) typing into a sign-in field, or where the check cannot see. A failed check, a missing
+        world or an odd answer refuses too: never read as 'not a sign-in'. session: the page the words then go to; every
+        question goes to that page, so a page that comes to the front meanwhile (a look at a desk follows a popup while
+        this runs) is never the one asked instead. selector: a CSS selector, or a routine's candidate (selectors that
+        must all fit one element). timeout_s bounds each question (a routine's every wait ends before its deadline)."""
+        sid = session or self.session
+        timed = {} if timeout_s is None else {"timeout_s": timeout_s}
+        try:
+            frame_id = self.call("Page.getFrameTree", target_session=sid, **timed).get("frameTree", {}).get("frame", {}).get("id")
+            world = self.call("Page.createIsolatedWorld", {"frameId": frame_id, "grantUniveralAccess": False},
+                              target_session=sid, **timed) if frame_id else {}
+            r = self.call("Runtime.evaluate", {"expression": SIGNIN_JS % json.dumps(selector), "returnByValue": False,
+                                               "contextId": world["executionContextId"], "objectGroup": "ov-signin"},
+                          target_session=sid, **timed)
+            result = r.get("result") or {}
+            if r.get("exceptionDetails"):
+                answer = None
+            elif result.get("type") == "string":
+                answer = result.get("value")
+            elif result.get("subtype") == "node" and result.get("objectId"):
+                # A div, a span or the body has the focus: a closed shadow root in it is where the words would go.
+                node = self.call("DOM.describeNode", {"objectId": result["objectId"], "depth": 0, "pierce": True},
+                                 target_session=sid, **timed)["node"]
+                kinds = [root.get("shadowRootType") for root in node.get("shadowRoots") or []]
+                answer = "unknown" if any(kind != "user-agent" for kind in kinds) else "ok"
+            else:
+                answer = None
+        except (BrowserError, KeyError, AttributeError, TypeError):
+            answer = None
+        try:
+            self.call("Runtime.releaseObjectGroup", {"objectGroup": "ov-signin"}, target_session=sid, **timed)
+        except BrowserError:
+            pass
+        if answer in ("ok", "none"):
+            return
+        if answer == "signin":
+            raise BrowserError("not_allowed", SIGNIN_REFUSED)
+        raise BrowserError("not_allowed", "nothing was typed: this cannot check the field the words would go to "
+                           "(a frame from another site, or a closed part of the page)")
+
+    def signin_anywhere(self):
+        """The sign-in check (_signin_guard) for keys that reach this browser's window from the machine's keyboard
+        (xdotool or cliclick), not through its pipe: they go to whichever page has the window's focus, which the pipe
+        cannot tell, so every page of this browser is asked, a tab opened from the keyboard too. A page this agent
+        drives is asked on its own session; any other on a session attached for the question only, and detached after.
+        Refuses (not_allowed) when one has the focus in a sign-in field or where the check cannot see; any failure
+        refuses too."""
+        with self.follow_mu:
+            known = dict(self.behind)
+            if self.target:
+                known[self.target] = self.session
+        try:
+            pages = [t for t in self.call("Target.getTargets", session=False).get("targetInfos") or []
+                     if t.get("type") == "page"]
+            for info in pages:
+                sid, temporary = known.get(info["targetId"]), None
+                if not sid:
+                    sid = temporary = self.call("Target.attachToTarget", {"targetId": info["targetId"], "flatten": True},
+                                                session=False)["sessionId"]
+                try:
+                    self._signin_guard(session=sid)
+                finally:
+                    if temporary:
+                        try:
+                            self.call("Target.detachFromTarget", {"sessionId": temporary}, session=False)
+                        except BrowserError:
+                            pass
+        except (KeyError, AttributeError, TypeError):
+            raise BrowserError("not_allowed", "nothing was typed: this browser's pages could not be checked")
+
+    def _type(self, text, acting):
+        """Type text where the focus is, after the sign-in check (the twin of fill's: right before the words go), on the
+        tab the command acts on (_mark), the page that was checked. Every typing is checked: no input is proven to be the
+        person's own (Bot stamps a person's live-screen keys and an agent's alike)."""
+        self._signin_guard(session=acting)
+        self.call("Input.insertText", {"text": text}, target_session=acting)
+
     def fill(self, selector, text):
         self._need()
         acting = self._mark()
-        no = refused(self._eval(FOCUS_JS % json.dumps(selector), session=acting), selector, "typed")
+        self._signin_guard(selector, session=acting)   # before it is focused and cleared: a person's typed password stays
+        got = self._eval(FOCUS_JS % json.dumps(selector), session=acting)
+        if isinstance(got, dict) and got.get("state") == "signin":
+            raise BrowserError("not_allowed", SIGNIN_REFUSED + "; nothing was cleared or typed")
+        no = refused(got, selector, "typed")
         if no:
             raise no
-        self.call("Input.insertText", {"text": text}, target_session=acting)
+        self._type(text, acting)
         # Report dispatch, not whether the page accepted or saved the value. Do not read back even visible content:
         # script on the page may echo the filled value or update the active field with private information.
         return {"done": True, "selector": selector, "chars": len(text), "receipt": {"outcome": "input_sent"}}
@@ -1436,7 +1617,10 @@ class Browser:
     def press(self, key):
         self._need()
         before = self._before()
-        acting = self._mark()
+        acting = self._mark()   # the keys go to this tab, the page that is checked
+        text = KEY_CODES[key][1]
+        if text and text.isprintable():
+            self._signin_guard(session=acting)   # Space types words; Enter and Tab move or send
         self._key(key, session=acting)
         self._settle(2.0, acting)
         return self._with_receipt(before)
@@ -1719,6 +1903,13 @@ class Browser:
         self.used_at = time.monotonic()
         self._follow()
 
+    def resize(self, width, height):
+        """A browser desk's page at another size: a warm browser (warm.py) taken by a desk asked for another one."""
+        self.window = self.page_size = (width, height)
+        if self.alive() and self.session:
+            self.call("Emulation.setDeviceMetricsOverride", {"width": width, "height": height, "deviceScaleFactor": 1,
+                                                              "mobile": False})
+
     def viewport(self, session=None):
         """The page's size in CSS pixels, which mouse events use: of the tab the command is bound to (a point scaled on
         one tab is never clicked on another)."""
@@ -1750,19 +1941,24 @@ class Browser:
         return {"done": True}
 
     def insert(self, text):
-        """Type text where the page's focus is."""
+        """Type text where the page's focus is, after the sign-in check (_type)."""
         self.page()
-        acting = self._mark()
-        self.call("Input.insertText", {"text": text}, target_session=acting)
+        self._type(text, self._mark())
         return {"done": True}
 
     def keys(self, chord):
-        """One key or chord in xdotool's names (Return, ctrl+a, shift+Tab, F5), pressed on the page."""
+        """One key or chord in xdotool's names (Return, ctrl+a, shift+Tab, F5), pressed on the page. A key that types
+        or pastes is checked for a sign-in first (plan 315)."""
         parts = chord.split("+")
         mods, bits, key = page_chord(chord)
         self.page()
+        name = parts[-1].lower()
+        pastes = (name == "v" and bits & 6) or (name == "insert" and bits & 8)   # ctrl/cmd+v, shift+Insert
         before = self._before()
-        acting = self._mark()
+        acting = self._mark()   # the keys go to this tab, the page that is checked
+        if (key[3] and key[3].isprintable() and not bits & 7) or pastes:
+            # A key that types words, or a paste (words the agent typed and cut elsewhere), checked before any key goes down
+            self._signin_guard(session=acting)
         held = 0
         for bit, (k, code, vk) in mods:
             held |= bit
