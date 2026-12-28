@@ -340,11 +340,35 @@ func statusOf(resp *http.Response) int {
 }
 
 func Bridge(ctx context.Context, listener net.Listener, p Plan, testDial ...DialFunc) *http.Server {
+	return bridge(ctx, listener, func() *Plan { return &p }, testDial)
+}
+
+// LateBridge is a warm browser's bridge (a desk host keeps one started before any lease): until bind gives
+// it the plan of the one cloud desk that took it, it refuses every request and dials nothing, neither the relay nor a
+// site. bind takes one plan, once: a second, for another lease, is refused, so two leases never share it.
+func LateBridge(ctx context.Context, listener net.Listener, testDial ...DialFunc) (*http.Server, func(Plan) error) {
+	var bound atomic.Pointer[Plan]
+	bind := func(p Plan) error {
+		if !bound.CompareAndSwap(nil, &p) {
+			return errors.New("this desk's browsing plan is already bound")
+		}
+		return nil
+	}
+	return bridge(ctx, listener, bound.Load, testDial), bind
+}
+
+func bridge(ctx context.Context, listener net.Listener, plan func() *Plan, testDial []DialFunc) *http.Server {
 	directDial := PublicDial
 	if len(testDial) > 0 {
 		directDial = testDial[0]
 	}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bound := plan()
+		if bound == nil {
+			http.Error(w, "This desk is not taken yet.", 503)
+			return
+		}
+		p := *bound
 		var remote net.Conn
 		host := r.URL.Hostname()
 		if r.Method == "CONNECT" {

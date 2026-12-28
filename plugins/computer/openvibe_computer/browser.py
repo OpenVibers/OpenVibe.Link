@@ -764,6 +764,9 @@ class Browser:
         self.start_s = None        # how long its last start took, in s (the desk's log says it)
         self.opened = False        # a page was opened in this process: only the first open is tried twice
         self.allowed_origins = None  # fixed for this browser process; a new task gets a new proxy and process
+        # A warm browser for a cloud desk (link_egress.py): its desk-sandbox reads the desk's name on stdin when a lease
+        # takes it and answers on stdout; every other browser's sandbox has neither.
+        self.egress_late = False
         self.task_egress = None
         self._step = threading.local()   # the check of the agent's step on this thread (step), or none
 
@@ -891,7 +894,8 @@ class Browser:
             os.dup2(r, 3)
             os.dup2(w, 4)
 
-        self.proc = self.popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        late = subprocess.PIPE if self.egress_late else subprocess.DEVNULL
+        self.proc = self.popen(argv, stdin=late, stdout=late, stderr=subprocess.PIPE,
                                pass_fds=(3, 4), preexec_fn=fds, start_new_session=True, **({"env": self.env} if self.env else {}))
         threading.Thread(target=self._stderr, args=(self.proc.stderr,), name="computer-browser-err", daemon=True).start()
         os.close(to_chrome_r)

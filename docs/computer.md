@@ -1007,8 +1007,13 @@ curl -fsSL https://openvibe.link/install | sudo sh -s -- --network … --pairing
   desk's alone and ends with it, and the next one starts in the background a few seconds later. A warm browser counts
   as a browser desk against `max_desks`, gives way to a desk that needs its room (it has ended, a starting one too,
   before that desk starts), does not start while the machine has less than a desk's memory and 512 MB to spare, and
-  shows in no list. A cloud desk (its egress through the Network) never takes one: it starts its own browser, with its
-  egress, as before. One whose end cannot be confirmed still counts, and is ended again at the next poll or stop. It is
+  shows in no list. A cloud desk (its egress through the Network) takes only a warm browser started as a cloud desk's:
+  once a cloud desk has started on the host, the next warm ones start with their bridge in place
+  (`desk-sandbox --link-egress-late`) and reach nothing at all until a lease takes one. Before that desk's first
+  command goes on, its own plan (session, cap, opt-out, site exceptions) is bound to that bridge, once; one that cannot
+  be bound within 15 s is ended and the desk starts its own browser (cold). A plain warm browser never goes to a cloud
+  desk, a cloud one never to another desk, and a desk with a kept profile or task origins starts its own, as before;
+  the log says `its warm browser took this desk's browsing plan in … s`. One whose end cannot be confirmed still counts, and is ended again at the next poll or stop. It is
   renewed after an hour and after a browser update; one that dies is replaced, after 5, 10, 20 … s (at most 10 minutes)
   if it keeps dying. Each browser desk's start is in the log: `its browser was ready in … (warm …)` or `its browser
   started in … (cold)`. A browser's first page that could not open is tried once more, a second later, before the
