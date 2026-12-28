@@ -445,6 +445,41 @@ TARGET_JS = """((selector, text) => {""" + PICK_JS + """
   return href && /^https?:/.test(href) ? href : null;
 })(%s, %s)"""
 
+# A saved sign-in goes only into fields a person could see and use (blind_fill): enabled, not hidden, not faded out,
+# and, once scrolled to, on the screen, at least 8 px each way, and on top at the middle of what is shown and at the
+# corners of an 8 px square there (not under another element, not clipped away by a box around it). A field kept off
+# the screen, a few pixels wide, clipped to nothing or under a cover is not one: a fill finds no field there rather
+# than a place the person never sees. The same check picks the submit button. Read in an isolated world.
+BLIND_FILL_JS = """(() => {
+  const origin = %s;
+  if (location.origin !== origin) return {ok:false,reason:'origin_changed'};
+  const seen = (e) => {
+    if (e.disabled || e.closest('[inert]')) return false;
+    const s = getComputedStyle(e);
+    if (s.visibility !== 'visible' || s.display === 'none') return false;
+    for (let a = e; a; a = a.parentElement) if (Number(getComputedStyle(a).opacity) < 0.1) return false;
+    let r = e.getBoundingClientRect();
+    if (r.width < 8 || r.height < 8) return false;
+    e.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
+    r = e.getBoundingClientRect();
+    const left = Math.max(0, r.left), right = Math.min(innerWidth, r.right), top = Math.max(0, r.top), bottom = Math.min(innerHeight, r.bottom);
+    if (right - left < 8 || bottom - top < 8) return false;
+    const x = (left + right) / 2, y = (top + bottom) / 2;
+    const mine = (t) => { const label = t && t.closest ? t.closest('label') : null; return !!t && (t === e || e.contains(t) || (!!label && label.control === e)); };
+    return [[0, 0], [-3.5, -3.5], [3.5, -3.5], [-3.5, 3.5], [3.5, 3.5]].every(([dx, dy]) => mine(document.elementFromPoint(x + dx, y + dy)));
+  };
+  const inputs = [...document.querySelectorAll('input')].filter(seen);
+  const password = inputs.find(e => e.type === 'password');
+  const username = inputs.find(e => e !== password && (e.autocomplete === 'username' || ['email','text'].includes(e.type)) && !/search|hidden/i.test(e.name+' '+e.autocomplete));
+  if (!username || !password || username.ownerDocument !== document || password.ownerDocument !== document) return {ok:false,reason:'no_fields'};
+  const set = (e,v) => { const p=Object.getPrototypeOf(e),d=Object.getOwnPropertyDescriptor(p,'value'); if(d&&d.set)d.set.call(e,v); else e.value=v; e.dispatchEvent(new Event('input',{bubbles:true})); e.dispatchEvent(new Event('change',{bubbles:true})); };
+  set(username,%s); set(password,%s);
+  const code = %s;
+  if(code) { const otp=inputs.find(e => e !== username && e !== password && (e.autocomplete === 'one-time-code' || /otp|one.?time|verification.?code/i.test(e.name+' '+e.id+' '+e.placeholder))); if(!otp) return {ok:false,reason:'no_fields'}; set(otp,code); }
+  if(%s) { const form=password.form; if(!form) return {ok:false,reason:'refused'}; const button=[...form.querySelectorAll('button[type=submit],input[type=submit]')].find(seen); form.requestSubmit(button || undefined); }
+  return {ok:true};
+})()"""
+
 # Each refusal in the person's words; the state leads the message so a caller can tell them apart.
 REFUSED = {
     "disabled": "is turned off (disabled) on the page",
@@ -1498,9 +1533,8 @@ class Browser:
         return {"origin": origin if EXACT_HTTPS_ORIGIN.fullmatch(origin) else None}
 
     def blind_fill(self, request_id, origin, username, password, code="", submit=False):
-        """Fill visible fields in the top-level document and return only an outcome code."""
+        """Fill fields a person could see in the top-level document (BLIND_FILL_JS) and return only an outcome code."""
         self._need()
-        import json
         if not isinstance(request_id, str) or not re.fullmatch(r"fr_[A-Za-z0-9_-]{16,64}", request_id):
             raise BrowserError("bad_value", "invalid fill request")
         if not isinstance(origin, str) or not EXACT_HTTPS_ORIGIN.fullmatch(origin):
@@ -1521,21 +1555,8 @@ class Browser:
         active = self._top_origin(acting).get("origin")
         if active != origin:
             return {"outcome": "failed", "reason": "origin_changed"}
-        script = """(() => {
-          const origin = %s;
-          if (location.origin !== origin) return {ok:false,reason:'origin_changed'};
-          const visible = e => { const r=e.getBoundingClientRect(),s=getComputedStyle(e); return r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none'&&!e.disabled; };
-          const inputs = [...document.querySelectorAll('input')].filter(visible);
-          const password = inputs.find(e => e.type === 'password');
-          const username = inputs.find(e => e !== password && (e.autocomplete === 'username' || ['email','text'].includes(e.type)) && !/search|hidden/i.test(e.name+' '+e.autocomplete));
-          if (!username || !password || username.ownerDocument !== document || password.ownerDocument !== document) return {ok:false,reason:'no_fields'};
-          const set = (e,v) => { const p=Object.getPrototypeOf(e),d=Object.getOwnPropertyDescriptor(p,'value'); if(d&&d.set)d.set.call(e,v); else e.value=v; e.dispatchEvent(new Event('input',{bubbles:true})); e.dispatchEvent(new Event('change',{bubbles:true})); };
-          set(username,%s); set(password,%s);
-          const code = %s;
-          if(code) { const otp=inputs.find(e => e !== username && e !== password && (e.autocomplete === 'one-time-code' || /otp|one.?time|verification.?code/i.test(e.name+' '+e.id+' '+e.placeholder))); if(!otp) return {ok:false,reason:'no_fields'}; set(otp,code); }
-          if(%s) { const form=password.form; if(!form) return {ok:false,reason:'refused'}; const button=[...form.querySelectorAll('button[type=submit],input[type=submit]')].find(visible); form.requestSubmit(button || undefined); }
-          return {ok:true};
-        })()""" % (json.dumps(origin), json.dumps(username), json.dumps(password), json.dumps(code), "true" if submit else "false")
+        script = BLIND_FILL_JS % (json.dumps(origin), json.dumps(username), json.dumps(password), json.dumps(code),
+                                  "true" if submit else "false")
         frame = self.call("Page.getFrameTree", target_session=acting).get("frameTree", {}).get("frame", {})
         frame_id = frame.get("id")
         if not frame_id:
