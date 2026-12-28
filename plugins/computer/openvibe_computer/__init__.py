@@ -30,6 +30,14 @@ Command kinds and their answers (the ack's ``data``):
   answers carry ``watching`` (``watching.py``): the file or folder, named for the Now card.
 * ``screen`` ``{"max_width"?}`` → ``{format, width, height, content_b64}`` (JPEG through Pillow when it is installed),
   without a window title: a display capture does not identify a window.
+* ``screen`` ``{"app", "max_width"?}`` (plan 129): a picture of one app the person has open and named in ``attach_apps``
+  (none by default), taken only while it is the front window with nothing over it, with ``app`` and ``watching``;
+  ``{"apps": true}`` lists those apps, each ``open`` and ``front`` or not, and no other app. ``browser`` with ``app``
+  is refused as an unknown field (KNOWN_FIELDS), ``screen_stream`` with ``app`` as unsupported (``attach.py``).
+* ``input`` ``{"app", "action", …}`` (plan 129): the mouse and keyboard inside that same app's window and nowhere
+  else, an acting command like any input (observe refuses it, ``ask`` waits for the person's approval). A point is
+  measured in the picture of the window (``screen`` with ``app``) and must fall inside it; a step with no point needs
+  the pointer inside the window. The answer carries ``app``, ``window`` (the box it stayed inside) and ``watching``.
 * ``screen_stream`` ``{"action": "start", "seconds"?, "fps"?}`` → ``{streaming, seconds, fps, tool}``, or ``{"action":
   "stop"}``: the screen shown live to the machine's owner. The plugin captures a JPEG frame ``fps`` times a second (at
   most 5) with the same tools as ``screen`` and hands each to the core as video (``stream: "screen"``), which publishes
@@ -144,6 +152,7 @@ import urllib.parse
 from openvibe_plugin import Deferred, Fault, Plugin
 
 from . import support, watching
+from . import attach as _attach
 from .guide import GuideError, clean_expect, clean_why, verdict as guide_verdict
 from .browser import (EXACT_HTTPS_ORIGIN, PROFILE_MAX_BYTES, KEY_CODES, TAB_HANDLE, Browser, BrowserError, find_binary,
                       find_headless_shell, page_chord, profile_bytes)
@@ -315,14 +324,16 @@ SHARED_DESK_KINDS = frozenset({"screen", "input", "browser"})
 # checked further, asked about or run, never ignored: a misspelled "max_widht", an "offest" or a "copilot" on a kind
 # that has none would otherwise run with the default the caller meant to change. OpenVibe.Bot's bot.command@1 takes a
 # subset of each (browser's routine, inputs, resume and confirm too, plan item 310); the rest (find, target, receipt,
-# copilot, input's seq, page_check's, the profile and blind-fill fields, browser's tab, a guide's why and expect) are
-# this plugin's own, sent by the core or a local caller. A routine's "from" is not one: it is refused here like any other unknown field.
+# copilot, input's seq, page_check's, the profile and blind-fill fields, browser's tab, a guide's why and expect, screen's
+# app and apps, input's app) are this plugin's own, sent by the core or a local caller. A routine's "from" is not one: it
+# is refused here like any other unknown field. Only screen and input read app (plan 129): browser with an app is refused
+# here, so a page read aimed inside one app never falls back to the whole screen.
 KNOWN_FIELDS = {
     "probe": frozenset({"target", "timeout_s"}),
     "fs": frozenset({"op", "path", "offset", "length", "content_b64", "mode", "to"}),
-    "screen": frozenset({"max_width", "find", "desk"}),
+    "screen": frozenset({"max_width", "find", "desk", "app", "apps"}),
     "input": frozenset({"action", "x", "y", "width", "height", "dy", "text", "keys", "target", "receipt", "copilot", "desk",
-                        "seq"}),
+                        "seq", "app"}),
     "browser": frozenset({"action", "url", "origins", "selector", "text", "key", "max_width", "widths", "themes", "shots",
                           "profile", "site", "request_id", "origin", "username", "password", "code", "submit",
                           "copilot", "desk", "tab", "routine", "inputs", "resume", "confirm", "why", "expect"}),
@@ -690,6 +701,9 @@ class Computer(Plugin):
         self.desk_epochs = {}
         self.person_quiet_ms = 1500   # input on the person's own screen waits for this much stillness (0: off)
         self.person_wait_s = 8        # and gives up after this long
+        # Apps the person has said an agent may attach to (plan 129): none by default, so nothing can be attached.
+        self.attach_apps = ()
+        self.attach_run = subprocess.run
         self.browser_locks = {}    # "main" or a desk name -> one action at a time in that browser
         self.resolve = resolve or (lambda host: [ai[4][0] for ai in socket.getaddrinfo(host, None)])
 
@@ -746,6 +760,10 @@ class Computer(Plugin):
         self.desk_idle_s = _int(config.get("desk_idle_s"), "desk_idle_s", 60, 86400, 900)
         self.person_quiet_ms = _int(config.get("person_quiet_ms"), "person_quiet_ms", 0, 60000, 1500)
         self.person_wait_s = _int(config.get("person_wait_s"), "person_wait_s", 1, 120, 8)
+        try:
+            attach_apps = _attach.parse_apps(config.get("attach_apps"))
+        except ValueError as e:
+            raise Fault("bad_value", str(e))
         copilot = config.get("copilot", False)
         if copilot is not None and not isinstance(copilot, bool):
             raise Fault("bad_value", "copilot is true or false")
@@ -779,6 +797,9 @@ class Computer(Plugin):
                 raise Fault("bad_value", "a desk host for other people runs at level trusted (or observe): nobody is at the machine to approve")
             if self.copilot:
                 raise Fault("bad_value", "copilot needs a person at the machine to accept each step: a desk host for other people has none")
+        if isolation == "sandbox" and attach_apps:
+            raise Fault("bad_value", "a desk host for other people never lends the apps open on the machine itself (attach_apps)")
+        self.attach_apps = attach_apps
         self.desk_isolation = isolation
         self.desk_limits = {"memory_mb": _int(config.get("desk_memory_mb"), "desk_memory_mb", 256, 16384, 1024),
                             "cpu_millis": _int(config.get("desk_cpu_millis"), "desk_cpu_millis", 100, 16000, 1000),
@@ -844,6 +865,12 @@ class Computer(Plugin):
         if tool:
             caps["screen"] = {"level": self.level, "tool": tool[0],
                               "stream": bool(self.allow_screen_stream and self._stream_capable(tool))}
+        if self.attach_apps and self._attach_tool():
+            # input: the mouse and keyboard may act inside an attached app's window (plan 129), which needs the owner's
+            # allow_input and xdotool, as any input here; it never widens what the level allows.
+            caps["attach"] = {"apps": list(self.attach_apps), "screen": True,
+                              "input": bool(self.allow_input and self._input_tool() == "xdotool"), "stream": False,
+                              "front_only": True}
         if self.allow_probe:
             caps["probe"] = {"lan_only": True, "schemes": ["http", "https", "tcp"]}
         itool = self._input_tool() if self.allow_input else None
@@ -1390,6 +1417,13 @@ class Computer(Plugin):
                 raise Fault("not_allowed", "copilot needs a person at the machine to accept each step: a desk host for other people has none")
         if cmd.kind == "desk":
             return self._desk_op(cmd, v, level)
+        if cmd.kind == "screen" and ("app" in v or "apps" in v):
+            return self._attach_op(cmd, v)
+        if cmd.kind == "input" and "app" in v:
+            return self._attach_input(cmd, v, level)
+        if cmd.kind == "screen_stream" and "app" in v:
+            # Never the whole screen in place of one app (browser with app is an unknown field, refused above).
+            raise Fault("unsupported", "%s for one app you have open is not here yet: its picture (screen with app) and its mouse and keyboard (input with app)" % cmd.kind)
         if cmd.kind == "browser" and v.get("action") in BROWSER_HANDOFF:
             return self._handoff_request(cmd, v, level)
         lent = self._lent_desktop(v) if cmd.kind in ("screen", "input", "browser") else None
@@ -3970,11 +4004,21 @@ class Computer(Plugin):
             return "xdotool"
         return None
 
-    def _input_op(self, tool, v, env=None, desk=None, lent=None):
+    def _input_op(self, tool, v, env=None, desk=None, lent=None, app=None):
         """(run, summary) for one input action; nothing touches the screen until run() (after approval at ask). With env,
         on a desk (its display; points scale to the desk's own size). tool "page": a browser desk's page, through the
-        browser's pipe (points scale to the page's size)."""
+        browser's pipe (points scale to the page's size). With app (plan 129, attach), inside that app's window alone: a
+        point scales into the window's own box and a step with no point needs the pointer inside it (see _attach_at)."""
         action = v.get("action")
+        if app is not None:
+            # Inside one app nothing falls back to the whole screen: a step this machine cannot do there is refused here,
+            # before the person is asked, never read from the screen around the app.
+            if v.get("target") is not None:
+                raise Fault("unsupported", "target is not offered inside one app yet: give x and y in the picture of its window")
+            if v.get("receipt") is True:
+                raise Fault("unsupported", "a receipt is not offered inside one app yet")
+            if v.get("seq") is not None:
+                raise Fault("bad_value", "seq names a picture of a desk: app is an app open on your own screen")
         if action not in INPUT_ACTIONS:
             raise Fault("bad_value", "action is one of %s" % ", ".join(sorted(INPUT_ACTIONS)))
         point = None
@@ -4002,6 +4046,14 @@ class Computer(Plugin):
             if (w is None) != (h is None):
                 raise Fault("bad_value", "width and height come together")
             point = (x, y, w, h)
+        if app is not None and point:
+            # Measured in the picture of the app's window (screen with app), which is all the agent may aim at: a point
+            # outside it is refused here, never clamped onto the window's edge and never read as a place on the screen.
+            if not point[2]:
+                raise Fault("bad_value", "x and y inside one app are measured in the picture of its window (screen with app): give width and height too")
+            if point[0] >= point[2] or point[1] >= point[3]:
+                raise Fault("bad_value", "%d, %d is outside the %d×%d picture of %s's window: nothing outside that window is ever touched"
+                            % (point[0], point[1], point[2], point[3], app))
         seq = v.get("seq")
         if seq is not None:
             # Aimed at a picture of the desk (plan item 170): mapped with that picture's own size, refused when old.
@@ -4076,11 +4128,20 @@ class Computer(Plugin):
                 if at:
                     out["x"], out["y"] = at
                 return out
-            if not env:
-                self._person_first()   # the person's own screen: never while they are using it
-            if action == "type" or (action == "key" and _key_types(v["keys"])):
-                self._signin_on_screen((desk or "private") if env else None)
-            at = (self._desk_scale(point, desk) if env else self._scale(tool, point)) if point else None
+            if app is not None:
+                # One app the person has open (plan 129): their own screen, so it still waits for their stillness and its
+                # typing gets the sign-in check (plan 315) like any typing there, and then it acts inside that app's
+                # window and nowhere else (the window is read last, right before the keys go).
+                self._person_first()
+                if action == "type" or (action == "key" and _key_types(v["keys"])):
+                    self._signin_on_screen(None)
+                at, win = self._attach_at(app, point)
+            else:
+                if not env:
+                    self._person_first()   # the person's own screen: never while they are using it
+                if action == "type" or (action == "key" and _key_types(v["keys"])):
+                    self._signin_on_screen((desk or "private") if env else None)
+                at = (self._desk_scale(point, desk) if env else self._scale(tool, point)) if point else None
             argv = self._input_argv(tool, action, at, v)
             proc = self._spawn(argv, kind="input", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                stderr=subprocess.PIPE, start_new_session=True,
@@ -4107,9 +4168,13 @@ class Computer(Plugin):
             out = {"done": True, "action": action}
             if at:
                 out["x"], out["y"] = at
+            if app is not None:
+                out.update({"app": app, "window": win, "watching": watching.app(app)})
             return out
 
         where = (" on the private desk" if desk == "private" else " on desk %s" % desk) if (env or lent is not None) else ""
+        if app is not None:
+            where = " in %s" % app
         if action == "type":
             text = v["text"]
             shown = _plain(text) if len(_plain(text)) <= 120 else None
@@ -4127,7 +4192,8 @@ class Computer(Plugin):
             summary = "%s on the text %r%s" % (action.replace("_", " "), _plain(target)[:80], where)
         else:
             x, y, w, h = point
-            summary = "%s at %d, %d%s%s" % (action.replace("_", " "), x, y, " of a %d×%d picture of the screen" % (w, h) if w else "", where)
+            picture = (" of a %d×%d picture of %s" % (w, h, "its window" if app is not None else "the screen")) if w else ""
+            summary = "%s at %d, %d%s%s" % (action.replace("_", " "), x, y, picture, where)
         if receipt:
             summary += ", with a receipt"
         return run, summary
@@ -4277,6 +4343,169 @@ class Computer(Plugin):
                 if self.which("gnome-screenshot"):
                     return ("gnome-screenshot", lambda out: ["gnome-screenshot", "-f", out])
         return None
+
+    # ---- an app the person has open (plan 129, attach) ----------------------------------------------------------------
+    def _attach_tool(self):
+        """The argv for a picture of one X11 window (wid, out), or None: attach needs X11, xdotool, xprop, xwininfo (what
+        lies over the window) and import."""
+        if not self.platform.startswith("linux") or not self.env.get("DISPLAY") or self.env.get("WAYLAND_DISPLAY"):
+            return None
+        if not all(self.which(t) for t in ("xdotool", "xprop", "xwininfo", "import")):
+            return None
+        return lambda wid, out: ["import", "-silent", "-window", wid, out]
+
+    def _attach_op(self, cmd, v):
+        if v.get("desk", "main") != "main" or v.get("find") is not None:
+            raise Fault("bad_value", "app is an app open on your own screen: it takes no desk and no find")
+        tool = self._attach_tool()
+        if not self.attach_apps or tool is None:
+            raise Fault("unsupported", "attaching to an app you have open is off on this machine (attach_apps, on X11)")
+        if v.get("apps") is True and "app" not in v:
+            return self._start(cmd, self._attach_list)
+        if "apps" in v:
+            raise Fault("bad_value", "apps is true to list the apps you allow, or leave it out and name one app")
+        app = v.get("app")
+        if not isinstance(app, str) or not _attach.APP_RE.match(app):
+            raise Fault("bad_value", "app is the name of an app (its WM_CLASS, like firefox)")
+        app = app.lower()
+        self._attach_allowed(app)
+        width = _int(v.get("max_width"), "max_width", 320, 3840, 1280)
+        return self._start(cmd, lambda: self._attach_shot(tool, app, width))
+
+    def _attach_allowed(self, app):
+        # Read again right before each look and after each picture: the person's list is the only yes there is.
+        if app not in self.attach_apps:
+            raise Fault("not_allowed", "you have not let agents attach to %s on this machine (attach_apps)" % app)
+
+    def _attach_list(self):
+        """The apps the person allows, each open or not and in front or not; no other app and no window title."""
+        env = self._tool_env()
+        try:
+            top = _attach.front(self.attach_run, env)
+            apps = []
+            for app in self.attach_apps:
+                ids = _attach.windows(self.attach_run, env, app)
+                apps.append({"app": app, "open": bool(ids), "front": bool(top) and top in ids})
+        except _attach.AttachError as e:
+            raise Fault("hardware", "could not tell which apps are open: %s" % e)
+        return {"apps": apps}
+
+    def _attach_shot(self, tool, app, width):
+        """A picture of app's window alone, taken only while it is the front window and still that app's after."""
+        env = self._tool_env()
+        self._attach_allowed(app)
+        try:
+            wid = _attach.front(self.attach_run, env)
+            if not wid or _attach.app_of(self.attach_run, env, wid) != app:
+                if not _attach.windows(self.attach_run, env, app):
+                    raise Fault("not_ready", "%s is not open on this computer" % app)
+                raise Fault("not_ready", "%s is open but not in front: bring it to the front so the agent sees only it" % app)
+            # In front is not enough: X11 puts whatever lies over the window (a window kept above, a panel, a popup) in
+            # its picture, so a window with anything over it gives none.
+            if _attach.covered(self.attach_run, env, wid):
+                raise Fault("not_ready", "another window lies over %s: move it away so the agent sees only %s" % (app, app))
+            shot = self._screen(("attach", lambda out: tool(wid, out)), width, env=env)
+            same = _attach.front(self.attach_run, env) == wid and _attach.app_of(self.attach_run, env, wid) == app
+            bare = same and not _attach.covered(self.attach_run, env, wid)
+        except _attach.AttachError as e:
+            raise Fault("hardware", "could not find %s's window: %s" % (app, e))
+        if not same:
+            raise Fault("not_ready", "%s left the front while its picture was taken: nothing was sent" % app)
+        if not bare:
+            raise Fault("not_ready", "another window came over %s while its picture was taken: nothing was sent" % app)
+        self._attach_allowed(app)
+        shot.update({"app": app, "watching": watching.app(app)})
+        return shot
+
+    def _attach_input(self, cmd, v, level):
+        """Mouse and keyboard inside one app the person has open (plan 129, attach), and nowhere else on their screen.
+        An acting command like any input: observe refuses it, ask waits for the person's approval, and the window is
+        looked at before the person is asked (so nothing is asked for a step that cannot run) and again when it runs."""
+        if v.get("desk", "main") != "main":
+            raise Fault("bad_value", "app is an app open on your own screen: it takes no desk")
+        tool = self._input_tool()
+        if not self.attach_apps or self._attach_tool() is None or tool != "xdotool" or not self.allow_input:
+            raise Fault("unsupported", "the mouse and keyboard inside an app you have open are off on this machine "
+                                       "(attach_apps and allow_input, on X11 with xdotool)")
+        app = v.get("app")
+        if not isinstance(app, str) or not _attach.APP_RE.match(app):
+            raise Fault("bad_value", "app is the name of an app (its WM_CLASS, like firefox)")
+        app = app.lower()
+        self._attach_allowed(app)
+        copilot = self._copilot_wanted(v)
+        run, summary = self._input_op(tool, v, app=app)   # every check, before any proposal or approval
+        self._refuse_below_ask(level)                     # observe refuses it before the screen is looked at
+        self._attach_window(app)                          # and the app must be there to act in, before anyone is asked
+        if copilot:
+            return self._propose(cmd, level, self._attach_input_plan(tool, v, app))
+        return self._act(cmd, level, self._driving(run), summary, threaded=True)
+
+    def _attach_input_plan(self, tool, v, app):
+        """A step inside one app, proposed in words: the app's window is not outlined (its place is found when the step
+        runs, inside that window), and a typing step's text can be changed by the person."""
+        action = v["action"]
+        step = {k: val for k, val in v.items() if k != "copilot"}
+        at = (v["x"], v["y"]) if v.get("x") is not None and v.get("y") is not None else None
+
+        def prepare():
+            run, _ = self._input_op(tool, step, app=app)
+            edit = None
+            if action == "type":
+                def edit(text):
+                    again, _ = self._input_op(tool, dict(step, text=text), app=app)
+                    return self._driving(again)
+            say = _copilot.say_input(action, v, at=at, where=" in %s" % app, digest=_digest, plain=_plain)
+            return _copilot.Plan(self._driving(run), say, edit=edit,
+                                 unplaced="a step inside one app is proposed in words: its window is not outlined")
+        return prepare
+
+    def _attach_window(self, app):
+        """The app's window as it is now, as (id, box), or a Fault. It must be the front window, still that app's, with
+        nothing lying over it: a point inside the window's box must not land on another window, and keys must not go to
+        one. A lookup that failed is an error, never "not open"."""
+        env = self._tool_env()
+        self._attach_allowed(app)
+        try:
+            wid = _attach.front(self.attach_run, env)
+            if not wid or _attach.app_of(self.attach_run, env, wid) != app:
+                if not _attach.windows(self.attach_run, env, app):
+                    raise Fault("not_ready", "%s is not open on this computer" % app)
+                raise Fault("not_ready", "%s is open but not in front: bring it to the front so the agent acts only in it" % app)
+            if _attach.covered(self.attach_run, env, wid):
+                raise Fault("not_ready", "another window lies over %s: move it away so nothing else takes the click" % app)
+            win = _attach.box(self.attach_run, env, wid)
+        except _attach.AttachError as e:
+            raise Fault("hardware", "could not find %s's window: %s" % (app, e))
+        return wid, {"x": win["x"], "y": win["y"], "width": win["width"], "height": win["height"]}
+
+    def _attach_at(self, app, point):
+        """Where a step inside app acts on the real screen (None: where the pointer is), and the window it stayed inside.
+        A point is measured in the picture of that window (screen with app) and lands inside the window's own box; a step
+        with no point (typing, a key, a scroll without one) acts where the pointer is, so the pointer must be inside the
+        window too. Nothing is ever clamped onto another window or the rest of the screen."""
+        _, win = self._attach_window(app)
+        if point:
+            x, y, w, h = point
+            at = (win["x"] + min(win["width"] - 1, round(x * win["width"] / w)),
+                  win["y"] + min(win["height"] - 1, round(y * win["height"] / h)))
+            # A window can hang off the screen: X would hold the pointer at the screen's edge, which may be outside the
+            # window, so a point in a part of the window that is not on the screen is refused, never clamped.
+            try:
+                sw, sh = _attach.screen(self.attach_run, self._tool_env())
+            except _attach.AttachError as e:
+                raise Fault("hardware", "could not read the screen size: %s" % e)
+            if not (0 <= at[0] < sw and 0 <= at[1] < sh):
+                raise Fault("not_ready", "that part of %s's window is off the screen: bring the window onto the screen, "
+                                         "or aim inside the part that shows" % app)
+            return at, win
+        try:
+            px, py = _attach.pointer(self.attach_run, self._tool_env())
+        except _attach.AttachError as e:
+            raise Fault("hardware", "could not read where the mouse pointer is: %s" % e)
+        if not (win["x"] <= px < win["x"] + win["width"] and win["y"] <= py < win["y"] + win["height"]):
+            raise Fault("not_ready", "the mouse pointer is outside %s's window: move it inside %s first, so the keys "
+                                     "and the scroll land there" % (app, app))
+        return None, win
 
     # ---- text on the screen and receipts (automations step 1) ----------------------------------------------------------
     @staticmethod

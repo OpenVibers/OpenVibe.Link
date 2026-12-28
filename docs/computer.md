@@ -290,6 +290,54 @@ outline down. The `approval` event carries `copilot: true` and `editable`, and `
   (`box`, in a 960-wide picture's pixels) and a JPEG `crop` of that part. Nothing changed usually means the input
   missed. Needs Pillow.
 
+### An app you have open (`attach_apps`, plan 129)
+
+An agent can be let into one app you already have open (the `attach` placement), and nothing else on your screen.
+You say yes for each app, on the machine: `attach_apps` lists them by their X11 class name (`xprop WM_CLASS` shows it:
+the second name, like `firefox` or `code`; up to 10). The list is empty by default, so nothing can be attached, and
+nothing in the cloud can add to it. It needs X11 with `xdotool`, `xprop`, `xwininfo` and ImageMagick's `import`; a
+desk host for other people refuses the setting.
+
+- **`{"kind": "screen", "apps": true}`** lists the apps you named, each `open` and `front` or not. It never names
+  another app and never reads a window's title.
+- **`{"kind": "screen", "app": "firefox"}`** is a picture of that app's window alone (`max_width` as for `screen`),
+  with `app` and `watching` (`{"surface": "app"}`) for the Now card. It is taken only while that app is the front
+  window and no other window lies over it (a window kept above others, a panel, a popup, or another of its own
+  windows), because X11 puts whatever lies over a window in its picture: otherwise `not_ready` ("open but not in
+  front", "another window lies over it", or "not open"). The front window, its app and what lies over it are read
+  again after the picture; if any changed, or you took the app off the list meanwhile, nothing is sent. A lookup that
+  fails (no display, a window manager that does not say which window is active, a window's app that cannot be read)
+  is an error (`hardware`), never "not open" or "not in front", and after the picture nothing is sent.
+- **`{"kind": "input", "app": "firefox", "action": …}`** is the mouse and keyboard inside that app's window and
+  nowhere else on your screen. It is an acting command like any input: `observe` refuses it before the screen is looked
+  at, `ask` waits for your approval of each step (the approval says what it would do and in which app: "click at 100,
+  75 of a 200×150 picture of its window in firefox"), `trusted` and `full` act at once, and `allow_input: false` turns
+  it off. Your yes is read again when the step runs: taking the app off `attach_apps` while it waited stops it.
+  - **It stays inside the window.** A point is measured in the picture of that window (`screen` with `app`, so
+    `width` and `height` are needed) and lands inside the window's own box, which is read again when the step runs: a
+    window that moved takes the point with it. A point outside that picture is refused (`bad_value`) before you are
+    asked, never clamped onto the window's edge and never read as a place on the screen; so is a point in a part of the
+    window that hangs off the screen (`not_ready`), where X would hold the pointer at the screen's edge.
+  - **Nothing else can take it.** The app's window must be the front one with nothing lying over it, or the step is
+    `not_ready` ("open but not in front", "another window lies over it", "not open"), and it still waits for you to be
+    still, as input on your own screen always does. A step with no point (typing, a key, a scroll without one) acts where
+    the pointer is, so it needs the pointer inside the window too ("the mouse pointer is outside firefox's window").
+    A lookup that fails is an error (`hardware`), never a click somewhere.
+  - **No typing into a sign-in.** Typing and a key that types or pastes inside one app are keys on your own screen, so
+    they get the same sign-in check as any there (see **No typing into a sign-in**): while the agent's browser shows a
+    window on your screen and one of its pages has the focus in a sign-in field, they are refused (`not_allowed`)
+    before any key goes.
+  - **The answer** carries `app`, `window` (the box it stayed inside), the real `x`, `y` it used and `watching`.
+  - **Not offered inside one app:** `target`, `receipt` (`unsupported`) and `seq` (`bad_value`): they would read
+    the screen around the app, so they are refused before you are asked. Copilot holds such a step as a proposal in
+    words (its window is not outlined), and you can still change the text of a typing step.
+- **Not yet:** a live view or the browser inside one app. `browser` with `app` is refused as a field it does not take
+  (`bad_value`), and `screen_stream` with `app` as `unsupported`, before anything is asked or runs, rather than run
+  on the whole screen. The `machine_use` details (`openvibe-link mcp`) do not name `app` yet.
+- The machine says what it allows in its capabilities: `attach: {apps, screen: true, input: true|false, stream: false,
+  front_only: true}`, only when the list is not empty and the tools are there; `input` is true only where the machine
+  allows the mouse and keyboard (`allow_input`, `xdotool`).
+
 ### Approved routines, replayed without a model (`browser` `routine`, plan item 310)
 
 `{"kind": "browser", "action": "routine", "routine": {...}, "inputs": {"note": "..."}, "resume": "<token>", "confirm": []}`
@@ -1046,6 +1094,7 @@ only where both are on.
 | `max_read_bytes`     | 262144 (≤ 256 KB) | the most one read or write moves |
 | `approval_timeout_s` | 120 (≤ 600)    | how long a request waits for you |
 | `copilot`            | `false`        | `true`: every mouse, keyboard and browser step is a proposal you accept, edit or skip, at every level that acts (see "Copilot"); a command cannot turn it off |
+| `attach_apps`        | `[]`           | the apps an agent may attach to, one yes each (X11 class names, up to 10; see "An app you have open") |
 | `notify`             | `true`         | the plugin's own prompt when a request waits and no tray shows it (graphical session only) |
 | `probe`              | `true`         | `false`: no probes (OpenVibe.Watch's `node` source) |
 | `allow_input`        | `true`         | `false`: never use the mouse or keyboard (no `input` capability, and `desk.input` is `false`) |
