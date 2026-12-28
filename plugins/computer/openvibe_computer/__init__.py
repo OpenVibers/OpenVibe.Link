@@ -348,6 +348,26 @@ def _x11_chord(keys):
     return "+".join(mods + [named])
 
 
+# Keys that never type words (plan 315): they move, send, delete or name a modifier. Every other key a chord ends with
+# types (a letter, a digit, space, minus...), unless ctrl, cmd or super is held; alt is not enough (option+a types å).
+QUIET_KEYS = frozenset({"return", "enter", "kp_enter", "tab", "backspace", "escape", "esc", "delete", "insert", "home",
+                        "end", "left", "up", "right", "down", "page_up", "prior", "page_down", "next", "menu", "print",
+                        "pause", "caps_lock", "num_lock", "scroll_lock", "xf86audiomute", "xf86audioraisevolume",
+                        "xf86audiolowervolume", "xf86audioplay", "xf86audionext", "xf86audioprev"}
+                       | {"f%d" % i for i in range(1, 25)} | set(MODIFIERS))
+
+
+def _key_types(keys):
+    """Whether a key or chord for xdotool or cliclick puts words where the focus is: a key that types, or a paste
+    (ctrl+v, cmd+v, shift+Insert: words the agent typed and cut elsewhere)."""
+    parts = keys.split("+")
+    mods = {MODIFIERS.get(p.lower()) for p in parts[:-1]}
+    key = parts[-1].lower()
+    if (key == "v" and mods & {"ctrl", "cmd", "super"}) or (key == "insert" and "shift" in mods):
+        return True
+    return not mods & {"ctrl", "cmd", "super"} and key not in QUIET_KEYS
+
+
 def _parse_notify_send(out):
     """notify-send --wait prints the name of the button pressed; nothing when the notification just closed."""
     lines = (out or "").strip().splitlines()
@@ -1424,6 +1444,8 @@ class Computer(Plugin):
             if not tool:
                 raise Fault("unsupported", "no input tool on this machine (xdotool on X11, cliclick on macOS)")
             copilot = self._copilot_wanted(v)
+            # Every typing here is checked for a sign-in (plan 315), on a desk the person took over too: Bot stamps the
+            # person's live-screen keys and an agent's commands alike (operator role owner), so no input is proven theirs.
             run, summary = self._input_op(tool, v, env=desk_env, desk=desk_name)   # every check, before any proposal
             if desk_name and (cmd.operator or {}).get("role") == "machine":
                 # Bot holds an agent's input off a desk the person took over; another machine's grant comes through the
@@ -3753,13 +3775,18 @@ class Computer(Plugin):
                     out["x"], out["y"] = at
                 return out
             if app is not None:
-                # One app the person has open (plan 129): their own screen, so it still waits for their stillness, and
-                # then it acts inside that app's window and nowhere else.
+                # One app the person has open (plan 129): their own screen, so it still waits for their stillness and its
+                # typing gets the sign-in check (plan 315) like any typing there, and then it acts inside that app's
+                # window and nowhere else (the window is read last, right before the keys go).
                 self._person_first()
+                if action == "type" or (action == "key" and _key_types(v["keys"])):
+                    self._signin_on_screen(None)
                 at, win = self._attach_at(app, point)
             else:
                 if not env:
                     self._person_first()   # the person's own screen: never while they are using it
+                if action == "type" or (action == "key" and _key_types(v["keys"])):
+                    self._signin_on_screen((desk or "private") if env else None)
                 at = (self._desk_scale(point, desk) if env else self._scale(tool, point)) if point else None
             argv = self._input_argv(tool, action, at, v)
             proc = self._spawn(argv, kind="input", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -3817,6 +3844,27 @@ class Computer(Plugin):
             summary += ", with a receipt"
         return run, summary
 
+    def _signin_on_screen(self, desk):
+        """Plan 315 for keys typed with xdotool or cliclick: the agent's browser shown on that screen (a whole desk's,
+        desk; the person's own screen, None) never gets them in a sign-in field. They go to whichever of its pages has
+        the window's focus, which its pipe cannot tell, so every page it has is asked (Browser.signin_anywhere); a
+        sign-in field there, or a check that cannot see or fails, refuses the keys before any goes. A headless browser
+        has no window for them, and no browser is nothing to check. Other programs on that screen are not checked."""
+        with self.mu:
+            b = self.desk_browsers.get(desk) if desk else self.browser
+        if b is None or getattr(b, "headless", True) or not b.alive():
+            return
+        check = getattr(b, "signin_anywhere", None)
+        try:
+            if check is None:
+                raise BrowserError("not_allowed", "this browser cannot be checked for a sign-in field")
+            check()
+        except BrowserError as e:
+            raise Fault("not_allowed", "nothing was typed: the agent's browser on this screen %s" % (
+                "has the focus in a sign-in field (a password or a one-time code), or where the check cannot see; sign "
+                "in yourself, or with a blind fill you approve in the Companion" if e.code == "not_allowed"
+                else "could not be checked for a sign-in field (%s)" % e.code))
+
     def _aimed(self, desk, seq, width, height):
         """The size of picture seq of a desk, or a Fault: expired when the desk shows another picture now."""
         try:
@@ -3837,7 +3885,7 @@ class Computer(Plugin):
     @staticmethod
     def _page_input(b, action, point, v):
         """One input action on a browser desk's page. A point in a picture of the page scales to the page's own size;
-        a scroll without a point is at the page's middle."""
+        a scroll without a point is at the page's middle. Its typing is checked for a sign-in (plan 315)."""
         vw, vh = b.viewport()
         if point:
             x, y, w, h = point

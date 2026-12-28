@@ -154,6 +154,28 @@ class AttachInputTest(unittest.TestCase):
         self.assertEqual(r["op"], "ack", r)
         self.assertEqual(self.argvs[-1], ["xdotool", "mousemove", "120", "70", "click", "--repeat", "2", "5"])
 
+    def test_typing_inside_an_app_never_reaches_the_agents_browser_sign_in_on_that_screen(self):
+        # Plan 315 on main: keys typed with xdotool on the person's own screen are refused while the agent's browser
+        # shown there has the focus in a sign-in field, as the keys may reach it. Inside one app they are that screen's
+        # keys too, so they get the same check before any goes; keys that type no words still go, and a headless
+        # browser (no window the keys could reach) is not asked.
+        from test_desk import SignInWindowBrowser
+        self.boot(attach_apps=["firefox"])
+        self.x.places = dict(BOX)
+        self.x.mouse = (150, 100)
+        self.plugin.browser = SignInWindowBrowser("chromium", "/p", False)
+        for value in ({"action": "type", "text": "hunter2"}, {"action": "key", "keys": "a"},
+                      {"action": "key", "keys": "ctrl+v"}):
+            self.assert_nack(self.input(dict(value, app="firefox")), "not_allowed", "sign-in field")
+        self.assertEqual(self.argvs, [], "nothing typed while the agent's browser has the focus in a sign-in field")
+        self.assertIn("S-other", self.plugin.browser.asked, "every page of that browser is asked")
+        self.assertEqual(self.input({"app": "firefox", "action": "key", "keys": "Return"})["op"], "ack")
+        self.assertEqual(self.input(dict(CLICK, app="firefox"))["op"], "ack", "a click types no words")
+        self.assertEqual(len(self.argvs), 2)
+        self.plugin.browser = SignInWindowBrowser("chromium", "/p", True)
+        self.assertEqual(self.input({"app": "firefox", "action": "type", "text": "hello"})["op"], "ack")
+        self.assertEqual(self.argvs[-1], ["xdotool", "type", "--delay", "12", "--", "hello"])
+
     def test_nothing_acts_unless_the_app_is_the_front_window_with_nothing_over_it(self):
         self.boot(attach_apps=["firefox", "code", "gimp"])
         click = lambda app: self.input({"app": app, "action": "click", "x": 1, "y": 1, "width": 800, "height": 600})
