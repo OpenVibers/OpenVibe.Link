@@ -1,9 +1,10 @@
 """A saved sign-in (blind_fill) is filled only into fields a person could see: on the screen once scrolled to, at
-least 8 px, not clipped away and not under another element (plan new 5). Run in a real Chromium-family browser,
-because what a person sees is the browser's layout."""
+least 8 px, not clipped away, not faded out and not under another element, a cover a click passes through too (plan
+new 5). Run in a real Chromium-family browser, because what a person sees is the browser's layout."""
 import http.server
 import json
 import os
+import re
 import shutil
 import socketserver
 import sys
@@ -29,6 +30,27 @@ HIDDEN = {
     "clip_path": b"<div style='clip-path:inset(50%%)'>%s</div>",
     "covered": b"<div style='position:relative'>%s<div style='position:absolute;inset:0;background:white'></div></div>",
     "faded": b"<div style='opacity:0'>%s</div>",
+    # A cover a click passes through still hides what is under it, drawn by an element or by its ::after, and so does
+    # an opaque label for the field itself.
+    "covered_click_through": b"<div style='position:relative'>%s<div style='position:absolute;inset:0;background:white;"
+                             b"pointer-events:none'></div></div>",
+    "covered_by_after": b"<style>.a{position:relative}.a::after{content:'';position:absolute;inset:0;background:white;"
+                        b"pointer-events:none}</style><div class=a>%s</div>",
+    "covered_inline_important": b"<div style='position:relative'>%s<div style='position:absolute;inset:0;background:white;"
+                                b"pointer-events:none !important'></div></div>",
+    "covered_by_own_label": b"<style>.w{position:relative;display:inline-block}.w label{position:absolute;inset:0;"
+                            b"background:white}</style>%s",
+    # Faded out another way: a filter, opacity that adds up, an opacity:0 inside a shadow root it is shown in (open
+    # and closed), a cover inside a closed shadow root.
+    "filter_faded": b"<div style='filter:opacity(0)'>%s</div>",
+    "faded_twice": b"<div style='opacity:.3'><div style='opacity:.3'>%s</div></div>",
+    "faded_in_shadow": b"<div><template shadowrootmode=open><div style='opacity:0'><slot></slot></div></template>%s</div>",
+    "faded_in_closed_shadow": b"<div><template shadowrootmode=closed><div style='opacity:0'><slot></slot></div>"
+                              b"</template>%s</div>",
+    "covered_in_closed_shadow": b"<div><template shadowrootmode=closed><div style='position:relative'><slot></slot>"
+                                b"<div style='position:absolute;inset:0;background:white;pointer-events:none'></div></div>"
+                                b"</template>%s</div>",
+    "turned_off": b"<fieldset disabled>%s</fieldset>",
 }
 PAGES = {
     "/plain": b"<!doctype html><title>Plain</title>" + FORM,
@@ -39,11 +61,36 @@ PAGES = {
               b"input{width:240px;height:32px}</style><form><div class=f><input id=user name=user autocomplete=username>"
               b"<label for=user>Email or phone number</label></div><div class=f><input id=pw type=password>"
               b"<label for=pw>Password of your account</label></div></form>",
+    # A floating label a click passes through, the box drawn around the field by a fieldset (as design systems do), and
+    # a toast area over the whole page that holds nothing: the field still shows.
+    "/kit": b"<!doctype html><title>Kit</title><style>.f{position:relative;margin:16px}.f input{width:260px;height:40px;"
+            b"border:0;background:transparent}.f fieldset{position:absolute;inset:-5px 0 0;margin:0;border:1px solid #888;"
+            b"pointer-events:none}.f span{position:absolute;left:12px;top:12px;pointer-events:none}</style>"
+            b"<div style='position:fixed;inset:16px;z-index:9;pointer-events:none'></div><form><div class=f>"
+            b"<input id=user name=user autocomplete=username><fieldset></fieldset><span>Email</span></div><div class=f>"
+            b"<input id=pw type=password><fieldset></fieldset><span>Password</span></div></form>",
+    # A submit button whose words are in an element of its own: the button is pressed, its words do not cover it.
+    "/button": b"<!doctype html><title>Button</title><form action='/done'><input id=user name=user autocomplete=username>"
+               b"<input id=pw name=pw type=password><button type=submit name=via value=button style='padding:0'>"
+               b"<span style='display:block;padding:6px 12px;background:#06c;color:white'>Sign in</span></button></form>",
+    # A code is asked for but the page shows no code field: nothing at all is filled.
+    "/code_hidden": b"<!doctype html><title>Code</title><form><input id=user name=user autocomplete=username>"
+                    b"<input id=pw type=password><input id=otp name=otp autocomplete=one-time-code style='opacity:0'></form>",
+    "/code": b"<!doctype html><title>Code</title><form><input id=user name=user autocomplete=username>"
+             b"<input id=pw type=password><input id=otp name=otp autocomplete=one-time-code></form>",
 }
 DECOY = (b"<input id=duser name=duser autocomplete=username><input id=dpw name=dpw type=password>")
+
+
+def own_label(html):
+    """Each field with a label for it laid over it (covered_by_own_label)."""
+    return re.sub(rb"(<input id=(\w+)[^>]*>)", rb"<span class=w>\1<label for=\2></label></span>", html)
+
+
 for _name, _wrap in HIDDEN.items():
-    PAGES["/only_" + _name] = b"<!doctype html><title>Only</title>" + _wrap % FORM
-    PAGES["/decoy_" + _name] = b"<!doctype html><title>Decoy</title>" + _wrap % DECOY + FORM
+    _dress = own_label if _name == "covered_by_own_label" else (lambda html: html)
+    PAGES["/only_" + _name] = b"<!doctype html><title>Only</title>" + _wrap % _dress(FORM)
+    PAGES["/decoy_" + _name] = b"<!doctype html><title>Decoy</title>" + _wrap % _dress(DECOY) + FORM
 
 READ = "JSON.stringify([...document.querySelectorAll('input')].map((e) => [e.id, e.value]))"
 
@@ -84,17 +131,18 @@ class BlindFillOnScreenTest(unittest.TestCase):
         self.b = Browser(self.binary(), profile, extra_args=["--no-sandbox"] if os.environ.get("CI") else [])
         self.addCleanup(self.b.close)
 
-    def fill(self, path, submit=False):
-        """Open the page and run the blind fill's own script there, as blind_fill runs it (this page is plain HTTP, which
-        blind_fill itself refuses before any script). Answers the script's outcome and each input's value."""
+    def fill(self, path, submit=False, code=""):
+        """Open the page and run the blind fill's own script there, as blind_fill runs it after its checks (this page is
+        plain HTTP, which blind_fill itself refuses before any script): in a world of its own, handed the page's closed
+        shadow roots. Answers the script's outcome and each input's value."""
         self.b.open(self.base + path)
-        script = BLIND_FILL_JS % (json.dumps(self.base), json.dumps("alice"), json.dumps("saved-words"), json.dumps(""),
+        script = BLIND_FILL_JS % (json.dumps(self.base), json.dumps("alice"), json.dumps("saved-words"), json.dumps(code),
                                   "true" if submit else "false")
-        out = self.b._eval(script)
+        out = self.b._fill_page(self.b._mark(), script)
         return out, dict(json.loads(self.b._eval(READ)))
 
     def test_a_field_a_person_can_see_is_filled(self):
-        for path in ("/plain", "/below", "/label"):
+        for path in ("/plain", "/below", "/label", "/kit"):
             with self.subTest(path):
                 out, values = self.fill(path)
                 self.assertEqual(out, {"ok": True})
@@ -114,11 +162,28 @@ class BlindFillOnScreenTest(unittest.TestCase):
                 self.assertEqual(out, {"ok": True})
                 self.assertEqual(values, {"duser": "", "dpw": "", "user": "alice", "pw": "saved-words"})
 
+    def test_a_code_with_no_code_field_shown_fills_nothing(self):
+        out, values = self.fill("/code_hidden", code="123456")
+        self.assertEqual(out, {"ok": False, "reason": "no_fields"})
+        self.assertEqual(set(values.values()), {""}, "nothing was filled")
+        out, values = self.fill("/code", code="123456")
+        self.assertEqual(out, {"ok": True})
+        self.assertEqual(values, {"user": "alice", "pw": "saved-words", "otp": "123456"})
+
+    def test_the_check_leaves_the_page_as_it_was(self):
+        self.fill("/plain")
+        self.assertEqual(self.b._eval("document.adoptedStyleSheets.length + ':' + getComputedStyle(document.body).pointerEvents"
+                                      " + ':' + document.querySelectorAll('[style]').length"), "0:auto:0")
+
     def test_a_submit_after_the_fill_still_signs_in(self):
         out, _ = self.fill("/below", submit=True)
         self.assertEqual(out, {"ok": True})
         self.b._settle()
         self.assertIn("/done?user=alice", self.b._eval("location.href"))
+        out, _ = self.fill("/button", submit=True)
+        self.assertEqual(out, {"ok": True})
+        self.b._settle()
+        self.assertIn("&via=button", self.b._eval("location.href"), "pressed with its own button")
 
 
 @unittest.skipUnless(find_headless_shell(shutil.which, os.environ.get("OPENVIBE_HEADLESS_SHELL")),

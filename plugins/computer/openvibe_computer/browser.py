@@ -445,38 +445,101 @@ TARGET_JS = """((selector, text) => {""" + PICK_JS + """
   return href && /^https?:/.test(href) ? href : null;
 })(%s, %s)"""
 
-# A saved sign-in goes only into fields a person could see and use (blind_fill): enabled, not hidden, not faded out,
-# and, once scrolled to, on the screen, at least 8 px each way, and on top at the middle of what is shown and at the
-# corners of an 8 px square there (not under another element, not clipped away by a box around it). A field kept off
-# the screen, a few pixels wide, clipped to nothing or under a cover is not one: a fill finds no field there rather
-# than a place the person never sees. The same check picks the submit button. Read in an isolated world.
+# A saved sign-in goes only into fields a person could see and use (blind_fill): enabled, not inert, shown, not faded out
+# (the opacity and filter of everything it is drawn in, shadow trees included, multiplied), and, once scrolled to, on the
+# screen, at least 8 px each way, and seen at more than half of 15 points spread over it. A point is seen when nothing
+# drawn above it paints there: what sits above it in every tree of the page (the document, its open shadow roots and
+# the closed ones the browser's own tree hands over, _hand_closed_roots) is a plain element with no background, shadow,
+# outline, generated content, border or own words at that point. A cover a click passes through (pointer-events: none)
+# hides a field from the eye all the same: for this check a layer of the script's own makes every element take part
+# in the hit test (a new sheet changes no attribute, so no rule of the page can tell), and one the page still keeps out
+# (an inline or earlier-layered !important) covers wherever its boxes are. A field kept off the screen, a few pixels
+# wide, clipped to nothing, faded out or under a cover is not one: a fill finds no field there rather than a place the
+# person never sees. The same check picks the code field and the submit button, all before anything is filled, so a
+# fill that finds no code field fills nothing. Read in an isolated world.
 BLIND_FILL_JS = """(() => {
-  const origin = %s;
+  const origin = %s, given = [%s, %s];
   if (location.origin !== origin) return {ok:false,reason:'origin_changed'};
-  const seen = (e) => {
-    if (e.disabled || e.closest('[inert]')) return false;
-    const s = getComputedStyle(e);
-    if (s.visibility !== 'visible' || s.display === 'none') return false;
-    for (let a = e; a; a = a.parentElement) if (Number(getComputedStyle(a).opacity) < 0.1) return false;
-    let r = e.getBoundingClientRect();
-    if (r.width < 8 || r.height < 8) return false;
-    e.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
-    r = e.getBoundingClientRect();
-    const left = Math.max(0, r.left), right = Math.min(innerWidth, r.right), top = Math.max(0, r.top), bottom = Math.min(innerHeight, r.bottom);
-    if (right - left < 8 || bottom - top < 8) return false;
-    const x = (left + right) / 2, y = (top + bottom) / 2;
-    const mine = (t) => { const label = t && t.closest ? t.closest('label') : null; return !!t && (t === e || e.contains(t) || (!!label && label.control === e)); };
-    return [[0, 0], [-3.5, -3.5], [3.5, -3.5], [-3.5, 3.5], [3.5, 3.5]].every(([dx, dy]) => mine(document.elementFromPoint(x + dx, y + dy)));
-  };
-  const inputs = [...document.querySelectorAll('input')].filter(seen);
-  const password = inputs.find(e => e.type === 'password');
-  const username = inputs.find(e => e !== password && (e.autocomplete === 'username' || ['email','text'].includes(e.type)) && !/search|hidden/i.test(e.name+' '+e.autocomplete));
-  if (!username || !password || username.ownerDocument !== document || password.ownerDocument !== document) return {ok:false,reason:'no_fields'};
+  const closed = globalThis.__ovClosedRoots || [];
+  const rootOf = (el) => el.shadowRoot || closed.find((r) => r.host === el) || null;
+  const roots = [document], all = [];
+  for (let i = 0; i < roots.length; i++) for (const el of roots[i].querySelectorAll('*')) { all.push(el); const r = rootOf(el); if (r && !roots.includes(r)) roots.push(r); }
+  const sheet = new CSSStyleSheet();
+  sheet.replaceSync('@layer ov' + Math.random().toString(36).slice(2) + ' { *, *::before, *::after { pointer-events: auto !important } }');
+  for (const r of roots) r.adoptedStyleSheets = [...r.adoptedStyleSheets, sheet];
+  let picked;
+  try {
+    const drawn = (s) => s.content !== 'none' && s.content !== 'normal';
+    const stubborn = all.filter((el) => getComputedStyle(el).pointerEvents !== 'auto');
+    if (all.some((el) => ['::before', '::after'].some((p) => { const s = getComputedStyle(el, p); return drawn(s) && s.pointerEvents !== 'auto'; }))) return {ok:false,reason:'no_fields'};
+    const clear = (c) => c === 'transparent' || /^rgba\\(.*,\\s*0\\)$/.test(c);
+    const PLAIN = /^(HTML|BODY|DIV|SPAN|SECTION|ARTICLE|MAIN|HEADER|FOOTER|NAV|ASIDE|SEARCH|FORM|FIELDSET|LABEL|P|A|B|I|U|S|EM|STRONG|SMALL|MARK|SUB|SUP|UL|OL|LI|DL|DT|DD|H[1-6]|TABLE|THEAD|TBODY|TFOOT|TR|TD|TH|SLOT|FIGURE|CENTER)$/;
+    const inside = (x, y, q) => x >= q.left && x <= q.right && y >= q.top && y <= q.bottom;
+    const words = (t, x, y) => [...t.childNodes].some((n) => { if (n.nodeType !== 3 || !n.data.trim()) return false; const g = document.createRange(); g.selectNodeContents(n); return [...g.getClientRects()].some((q) => inside(x, y, q)); });
+    // Paints nothing of its own at (x, y): a field under it shows through.
+    const bare = (t, x, y) => {
+      if (t.namespaceURI !== 'http://www.w3.org/1999/xhtml' || !(PLAIN.test(t.tagName) || t.tagName.includes('-'))) return false;
+      const s = getComputedStyle(t);
+      if (!clear(s.backgroundColor) || s.backgroundImage !== 'none' || s.boxShadow !== 'none' || (s.backdropFilter || 'none') !== 'none') return false;
+      if (s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) > 0) return false;
+      if (drawn(getComputedStyle(t, '::before')) || drawn(getComputedStyle(t, '::after'))) return false;
+      const b = t.getBoundingClientRect();
+      const band = (side, d) => { const w = parseFloat(s['border' + side + 'Width']); return w > 0 && !['none', 'hidden'].includes(s['border' + side + 'Style']) && !clear(s['border' + side + 'Color']) && d < w; };
+      if (band('Top', y - b.top) || band('Bottom', b.bottom - y) || band('Left', x - b.left) || band('Right', b.right - x)) return false;
+      return !words(t, x, y);
+    };
+    // Up the tree the page is drawn by: into the slot an element is shown in, out of a shadow root to its host.
+    const up = (a) => { const p = a.parentNode; if (!p) return null; if (p.nodeType === 11) return p.host || null; if (p.nodeType !== 1) return null; const r = rootOf(p); return !r ? p : (a.assignedSlot || [...r.querySelectorAll('slot')].find((s) => s.assignedNodes().includes(a)) || null); };
+    const fade = (a) => { const s = getComputedStyle(a); let k = Number(s.opacity); for (const m of s.filter.matchAll(/opacity\\(([^)]*)\\)/g)) { const v = m[1].trim().endsWith('%%') ? parseFloat(m[1]) / 100 : parseFloat(m[1]); k *= Number.isFinite(v) ? v : 0; } return Number.isFinite(k) ? k : 0; };
+    const seen = (e) => {
+      if (e.matches(':disabled')) return false;
+      const chain = []; for (let a = e; a; a = up(a)) chain.push(a);
+      if (chain.some((a) => a.inert) || chain.reduce((k, a) => k * fade(a), 1) < 0.1) return false;
+      const s = getComputedStyle(e);
+      if (s.visibility !== 'visible' || s.display === 'none') return false;
+      let r = e.getBoundingClientRect();
+      if (r.width < 8 || r.height < 8) return false;
+      e.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
+      if (e.checkVisibility && !e.checkVisibility({opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true})) return false;
+      r = e.getBoundingClientRect();
+      const left = Math.max(0, r.left), right = Math.min(innerWidth, r.right), top = Math.max(0, r.top), bottom = Math.min(innerHeight, r.bottom);
+      if (right - left < 8 || bottom - top < 8) return false;
+      const mine = new Set(chain);
+      const pins = stubborn.filter((p) => !mine.has(p) && !e.contains(p) && getComputedStyle(p).visibility === 'visible');
+      // In each tree, everything of that tree above the field paints nothing there (what is inside the field, a button's
+      // words, is the field's own). The field is in the document, so it is in every tree's list; what a tree draws
+      // above it puts its host above it in the tree around it.
+      const clean = (R, x, y, depth) => {
+        const list = R.elementsFromPoint(x, y), i = list.indexOf(e);
+        if (i < 0 || depth > 32) return false;
+        return list.slice(0, i).every((t) => { if (t.getRootNode() !== R || e.contains(t)) return true; const r = rootOf(t);
+          return (!r || clean(r, x, y, depth + 1)) && ((mine.has(t) && r) || bare(t, x, y)); });
+      };
+      const at = (x, y) => !pins.some((p) => ([...p.getClientRects()].some((q) => inside(x, y, q)) || words(p, x, y)) && !bare(p, x, y))
+        && clean(document, x, y, 0);
+      let shown = 0;
+      for (const fy of [0.2, 0.5, 0.8]) for (const fx of [0.1, 0.3, 0.5, 0.7, 0.9]) if (at(left + (right - left) * fx, top + (bottom - top) * fy)) shown++;
+      return shown >= 8;
+    };
+    // The first field of each kind that a person could see; only a field of that kind is checked.
+    const inputs = [...document.querySelectorAll('input')], judged = new Map();
+    const first = (want) => inputs.find((e) => want(e) && (judged.has(e) ? judged.get(e) : judged.set(e, seen(e)).get(e)));
+    const password = first(e => e.type === 'password');
+    const username = first(e => e !== password && (e.autocomplete === 'username' || ['email','text'].includes(e.type)) && !/search|hidden/i.test(e.name+' '+e.autocomplete));
+    if (!username || !password || username.ownerDocument !== document || password.ownerDocument !== document) return {ok:false,reason:'no_fields'};
+    const code = %s;
+    const otp = code ? first(e => e !== username && e !== password && (e.autocomplete === 'one-time-code' || /otp|one.?time|verification.?code/i.test(e.name+' '+e.id+' '+e.placeholder))) : null;
+    if (code && !otp) return {ok:false,reason:'no_fields'};
+    const submit = %s, form = password.form;
+    if (submit && !form) return {ok:false,reason:'refused'};
+    picked = {username, password, code, otp, submit, form, button: submit ? [...form.querySelectorAll('button[type=submit],input[type=submit]')].find(seen) : null};
+  } finally {
+    for (const r of roots) r.adoptedStyleSheets = r.adoptedStyleSheets.filter((s) => s !== sheet);
+  }
   const set = (e,v) => { const p=Object.getPrototypeOf(e),d=Object.getOwnPropertyDescriptor(p,'value'); if(d&&d.set)d.set.call(e,v); else e.value=v; e.dispatchEvent(new Event('input',{bubbles:true})); e.dispatchEvent(new Event('change',{bubbles:true})); };
-  set(username,%s); set(password,%s);
-  const code = %s;
-  if(code) { const otp=inputs.find(e => e !== username && e !== password && (e.autocomplete === 'one-time-code' || /otp|one.?time|verification.?code/i.test(e.name+' '+e.id+' '+e.placeholder))); if(!otp) return {ok:false,reason:'no_fields'}; set(otp,code); }
-  if(%s) { const form=password.form; if(!form) return {ok:false,reason:'refused'}; const button=[...form.querySelectorAll('button[type=submit],input[type=submit]')].find(seen); form.requestSubmit(button || undefined); }
+  set(picked.username, given[0]); set(picked.password, given[1]);
+  if (picked.otp) set(picked.otp, picked.code);
+  if (picked.submit) picked.form.requestSubmit(picked.button || undefined);
   return {ok:true};
 })()"""
 
@@ -1557,22 +1620,66 @@ class Browser:
             return {"outcome": "failed", "reason": "origin_changed"}
         script = BLIND_FILL_JS % (json.dumps(origin), json.dumps(username), json.dumps(password), json.dumps(code),
                                   "true" if submit else "false")
-        frame = self.call("Page.getFrameTree", target_session=acting).get("frameTree", {}).get("frame", {})
-        frame_id = frame.get("id")
-        if not frame_id:
-            return {"outcome": "failed", "reason": "origin_changed"}
-        world = self.call("Page.createIsolatedWorld", {"frameId": frame_id, "grantUniveralAccess": False}, target_session=acting)
-        context_id = world.get("executionContextId")
-        if not context_id:
-            return {"outcome": "failed", "reason": "refused"}
         try:
-            result = self._eval(script, context_id=context_id, sanitize_errors=True, session=acting)
+            result = self._fill_page(acting, script)
         finally:
             # Python strings cannot be zeroed; release the grant and generated script references promptly.
             del script, username, password, code
         if not isinstance(result, dict) or result.get("ok") is not True:
             return {"outcome": "failed", "reason": result.get("reason", "refused") if isinstance(result, dict) else "refused"}
         return {"outcome": "ok"}
+
+    def _fill_page(self, session, script):
+        """Run a blind fill's script (BLIND_FILL_JS) in a new isolated world of that page's top frame, after handing it
+        the page's closed shadow roots: its answer."""
+        frame = self.call("Page.getFrameTree", target_session=session).get("frameTree", {}).get("frame", {})
+        frame_id = frame.get("id")
+        if not frame_id:
+            return {"ok": False, "reason": "origin_changed"}
+        world = self.call("Page.createIsolatedWorld", {"frameId": frame_id, "grantUniveralAccess": False}, target_session=session)
+        context_id = world.get("executionContextId")
+        if not context_id:
+            return {"ok": False, "reason": "refused"}
+        self._hand_closed_roots(session, context_id)
+        return self._eval(script, context_id=context_id, sanitize_errors=True, session=session)
+
+    def _hand_closed_roots(self, session, context_id):
+        """Give the fill's world (context_id) every closed shadow root of the page's top document, as
+        globalThis.__ovClosedRoots there. What one draws can cover or fade a field and no script of the page can reach
+        it, but the browser's own tree can (the way _guide_sign_in reads one). A tree that cannot be read, or a root that
+        cannot be handed over, refuses the fill: a page that could not be checked is not a clean one. A frame's document
+        is not entered: a frame is judged as the one box it is drawn in."""
+        group = {"objectGroup": "openvibe-fill"}
+        refused = BrowserError("bad_value", "the browser refused the page script")
+        try:
+            doc = self.call("Runtime.evaluate", dict(group, expression="document", contextId=context_id),
+                            target_session=session).get("result", {}).get("objectId")
+            tree = doc and self.call("DOM.describeNode", {"objectId": doc, "depth": -1, "pierce": True},
+                                     target_session=session).get("node")
+            if not isinstance(tree, dict):
+                raise refused
+            found, todo = [], [tree]
+            while todo:
+                node = todo.pop()
+                for root in node.get("shadowRoots") or ():
+                    if root.get("shadowRootType") == "closed":
+                        found.append(root.get("backendNodeId"))
+                    todo.append(root)
+                todo.extend(node.get("children") or ())
+            for backend in found:
+                handle = self.call("DOM.resolveNode", dict(group, backendNodeId=backend, executionContextId=context_id),
+                                   target_session=session).get("object", {}).get("objectId")
+                done = handle and self.call("Runtime.callFunctionOn", {
+                    "objectId": handle, "returnByValue": True,
+                    "functionDeclaration": "function () { (globalThis.__ovClosedRoots = globalThis.__ovClosedRoots || []).push(this); return this.nodeType === 11; }",
+                }, target_session=session)
+                if not done or done.get("exceptionDetails") or done.get("result", {}).get("value") is not True:
+                    raise refused
+        finally:
+            try:
+                self.call("Runtime.releaseObjectGroup", group, target_session=session)
+            except BrowserError:
+                pass   # the page went: its handles went with it, and the fill's own script finds no page
 
     def routine_driver(self, left=None):
         return RoutineDriver(self, left=left)
