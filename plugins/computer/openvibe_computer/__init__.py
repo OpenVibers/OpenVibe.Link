@@ -1365,8 +1365,7 @@ class Computer(Plugin):
         page = bool(desk_name) and self.desks.kind(desk_name) == "browser"   # a browser desk: its page is its screen
         if cmd.kind == "screen" and page:
             width = _int(v.get("max_width"), "max_width", 320, 3840, 1280)
-            life = self.desk_frames.life(desk_name)
-            return self._start(cmd, lambda: self.desk_frames.note(desk_name, self._page_shot(desk_name, width, env=desk_env), life))
+            return self._start_desk_still(cmd, desk_name, lambda: self._page_shot(desk_name, width, env=desk_env))
         if cmd.kind == "screen":
             tool = self._x11_tool() if desk_env else self._screen_tool()
             if not tool:
@@ -1380,8 +1379,7 @@ class Computer(Plugin):
             width = _int(v.get("max_width"), "max_width", 320, 3840, 1280)
             if desk_name:
                 # A desk's picture says whether it is new and whether it shows anything (plan item 170).
-                life = self.desk_frames.life(desk_name)
-                return self._start(cmd, lambda: self.desk_frames.note(desk_name, self._screen(tool, width, env=desk_env), life))
+                return self._start_desk_still(cmd, desk_name, lambda: self._screen(tool, width, env=desk_env))
             return self._start(cmd, lambda: self._screen(tool, width, env=desk_env))
         if cmd.kind == "screen_stream":
             return self._screen_stream(v, env=desk_env, desk=desk_name, page=page)
@@ -1546,8 +1544,7 @@ class Computer(Plugin):
         self.desk_used[name] = self.clock()
         if cmd.kind == "screen":
             width = _int(v.get("max_width"), "max_width", 320, 3840, 1280)
-            life = self.desk_frames.life(name)   # a lent desktop's picture says the same as any desk's (plan item 170)
-            return self._start(cmd, lambda: self.desk_frames.note(name, self._lent_shot(lent, width), life))
+            return self._start_desk_still(cmd, name, lambda: self._lent_shot(lent, width))
         if cmd.kind == "input":
             if not self.allow_input:
                 raise Fault("unsupported", "this machine does not allow mouse and keyboard input")
@@ -2821,11 +2818,44 @@ class Computer(Plugin):
         self._thread(cmd.id, self._authorized(run, cmd.deadline, generation, clock=self._deadline_clock()))
         raise Deferred()
 
-    def _thread(self, cid, run):
+    def _start_desk_still(self, cmd, desk, take):
+        # The request itself is demand. No timer, waiter or retained picture is needed. Its ticket is
+        # issued only once its worker is running: a look refused before that never was the newest, not
+        # even for a moment, so the look before it (perhaps being taken right then) is never expired by it.
+        ticket = None
+
+        def admit():
+            nonlocal ticket
+            ticket = self.desk_frames.life(desk)
+
+        def read():
+            if not self.desk_frames.wanted(desk, ticket):
+                raise Fault("expired", "this desk picture is no longer requested")
+            return self.desk_frames.note(desk, take(), ticket)
+
+        try:
+            self._thread(cmd.id, self._authorized(read, cmd.deadline, clock=self._deadline_clock()), admit)
+        except Fault:
+            raise
+        except Exception as e:
+            # Nothing ran and no ticket was issued: refuse like a busy slot, not as a handler
+            # error, whose stop would fence the earlier look too.
+            raise Fault("not_ready", "could not start a worker for this desk picture: %s" % e)
+        raise Deferred()
+
+    def _thread(self, cid, run, on_admit=None):
+        """Run ``run`` on a worker in one of the MAX_RUNNING slots. ``on_admit`` runs only after the worker has
+        started, and the worker waits for it: what it records is never seen for a worker that did not start."""
         self._reserve()   # raises not_ready to the caller before anything is started
+        go = threading.Event() if on_admit is not None else None
+        dropped = []
 
         def work():
             try:
+                if go is not None:
+                    go.wait()
+                    if dropped:
+                        return   # its admission failed: the caller answers it
                 self.complete(cid, run())
             except Fault as f:
                 self.fail(cid, f.code, f.message)
@@ -2834,7 +2864,19 @@ class Computer(Plugin):
             finally:
                 self._release()
 
-        threading.Thread(target=work, name="computer-%s" % cid, daemon=True).start()
+        try:
+            threading.Thread(target=work, name="computer-%s" % cid, daemon=True).start()
+        except Exception:
+            self._release()
+            raise
+        if go is not None:
+            try:
+                on_admit()
+            except Exception:
+                dropped.append(True)   # the worker gives its slot back
+                raise
+            finally:
+                go.set()
 
     # ---- exec ------------------------------------------------------------------------------------------------------
     def _exec_summary(self, argv, cwd, stdin, desk, detached=False):

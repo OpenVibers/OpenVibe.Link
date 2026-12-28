@@ -1177,6 +1177,54 @@ class RealGuideTest(unittest.TestCase):
         self.assertEqual(b.guide("#save", "Save when the rest is done")["state"], "waiting",
                          "a button's own label is not something the person filled in")
 
+    def test_words_about_a_slot_go_once_the_person_changes_it(self):
+        # The person sees an answer only while the slot holds what it was said about: a new file, a cleared field or a
+        # box ticked off puts the agent's own words back (no colour) until the next check answers for it.
+        b = self.open()
+        why = "Choose your profile photo"
+        b.guide("#avatar", why, SQUARE)
+        self.put("#avatar", self.files["square"])
+        self.assertEqual(b.guide_check()["state"], "ready")
+        self.assertEqual(self.geometry()["cls"], "box ready")
+        self.put("#avatar", self.files["wide"])   # chosen again, not checked yet: never "fits" beside it
+        g = self.geometry()
+        self.assertEqual((g["cls"], g["text"]), ("box", why))
+        self.assertEqual(b.guide_check()["state"], "wrong_crop")
+        self.assertEqual(self.geometry()["cls"], "box wrong")
+        self.put("#cover", self.files["square"])   # another slot changed: what was said about this one may not hold
+        self.assertEqual(self.geometry()["text"], why)
+
+        b = self.open("/form")
+        b.guide("#user", "Type your name")
+        b._eval("document.getElementById('user').value = 'Ada'")
+        self.assertEqual(b.guide_check()["state"], "ready")
+        self.assertEqual(self.geometry()["cls"], "box ready")
+        b._eval("document.getElementById('user').value = ''")
+        self.assertEqual((self.geometry()["cls"], self.geometry()["text"]), ("box", "Type your name"))
+        b.guide("#terms", "Tick this box")
+        b._eval("document.getElementById('terms').click()")
+        self.assertEqual(b.guide_check()["state"], "ready")
+        b._eval("document.getElementById('terms').click()")
+        self.assertEqual((self.geometry()["cls"], self.geometry()["text"]), ("box", "Tick this box"))
+
+    def test_a_field_cleared_between_the_check_and_its_words_is_read_again(self):
+        b = self.open("/form")
+        b.guide("#user", "Type your name")
+        b._eval("document.getElementById('user').value = 'Ada'")
+        plain, cleared = b._guide_eval, []
+        self.addCleanup(lambda: b.__dict__.pop("_guide_eval", None))
+
+        def between(expression, where):
+            out = plain(expression, where)
+            if expression.startswith(GUIDE_CHECK_JS.split("%")[0]) and not cleared:
+                cleared.append(b._eval("document.getElementById('user').value = ''; true"))
+            return out
+        b._guide_eval = between
+        self.assertEqual(b.guide_check()["state"], "waiting", "the answer is about the field as it is now")
+        del b._guide_eval
+        self.assertEqual(cleared, [True])
+        self.assertEqual((self.geometry()["cls"], self.geometry()["text"]), ("box", "Type your name"))
+
     def test_a_sign_in_field_is_refused_however_it_is_named(self):
         b = self.open("/form")
         for selector in ("#pw", "#pwl", "label[for=pw]", "#login", "#otp", "#otpbox"):

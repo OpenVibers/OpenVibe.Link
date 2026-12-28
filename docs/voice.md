@@ -52,3 +52,17 @@ stopped never goes.
 
 The call word counts only when said whole ("hey vibration" is not "hey vibe"). Speech-to-text's other spellings of a
 greeting count ("okay vibe", "hi vibe"), as does the plural ("hey vibes").
+
+## Local text-to-audio (separate from listening and playback)
+
+A local Python caller can opt in by setting `local_tts: true` alongside the owner-configured
+`piper_model` (an installed Piper ONNX voice and its JSON sidecar); no model or dependency is downloaded,
+and the default is off. `Voice.list_local_voices()` returns the configured voice ID and sample rate when
+available; `Voice.synthesize_local(text, voice_id="piper")` returns complete mono PCM WAV bytes
+without playing, recording, transmitting or saving the audio. Unknown voices, empty/malformed text,
+text over 4,000 UTF-8 bytes, unavailable or incomplete audio, output over 4 MiB, and synthesis over
+30 seconds are refused. One render runs at a time (another is refused as busy). A render belongs to the
+stop/config generation it was admitted under: the platform's Stop or a latched stop (even one already resumed), a config refresh,
+or a change to `local_tts` or `piper_model`, before the render slot is taken or before the audio is returned, refuses
+it and its audio is discarded. The voice plugin does not advertise or accept this as a remote command:
+cross-service speech admission and playback are separate work requiring the released contract.

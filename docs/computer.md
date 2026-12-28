@@ -471,6 +471,8 @@ the approval also shows what xdotool is given when it differs ("press cmd+enter 
     fields are read as they are when the answer is given (after the picture is read) and must still be so when it is
     shown, so a file put in another slot meanwhile is never painted over with `ready`. When a picture is asked for
     (any `expect` but `{"image": false}`), a field that shows none (text typed, a box ticked) stays `waiting`, never `ready`.
+    The words stay only while the slot holds what they are about: once the person picks another file, clears the field,
+    unticks the box or changes another file slot, the agent's own words come back (no colour) until the next check.
   - **Ending it.** `guide_end` takes the outline away. When the field leaves the page the outline goes with it and the
     check answers `gone`; a refused new `guide` leaves the earlier one as it was; closing the browser ends it, and
     `guide_check`/`guide_end` never start a browser. A task bound to other `origins` than the browser's is not given its
@@ -604,9 +606,15 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   line, a dot) is lost when shrunk and encoded as it was: then two viewers at two widths do not see a fresh picture at
   every look; when that cannot be told, `changed` is left out and `seq` stays. Without Pillow a picture at another
   size or format cannot be compared, so `changed` is left out and `seq` stays. A picture taken as its desk stopped, or
-  one that comes back after a picture asked for later was counted (two looks at once), carries no `frame`. A viewer
+  one that comes back after a newer look was admitted (two looks at once), carries no `frame`. A viewer
   can then say "nothing has loaded yet" rather than paint a white box, and skip a still it already has. Your own
   screen's `screen` answer is unchanged.
+  A selected desk's still is pulled by a request, not by a timer. If another admitted look replaces one before it
+  starts, or the desk ends, the older look expires without taking a picture. A busy refusal cannot displace a look
+  already admitted, and neither can a look whose worker fails to start: a look is admitted only once its worker is
+  running, so one refused `not_ready` never was the newest, not even for a moment, and the look before it is taken. The machine's existing two worker slots still bound in-flight work; a picture already being taken
+  is not interrupted. When too many sizes may be stale under one number, or a size handed out under it has dropped
+  out of the four it remembers, none is safe to aim at after a picture that cannot be compared, until a known change.
 - **Input aimed at a picture** (plan item 170). An `input` with `x`, `y` on a desk may name the `seq` of the picture
   it was aimed at. The Link then maps the point with that picture's own size (it remembers the sizes it answered the
   picture at, up to four; give `width` and `height` only when it was answered at several), not a size the agent
@@ -790,6 +798,25 @@ person's desktop:
 ```sh
 OPENVIBE_EXPECT_X11=1 python3 plugins/computer/tests/test_native_fixture.py -v RealNativeFixtureTest
 ```
+
+**The same window on a lent desktop.** Each record says where it ran: `"surface": "private_desk"` (the machine's own
+desk) or `"surface": "lent_desktop"` (a desk host's desktop for other people, in its own `openvibe-link desk-sandbox`).
+A pass on one surface says nothing about the other. An agent on a lent desktop has no `exec`, so the fixture starts the
+window as that agent would: a click on the desktop's terminal, then the command typed there. It first waits (up to 60
+s) until the terminal is on the screen, and the browser too when the desktop has one, because the browser takes the
+keyboard when it shows. It types only after the click has given the terminal the keyboard; otherwise nothing is typed
+and the record is `unknown`, never "the fixture never drew". The window must be
+installed where the sandbox can see it (`/usr/local/lib/openvibe-desk-fixture/`). The harness reads the window's log
+through the desktop's helper and checks that stopping the desk ended the whole sandbox. A desktop that is gone in the
+middle of a state, or whose helper answers its logs with an error, makes that record `unknown`; neither is ever
+read as an empty log. A terminal gives no pid, so whether a window still runs is asked of the desktop's display
+(`xdotool getwindowgeometry` through its helper), and the typed `windowminimize` writes its exit code to the desktop's
+logs. openbox puts a new window under the pointer when the browser and the terminal fill the screen, so the fixture
+lands on the spot where the terminal was just clicked: each later click goes to the terminal's bottom line beside every
+window the fixture opened (where their logs place them, with room for their frames). A window across that whole line
+keeps the typing from the terminal: the minimize never runs, so that state is `unknown`, neither a pass nor
+`unsupported`. CI's root step runs it
+(`RealLentNativeFixtureTest`, which needs root, a delegated cgroup and the Node).
 
 **More outcomes of the same window (DESK-02, a test fixture only).** `plugins/computer/tests/native_outcomes.py` writes
 one `link.desk-native-outcome@1` record for each outcome below, each on a fresh desk. A click "the owner must accept"
