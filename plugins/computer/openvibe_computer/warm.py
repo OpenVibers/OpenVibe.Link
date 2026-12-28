@@ -46,8 +46,9 @@ class WarmBrowsers:
     a give-way or stop can end it meanwhile); stamp() -> the browser binary as it is now (renewed when it
     changes); room() -> whether one more may start now (the plugin's max_desks and memory rules, this one counted)."""
 
-    def __init__(self, start, stamp, room, log, clock=time.monotonic, spawn=_spawn):
+    def __init__(self, start, stamp, room, log, clock=time.monotonic, spawn=_spawn, fits=None):
         self.start, self.stamp, self.room, self.log = start, stamp, room, log
+        self.fits = fits          # fits(browser): whether a ready one is what start would make now; one that is not, ends
         self.clock, self.spawn = clock, spawn
         self.want = 0
         self.mu = threading.Lock()
@@ -64,17 +65,21 @@ class WarmBrowsers:
         with self.mu:
             return len(self.ready) + len(self.stuck) + (1 if self.starting and not self.cancel else 0)
 
-    def take(self):
-        """A warm browser for one desk, as (browser, its cold start in s), or None: it is that desk's from now on."""
+    def take(self, fits=None):
+        """A warm browser for one desk, as (browser, its cold start in s), or None: it is that desk's from now on. Only
+        one fits(browser) says yes to; the others stay for a desk they fit."""
         dead = []
         with self.mu:
             got = None
-            while self.ready and got is None:
-                b, _, _, took = self.ready.pop(0)
-                if b.alive():
-                    got = (b, took)
-                else:
+            for item in list(self.ready):
+                b, _, _, took = item
+                if not b.alive():
+                    self.ready.remove(item)
                     dead.append(b)
+                elif fits is None or fits(b):
+                    self.ready.remove(item)
+                    got = (b, took)
+                    break
             if got:
                 self.fails = 0
                 self.not_before = max(self.not_before, self.clock() + NEXT_S)
@@ -120,7 +125,7 @@ class WarmBrowsers:
                 if not b.alive():
                     died += 1
                     drop.append(b)
-                elif now - born >= RENEW_S or was != stamp or len(keep) >= self.want:
+                elif now - born >= RENEW_S or was != stamp or len(keep) >= self.want or (self.fits and not self.fits(b)):
                     drop.append(b)
                 else:
                     keep.append(item)

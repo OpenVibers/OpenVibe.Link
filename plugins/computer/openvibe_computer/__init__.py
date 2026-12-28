@@ -670,7 +670,7 @@ class Computer(Plugin):
                            browser_factory=lambda: BrowserDesk(clock=time.time, base_env=self.env))
         # Browsers started ahead on a desk host for other people (desk_warm, Link v0.95): a new browser desk takes one.
         self.warm = WarmBrowsers(start=self._start_warm, stamp=self._warm_stamp, room=self._warm_room,
-                                 log=lambda *a: self.log(*a))
+                                 log=lambda *a: self.log(*a), fits=self._warm_wanted)
         self.desks.spare = self.warm
         self.allow_desk = True
         self.desk_browsers = {}    # desk name -> the agent's browser on that desk (its own profile, shown there)
@@ -1797,9 +1797,9 @@ class Computer(Plugin):
                         if new_claim:
                             self.profile_writers[profile] = claim
                     # A browser desk on a desk host takes a warm browser when one is ready: it is this desk's alone.
-                    # Never one whose start differs from what this desk's own would be (_warm_fits: a cloud desk's
-                    # egress through the Network is in its sandbox's argv, fixed when the browser was spawned).
-                    warm = (self.warm.take() if not active and kind == "browser" and self._shared() and self._warm_fits(name)
+                    # Never one whose start differs from what this desk's own would be (_warm_fits: a cloud desk takes
+                    # only one started for a cloud desk, its bridge bound at its first command), nor for a kept profile.
+                    warm = (self._take_warm(name) if not active and kind == "browser" and self._shared() and not profile
                             else None)
                     try:
                         st = self.desks.start(name, width, height, kind)
@@ -1992,10 +1992,22 @@ class Computer(Plugin):
             return b
 
     # ---- warm browsers on a desk host (warm.py) ----------------------------------------------------------------------
-    def _warm_fits(self, desk):
-        """Whether a warm browser (started for no desk in particular) is what desk `desk`'s own would be; a subclass
-        that starts some desks' browsers differently (link_egress.LinkComputer: cloud desks) says no for those."""
+    def _take_warm(self, desk):
+        """A ready warm browser that fits desk `desk` (_warm_fits), as warm.take answers, or None."""
+        return self.warm.take(lambda b: self._warm_fits(desk, b))
+
+    def _warm_fits(self, desk, browser):
+        """Whether warm `browser` was started as desk `desk`'s own would be; a subclass that starts some desks' browsers
+        differently (link_egress.LinkComputer: cloud desks) says no to one started otherwise."""
         return True
+
+    def _warm_wanted(self, browser):
+        """Whether a ready warm browser is still started as the next one would be (else it ends, warm.py's tick)."""
+        return True
+
+    def _warm_egress(self, browser):
+        """A warm browser's egress, set before it is spawned: the default one here (link_egress.LinkComputer: a cloud
+        desk's bridge, bound later)."""
 
     def _start_warm(self, made=None):
         """One browser desk's browser, started ahead: its own sandbox, a fresh profile in it, the default size and egress.
@@ -2006,6 +2018,7 @@ class Computer(Plugin):
         b = self.browser_factory(binary, SANDBOX_PROFILE, True, env=dict(self.env))
         b.download_dir, b.allow_downloads = SANDBOX_DOWNLOADS, False
         b.window = b.page_size = (1280, 800)
+        self._warm_egress(b)
         if made is not None:
             made(b)
         try:

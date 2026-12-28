@@ -3,7 +3,13 @@
 Only a desk name crosses the process boundary. The Node reads its assigned session from Network;
 credentials stay in the Node's proxy process and never enter Chrome's arguments or the model's tools.
 """
+import select
+import time
+
 from openvibe_computer import Computer
+
+LATE = "--link-egress-late"   # desk-sandbox: a warm browser whose bridge reaches nothing until a lease binds its plan
+BIND_S = 15.0                 # the most a lease waits for its plan to be bound (the Network's reply takes up to 10 s)
 
 
 def is_cloud_desk(name):
@@ -12,6 +18,8 @@ def is_cloud_desk(name):
 
 
 class LinkComputer(Computer):
+    warm_cloud = False   # the last browser desk started here was a cloud desk: the next warm browsers start as one
+
     # The base's whole signature (12-13: #156 added origins to Computer._desk_browser and to the browser command's call,
     # not here, so every browser command on a desk host answered "takes from 2 to 4 positional arguments but 5 were
     # given": Computer's Go and Back on ov-node-01 did nothing). fence (plan item 22) is the browser command's check that
@@ -19,13 +27,75 @@ class LinkComputer(Computer):
     # keyword argument 'fence'".
     def _desk_browser(self, desk, binary=None, env=None, origins=None, fence=None):
         browser = super()._desk_browser(desk, binary=binary, env=env, origins=origins, fence=fence)
+        if getattr(browser, "egress_late", False):
+            return self._bind_warm(desk, browser, binary, env, origins, fence)
         if self._shared() and is_cloud_desk(desk):
             if browser.sandbox and "--link-egress-desk" not in browser.sandbox:
                 separator = browser.sandbox.index("--")
                 browser.sandbox[separator:separator] = ["--link-egress-desk", desk]
         return browser
 
-    def _warm_fits(self, desk):
-        # A warm browser was spawned without --link-egress-desk (its sandbox's argv is fixed at exec): a cloud desk
-        # given one would browse directly, without the Network's plan, caps or opt-out. It starts its own, as above.
-        return not (self._shared() and is_cloud_desk(desk)) and super()._warm_fits(desk)
+    # Warm browsers (warm.py). Where desks are cloud desks, one starts as a cloud desk's does: its own sandbox, its
+    # bridge in place (desk-sandbox --link-egress-late), reaching nothing until the lease that takes it has its plan
+    # bound there (_bind_warm). A plain warm browser (no bridge: direct egress) never goes to a cloud desk, a cloud one
+    # never to any other desk: each desk takes only one started as its own would be, or starts its own (cold).
+    def _take_warm(self, desk):
+        self.warm_cloud = self._shared() and is_cloud_desk(desk)
+        return super()._take_warm(desk)
+
+    def _warm_fits(self, desk, browser):
+        cloud = self._shared() and is_cloud_desk(desk)
+        return bool(getattr(browser, "egress_late", False)) == cloud and super()._warm_fits(desk, browser)
+
+    def _warm_wanted(self, browser):
+        return bool(getattr(browser, "egress_late", False)) == bool(self.warm_cloud and self._shared())
+
+    def _warm_egress(self, browser):
+        if self.warm_cloud and self._shared() and browser.sandbox:
+            separator = browser.sandbox.index("--")
+            browser.sandbox[separator:separator] = [LATE]
+            browser.egress_late = True
+
+    def _bind_warm(self, desk, browser, binary, env, origins, fence):
+        """A warm browser's first command on the cloud desk that took it: that desk's plan is bound to its bridge before
+        the command goes on. One that cannot be bound is ended, and the desk starts its own browser (cold)."""
+        with self._desk_lifecycle_lock(desk):
+            if not browser.egress_late or self.desk_browsers.get(desk) is not browser:
+                return self._desk_browser(desk, binary, env, origins, fence=fence)   # bound or replaced meanwhile
+            t0 = time.monotonic()
+            bound = is_cloud_desk(desk) and bind_late(browser.proc, desk)
+            took = time.monotonic() - t0
+            if bound:
+                # A restart of this browser process starts as a cold cloud desk's does, with this desk's plan.
+                i = browser.sandbox.index(LATE)
+                browser.sandbox[i:i + 1] = ["--link-egress-desk", desk]
+                browser.egress_late = False
+                self.log("desk %s: its warm browser took this desk's browsing plan in %.1f s", desk, took)
+                return browser
+            self.log("desk %s: its warm browser could not take this desk's browsing plan (%.1f s): it ends, and a cold "
+                     "one starts", desk, took)
+            self._close_desk_browser(desk)
+            return self._desk_browser(desk, binary, env, origins, fence=fence)
+
+
+def bind_late(proc, desk, timeout_s=None):
+    """Name the cloud desk that took a warm browser to its desk-sandbox (one line on its stdin) and wait for "bound";
+    anything else, or nothing within timeout_s, is False. Both pipes are closed after: one desk, once."""
+    stdin, stdout = getattr(proc, "stdin", None), getattr(proc, "stdout", None)
+    timeout_s = BIND_S if timeout_s is None else timeout_s
+    try:
+        if stdin is None or stdout is None:
+            return False
+        stdin.write((desk + "\n").encode("ascii"))
+        stdin.flush()
+        ready, _, _ = select.select([stdout], [], [], timeout_s)
+        return bool(ready) and stdout.readline(16).strip() == b"bound"
+    except (OSError, ValueError):
+        return False
+    finally:
+        for pipe in (stdin, stdout):
+            try:
+                if pipe is not None:
+                    pipe.close()
+            except OSError:
+                pass
