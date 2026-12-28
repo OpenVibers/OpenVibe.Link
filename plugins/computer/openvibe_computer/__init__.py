@@ -787,7 +787,7 @@ class Computer(Plugin):
         # Browser desks started ahead: 1 by default on a desk host that lends them and has room for two desks, never
         # anywhere else. A lower number ends the extra ones at the next poll.
         warm = _int(config.get("desk_warm"), "desk_warm", 0, 2, 1 if self.desks.max_desks >= 2 else 0)
-        self.warm.want = warm if self._lends("browser") and self.allow_desk and self.allow_browser else 0
+        self.warm.want = warm if self._warm_possible() and self._lends("browser") and self.allow_desk and self.allow_browser else 0
 
     def _shared(self):
         return self.desk_isolation == "sandbox"
@@ -1997,9 +1997,16 @@ class Computer(Plugin):
         except OSError:
             return real, None
 
+    def _warm_possible(self):
+        """A warm browser is for a desk host with desk_isolation sandbox, and that is Linux only (namespaces, cgroup v2):
+        on Windows and macOS nothing warm ever starts, whatever else is set."""
+        return self.platform.startswith("linux") and self._shared()
+
     def _warm_room(self, meminfo="/proc/meminfo"):
-        """Whether one more warm browser may start now: no stop latched, memory for a desk and the machine's spare, and
-        room under max_desks with every running desk and warm browser (this one too) counted."""
+        """Whether one more warm browser may start now: a Linux desk host, no stop latched, memory for a desk and the
+        machine's spare, and room under max_desks with every running desk and warm browser (this one too) counted."""
+        if not self._warm_possible():
+            return False
         if self.runtime is not None and self.runtime.estopped:
             return False
         free = mem_available_mb(meminfo)

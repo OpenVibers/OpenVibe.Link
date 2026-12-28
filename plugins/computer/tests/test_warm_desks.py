@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 from openvibe_computer import SANDBOX_DOWNLOADS, SANDBOX_PROFILE, Computer  # noqa: E402
 from openvibe_computer import browser as browser_module  # noqa: E402
 from openvibe_computer.browser import Browser, BrowserError  # noqa: E402
+from openvibe_computer import Fault  # noqa: E402
 from openvibe_computer.link_egress import LinkComputer  # noqa: E402
 from openvibe_computer.warm import NEXT_S, RENEW_S, WarmBrowsers  # noqa: E402
 from openvibe_plugin import Runtime  # noqa: E402
@@ -62,6 +63,8 @@ class Page(FakePageBrowser):
         self.window = self.page_size = (width, height)
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"),
+                     "a warm desk is only for a desk host with desk_isolation sandbox, which is Linux only")
 class WarmDeskTest(unittest.TestCase):
     def boot(self, free_mb=64000, cls=Computer, **config):
         self.out = Out()
@@ -237,6 +240,43 @@ class WarmDeskTest(unittest.TestCase):
         plugin = Computer(env={}, platform="linux", which=lambda n: "/usr/bin/" + n)
         plugin.setup({"level": "trusted", "desk_warm": 2, "max_desks": 4})
         self.assertEqual(plugin.warm.want, 0, "never on a machine that is not a desk host for other people")
+
+
+class NoWarmOffLinuxTest(unittest.TestCase):
+    """Runs on every platform: nothing warm ever starts on Windows or macOS."""
+
+    def plugin(self, platform):
+        self.made = []
+
+        def factory(binary, profile, headless, env=None):
+            b = Page(binary, profile, headless, env)
+            self.made.append(b)
+            return b
+        return Computer(env={"OPENVIBE_LINK_EXE": NODE}, platform=platform, which=lambda n: "/usr/bin/" + n,
+                        browser_factory=factory, resolve=lambda host: ["93.184.216.34"])
+
+    def test_a_desk_host_is_refused_off_linux_and_keeps_nothing_warm(self):
+        for platform in ("win32", "darwin"):
+            p = self.plugin(platform)
+            with self.assertRaises(Fault, msg=platform) as e:
+                p.setup({"level": "trusted", "desk_isolation": "sandbox", "max_desks": 4, "desk_warm": 2})
+            self.assertIn("needs Linux", e.exception.message)
+            self.assertEqual(p.warm.want, 0, platform)
+            p.poll()
+            self.assertEqual(self.made, [], platform)
+
+    def test_nothing_warm_starts_off_linux_even_if_the_pool_is_told_to(self):
+        for platform in ("win32", "darwin"):
+            p = self.plugin(platform)
+            p.desk_isolation, p.desk_shared_kinds = "sandbox", ("browser",)   # as if configured: the code must still say no
+            p.warm.want = 2
+            p.warm.spawn = lambda fn: fn()
+            with mock.patch("openvibe_computer.mem_available_mb", return_value=64000):
+                self.assertFalse(p._warm_room(), platform)
+                p.poll()
+                p.poll()
+            self.assertEqual(self.made, [], platform)
+            self.assertEqual(p.warm.cost(), 0, platform)
 
 
 class WarmPoolTest(unittest.TestCase):

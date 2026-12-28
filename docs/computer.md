@@ -889,7 +889,7 @@ curl -fsSL https://openvibe.link/install | sudo sh -s -- --network … --pairing
   1 GiB; a browser desk counts half) and keeps your own sizes on a second run.
 - **A browser kept warm** (`desk_warm`, v0.95.0). A browser's cold start in a fresh sandbox takes 3 to 16 s, and the
   first page waited for it. The host keeps `desk_warm` browsers (0 to 2; 1 by default where it lends browser desks and
-  `max_desks` is 2 or more, 0 everywhere else) started ahead, blank and unused, each in its own sandbox with a fresh
+  `max_desks` is 2 or more, 0 everywhere else: never on Windows or macOS, where `sandbox` is refused) started ahead, blank and unused, each in its own sandbox with a fresh
   profile, at 1280×800 and the default egress. A new browser desk takes one, resized to what it asked for; it is that
   desk's alone and ends with it, and the next one starts in the background a few seconds later. A warm browser counts
   as a browser desk against `max_desks`, gives way to a desk that needs its room (it has ended, a starting one too,
