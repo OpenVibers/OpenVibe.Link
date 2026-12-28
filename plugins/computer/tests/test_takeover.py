@@ -151,7 +151,7 @@ def two_steps():
 
 
 class TakeoverTest(unittest.TestCase):
-    def boot(self, level, kind=None):
+    def boot(self, level, kind=None, headless=False):
         self.made = []
 
         def factory(binary, profile, headless):
@@ -163,7 +163,8 @@ class TakeoverTest(unittest.TestCase):
         self.plugin = Computer(env={}, platform="linux", which=lambda n: "/usr/bin/chromium" if n == "chromium" else None,
                                browser_factory=factory, resolve=lambda h: ["93.184.215.14"])
         self.rt = Runtime(self.plugin, infile=io.StringIO(""), outfile=self.out)
-        self.rt.dispatch({"op": "hello", "config": {"level": level, "roots": [HERE]}})
+        # A browser with a window: what these tests take over is theirs as it is (WindowTest: one without a window).
+        self.rt.dispatch({"op": "hello", "config": {"level": level, "roots": [HERE], "browser_headless": headless}})
         self.n = 0
 
     def cmd(self, value):
@@ -403,6 +404,249 @@ class TakeoverTest(unittest.TestCase):
         r = reply(self.out, self.cmd(resume))
         self.assertEqual((r["op"], r["data"]["state"]), ("ack", "done"), r)
         self.assertEqual(self.inputs(), ["Input.insertText"] * 2, "after the hand back only the step it held at runs")
+
+
+class Chrome:
+    """What one browser process knows: its pages' addresses (by target) and its cookies. A session cookie lives only in
+    the process; a new process on the same profile starts without it."""
+
+    def __init__(self, cookies=()):
+        self.n, self.urls, self.cookies, self.ended = 0, {}, list(cookies), False
+
+    def answer(self, method, params, session):
+        if method == "Target.createTarget":
+            self.n += 1
+            target = "page-%d" % self.n
+            self.urls[target] = params.get("url")
+            return {"targetId": target}
+        if method == "Target.attachToTarget":
+            return {"sessionId": "s-" + params["targetId"]}
+        if method == "Page.navigate":
+            self.urls[session[2:]] = params["url"]
+        if method == "Target.getTargets":
+            return {"targetInfos": [{"targetId": t, "type": "page", "url": u} for t, u in self.urls.items()]}
+        if method == "Page.addScriptToEvaluateOnNewDocument":
+            return {"identifier": "script-1"}
+        if method == "Storage.getCookies":
+            return {"cookies": [dict(c) for c in self.cookies]}
+        if method == "Storage.setCookies":
+            self.cookies = list(params["cookies"])
+        if method == "Browser.close":
+            self.ended = True
+        return {}
+
+
+class CdpPipe(Pipe):
+    def __init__(self, browser, chrome):
+        super().__init__(browser)
+        self.chrome, self.calls = chrome, []
+
+    def write(self, data):
+        msg = json.loads(data.rstrip(b"\0").decode("utf-8"))
+        self.sent.append(msg["method"])
+        self.calls.append((msg["method"], msg.get("params") or {}))
+        result = self.chrome.answer(msg["method"], msg.get("params") or {}, msg.get("sessionId"))
+        with self.browser.mu:
+            slot = self.browser.waiting[msg["id"]]
+            if msg["method"] == "Page.navigate":   # it loads at once
+                self.browser.events.append(("Page.loadEventFired", msg.get("sessionId")))
+        slot[1] = {"id": msg["id"], "result": result}
+        slot[0].set()
+
+    def close(self):
+        self.chrome.ended = True
+
+
+class Process:
+    def __init__(self, chrome):
+        self.chrome, self.stderr, self.pid = chrome, None, 0
+
+    def poll(self):
+        return 0 if self.chrome.ended else None
+
+    def wait(self, timeout=None):
+        return 0
+
+
+class CdpBrowser(Browser):
+    """A real Browser, its start too (Browser._start: its first tab, attach, then after_start), over a CdpPipe to a
+    Chrome of its own instead of a process. A browser with a window fails to start where there is no display."""
+    displays = True
+
+    def __init__(self, binary, profile, headless):
+        super().__init__(binary, profile, headless)
+        self.chrome = Chrome()
+
+    on_spawn = None
+
+    def _spawn_and_attach_pipes(self):
+        if self.on_spawn:
+            type(self).on_spawn(self)
+        if not self.headless and not self.displays:
+            raise BrowserError("hardware", "the browser closed: Missing X server or $DISPLAY")
+        self.chrome.ended = False
+        self.out, self.proc = CdpPipe(self, self.chrome), Process(self.chrome)
+
+    def read(self):
+        self.start()
+        self.call("Runtime.evaluate", {"expression": "document.title"})
+        return {"url": "https://example.org/", "title": "Example", "text": "", "links": []}
+
+
+class WindowTest(unittest.TestCase):
+    """Take over gives the person tabs to use: a browser without a window (browser_headless, the default) opens the
+    agent's pages again in a window on this screen, the same profile with its cookies and the task's origins."""
+
+    boot, cmd, take = TakeoverTest.boot, TakeoverTest.cmd, TakeoverTest.take
+
+    def agent_on_two_pages(self):
+        self.boot("trusted", kind=CdpBrowser, headless=True)
+        self.assertEqual(reply(self.out, self.cmd({"action": "read", "origins": ["https://example.org"]}))["op"], "ack")
+        old = self.made[0]
+        self.assertTrue(old.headless)
+        old.chrome.urls[old.target] = "https://example.org/cart"
+        # A popup it followed in front of the page that opened it, and a sign-in that lives only in this process.
+        old.chrome.urls["page-9"] = "https://example.org/pay"
+        old._reserve("page-9", "popup", old.target)
+        old.behind, old.target, old.session = [(old.target, old.session)], "page-9", "s-page-9"
+        old.chrome.cookies = [{"name": "sid", "value": "v", "domain": "example.org", "path": "/", "session": True}]
+        return old
+
+    def shown_pages(self, b):
+        return [b.chrome.urls[t] for t in [t for t, _ in b.behind] + [b.target]]
+
+    def test_a_browser_without_a_window_opens_its_tabs_in_one(self):
+        old = self.agent_on_two_pages()
+        pipe = old.out
+        self.take(True)
+        self.plugin.show_thread.join(30)
+        self.assertEqual(len(self.made), 2)
+        shown = self.made[1]
+        self.assertFalse(shown.headless, "the person got a window")
+        self.assertTrue(old.retired and "Browser.close" in pipe.sent, "the windowless one quit (its storage on disk)")
+        self.assertIs(self.plugin.browser, shown)
+        self.assertEqual(shown.profile, old.profile)
+        self.assertEqual(shown.allowed_origins, old.allowed_origins, "the task's origins still bound the browser")
+        self.assertEqual(self.shown_pages(shown), ["https://example.org/cart", "https://example.org/pay"])
+        self.assertEqual(shown.chrome.cookies, [{"name": "sid", "value": "v", "domain": "example.org", "path": "/"}])
+        sensors = self.plugin.poll()["sensors"]
+        self.assertEqual((sensors["computer_browser_tabs"], sensors["computer_browser_held"]), (2, True))
+        before = list(shown.out.sent)
+        r = reply(self.out, self.cmd({"action": "read"}))
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_ready"), "still the person's")
+        self.assertEqual(shown.out.sent, before)
+        self.take(False)
+        self.assertEqual(reply(self.out, self.cmd({"action": "read"}))["op"], "ack", "the agent goes on in the window")
+        self.assertEqual(len(self.made), 2)
+
+    def test_where_no_window_can_open_the_same_tabs_come_back_without_one(self):
+        old = self.agent_on_two_pages()
+        CdpBrowser.displays = False
+        self.addCleanup(setattr, CdpBrowser, "displays", True)
+        self.take(True)
+        self.plugin.show_thread.join(30)
+        back = self.plugin.browser
+        self.assertIsNot(back, old)
+        self.assertTrue(back.headless and back.alive())
+        self.assertEqual(self.shown_pages(back), ["https://example.org/cart", "https://example.org/pay"],
+                         "the agent's tabs are not lost to a window that could not open")
+
+    def test_given_back_before_the_window_opened_leaves_the_browser_alone(self):
+        old = self.agent_on_two_pages()
+        step = self.plugin.browser_locks["main"]
+        step.acquire()   # a step still runs on it: the window waits for it to reach its fence
+        self.take(True)
+        self.take(False)
+        step.release()
+        self.plugin.show_thread.join(30)
+        self.assertEqual(len(self.made), 1)
+        self.assertIs(self.plugin.browser, old)
+        self.assertFalse(old.retired)
+
+    def test_a_stop_before_the_window_opened_starts_no_browser(self):
+        self.agent_on_two_pages()
+        step = self.plugin.browser_locks["main"]
+        step.acquire()
+        self.take(True)
+        self.plugin.stop()   # the kill switch closes the agent's browser
+        step.release()
+        self.plugin.show_thread.join(30)
+        self.assertEqual(len(self.made), 1, "no browser was started after the stop")
+        self.assertIsNone(self.plugin.browser)
+
+    def test_a_stop_while_the_window_starts_closes_it(self):
+        self.agent_on_two_pages()
+        CdpBrowser.on_spawn = lambda b: self.plugin.stop()   # the kill switch, while the window's browser starts
+        self.addCleanup(setattr, CdpBrowser, "on_spawn", None)
+        self.take(True)
+        self.plugin.show_thread.join(30)
+        self.assertFalse(self.plugin.show_thread.is_alive())
+        self.assertEqual(len(self.made), 2)
+        self.assertIsNone(self.plugin.browser, "a browser started across the stop is not the agent's")
+        self.assertTrue(self.made[1].retired)
+
+    def test_a_browser_with_a_window_is_the_persons_as_it_is(self):
+        self.boot("trusted", kind=CdpBrowser, headless=False)
+        reply(self.out, self.cmd({"action": "read"}))
+        self.take(True)
+        self.assertIsNone(self.plugin.show_thread)
+        self.assertEqual(len(self.made), 1)
+        self.assertFalse(self.made[0].retired)
+
+
+class UndoTest(unittest.TestCase):
+    """A takeover in the middle of a step that changed how its tab draws: what the step set is undone even so, and the
+    person's browser is never closed for it."""
+
+    def started(self):
+        b = CdpBrowser("chromium", "/nonexistent", True)
+        b.start()
+        return b
+
+    def taken_after(self, b, method):
+        """A step's check that refuses every message once `method` went out: the person took over right then."""
+        def check():
+            if method in b.out.sent:
+                raise BrowserError("not_ready", "the person took over this browser")
+        return check
+
+    def test_a_phone_preview_taken_over_is_set_back(self):
+        b = self.started()
+        b.open = lambda url: None
+        with b.step(self.taken_after(b, "Emulation.setTouchEmulationEnabled")):
+            with self.assertRaises(BrowserError):   # its page script was refused (said as the script's own error)
+                b.page_check("https://example.org/", widths=(390,), themes=("dark",), shots=False)
+        self.assertNotIn("Runtime.evaluate", b.out.sent[b.out.sent.index("Emulation.setTouchEmulationEnabled"):],
+                         "the check stopped at the takeover")
+        undone = b.out.calls[[m for m, _ in b.out.calls].index("Emulation.setTouchEmulationEnabled") + 1:]
+        self.assertEqual(undone, [("Emulation.clearDeviceMetricsOverride", {}), ("Emulation.setEmulatedMedia", {"features": []}),
+                                  ("Emulation.setTouchEmulationEnabled", {"enabled": False})],
+                         "the person's tab is not left drawn as a phone")
+        b.call("Runtime.evaluate", {"expression": "1"})   # outside the step the browser is the person's as before
+
+    def test_a_preview_that_could_not_be_set_back_is_not_a_clean_check(self):
+        b = self.started()
+        b.open = lambda url: None
+        answer = b.chrome.answer
+
+        def refuse_clear(method, params, session):
+            if method == "Emulation.clearDeviceMetricsOverride":
+                raise BrowserError("hardware", "the page crashed")
+            return answer(method, params, session)
+        b.chrome.answer = refuse_clear
+        with self.assertRaises(BrowserError) as e:
+            b.page_check("https://example.org/", widths=(390,), themes=("dark",), shots=False)
+        self.assertIn("could not be set back", e.exception.message)
+
+    def test_an_open_taken_over_clears_its_storage_script_and_keeps_the_browser(self):
+        b = self.started()
+        b._owner_profile_pending["https://example.org"] = {"localStorage": [["k", "v"]]}
+        with b.step(self.taken_after(b, "Page.navigate")):
+            with self.assertRaises(BrowserError) as e:
+                b.open("https://example.org/")
+        self.assertIn("took over", e.exception.message)
+        self.assertIn("Page.removeScriptToEvaluateOnNewDocument", b.out.sent, "its storage script is not left armed")
+        self.assertTrue(b.alive(), "the person's browser was not closed for it")
 
 
 if __name__ == "__main__":

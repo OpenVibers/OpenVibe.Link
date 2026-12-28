@@ -156,9 +156,20 @@ over** makes those tabs the person's:
 - a `routine` (many effects under one command) holds before its next effect with `hold: "taken_over"` and still answers
   its receipt and resume token, without reading the tabs again; the resume is refused while the person has the
   browser, and after the hand back it runs from the step it held at (a step that may have happened is only looked at,
-  as for every hold).
+  as for every hold);
+- a browser without a window (`browser_headless`, the default) opens again in one on this screen, so the person has
+  the agent's tabs to use: the same profile (asked to quit first, so the sites' storage is on disk), its cookies (session
+  ones too), the task's origins, and its pages in the same order, the last one in front. It waits for a step still
+  running to reach its fence, and does nothing when the person gave the browser back meanwhile; a stop while it starts
+  closes it. Where no window can open (no display) the same pages come back without one. After the hand back the agent
+  goes on in that window; a browser with a window is the person's as it is;
+- a step that changed how its tab draws (a page check's phone width, theme and touch) sets it back even when the
+  takeover stopped it, and an open that staged saved storage still takes its script away: the person never gets a tab
+  left drawn as a phone, nor a browser closed for it. A page check whose tab could not be set back says so.
 
-**Give back** lets new steps run. The window sends the takeover to the plugin as the Node's own `takeover` message,
+**Give back** lets new steps run. Like an approval, it is refused while the agent drives the mouse or keyboard and for
+two seconds after (`InputGuard`), so the agent's own click on the open window cannot take the person's tabs back; Take
+over is never held off. The window sends the takeover to the plugin as the Node's own `takeover` message,
 never as a command, so nothing from the network can take the browser over or give it back without the person's yes
 on this machine (see From Actor below). The plugin's sensors carry only the tab count and who has it
 (`computer_browser_tabs`, `computer_browser_held`). Desks are not affected: a person takes a desk over through its live

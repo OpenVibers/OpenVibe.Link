@@ -31,7 +31,8 @@ class TakeoverAskTest(unittest.TestCase):
         self.plugin = Computer(env={}, platform="linux", which=lambda n: "/usr/bin/chromium" if n == "chromium" else None,
                                browser_factory=factory, resolve=lambda h: ["93.184.215.14"])
         self.rt = Runtime(self.plugin, infile=io.StringIO(""), outfile=self.out)
-        self.rt.dispatch({"op": "hello", "config": {"level": level, "roots": [HERE]}})
+        # A browser with a window: taking it over leaves it as it is (test_takeover's WindowTest: one without a window).
+        self.rt.dispatch({"op": "hello", "config": {"level": level, "roots": [HERE], "browser_headless": False}})
         self.n = 0
 
     def cmd(self, value, operator=None):

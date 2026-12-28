@@ -623,6 +623,7 @@ class Computer(Plugin):
         self.browser_held = False
         self.browser_epoch = 0
         self.takeover_asks = set()   # ids of take/give requests from the network that may still wait for the person
+        self.show_thread = None      # the takeover's window opening for a browser that had none (_show_taken_browser)
         self.browser_factory = browser_factory or self._new_browser
         # Every agent browser's connections go through the egress guard (Node v0.25.0): a page's own scripts never reach
         # the machine's own network below level full (config browser_egress: "open" turns it off).
@@ -2668,13 +2669,81 @@ class Computer(Plugin):
         with self.mu:
             # Both changes raise the epoch: a step sent while the person had the browser was meant for a page they may
             # have changed, so it never runs after the hand back either.
-            if bool(taken) != self.browser_held:
+            changed = bool(taken) != self.browser_held
+            if changed:
                 self.browser_epoch += 1
             self.browser_held = bool(taken)
+            epoch = self.browser_epoch
         b = self.browser
         if not taken and b is not None and getattr(b, "used_at", None):
             b.used_at = time.monotonic()   # the idle close counts from the hand back, not from the agent's last step
         self.log("the person %s the agent's browser", "took over" if taken else "gave back")
+        if taken and changed and b is not None and getattr(b, "headless", False):
+            # Not on this thread (the Node's messages, heartbeats too, are read here): a browser takes seconds to start.
+            self.show_thread = threading.Thread(target=self._show_taken_browser, args=(epoch,), daemon=True,
+                                                name="takeover-window")
+            self.show_thread.start()
+
+    def _show_taken_browser(self, epoch):
+        """The person took over a browser without a window (browser_headless, the default): its pages open again in a
+        window on this screen, the same profile with its cookies (session ones too) and the task's origins, so Take over
+        gives them the agent's tabs to use. It waits for a step still running to reach its fence first, and leaves the
+        browser alone when the person gave it back meanwhile or a stop came. A window that cannot open (no display)
+        brings the same pages back without one: the agent's tabs are never lost to it."""
+        binary = self._browser_binary()
+        with self.browser_mu:
+            action = self.browser_locks.setdefault("main", threading.Lock())
+        with action, self.browser_mu:
+            old = self.browser
+            with self.mu:
+                gen = self.generation
+                if not self.browser_held or self.browser_epoch != epoch:
+                    return
+            if (not binary or old is None or not getattr(old, "headless", False) or getattr(old, "retired", False)
+                    or not old.alive()):
+                return
+            try:
+                pages, cookies = old.agent_pages(), old.all_cookies()
+            except BrowserError as e:
+                self.log("could not read the agent's tabs to show them: %s", e.message)
+                return
+            origins = getattr(old, "allowed_origins", None)
+            try:
+                # The same profile: one browser process at a time. Asked to quit, so the sites' storage is on disk.
+                self._retire_browser(old, graceful=True)
+            except Fault as e:
+                self.log("could not close the agent's browser to show its tabs: %s", e.message)
+                return
+            with self.mu:
+                if self.browser is old:
+                    self.browser = None
+            for headless in (False, True):
+                b = self.browser_factory(binary, self.browser_profile, headless)
+                try:
+                    self._set_task_origins(b, None if origins is None else list(origins))
+                    b.allow_downloads = self.effective_level() == "full"
+                    b.after_start = lambda b=b: b.reopen(pages, cookies)
+                    b.start()
+                except (BrowserError, Fault) as e:
+                    self.log("could not open the agent's tabs %s: %s", "in a window" if not headless else "again",
+                             getattr(e, "message", e))
+                    self._drop_browser(b)
+                    continue
+                with self.mu:
+                    stopped = self.generation != gen
+                    if not stopped:
+                        self.browser = b
+                if stopped:   # a stop came while it started: it closes what it finds, so this one closes too
+                    self._drop_browser(b)
+                    return
+                b.used_at = time.monotonic()
+                return
+
+    def _drop_browser(self, b):
+        try:
+            self._retire_browser(b)
+        except Fault as e:
+            self.log("a browser that never became the agent's did not close: %s", e.message)
 
     def _handoff_state(self):
         b = self.browser
@@ -2712,7 +2781,8 @@ class Computer(Plugin):
             if taken and not now["tabs"]:
                 raise Fault("not_ready", "the agent's browser closed while this waited")
             self.on_takeover(taken)
-            return dict(self._handoff_state(), changed=True)
+            # The tabs as they were at the yes: a browser without a window is reopening them in one now.
+            return dict(now, held=taken, changed=True)
         tabs = "1 tab" if state["tabs"] == 1 else "%d tabs" % state["tabs"]
         summary = ("Take over the agent's browser on this computer (%s): the agent stops using it until you give it back" % tabs
                    if taken else "Give the browser back to the agent: it can use its %s again" % tabs)

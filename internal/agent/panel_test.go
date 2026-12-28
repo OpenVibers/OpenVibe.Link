@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/config"
 	"github.com/OpenVibers/OpenVibe.Link/internal/connect"
@@ -644,6 +645,49 @@ func TestPanelShowsTheAgentsBrowserAndWhoHasIt(t *testing.T) {
 	n := panelTestNode(t, config.HomePaths(dir))
 	if err := n.panelStop("browser:take"); err == nil || !strings.Contains(err.Error(), "no browser for agents") {
 		t.Fatalf("take over with no computer plugin: %v", err)
+	}
+}
+
+// Give back hands the person's tabs to the agent, so the agent's own click on the open window must not be able to press
+// it: while an input command runs, and for InputGuard after one, it is refused before anything reaches the plugin, as
+// an approval is. Take over stays open then: it only takes power away from the agent.
+func TestPanelGiveBackWaitsOutTheAgentsMouse(t *testing.T) {
+	dir, err := os.MkdirTemp("", "ovp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	n := panelTestNode(t, config.HomePaths(dir))
+	n.mu.Lock()
+	before := len(n.activity)
+	n.mu.Unlock()
+	n.mu.Lock()
+	n.inputEnded = time.Now() // a click just ran
+	n.mu.Unlock()
+	if err := n.panelStop("browser:give"); err == nil || !strings.Contains(err.Error(), "mouse or keyboard") {
+		t.Fatalf("give back right after the agent's click: %v", err)
+	}
+	if err := n.panelStop("browser:take"); err == nil || strings.Contains(err.Error(), "mouse or keyboard") {
+		t.Fatalf("take over is never held off by the agent's input: %v", err)
+	}
+	n.mu.Lock()
+	n.inputs["i1"] = true // an input command in flight, not waiting for approval
+	n.inputEnded = time.Now().Add(-InputGuard - time.Second)
+	n.mu.Unlock()
+	if err := n.panelStop("browser:give"); err == nil || !strings.Contains(err.Error(), "mouse or keyboard") {
+		t.Fatalf("give back while the agent's input runs: %v", err)
+	}
+	n.mu.Lock()
+	delete(n.inputs, "i1")
+	n.mu.Unlock()
+	if err := n.panelStop("browser:give"); err == nil || !strings.Contains(err.Error(), "no browser for agents") {
+		t.Fatalf("give back once the agent's input is over goes on to the plugin: %v", err)
+	}
+	n.mu.Lock()
+	after := len(n.activity)
+	n.mu.Unlock()
+	if after != before {
+		t.Fatal("a refused give back was recorded as done")
 	}
 }
 

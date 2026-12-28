@@ -470,8 +470,19 @@ func panelBrowser(sensors map[string]any) (panel.Running, bool) {
 }
 
 // takeBrowser gives the agent's browser on this machine to the person (taken) or back to the agent. It goes to the
-// plugin that handles computer kinds as a message of the Node's own: only this window can send it.
+// plugin that handles computer kinds as a message of the Node's own: only this window can send it. Give back hands the
+// person's tabs to the agent, so like an approval it is refused while the agent drives the mouse or keyboard (and
+// InputGuard after): the agent's own click on the open window cannot take the tabs back. Take over stays open then,
+// as Stop does: it only takes power away from the agent.
 func (n *Agent) takeBrowser(taken bool) error {
+	if !taken {
+		n.mu.Lock()
+		driving := n.drivingLocked()
+		n.mu.Unlock()
+		if driving {
+			return errors.New("the agent is using the mouse or keyboard (or just did): give the browser back again in a moment, so that its click cannot do it")
+		}
+	}
 	var p *plugins.Plugin
 	if n.mgr != nil {
 		p = n.mgr.Route(protocol.KindBrowser, "", "")
