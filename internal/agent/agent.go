@@ -32,6 +32,7 @@ import (
 	"github.com/OpenVibers/OpenVibe.Link/internal/config"
 	"github.com/OpenVibers/OpenVibe.Link/internal/connect"
 	"github.com/OpenVibers/OpenVibe.Link/internal/credentials"
+	"github.com/OpenVibers/OpenVibe.Link/internal/egress"
 	"github.com/OpenVibers/OpenVibe.Link/internal/firstrun"
 	"github.com/OpenVibers/OpenVibe.Link/internal/fleet"
 	"github.com/OpenVibers/OpenVibe.Link/internal/link"
@@ -105,6 +106,8 @@ type Agent struct {
 	camWHIP   string
 	camKey    credentials.Secret
 	camNative atomic.Pointer[video.NativePublisher]
+	// browsing is what this Agent's own browsing exit carried (plan 386); nil until startPanel offers its connection.
+	browsing atomic.Pointer[egress.Activity]
 	// screen is the owner's live view of the machine's screen (screen.go), apart from a robot's camera.
 	screen screenState
 	// deskStream is the agent's desk stream (stream.go, Agent Streams S1); one at a time.
@@ -1868,6 +1871,9 @@ type Status struct {
 	// Shares are the OpenVibe Connect shares this Agent keeps up (CON-4): their port, address, whether the tunnel is
 	// up and how many requests the app answered. Empty when the Agent serves none.
 	Shares []connect.Status `json:"shares,omitempty"`
+	// Browsing is what this computer's browsing exit really carried for its owner's cloud desks (plan 386); absent
+	// when it does not offer its connection.
+	Browsing *egress.ActivityStatus `json:"browsing,omitempty"`
 }
 
 type LinkStatus struct {
@@ -1927,6 +1933,7 @@ func (n *Agent) Status() Status {
 	s.Screen = n.screenStatus()
 	s.DeskStream = n.deskStreamStatus()
 	s.Shares = connect.LiveShares()
+	s.Browsing = n.browsingStatus()
 	s.Video.State = video.StateOff
 	if np := n.camNative.Load(); np != nil {
 		s.Video.State, s.Video.Frames, s.Video.LastError = np.State(), np.Frames(), np.LastError()
@@ -1934,6 +1941,19 @@ func (n *Agent) Status() Status {
 		s.Video.State, s.Video.Frames, s.Video.LastError = n.pub.State(), n.pub.Frames(), n.pub.LastError()
 	}
 	return s
+}
+
+// browsingStatus is what this computer's browsing exit carried; a shared desk host says it is off (startPanel never
+// starts the exit there), a machine that never offered its connection shows nothing.
+func (n *Agent) browsingStatus() *egress.ActivityStatus {
+	if a := n.browsing.Load(); a != nil {
+		b := a.Status()
+		return &b
+	}
+	if n.sharesDesks() {
+		return &egress.ActivityStatus{State: "off", Problem: "a shared desk host never offers its connection"}
+	}
+	return nil
 }
 
 // localVoiceLabel reports only what Link knows locally. A ready plugin is not
