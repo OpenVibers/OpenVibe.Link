@@ -563,9 +563,15 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   line, a dot) is lost when shrunk and encoded as it was: then two viewers at two widths do not see a fresh picture at
   every look; when that cannot be told, `changed` is left out and `seq` stays. Without Pillow a picture at another
   size or format cannot be compared, so `changed` is left out and `seq` stays. A picture taken as its desk stopped, or
-  one that comes back after a picture asked for later was counted (two looks at once), carries no `frame`. A viewer
+  one that comes back after a newer look was admitted (two looks at once), carries no `frame`. A viewer
   can then say "nothing has loaded yet" rather than paint a white box, and skip a still it already has. Your own
   screen's `screen` answer is unchanged.
+  A selected desk's still is pulled by a request, not by a timer. If another admitted look replaces one before it
+  starts, or the desk ends, the older look expires without taking a picture. A busy refusal cannot displace a look
+  already admitted, and neither can a look whose worker fails to start: a look is admitted only once its worker is
+  running, so one refused `not_ready` never was the newest, not even for a moment, and the look before it is taken. The machine's existing two worker slots still bound in-flight work; a picture already being taken
+  is not interrupted. When too many sizes may be stale under one number, or a size handed out under it has dropped
+  out of the four it remembers, none is safe to aim at after a picture that cannot be compared, until a known change.
 - **Input aimed at a picture** (plan item 170). An `input` with `x`, `y` on a desk may name the `seq` of the picture
   it was aimed at. The Link then maps the point with that picture's own size (it remembers the sizes it answered the
   picture at, up to four; give `width` and `height` only when it was answered at several), not a size the agent
