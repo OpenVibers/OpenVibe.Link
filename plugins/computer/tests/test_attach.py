@@ -166,8 +166,10 @@ class AttachTest(unittest.TestCase):
 
     def test_the_machine_says_which_apps_it_lets_agents_attach_to(self):
         caps = self.boot(attach_apps=["Firefox", "code", "firefox"])[0]["capabilities"]
-        self.assertEqual(caps["attach"], {"apps": ["firefox", "code"], "screen": True, "input": False,
+        self.assertEqual(caps["attach"], {"apps": ["firefox", "code"], "screen": True, "input": True,
                                           "stream": False, "front_only": True})
+        off = self.boot(attach_apps=["firefox"], allow_input=False)[0]["capabilities"]
+        self.assertFalse(off["attach"]["input"], "the owner's allow_input: false holds inside an app too")
         self.assertNotIn("attach", self.boot(attach_apps=["firefox"], tools=("xdotool", "xprop"))[0]["capabilities"],
                          "without import there is no picture of one window, so attach is not offered")
         self.assertNotIn("attach", self.boot(attach_apps=["firefox"], env={})[0]["capabilities"])
@@ -328,14 +330,13 @@ class AttachTest(unittest.TestCase):
         self.x.on_front = [lambda: None, lambda: self.x.windows.pop("101")]
         self.assert_nack(self.cmd("screen", {"app": "firefox"}), "not_ready", "nothing was sent")
 
-    def test_input_and_live_views_never_fall_back_to_the_whole_screen(self):
+    def test_the_browser_and_live_views_never_fall_back_to_the_whole_screen(self):
         self.boot("trusted", attach_apps=["firefox"])
         self.assert_nack(self.cmd("screen_stream", {"action": "start", "app": "firefox"}), "unsupported", "not here yet")
-        # input and browser do not read app: main's field check (plan item 13) refuses it before anything is asked or
-        # runs, while screen reads app and apps (the attach tests above get past it).
-        for kind, v in (("input", {"action": "click", "x": 5, "y": 5, "app": "firefox"}),
-                        ("browser", {"action": "read", "app": "firefox"})):
-            self.assert_nack(self.cmd(kind, v), "bad_value", "%s does not take app" % kind)
+        # browser does not read app: main's field check (plan item 13) refuses it before anything is asked or runs, while
+        # screen and input read app (input inside one app is test_attach_input.py).
+        self.assert_nack(self.cmd("browser", {"action": "read", "app": "firefox"}), "bad_value", "browser does not take app")
+        Computer._known_fields("input", {"action": "click", "x": 5, "y": 5, "width": 10, "height": 10, "app": "firefox"})
         Computer._known_fields("screen", {"app": "firefox", "max_width": 640})
         Computer._known_fields("screen", {"apps": True})
         self.assert_nack(self.cmd("screen", {"app": "firefox", "desk": "private"}), "bad_value")

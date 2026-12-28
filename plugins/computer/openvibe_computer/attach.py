@@ -2,7 +2,10 @@
 
 The person names on the machine each app an agent may attach to (config ``attach_apps``: X11 WM_CLASS names, empty by
 default, so nothing can be attached). An agent can then ask which of those apps are open (never any other app, and no
-window titles) and see one of them: a picture of that app's window alone, not the rest of the screen.
+window titles) and see one of them: a picture of that app's window alone, not the rest of the screen. With the
+person's level, the mouse and keyboard act inside that same window and nowhere else: a point must fall inside the
+window's own box (``box``) and on the screen (``screen``), and a step with no point (typing, a key, a scroll
+without one) needs the pointer inside the window (``pointer``), so nothing lands on another window.
 
 The picture is taken only while that app's window is the front one and no other window lies over it, because X11
 hands back whatever covers a window (focus alone is not enough: a window kept above others, a panel or a popup can lie
@@ -23,6 +26,7 @@ _ROOT_CHILD = re.compile(r"^\s+(0x[0-9a-fA-F]+)\s.*\s(\d+)x(\d+)\+-?\d+\+-?\d+\s
 _CHILDREN = re.compile(r"^\s+(\d+) child(?:ren)?[:.]")
 _BAD_WINDOW = "BadWindow (invalid Window parameter)"
 _NO_CLASS = re.compile(r"^WM_CLASS:\s+not found\.$")
+_MOUSE = re.compile(r"^x:(-?\d+) y:(-?\d+)\b")   # xdotool getmouselocation: "x:12 y:34 screen:0 window:56"
 _QUOTED = r'"((?:[^"\\]|\\.)*)"'   # xprop escapes a quote or backslash inside a name
 _CLASS = re.compile(r"^WM_CLASS\(\w+\) = %s(?:, %s)*$" % (_QUOTED, _QUOTED))
 
@@ -117,16 +121,50 @@ def _window_id(text):
     return int(text.split()[0], 16)
 
 
+def _place(lines):
+    """A window's own place on the screen and whether it is shown, from xwininfo's lines."""
+    return {"x": int(_field(lines, "Absolute upper-left X")), "y": int(_field(lines, "Absolute upper-left Y")),
+            "width": int(_field(lines, "Width")), "height": int(_field(lines, "Height")),
+            "viewable": _field(lines, "Map State") == "IsViewable"}
+
+
+def box(run, env, wid):
+    """Where a window is on the screen: {x, y, width, height, viewable}. The numbers a picture of that window and a point
+    inside it are measured in, so a step aimed at the picture lands inside the window and nowhere else. A window or
+    display xwininfo cannot read is an AttachError, never a box."""
+    return _place(_xwininfo(run, env, ["-id", wid, "-tree", "-stats"]))
+
+
+def pointer(run, env):
+    """Where the mouse pointer is on the screen: (x, y). A lookup that failed is an AttachError, never a point."""
+    out = _run(run, ["xdotool", "getmouselocation"], env)
+    if out.returncode != 0:
+        raise AttachError("xdotool getmouselocation answered %s: %s" % (out.returncode, _said(out)))
+    m = _MOUSE.match((out.stdout or "").strip())
+    if not m:
+        raise AttachError("xdotool getmouselocation answered %r" % (out.stdout or "")[:40])
+    return int(m.group(1)), int(m.group(2))
+
+
+def screen(run, env):
+    """The size of the screen the windows are on: (width, height). A lookup that failed is an AttachError, never a size."""
+    out = _run(run, ["xdotool", "getdisplaygeometry"], env)
+    parts = (out.stdout or "").split()
+    if out.returncode != 0 or len(parts) != 2 or not all(p.isdigit() for p in parts):
+        raise AttachError("xdotool getdisplaygeometry answered %s: %s" % (out.returncode, _said(out)))
+    return int(parts[0]), int(parts[1])
+
+
 def covered(run, env, wid):
     """True when another window lies over wid, or wid is not shown at all. X11 hands back, in a picture of one window,
     whatever lies over it: the top-level windows above wid's own (top-most first in xwininfo -root -children) are
     compared with wid's place on the screen, and one that is shown and overlaps it covers it. Windows of the same app
     count too: a picture of the app alone has nothing over it. Window names are never kept or sent."""
     me = _xwininfo(run, env, ["-id", wid, "-tree", "-stats"])
-    if _field(me, "Map State") != "IsViewable":
+    place = _place(me)
+    if not place["viewable"]:
         return True
-    x, y = int(_field(me, "Absolute upper-left X")), int(_field(me, "Absolute upper-left Y"))
-    w, h = int(_field(me, "Width")), int(_field(me, "Height"))
+    x, y, w, h = place["x"], place["y"], place["width"], place["height"]
     root = _window_id(_field(me, "Root window id"))
     top, parent = int(wid), _window_id(_field(me, "Parent window id"))
     for _ in range(MAX_DEPTH):

@@ -243,11 +243,31 @@ desk host for other people refuses the setting.
   again after the picture; if any changed, or you took the app off the list meanwhile, nothing is sent. A lookup that
   fails (no display, a window manager that does not say which window is active, a window's app that cannot be read)
   is an error (`hardware`), never "not open" or "not in front", and after the picture nothing is sent.
-- **Not yet:** mouse, keyboard, a live view or the browser inside one app. `input` and `browser` with `app` are
-  refused as a field they do not take (`bad_value`), and `screen_stream` with `app` as `unsupported`, before anything
-  is asked or runs, rather than run on the whole screen.
-- The machine says what it allows in its capabilities: `attach: {apps, screen: true, input: false, stream: false,
-  front_only: true}`, only when the list is not empty and the tools are there.
+- **`{"kind": "input", "app": "firefox", "action": …}`** is the mouse and keyboard inside that app's window and
+  nowhere else on your screen. It is an acting command like any input: `observe` refuses it before the screen is looked
+  at, `ask` waits for your approval of each step (the approval says what it would do and in which app: "click at 100,
+  75 of a 200×150 picture of its window in firefox"), `trusted` and `full` act at once, and `allow_input: false` turns
+  it off. Your yes is read again when the step runs: taking the app off `attach_apps` while it waited stops it.
+  - **It stays inside the window.** A point is measured in the picture of that window (`screen` with `app`, so
+    `width` and `height` are needed) and lands inside the window's own box, which is read again when the step runs: a
+    window that moved takes the point with it. A point outside that picture is refused (`bad_value`) before you are
+    asked, never clamped onto the window's edge and never read as a place on the screen; so is a point in a part of the
+    window that hangs off the screen (`not_ready`), where X would hold the pointer at the screen's edge.
+  - **Nothing else can take it.** The app's window must be the front one with nothing lying over it, or the step is
+    `not_ready` ("open but not in front", "another window lies over it", "not open"), and it still waits for you to be
+    still, as input on your own screen always does. A step with no point (typing, a key, a scroll without one) acts where
+    the pointer is, so it needs the pointer inside the window too ("the mouse pointer is outside firefox's window").
+    A lookup that fails is an error (`hardware`), never a click somewhere.
+  - **The answer** carries `app`, `window` (the box it stayed inside), the real `x`, `y` it used and `watching`.
+  - **Not offered inside one app:** `target`, `receipt` (`unsupported`) and `seq` (`bad_value`): they would read
+    the screen around the app, so they are refused before you are asked. Copilot holds such a step as a proposal in
+    words (its window is not outlined), and you can still change the text of a typing step.
+- **Not yet:** a live view or the browser inside one app. `browser` with `app` is refused as a field it does not take
+  (`bad_value`), and `screen_stream` with `app` as `unsupported`, before anything is asked or runs, rather than run
+  on the whole screen. The `machine_use` details (`openvibe-link mcp`) do not name `app` yet.
+- The machine says what it allows in its capabilities: `attach: {apps, screen: true, input: true|false, stream: false,
+  front_only: true}`, only when the list is not empty and the tools are there; `input` is true only where the machine
+  allows the mouse and keyboard (`allow_input`, `xdotool`).
 
 ### Approved routines, replayed without a model (`browser` `routine`, plan item 310)
 
