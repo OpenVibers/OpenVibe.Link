@@ -75,6 +75,8 @@ class Chrome:
                 if expression == "document.hasFocus()":
                     focus = self.focus.get(sid)
                     return {"result": {"value": focus} if focus is not None else {"type": "undefined"}}
+                if expression == "document":   # the page's top document: a fill looks at its closed roots first
+                    return {"result": {"type": "object", "objectId": "doc-" + sid}}
                 if expression.startswith(SIGNIN_JS.split("%s")[0]):   # asked in its isolated world, answered as Chrome does
                     return {"result": {"type": "string", "value": self.signin.get(sid, "ok")}}
                 if "ov-click" in expression:
@@ -92,6 +94,8 @@ class Chrome:
                 return {"frameTree": {"frame": {"url": "https://example.org/login", "id": "frame-" + sid}}}
             if method == "Page.createIsolatedWorld":
                 return {"executionContextId": 7}
+            if method == "DOM.describeNode" and params.get("objectId") == "doc-" + sid:
+                return {"node": {"nodeName": "#document", "children": []}}   # nothing closed on this page
             if method == "Page.captureScreenshot":
                 return {"data": ""}
             return {}
@@ -236,9 +240,9 @@ class BoundCommandTest(unittest.TestCase):
         chrome.on_frame_tree = lambda: (b.tab_events.append(created("T6", opener="T5")), b._follow())
         out = b.blind_fill("fr_01JAB2C3D4E5F6G7H8J9K0MNPT", "https://example.org", "u", "p")
         self.assertEqual(out, {"outcome": "ok"})
-        sessions = {s for m, s, p in chrome.sent if m in ("Page.getFrameTree", "Page.createIsolatedWorld")
+        sessions = {s for m, s, p in chrome.sent if m in ("Page.getFrameTree", "Page.createIsolatedWorld", "DOM.describeNode")
                     or (m == "Runtime.evaluate" and "location.origin" in p["expression"])}
-        self.assertEqual(sessions, {"S-T5"}, "origin check, world and fill all on the page it checked")
+        self.assertEqual(sessions, {"S-T5"}, "origin check, world, the look at the page and the fill all on the page it checked")
 
     def test_the_sign_in_check_and_the_words_go_to_the_tab_the_command_acts_on(self):
         # Plan 315 on the tab rule: a sign-in popup opens while the check runs and another caller (a desk's live view)
