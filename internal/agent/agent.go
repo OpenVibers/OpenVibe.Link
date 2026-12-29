@@ -32,6 +32,7 @@ import (
 	"github.com/OpenVibers/OpenVibe.Link/internal/config"
 	"github.com/OpenVibers/OpenVibe.Link/internal/connect"
 	"github.com/OpenVibers/OpenVibe.Link/internal/credentials"
+	"github.com/OpenVibers/OpenVibe.Link/internal/egress"
 	"github.com/OpenVibers/OpenVibe.Link/internal/firstrun"
 	"github.com/OpenVibers/OpenVibe.Link/internal/fleet"
 	"github.com/OpenVibers/OpenVibe.Link/internal/link"
@@ -74,6 +75,8 @@ type Options struct {
 	LatchPoll         time.Duration
 	// CodesAgents replaces the probe of this machine's coding-agent CLIs (for tests).
 	CodesAgents func() []panel.CodesAgent
+	// FileSendRelay replaces this machine's Link Send client for fs send (for tests).
+	FileSendRelay FileSendRelay
 }
 
 // Agent is a running device agent.
@@ -103,6 +106,8 @@ type Agent struct {
 	camWHIP   string
 	camKey    credentials.Secret
 	camNative atomic.Pointer[video.NativePublisher]
+	// browsing is what this Agent's own browsing exit carried (plan 386); nil until startPanel offers its connection.
+	browsing atomic.Pointer[egress.Activity]
 	// screen is the owner's live view of the machine's screen (screen.go), apart from a robot's camera.
 	screen screenState
 	// deskStream is the agent's desk stream (stream.go, Agent Streams S1); one at a time.
@@ -138,9 +143,10 @@ type Agent struct {
 	events     []protocol.Event
 	// Vibe by voice (contracts 0.214.0): the owner's setting from Bot's config, and which plugin asked each voice_ask
 	// still waiting for its answer.
-	voiceOn      bool
-	callWord     string
-	voiceAskedBy map[string]string
+	voiceStatusKnown bool // a voice setting from this connection, for local status only
+	voiceOn          bool
+	callWord         string
+	voiceAskedBy     map[string]string
 	// roles are what the machine does for the network, as the owner set them on the hub (plan L34): the ids of the
 	// catalogue (codes.worker, desks.host, ai.host, bot.robot). They arrive in the config frame at check-in.
 	roles     []string
@@ -165,6 +171,8 @@ type Agent struct {
 	// the mouse or keyboard and for InputGuard after, so an approved click cannot press another request's Approve.
 	inputs     map[string]bool
 	inputEnded time.Time
+	// fileSendStops ends each fs send upload in flight the moment a stop is latched (onLatch), not on a later poll.
+	fileSendStops map[*fileSendStop]bool
 	// headlightAt: the last accepted headlight instants on this machine (at most HeadlightPerSecond), for the shared
 	// 2 requests/second budget. It is one budget for Bot's commands and the owner's local controls.
 	headlightAt []mono.Instant
@@ -178,7 +186,11 @@ type Agent struct {
 	panelFirst      *panelFirstRun
 	panelClipboard  bool
 	panelAutoAccept bool
-	activity        []panel.Activity
+	activity        []activityLine
+	// receiptSeq numbers accepted assignment receipts, one number per acceptance; receiptMu makes accepting a job and
+	// writing its receipt one step against a receipt's Stop, so that Stop never reaches a later job holding the same id.
+	receiptSeq uint64
+	receiptMu  sync.Mutex
 	// codes is what the Codes worker ran here today; codesAgents caches the coding-agent CLIs the window shows.
 	codes       *codesTaskState
 	codesAgents codesAgentsCache
@@ -513,6 +525,7 @@ func (n *Agent) Run(parent context.Context) error {
 func (n *Agent) Connected() {
 	n.mu.Lock()
 	n.configured, n.robotIDs, n.session = false, nil, ""
+	n.voiceStatusKnown = false
 	n.mu.Unlock()
 }
 
@@ -528,6 +541,7 @@ func (n *Agent) Disconnected(err error) {
 	}
 	n.mu.Lock()
 	n.configured = false
+	n.voiceStatusKnown = false
 	n.mu.Unlock()
 }
 
@@ -646,6 +660,7 @@ func (n *Agent) applyConfig(c protocol.Config) {
 		"allowed", c.AllowedCommands, "estop_latched", c.EstopLatched)
 	n.mu.Lock()
 	n.voiceOn, n.callWord = c.Voice, c.CallWord
+	n.voiceStatusKnown = true
 	n.mu.Unlock()
 	n.tellVoice(nil)
 	n.applyRoles(c.Roles)
@@ -1176,17 +1191,8 @@ func (n *Agent) computer(c protocol.Command, entry *safety.Entry, sentMS int64, 
 		return
 	}
 	if protocol.ComputerActs(c.Kind, c.Value) {
-		st := n.latch.State()
-		if st.Local {
-			nack(protocol.FaultLocalStop, "stopped on the machine with `openvibe-link stop`: observe only")
-			return
-		}
-		if st.Computer {
-			nack(protocol.FaultLocalStop, "the stop on this computer needs a local `openvibe-link resume`: observe only")
-			return
-		}
-		if st.Remote {
-			nack(protocol.FaultEstopped, st.RemoteReason)
+		if code, msg := n.actingStopped(); code != "" {
+			nack(code, msg)
 			return
 		}
 	}
@@ -1202,6 +1208,10 @@ func (n *Agent) computer(c protocol.Command, entry *safety.Entry, sentMS int64, 
 	p := n.mgr.Route(c.Kind, c.Target, "")
 	if p == nil {
 		nack(protocol.FaultUnsupported, "no driver on this device handles "+c.Kind+" (the computer plugin is off)")
+		return
+	}
+	if c.Kind == protocol.KindFS && fsOp(c.Value) == "send" {
+		n.fileSend(c, entry, p, int(window), nack)
 		return
 	}
 	if c.Kind == protocol.KindInput {
@@ -1246,6 +1256,24 @@ func (n *Agent) computer(c protocol.Command, entry *safety.Entry, sentMS int64, 
 		n.dedup.Complete(entry, msg)
 		n.send(msg)
 	}()
+}
+
+// actingStopped is the fault a computer command that changes the machine gets while a stop is latched ("" when none).
+func (n *Agent) actingStopped() (code, msg string) {
+	return actingStopFault(n.latch.State())
+}
+
+// actingStopFault is actingStopped for one latch state.
+func actingStopFault(st safety.LatchState) (code, msg string) {
+	switch {
+	case st.Local:
+		return protocol.FaultLocalStop, "stopped on the machine with `openvibe-link stop`: observe only"
+	case st.Computer:
+		return protocol.FaultLocalStop, "the stop on this computer needs a local `openvibe-link resume`: observe only"
+	case st.Remote:
+		return protocol.FaultEstopped, st.RemoteReason
+	}
+	return "", ""
 }
 
 // skippedStep: the answer to an input is a copilot proposal the person skipped, so nothing touched the mouse or keyboard
@@ -1390,6 +1418,7 @@ func (n *Agent) onLatch(st safety.LatchState) {
 		n.stopDeskStream(true) // Revoke before the plugin's ordinary capture-ended event can arrive.
 	}
 	n.applyPluginLatch(st, true)
+	n.endFileSends(st)
 	n.tellVoice(nil) // a stop closes the voice plugins' microphone; a resume reopens it only while the owner's switch is on
 
 	n.sendEstopState()
@@ -1536,6 +1565,10 @@ func (n *Agent) output(o plugins.Output) {
 		n.sendStatus()
 	case plugins.OutFault:
 		n.deskPluginFault(o)
+		n.sendStatus()
+	case plugins.OutDescribe:
+		// Status carries each plugin's describe: one that changed (an ai model became ready) is said at once, not at
+		// the next state change or the half-hourly machine read.
 		n.sendStatus()
 	}
 }
@@ -1824,6 +1857,7 @@ type Status struct {
 	Plugins   []PluginStatus    `json:"plugins"`
 	Video     VideoStatus       `json:"video"`
 	Screen    ScreenStatus      `json:"screen"`
+	Voice     string            `json:"voice,omitempty"` // local setting, not microphone telemetry
 	// Desk stream is the agent's own stream, when one is running (Agent Streams S1).
 	DeskStream *stream.Status     `json:"desk_stream,omitempty"`
 	ConfigDir  string             `json:"config_dir"`
@@ -1837,6 +1871,9 @@ type Status struct {
 	// Shares are the OpenVibe Connect shares this Agent keeps up (CON-4): their port, address, whether the tunnel is
 	// up and how many requests the app answered. Empty when the Agent serves none.
 	Shares []connect.Status `json:"shares,omitempty"`
+	// Browsing is what this computer's browsing exit really carried for its owner's cloud desks (plan 386); absent
+	// when it does not offer its connection.
+	Browsing *egress.ActivityStatus `json:"browsing,omitempty"`
 }
 
 type LinkStatus struct {
@@ -1871,6 +1908,7 @@ func (n *Agent) Status() Status {
 		s.Paired, s.DeviceID, s.Principal, s.Server = true, n.opt.Creds.DeviceID, n.opt.Creds.Principal, n.opt.Creds.Server
 	}
 	n.mu.Lock()
+	known, on, word := n.voiceStatusKnown, n.voiceOn, n.callWord
 	s.Limits = n.limits
 	s.Video.Source = n.videoSrc
 	s.Telemetry = mergeTelemetry(n.liveTelemetry(), nil)
@@ -1887,6 +1925,7 @@ func (n *Agent) Status() Status {
 		}
 		s.Plugins = append(s.Plugins, ps)
 	}
+	s.Voice = localVoiceLabel(known, on, word, s.Latch.Stopped(), s.Plugins)
 	s.Jobs = []worker.JobInfo{}
 	if n.worker != nil {
 		s.Jobs = n.worker.Jobs()
@@ -1894,6 +1933,7 @@ func (n *Agent) Status() Status {
 	s.Screen = n.screenStatus()
 	s.DeskStream = n.deskStreamStatus()
 	s.Shares = connect.LiveShares()
+	s.Browsing = n.browsingStatus()
 	s.Video.State = video.StateOff
 	if np := n.camNative.Load(); np != nil {
 		s.Video.State, s.Video.Frames, s.Video.LastError = np.State(), np.Frames(), np.LastError()
@@ -1901,6 +1941,44 @@ func (n *Agent) Status() Status {
 		s.Video.State, s.Video.Frames, s.Video.LastError = n.pub.State(), n.pub.Frames(), n.pub.LastError()
 	}
 	return s
+}
+
+// browsingStatus is what this computer's browsing exit carried; a shared desk host says it is off (startPanel never
+// starts the exit there), a machine that never offered its connection shows nothing.
+func (n *Agent) browsingStatus() *egress.ActivityStatus {
+	if a := n.browsing.Load(); a != nil {
+		b := a.Status()
+		return &b
+	}
+	if n.sharesDesks() {
+		return &egress.ActivityStatus{State: "off", Problem: "a shared desk host never offers its connection"}
+	}
+	return nil
+}
+
+// localVoiceLabel reports only what Link knows locally. A ready plugin is not
+// proof that the OS granted a microphone: don't announce actual audio capture.
+func localVoiceLabel(known, on bool, word string, stopped bool, pp []PluginStatus) string {
+	if !known {
+		return "unavailable"
+	}
+	if !on {
+		return "off"
+	}
+	if stopped {
+		return "paused by stop"
+	}
+	for _, p := range pp {
+		if _, ok := p.Capabilities["voice"]; !ok || p.State != plugins.StateReady || p.Fault != nil {
+			continue
+		}
+		word = strings.TrimSpace(word)
+		if word == "" {
+			word = "hey vibe"
+		}
+		return "set to listen for “" + safety.DisplayText(word) + "”"
+	}
+	return "not ready"
 }
 
 // reporting is whether status and estop_state may go out: only once this connection's config has been applied.

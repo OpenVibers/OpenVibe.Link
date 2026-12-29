@@ -50,7 +50,8 @@ Every key is optional. A section with nothing in it is left out; the window neve
     "agents": [{ "id": "claude-code", "name": "Claude Code", "state": "ready", "version": "2.1.3" }, { "id": "codex", "name": "Codex", "state": "signin", "hint": "codex login" }],
     "tasks": [{ "id": "tsk_01M6Q1Z8V4T7R2N5K3B9C6D0EF", "title": "Make every page work at 320 px", "folder": "~/code/openvibe-site", "agent": "Claude Code", "state": "running", "started_at": "2026-11-07T09:52:00Z", "url": "https://openvibe.codes/tasks/tsk_01M6Q1Z8V4T7R2N5K3B9C6D0EF" }]
   },
-  "activity": [{ "at": "2026-11-07T10:02:00Z", "text": "Vibe opened a browser to compare hosting plans" }],
+  "activity": [{ "at": "2026-11-07T10:02:00Z", "text": "Vibe opened a browser to compare hosting plans" },
+    { "at": "2026-11-07T09:52:00Z", "text": "Job handed over by you · to Workshop desktop · Claude Code, model opus · accepted", "watch": "https://openvibe.codes/tasks/tsk_01M6Q1Z8V4T7R2N5K3B9C6D0EF", "stop": "receipt:3" }],
   "clipboard": false,
   "auto_accept": false
 }
@@ -58,6 +59,8 @@ Every key is optional. A section with nothing in it is left out; the window neve
 
 - `machine.id` is the machine's own id after pairing, so "New task on this computer" can preselect it.
 - `running[].kind` is `agent`, `desk`, `share` or `model`.
+- `running[].action`, when present, names the row's button instead of Stop: `take` (Take over) or `give` (Give back).
+  The button posts to the same `running/:id/stop`.
 - `codes.agents[].state` is `ready`, `signin` (then `hint` is the CLI's own sign-in command) or `missing`
   (then `install` is the command that installs it, when Link knows one). The window shows the command to copy.
 - `codes.tasks[]` are the Codes jobs this worker ran today: `state` is `running`, `waiting`, `done`, `failed` or

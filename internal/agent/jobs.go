@@ -130,10 +130,9 @@ func (n *Agent) job(r protocol.JobRequest) {
 			return
 		}
 	}
-	answer, accepted, fresh := n.jobs.decide(r, "")
-	if fresh {
-		n.addActivity(assignmentReceipt(r, "", receiptHost(), answer))
-	}
+	answer, accepted := n.decideReceipted(r, "", func(answer protocol.Message) string {
+		return assignmentReceipt(r, "", receiptHost(), answer)
+	})
 	if nk, ok := answer.(protocol.Nack); ok {
 		n.log.Info("job refused", "id", r.Job.ID, "class", r.Job.Class, "reason", nk.Message, "err", r.Err)
 	} else if accepted {
@@ -183,10 +182,11 @@ func (n *Agent) jobRelayed(r protocol.JobRequest, source relaySource) error {
 			return refused(inUse, sentBefore())
 		}
 	}
-	answer, accepted, fresh := n.jobs.decide(r, source.to)
-	if fresh {
-		n.addActivity(assignmentReceipt(handed, source.to, receiptHost(), answer))
-	}
+	var fresh bool
+	answer, accepted := n.decideReceipted(r, source.to, func(answer protocol.Message) string {
+		fresh = true
+		return assignmentReceipt(handed, source.to, receiptHost(), answer)
+	})
 	if !accepted {
 		if !fresh && !sentBefore() {
 			// Another sender's job holds this id: its answer is not this sender's to read.

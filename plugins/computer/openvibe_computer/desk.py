@@ -660,6 +660,9 @@ class Desks:
         self.halting = threading.Event()   # a stop_all under way: a desk starting now gives up its registry wait
         self.desks = {}
         self.tmpdirs = {}   # desk name -> its own temp folder (short: under the system's temp folder)
+        # Warm browsers kept ready on a desk host (warm.py): each counts as a browser desk, and they give way at once to
+        # a desk that needs their room. They are no desk here: no list shows them.
+        self.spare = None
         if private is not None:
             self.desks["private"] = private
 
@@ -712,11 +715,21 @@ class Desks:
                 getattr(d, "halt", lambda: None)()
             if not d.running():
                 busy = sorted((n, kind_of(other)) for n, other in self.desks.items() if n != name and other.running())
-                if sum(DESK_COST[k] for _, k in busy) + DESK_COST[kind] > 2 * self.max_desks:
+                need = sum(DESK_COST[k] for _, k in busy) + DESK_COST[kind]
+                spare = self.spare.cost() if self.spare else 0
+                if spare and need + spare > 2 * self.max_desks:
+                    self.spare.give_way(need + spare - 2 * self.max_desks)
+                    spare = self.spare.cost()
+                if need + spare > 2 * self.max_desks:
                     raise Fault("not_ready", "this machine already runs %s, its limit (max_desks %d; a browser desk counts "
                                 "as half): stop one first" % (", ".join("%s (%s)" % b for b in busy), self.max_desks))
             st = d.start(width, height)
         return dict(st, desk=name, kind=kind_of(d))
+
+    def used(self):
+        """What the running desks take of 2 * max_desks (a whole desk 2, a browser desk 1)."""
+        with self.mu:
+            return sum(DESK_COST[kind_of(d)] for d in self.desks.values() if d.running())
 
     def stop(self, name):
         self.check(name)

@@ -395,6 +395,34 @@ func (w *Worker) Cancel(id string) bool {
 	return ok
 }
 
+// CancelOutcome is what CancelHeld found for a job id.
+type CancelOutcome int
+
+const (
+	CancelUnknown  CancelOutcome = iota // the worker holds no job with that id (never here, or forgotten once acked)
+	CancelEnded                         // the job already ended; nothing was stopped and its job_exit is not resent
+	CancelStopping                      // the job was already being stopped (a cancel, the stop latch, a limit)
+	CancelStopped                       // this call stopped it: its job_exit will say cancelled
+)
+
+// CancelHeld is Cancel for a person's own stop: it looks at the job and stops it under one lock, so an answer can never
+// say "stopped" for a job that ended or was forgotten between a check and the cancel.
+func (w *Worker) CancelHeld(id string) CancelOutcome {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	jb, ok := w.jobs[id]
+	switch {
+	case !ok:
+		return CancelUnknown
+	case jb.exit != nil:
+		return CancelEnded
+	case jb.reason != "":
+		return CancelStopping
+	}
+	w.killLocked(jb, protocol.ExitCancelled)
+	return CancelStopped
+}
+
 // ExitAck forgets an ended job: its usage is recorded, so its job_exit is not resent any more.
 func (w *Worker) ExitAck(id string) {
 	w.mu.Lock()

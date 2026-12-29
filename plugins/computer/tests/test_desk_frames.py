@@ -146,6 +146,73 @@ class FramesTest(FromOne):
         self.assertEqual(f.note("x", {"format": "png"}), {"format": "png"})
         self.assertEqual(f.note("x", {"content_b64": "@@"}), {"content_b64": "@@"})
 
+    def test_retired_or_superseded_picture_never_decoded_or_counted(self):
+        f = frames.Frames()
+        old = f.life("desk-a")
+        f.forget("desk-a")
+        with mock.patch.object(frames, "_decode", return_value=(None, None)) as decode:
+            late = shot(b"not current")
+            self.assertEqual(f.note("desk-a", late, old), late)
+            prior = f.life("desk-a")
+            latest = f.life("desk-a")
+            self.assertEqual(f.note("desk-a", late, prior), late)
+            decode.assert_not_called()
+            self.assertEqual(f.note("desk-a", late, latest)["frame"]["seq"], 1)
+            self.assertEqual(decode.call_count, 1)
+
+    def test_new_demand_during_decode_does_not_commit_old_picture(self):
+        f = frames.Frames()
+        initial = f.life("desk-a")
+        def supersede(_):
+            f.life("desk-a")
+            return None, None
+        picture = shot(b"old")
+        with mock.patch.object(frames, "_decode", side_effect=supersede):
+            self.assertNotIn("frame", f.note("desk-a", picture, initial))
+        self.assertIsNone(f.last["desk-a"].digest)
+        self.assertEqual(f.note("desk-a", shot(b"new"), f.life("desk-a"))["frame"]["seq"], 1)
+
+    def test_ambiguous_sizes_stay_bounded_without_making_old_aim_safe(self):
+        f = frames.Frames()
+        with mock.patch.object(frames, "_decode", return_value=(None, None)):
+            # Without comparable pixels these may all name different pictures
+            # at the same seq. Forgetting an old size must never make it safe.
+            for n in range(frames.MAX_SIZES + 4):
+                data = shot(bytes([n]), size=(320 + n, 200))
+                seq = f.note("desk-a", data)["frame"]["seq"]
+            seen = f.last["desk-a"]
+            self.assertLessEqual(len(seen.doubt or ()), frames.MAX_SIZES)
+            for width in (320, 320 + n):
+                with self.assertRaises(frames.Stale):
+                    f.aimed("desk-a", seq, width, 200)
+            fresh = f.note("desk-a", shot(b"new", size=(320 + n, 200)))["frame"]["seq"]
+            self.assertGreater(fresh, seq)
+            self.assertEqual(f.aimed("desk-a", fresh), (320 + n, 200))
+
+    def test_evicted_size_stays_stale(self):
+        # Review of ee92d066: a size pushed out of the known sizes was not refused after a picture that
+        # could not be compared, so an old picture at it still passed as current.
+        f = frames.Frames()
+        sizes = [(320 + 10 * n, 200) for n in range(frames.MAX_SIZES + 1)]
+        with mock.patch.object(frames, "_decode", return_value=(None, None)):
+            for size in sizes:
+                seq = f.note("desk-a", shot(b"same", size=size))["frame"]["seq"]
+            old = sizes[0]
+            ambiguous = f.note("desk-a", shot(b"other", size=old))["frame"]
+            self.assertEqual(ambiguous["seq"], seq)
+            self.assertNotIn("changed", ambiguous)
+            for size in (old, sizes[-1]):
+                with self.assertRaises(frames.Stale):
+                    f.aimed("desk-a", seq, *size)
+            again = f.note("desk-a", shot(b"same", size=sizes[-1]))["frame"]
+            self.assertEqual(again["seq"], seq)
+            with self.assertRaises(frames.Stale):
+                f.aimed("desk-a", seq, *old)   # still stale: no definite new version yet
+            fresh = f.note("desk-a", shot(b"new", size=sizes[-1]))["frame"]
+            self.assertTrue(fresh["changed"])
+            self.assertGreater(fresh["seq"], seq)
+            self.assertEqual(f.aimed("desk-a", fresh["seq"]), sizes[-1])
+
     def test_another_size_or_format_of_the_same_picture_is_not_fresh(self):
         # Review of 8d62a7f: the counter followed the bytes, so the same page asked at another max_width, re-encoded at
         # another quality or sent as PNG counted as a new picture.
@@ -267,6 +334,92 @@ class DeskScreenFramesTest(FromOne):
     # The desk tests' harness (a fake display desk, recorded processes), without running their tests again here.
     boot = test_desk.DeskPluginTest.boot
     cmd = test_desk.DeskPluginTest.cmd
+
+    def test_only_latest_admitted_desk_request_reaches_capture(self):
+        self.boot("trusted")
+        self.assertEqual(reply(self.out, self.cmd("desk", {"action": "start"}))["op"], "ack")
+        pending = []
+        with mock.patch.object(threading.Thread, "start", lambda thread: pending.append(thread)), \
+             mock.patch.object(self.plugin, "_screen", return_value=shot(b"fixture")) as take:
+            a = self.cmd("screen", {"desk": "private", "max_width": 320})
+            b = self.cmd("screen", {"desk": "private", "max_width": 640})
+            refused = self.cmd("screen", {"desk": "private", "max_width": 960})
+            self.assertEqual(reply(self.out, refused)["fault_code"], "not_ready")
+            self.assertEqual(len(pending), 2, "no extra worker or unbounded backlog")
+            take.assert_not_called()
+            pending.pop(0).run()
+            self.assertEqual(take.call_count, 0, "superseded demand must not take a picture")
+            self.assertEqual(reply(self.out, a)["fault_code"], "expired")
+            pending.pop(0).run()
+            self.assertEqual(reply(self.out, b)["op"], "ack", "rejected demand did not displace the latest")
+            self.assertEqual(take.call_count, 1)
+            self.assertEqual(take.call_args.args[1], 640)
+            late = self.cmd("screen", {"desk": "private"})
+            self.plugin.desk_frames.forget("private")
+            pending.pop().run()
+            self.assertEqual(reply(self.out, late)["fault_code"], "expired")
+            self.assertEqual(take.call_count, 1, "retired desk must not be captured")
+
+    def test_failed_start_preserves_pending(self):
+        # Review of ee92d066: B took a ticket and then its worker failed to start, so B errored and A
+        # expired: neither returned a picture.
+        self.boot("trusted")
+        self.assertEqual(reply(self.out, self.cmd("desk", {"action": "start"}))["op"], "ack")
+        pending, broken = [], []
+
+        def start(thread):
+            if broken:
+                raise RuntimeError("can't start new thread")
+            pending.append(thread)
+
+        with mock.patch.object(threading.Thread, "start", start), \
+             mock.patch.object(self.plugin, "_screen", return_value=shot(b"fixture")) as take:
+            a = self.cmd("screen", {"desk": "private", "max_width": 320})
+            broken.append(True)
+            b = self.cmd("screen", {"desk": "private", "max_width": 640})
+            failed = reply(self.out, b)
+            self.assertEqual(failed["op"], "nack")
+            self.assertEqual(failed["fault_code"], "not_ready")
+            self.assertIn("could not start", failed["message"])
+            self.assertEqual(self.plugin.running, 1, "the failed start gave its slot back")
+            broken.clear()
+            self.assertEqual(len(pending), 1)
+            pending.pop().run()
+            answer = reply(self.out, a)
+            self.assertEqual(answer["op"], "ack", answer)
+            self.assertEqual(take.call_count, 1)
+            self.assertEqual(take.call_args.args[1], 320)
+            self.assertEqual(self.plugin.running, 0)
+
+    def test_failed_admission_never_becomes_current(self):
+        # Review of 220a0902: B's ticket was issued before its worker started, so A's worker running in
+        # that moment saw B as the newest look and expired for good, though B was then refused.
+        self.boot("trusted")
+        self.assertEqual(reply(self.out, self.cmd("desk", {"action": "start"}))["op"], "ack")
+        pending, interim = [], []
+
+        def start(thread):
+            if pending:
+                # A's worker runs while B is being started; B is not yet accepted.
+                seen = self.plugin.desk_frames.last["private"]
+                interim.append(seen.asked)
+                pending.pop().run()
+                raise RuntimeError("can't start new thread")
+            pending.append(thread)
+
+        with mock.patch.object(threading.Thread, "start", start), \
+             mock.patch.object(self.plugin, "_screen", return_value=shot(b"fixture")) as take:
+            a = self.cmd("screen", {"desk": "private", "max_width": 320})
+            b = self.cmd("screen", {"desk": "private", "max_width": 640})
+            self.assertEqual(interim, [1], "B's admission was visible before it was accepted")
+            answer = reply(self.out, a)
+            self.assertEqual(answer["op"], "ack", answer)
+            self.assertEqual(take.call_count, 1)
+            self.assertEqual(take.call_args.args[1], 320)
+            failed = reply(self.out, b)
+            self.assertEqual((failed["op"], failed["fault_code"]), ("nack", "not_ready"))
+            self.assertEqual(self.plugin.desk_frames.last["private"].asked, 1, "B left no admission behind")
+            self.assertEqual(self.plugin.running, 0)
 
     def test_a_browser_desk_says_white_then_fresh_content(self):
         self.boot("trusted", max_desks=1)

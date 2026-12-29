@@ -179,7 +179,10 @@ const (
 
 	// The machine's own computer (the `computer` plugin, docs/plugins.md): run a program, use a file, capture the
 	// screen. Their ack carries the answer in data; the owner's control level on the machine decides what runs.
-	KindExec   = "exec"
+	KindExec = "exec"
+	// KindFS uses a file or folder; op "send" (Link plan 129) hands a file to another of the owner's machines through
+	// Link Send, in the core (internal/agent/filesend.go), after the computer plugin's own send op read the file; it
+	// acts (bot.command@1 1.3.0): refused at observe, approved one by one at ask.
 	KindFS     = "fs"
 	KindScreen = "screen"
 	// KindProbe is a read-only check of something on the machine's own network (one GET or a TCP connect to a private,

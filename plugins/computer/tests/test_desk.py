@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 
 from openvibe_computer import Computer  # noqa: E402
-from openvibe_computer.browser import BrowserError  # noqa: E402
+from openvibe_computer.browser import Browser, BrowserError  # noqa: E402
 from openvibe_computer.desk import BrowserDesk, Desks, PrivateDesk, default_max_desks  # noqa: E402
 from openvibe_plugin import Fault, Runtime  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
@@ -547,6 +547,34 @@ class ProfileBrowser:
         self.on, self.graceful = False, graceful
 
 
+class SignInWindowBrowser(FakePageBrowser):
+    """The agent's browser shown in a window (a whole desk's, or the person's screen with browser_headless off), for the
+    sign-in check of keys typed with xdotool or cliclick (plan 315). Its check is the real Browser's, over a pipe that
+    lists two pages, the one the agent drives and a tab opened from the keyboard, and answers each page's focus."""
+    signin_anywhere, _signin_guard = Browser.signin_anywhere, Browser._signin_guard
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.follow_mu = threading.Lock()
+        self.target, self.session, self.behind = "T-ours", "S-ours", []
+        self.focus = {"S-ours": "ok", "S-other": "signin"}
+        self.asked, self.detached = [], []
+
+    def call(self, method, params=None, session=True, timeout_s=None, target_session=None):
+        if method == "Target.getTargets":
+            return {"targetInfos": [{"targetId": "T-ours", "type": "page"}, {"targetId": "T-other", "type": "page"},
+                                    {"targetId": "T-worker", "type": "service_worker"}]}
+        if method == "Target.attachToTarget":
+            return {"sessionId": "S-other"}
+        if method == "Target.detachFromTarget":
+            self.detached.append(params["sessionId"])
+            return {}
+        if method == "Runtime.evaluate":
+            self.asked.append(target_session)
+            return {"result": {"type": "string", "value": self.focus[target_session]}}
+        return {"frameTree": {"frame": {"id": "top"}}, "executionContextId": 5}
+
+
 class DeskPluginTest(unittest.TestCase):
     def boot(self, level, **config):
         self.out = Out()
@@ -826,6 +854,55 @@ class DeskPluginTest(unittest.TestCase):
         self.assertEqual(reply(self.out, self.cmd("desk", {"action": "start", "desk": "desk-z", "kind": "vm"}))["fault_code"], "bad_value")
         self.plugin.stop()
         self.assertFalse(made[1].alive())
+
+    def test_keys_typed_on_a_whole_desk_never_reach_its_browsers_sign_in(self):
+        # Plan 315: a whole desk shows the agent's browser in a window, and xdotool types where its focus is. Every page
+        # of that browser is asked first, a tab the agent opened from the keyboard too (on a session attached for the
+        # question and detached after): a sign-in field in one refuses the words, a paste and a key that types; keys
+        # that type no words still go. The person's own screen is checked the same way when the browser shows there.
+        self.boot("trusted", max_desks=1)
+        made = []
+        self.plugin.browser_factory = lambda binary, profile, headless, env=None: made.append(
+            SignInWindowBrowser(binary, profile, headless, env)) or made[-1]
+        self.assertEqual(reply(self.out, self.cmd("desk", {"action": "start", "desk": "desk-a", "width": 1000, "height": 500}))["op"], "ack")
+        typed = lambda: [argv for argv, _ in self.calls if argv[:1] == ["xdotool"] and argv[1] in ("type", "key")]
+        words = ({"action": "type", "text": "hunter2"}, {"action": "key", "keys": "a"}, {"action": "key", "keys": "space"},
+                 {"action": "key", "keys": "ctrl+v"}, {"action": "key", "keys": "shift+Insert"}, {"action": "key", "keys": "alt+a"})
+        for value in words:   # no browser on the desk yet: nothing to check, the keys go
+            self.assertEqual(reply(self.out, self.cmd("input", dict(value, desk="desk-a")))["op"], "ack", value)
+        self.assertEqual(len(typed()), len(words))
+        self.calls.clear()
+        self.assertEqual(reply(self.out, self.cmd("browser", {"action": "open", "url": "https://example.org/", "desk": "desk-a"}))["op"], "ack")
+        b = made[-1]
+        self.assertFalse(b.headless, "a whole desk shows its browser")
+        for value in words:
+            r = reply(self.out, self.cmd("input", dict(value, desk="desk-a")))
+            self.assertEqual((r["op"], r.get("fault_code")), ("nack", "not_allowed"), value)
+            self.assertIn("sign-in field", r["message"])
+        self.assertEqual(typed(), [], "nothing typed while a page of its browser has the focus in a sign-in field")
+        self.assertIn("S-other", b.asked, "the tab the agent did not open is asked too")
+        self.assertEqual(set(b.detached), {"S-other"}, "and let go after")
+        for keys in ("Return", "Tab", "BackSpace", "ctrl+a", "ctrl+c", "Escape"):
+            self.assertEqual(reply(self.out, self.cmd("input", {"action": "key", "keys": keys, "desk": "desk-a"}))["op"], "ack", keys)
+        self.assertEqual(len(typed()), 6)
+        b.focus["S-other"] = "unknown"   # a frame from another site has the focus: it cannot be checked
+        r = reply(self.out, self.cmd("input", {"action": "type", "text": "words", "desk": "desk-a"}))
+        self.assertEqual((r["op"], r.get("fault_code")), ("nack", "not_allowed"))
+        b.focus["S-other"] = "ok"
+        self.assertEqual(reply(self.out, self.cmd("input", {"action": "type", "text": "words", "desk": "desk-a"}))["op"], "ack")
+        self.assertEqual(typed()[-1], ["xdotool", "type", "--delay", "12", "--", "words"])
+        b.call = lambda *a, **kw: (_ for _ in ()).throw(BrowserError("hardware", "the pipe closed"))
+        r = reply(self.out, self.cmd("input", {"action": "type", "text": "words", "desk": "desk-a"}))
+        self.assertEqual((r["op"], r.get("fault_code")), ("nack", "not_allowed"), "a check that fails refuses")
+        # The person's own screen: the agent's browser shown there (browser_headless off) is checked too; headless, it
+        # has no window the keys could reach.
+        for headless, refused in ((False, True), (True, False)):
+            main = SignInWindowBrowser("chromium", "/p", headless)
+            self.plugin.browser = main
+            self.calls.clear()
+            r = reply(self.out, self.cmd("input", {"action": "type", "text": "hunter2"}))
+            self.assertEqual((r["op"], r.get("fault_code")), ("nack", "not_allowed") if refused else ("ack", None), headless)
+            self.assertEqual(typed() == [], refused)
 
     def test_a_browser_desk_refuses_an_unknown_key_before_approval(self):
         # A page presses only the keys it has. A name it has not ("Hello", "12", F20, hyper+s) is refused before the
