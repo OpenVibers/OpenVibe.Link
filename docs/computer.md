@@ -305,6 +305,54 @@ outline down. The `approval` event carries `copilot: true` and `editable`, and `
   (`box`, in a 960-wide picture's pixels) and a JPEG `crop` of that part. Nothing changed usually means the input
   missed. Needs Pillow.
 
+### An app you have open (`attach_apps`, plan 129)
+
+An agent can be let into one app you already have open (the `attach` placement), and nothing else on your screen.
+You say yes for each app, on the machine: `attach_apps` lists them by their X11 class name (`xprop WM_CLASS` shows it:
+the second name, like `firefox` or `code`; up to 10). The list is empty by default, so nothing can be attached, and
+nothing in the cloud can add to it. It needs X11 with `xdotool`, `xprop`, `xwininfo` and ImageMagick's `import`; a
+desk host for other people refuses the setting.
+
+- **`{"kind": "screen", "apps": true}`** lists the apps you named, each `open` and `front` or not. It never names
+  another app and never reads a window's title.
+- **`{"kind": "screen", "app": "firefox"}`** is a picture of that app's window alone (`max_width` as for `screen`),
+  with `app` and `watching` (`{"surface": "app"}`) for the Now card. It is taken only while that app is the front
+  window and no other window lies over it (a window kept above others, a panel, a popup, or another of its own
+  windows), because X11 puts whatever lies over a window in its picture: otherwise `not_ready` ("open but not in
+  front", "another window lies over it", or "not open"). The front window, its app and what lies over it are read
+  again after the picture; if any changed, or you took the app off the list meanwhile, nothing is sent. A lookup that
+  fails (no display, a window manager that does not say which window is active, a window's app that cannot be read)
+  is an error (`hardware`), never "not open" or "not in front", and after the picture nothing is sent.
+- **`{"kind": "input", "app": "firefox", "action": …}`** is the mouse and keyboard inside that app's window and
+  nowhere else on your screen. It is an acting command like any input: `observe` refuses it before the screen is looked
+  at, `ask` waits for your approval of each step (the approval says what it would do and in which app: "click at 100,
+  75 of a 200×150 picture of its window in firefox"), `trusted` and `full` act at once, and `allow_input: false` turns
+  it off. Your yes is read again when the step runs: taking the app off `attach_apps` while it waited stops it.
+  - **It stays inside the window.** A point is measured in the picture of that window (`screen` with `app`, so
+    `width` and `height` are needed) and lands inside the window's own box, which is read again when the step runs: a
+    window that moved takes the point with it. A point outside that picture is refused (`bad_value`) before you are
+    asked, never clamped onto the window's edge and never read as a place on the screen; so is a point in a part of the
+    window that hangs off the screen (`not_ready`), where X would hold the pointer at the screen's edge.
+  - **Nothing else can take it.** The app's window must be the front one with nothing lying over it, or the step is
+    `not_ready` ("open but not in front", "another window lies over it", "not open"), and it still waits for you to be
+    still, as input on your own screen always does. A step with no point (typing, a key, a scroll without one) acts where
+    the pointer is, so it needs the pointer inside the window too ("the mouse pointer is outside firefox's window").
+    A lookup that fails is an error (`hardware`), never a click somewhere.
+  - **No typing into a sign-in.** Typing and a key that types or pastes inside one app are keys on your own screen, so
+    they get the same sign-in check as any there (see **No typing into a sign-in**): while the agent's browser shows a
+    window on your screen and one of its pages has the focus in a sign-in field, they are refused (`not_allowed`)
+    before any key goes.
+  - **The answer** carries `app`, `window` (the box it stayed inside), the real `x`, `y` it used and `watching`.
+  - **Not offered inside one app:** `target`, `receipt` (`unsupported`) and `seq` (`bad_value`): they would read
+    the screen around the app, so they are refused before you are asked. Copilot holds such a step as a proposal in
+    words (its window is not outlined), and you can still change the text of a typing step.
+- **Not yet:** a live view or the browser inside one app. `browser` with `app` is refused as a field it does not take
+  (`bad_value`), and `screen_stream` with `app` as `unsupported`, before anything is asked or runs, rather than run
+  on the whole screen. The `machine_use` details (`openvibe-link mcp`) do not name `app` yet.
+- The machine says what it allows in its capabilities: `attach: {apps, screen: true, input: true|false, stream: false,
+  front_only: true}`, only when the list is not empty and the tools are there; `input` is true only where the machine
+  allows the mouse and keyboard (`allow_input`, `xdotool`).
+
 ### Approved routines, replayed without a model (`browser` `routine`, plan item 310)
 
 `{"kind": "browser", "action": "routine", "routine": {...}, "inputs": {"note": "..."}, "resume": "<token>", "confirm": []}`
@@ -442,7 +490,7 @@ the approval also shows what xdotool is given when it differs ("press cmd+enter 
 - **Its own profile.** It runs in a folder of its own (`browser_profile`, by default `browser` in the [data folder](#the-data-folder)), so the agent never sees the sessions of your own browser unless you point it at one. Sign it in to a site yourself (`browser_headless: false` shows its window) if you want the agent to work there as you.
 - **No port.** The Link starts it on the first command with `--remote-debugging-pipe`: it speaks the DevTools protocol over two file descriptors, so nothing else on the machine can drive it.
 - **Levels.** `read`, `screenshot` and `close` run at every level. `open`, `click`, `fill`, `press` and `back` are acting commands: refused at `observe`, approved one by one at `ask`. The approval says exactly what would happen: "open https://… in the browser", "type 5 characters into #q in the browser: 'hello'".
-- **No typing into a sign-in** (plan 315). The agent never types a password or a one-time code. `fill`, an approved routine's `fill` or `press Space`, a browser desk's `type`, a key that types (`press Space`, `key a`) or pastes (`ctrl+v`, `shift+Insert`) are refused with `not_allowed` when the words would go into a password field, a field marked `current-password`, `new-password` or `one-time-code`, or a field named like one (an input, a `textarea` or an editable element: a `textarea` marked `one-time-code` is one). The check looks into open shadow roots and frames from the same site. A frame from another site, a frame still loading its page, or a closed component (also a closed shadow root in a `div`, a `span` or the body) can't be checked, so typing there is refused too, as is a check that fails. `fill` checks its field before focusing it, so a password you typed is not cleared, asks again in the same page step that focuses and clears it (a page that put a sign-in field there meanwhile is refused, nothing cleared), and checks the focus again just before typing. The field it checks is the one it picks (the first shown match); for a custom field (`<sl-input>`) that is every field in its open inside, and a custom field closed to scripts is refused. The words and keys then go to the page that was checked, even if another page comes to the front meanwhile. The check runs in an isolated world, so the page's own scripts can't answer it. Enter, Tab, Backspace and shortcuts still work. Sign in yourself, or with a blind fill (`blind_fill`) you approve in the Companion. This holds on a browser desk you took over from its live screen too (**Taking one over** under [Browser desks](#browser-desks-kind-browser-link-v0230)): Bot sends your live-screen keys and an agent's commands alike, so the Link cannot tell your keys from the agent's there. Typing with xdotool or cliclick (`type`, a key that types or pastes) on a whole desk, or on your own screen, is refused the same way while the agent's browser shows a window there (a whole desk's, or yours with `browser_headless: false`) and any of its pages, a tab opened from the keyboard too, has the focus in a sign-in field or where the check cannot see: the keys go to whichever page has the window's focus, which the browser's pipe cannot tell. Other programs on that screen are not checked.
+- **No typing into a sign-in** (plan 315). The agent never types a password or a one-time code. `fill`, an approved routine's `fill` or `press Space`, a browser desk's `type`, a key that types (`press Space`, `key a`) or pastes (`ctrl+v`, `shift+Insert`) are refused with `not_allowed` when the words would go into a password field, a field marked `current-password`, `new-password` or `one-time-code`, or a field named like one (an input, a `textarea` or an editable element: a `textarea` marked `one-time-code` is one). The check looks into open shadow roots and frames from the same site. A frame from another site, a frame still loading its page, or a closed component (also a closed shadow root in a `div`, a `span` or the body) can't be checked, so typing there is refused too, as is a check that fails. `fill` checks its field before focusing it, so a password you typed is not cleared, asks again in the same page step that focuses and clears it (a page that put a sign-in field there meanwhile is refused, nothing cleared), and checks the focus again just before typing. The field it checks is the one it picks (the first shown match); for a custom field (`<sl-input>`) that is every field in its open inside, and a custom field closed to scripts is refused. The words and keys then go to the page that was checked, even if another page comes to the front meanwhile. The check runs in an isolated world, so the page's own scripts can't answer it. Enter, Tab, Backspace and shortcuts still work. Sign in yourself, or with a blind fill (`blind_fill`) you approve in the Companion. A blind fill goes only into fields you could see: shown, enabled, not faded out (shadow parts included), on the screen once scrolled to, at least 8 px each way, not clipped away and mostly not under anything else, a cover a click passes through (`pointer-events: none`) or an opaque label included; a page with no such fields, or with no shown code field when the fill brings a code, answers `no_fields` and nothing is filled. This holds on a browser desk you took over from its live screen too (**Taking one over** under [Browser desks](#browser-desks-kind-browser-link-v0230)): Bot sends your live-screen keys and an agent's commands alike, so the Link cannot tell your keys from the agent's there. Typing with xdotool or cliclick (`type`, a key that types or pastes) on a whole desk, or on your own screen, is refused the same way while the agent's browser shows a window there (a whole desk's, or yours with `browser_headless: false`) and any of its pages, a tab opened from the keyboard too, has the focus in a sign-in field or where the check cannot see: the keys go to whichever page has the window's focus, which the browser's pipe cannot tell. Other programs on that screen are not checked.
 - **Downloads.** Below level `full`, the browser is told to deny every download (a page, a click or a redirect cannot put a file anywhere on the machine). At `full` a desk downloads into its own folder, and only when that folder resolves inside `roots` (it is never used from outside them).
 - **Your own network.** Below level `full`, `open` refuses an address on the machine's own network (private, loopback or link-local, checked for every address the name resolves to).
 - **The egress guard** (Link v0.25.0). A page the agent opened could still reach your network with its own scripts: a
@@ -974,8 +1022,13 @@ curl -fsSL https://openvibe.link/install | sudo sh -s -- --network … --pairing
   desk's alone and ends with it, and the next one starts in the background a few seconds later. A warm browser counts
   as a browser desk against `max_desks`, gives way to a desk that needs its room (it has ended, a starting one too,
   before that desk starts), does not start while the machine has less than a desk's memory and 512 MB to spare, and
-  shows in no list. A cloud desk (its egress through the Network) never takes one: it starts its own browser, with its
-  egress, as before. One whose end cannot be confirmed still counts, and is ended again at the next poll or stop. It is
+  shows in no list. A cloud desk (its egress through the Network) takes only a warm browser started as a cloud desk's:
+  once a cloud desk has started on the host, the next warm ones start with their bridge in place
+  (`desk-sandbox --link-egress-late`) and reach nothing at all until a lease takes one. Before that desk's first
+  command goes on, its own plan (session, cap, opt-out, site exceptions) is bound to that bridge, once; one that cannot
+  be bound within 15 s is ended and the desk starts its own browser (cold). A plain warm browser never goes to a cloud
+  desk, a cloud one never to another desk, and a desk with a kept profile or task origins starts its own, as before;
+  the log says `its warm browser took this desk's browsing plan in … s`. One whose end cannot be confirmed still counts, and is ended again at the next poll or stop. It is
   renewed after an hour and after a browser update; one that dies is replaced, after 5, 10, 20 … s (at most 10 minutes)
   if it keeps dying. Each browser desk's start is in the log: `its browser was ready in … (warm …)` or `its browser
   started in … (cold)`. A browser's first page that could not open is tried once more, a second later, before the
@@ -1061,6 +1114,7 @@ only where both are on.
 | `max_read_bytes`     | 262144 (≤ 256 KB) | the most one read or write moves |
 | `approval_timeout_s` | 120 (≤ 600)    | how long a request waits for you |
 | `copilot`            | `false`        | `true`: every mouse, keyboard and browser step is a proposal you accept, edit or skip, at every level that acts (see "Copilot"); a command cannot turn it off |
+| `attach_apps`        | `[]`           | the apps an agent may attach to, one yes each (X11 class names, up to 10; see "An app you have open") |
 | `notify`             | `true`         | the plugin's own prompt when a request waits and no tray shows it (graphical session only) |
 | `probe`              | `true`         | `false`: no probes (OpenVibe.Watch's `node` source) |
 | `allow_input`        | `true`         | `false`: never use the mouse or keyboard (no `input` capability, and `desk.input` is `false`) |
