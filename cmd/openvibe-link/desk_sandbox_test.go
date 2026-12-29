@@ -59,6 +59,7 @@ func TestBindLateDeskBindsOneCloudDeskOrEndsIt(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var asked []string
 			var bound []linkegress.Plan
+			var boundDesks []string
 			ended := false
 			var out bytes.Buffer
 			bindLateDesk(context.Background(), strings.NewReader(tc.in), &out,
@@ -66,13 +67,17 @@ func TestBindLateDeskBindsOneCloudDeskOrEndsIt(t *testing.T) {
 					asked = append(asked, desk)
 					return linkegress.Plan{Mode: "link", Session: "s-" + desk}, tc.planErr
 				},
-				func(p linkegress.Plan) error { bound = append(bound, p); return tc.bindErr },
+				func(desk string, p linkegress.Plan) error {
+					boundDesks, bound = append(boundDesks, desk), append(bound, p)
+					return tc.bindErr
+				},
 				func() { ended = true })
 			if out.String() != tc.want || ended != (tc.want != "bound\n") {
 				t.Fatalf("answered %q, ended %v", out.String(), ended)
 			}
-			if tc.want == "bound\n" && (len(asked) != 1 || asked[0] != cloud || len(bound) != 1 || bound[0].Session != "s-"+cloud) {
-				t.Fatalf("asked %v, bound %v", asked, bound)
+			if tc.want == "bound\n" && (len(asked) != 1 || asked[0] != cloud || len(bound) != 1 || bound[0].Session != "s-"+cloud ||
+				len(boundDesks) != 1 || boundDesks[0] != cloud) {
+				t.Fatalf("asked %v, bound %v for %v", asked, bound, boundDesks)
 			}
 			if tc.name == "not a cloud desk" && len(asked) != 0 {
 				t.Fatal("the Network was asked for a desk that is no cloud desk")

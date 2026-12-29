@@ -23,6 +23,12 @@ cloud desk that took it on the sandbox's stdin. The Link then reads that desk's 
 (a second bind is refused); it answers `bound`, or `refused` and ends the browser. Bytes are counted against that
 session from the first one, and nothing of the browser went out before.
 
+A running desk reads its plan again every five seconds only while that cannot cut a connection: when the plan routes
+nothing through a computer, or when Network marks it `stable_credentials` (a re-read hands back the same session and
+credential, Network#1572). Network today issues a new credential on every read, so a plan with a link path is kept
+for the desk's life; the exit still re-checks each of its streams with Network every five seconds, and a site rule
+that names "home" exits at the owner's machine that Network approved for the stream.
+
 The device persists bandwidth reservations before forwarding bytes, shared across its sessions and directions.
 Reservations may overcount after a failed write or crash; restarting Link does not reopen the monthly allowance.
 The allowance is per Link device. A damaged usage file refuses service until repaired by the owner.
