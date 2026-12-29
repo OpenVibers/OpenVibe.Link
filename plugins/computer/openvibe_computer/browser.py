@@ -1029,8 +1029,12 @@ class Browser:
         return tab
 
     def _left(self, deadline):
-        """What is left of a start's deadline for one call, never less than the usual answer time; None without one."""
-        return None if deadline is None else max(self.timeout_s, deadline - time.monotonic())
+        """What is left of a start's deadline for one call, never less than the usual answer time and never more than
+        the start's budget (a coarse clock, as on Windows, that has not moved since the deadline was set leaves only
+        float rounding, which can come out above it); None without one."""
+        if deadline is None:
+            return None
+        return max(self.timeout_s, min(max(self.timeout_s, STARTUP_S), deadline - time.monotonic()))
 
     def _attach(self, target, deadline=None):
         """Drive that page: a session of its own, its events on, and a browser desk's exact size. Only a tab reserved

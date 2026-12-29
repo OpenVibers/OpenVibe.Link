@@ -410,7 +410,9 @@ class DeskModuleTest(unittest.TestCase):
         real = desk.popen
 
         def popen(argv, **kw):
-            if any(a.startswith("--address=") and a.split(",")[0].rstrip("/").endswith("/a11y") for a in argv):
+            # The desk's own a11y socket as the desk names it (os.path.join: backslashes on Windows), never "/a11y".
+            a11y = "--address=unix:path=" + os.path.join(desk.runtime.name, "a11y")
+            if any(unquote(a) == a11y for a in argv):
                 raise OSError("fixture: no second dbus-daemon")
             return real(argv, **kw)
         desk.popen = popen

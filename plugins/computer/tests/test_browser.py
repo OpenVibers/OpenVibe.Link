@@ -55,6 +55,19 @@ class StartBudgetTest(unittest.TestCase):
             "a popup's page has the usual answer time")
 
 
+    def test_a_clock_that_has_not_moved_never_gives_more_than_the_start_budget(self):
+        # CI (windows-latest), 12-29: monotonic() did not move between setting the deadline and the first call, and
+        # (now + 90.0) - now came out as 90.00000000000006 there; 4090.833771576286 rounds the same way.
+        from openvibe_computer.browser import STARTUP_S
+        b = Browser("chromium", "/nonexistent")
+        with mock.patch("openvibe_computer.browser.time.monotonic", return_value=4090.833771576286):
+            deadline = time.monotonic() + max(b.timeout_s, STARTUP_S)
+            self.assertGreater(deadline - time.monotonic(), STARTUP_S, "the fixture clock rounds above the budget")
+            self.assertEqual(b._left(deadline), STARTUP_S)
+        self.assertEqual(b._left(time.monotonic() - 1), b.timeout_s, "never less than the usual answer time")
+        self.assertIsNone(b._left(None))
+
+
 class BrowserRetirementTests(unittest.TestCase):
     def test_retirement_withdraws_permission_to_spawn_without_starting_a_process(self):
         def require_no_process(*args, **kwargs):
