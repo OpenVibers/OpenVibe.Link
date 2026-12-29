@@ -529,3 +529,34 @@ func TestStatusAndTrayShowLocalVoiceWithoutAControl(t *testing.T) {
 		})
 	}
 }
+
+// TestTraySlotRedrawsWhenTheStopOrTheTextChanges: the menu keeps a drawn slot only while everything it draws is the
+// same; a stop latched or cleared (Held), the hand-over appearing (Browser), or a different whole text redraws it, so a
+// greyed-out Approve never stays live or stale.
+func TestTraySlotRedrawsWhenTheStopOrTheTextChanges(t *testing.T) {
+	a := agent.Approval{ID: "m1", Plugin: "machine-access", Summary: "Send you files, for 1 hour"}
+	run := slotFor(trayView{Online: true, Panel: "https://openvibe.bot/machines"}, a)
+	if !run.same(slotFor(trayView{Online: true, Panel: "https://openvibe.bot/machines"}, a)) {
+		t.Fatal("an unchanged slot redraws")
+	}
+	held := slotFor(trayView{Stopped: true, Online: true, Panel: "https://openvibe.bot/machines"}, a)
+	if run.same(held) || held.same(run) {
+		t.Fatalf("a latched stop keeps the live Approve: %+v", held)
+	}
+	offline := slotFor(trayView{Panel: "https://openvibe.bot/machines"}, a)
+	if run.same(offline) || offline.Held || offline.Browser == "" {
+		t.Fatalf("going offline keeps the slot without its hand-over: %+v", offline)
+	}
+	b := a
+	b.Summary = strings.Repeat("y", trayLineRunes) + "z"
+	c := a
+	c.Summary = strings.Repeat("y", trayLineRunes) + "w"
+	if slotFor(trayView{Online: true}, b).same(slotFor(trayView{Online: true}, c)) {
+		t.Fatal("a different whole text keeps the old menu")
+	}
+	long := a
+	long.Summary = strings.Repeat("x", trayLineRunes*trayDetailLines+1)
+	if s := slotFor(trayView{Stopped: true}, long); s.Approvable || !s.Held {
+		t.Fatalf("a request too long for the menu offers Approve, or a stop does not hold it: %+v", s)
+	}
+}
