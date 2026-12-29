@@ -61,6 +61,7 @@ function windowUnderTest(network) {
     return {
         loads,
         roles,
+        voice: () => root.querySelector("[data-lk-voice]").textContent,
         rolesHidden: () => found.get('[data-lk-sec="roles"]').hidden,
         network: () => found.get('[data-lk-net]').children.map((li) => li.children.map((c) => (c.tagName === 'ul' ? c.children.map((g) => g.textContent) : c.textContent))),
         networkSay: () => { const p = found.get('[data-lk-net-say]'); return p.hidden ? '' : p.textContent; },
@@ -159,4 +160,26 @@ test('a machine with no listed grant is not connected, unless Network\'s grant l
     assert.deepEqual(none.network(), []);
     assert.doesNotMatch(none.networkSay(), /no grant connects/);
     assert.match(none.networkSay(), /may be missing/);
+});
+
+test('voice status shows the local call word, replaces it on stop, and forgets it on disconnect', async () => {
+    const w = windowUnderTest();
+    w.loads[0].answer({ machine: { voice: 'set to listen for “hey desk”' } });
+    await settle();
+    assert.equal(w.voice(), 'Voice: set to listen for “hey desk”');
+    w.refresh();
+    w.refresh();
+    w.loads[2].answer({ machine: { voice: 'paused by stop' } });
+    await settle();
+    w.loads[1].answer({ machine: { voice: 'set to listen for “old word”' } });
+    await settle();
+    assert.equal(w.voice(), 'Voice: paused by stop');
+    w.refresh();
+    w.loads[3].fail();
+    await settle();
+    assert.equal(w.voice(), 'Voice: unavailable');
+    w.refresh();
+    w.loads[4].answer({ machine: {} }); // Older daemon supplies no voice state.
+    await settle();
+    assert.equal(w.voice(), 'Voice: unavailable');
 });

@@ -1,9 +1,10 @@
 # Your own models for your OpenVibe work
 
 If you already run a model at home (Ollama, LM Studio or llama.cpp's server on a gaming PC or a spare box with a GPU),
-OpenVibe can use it for your own work: Vibe's answers, an agent's thinking, a summary. It costs nothing, and the prompt
-never leaves your network. The machine opens no port: its OpenVibe Link already connects out to OpenVibe.Bot, and the
-request comes back over that connection.
+OpenVibe can use it for your own work: Vibe's answers, an agent's thinking, a summary. It costs nothing. The machine
+opens no port: its OpenVibe Link already connects out to OpenVibe.Bot, and the request comes back over that connection.
+The prompt reaches your machine through OpenVibe.AI and OpenVibe.Bot. Whether it then stays on the machine is said only
+after a privacy review has confirmed it ([below](#does-the-prompt-stay-here)).
 
 ## How it works
 
@@ -177,9 +178,9 @@ buy queue priority and a bigger free limit, never cash. Cash payouts are a separ
 
 Using your own models, sharing them with the network and letting an agent use the screen or browser are three
 different choices. Turning one on never turns on another. `status.capabilities.ai` reports each one apart, as
-`ai.uses`, with a plain sentence (`says`) a screen can show as it is. Describe is read once, when the plugin starts, so
-it holds only what the configuration fixes; what own use and sharing are doing now is in every telemetry, as `ai_own`
-and `ai_sharing`, and `ai.uses.own.states` / `ai.uses.sharing.states` give the sentence for each state:
+`ai.uses`, with a plain sentence (`says`) a screen can show as it is. Describe is sent when the plugin starts and again
+only when a model's readiness changes, so it holds only what the configuration fixes; what own use and sharing are doing
+now is in every telemetry, as `ai_own` and `ai_sharing`, and `ai.uses.own.states` / `ai.uses.sharing.states` give the sentence for each state:
 
 | key | `on` | states (telemetry) |
 |---|---|---|
@@ -197,6 +198,10 @@ is refused before contact (below), so `elsewhere` is only the fallback for an ad
 only the ones offered (empty while sharing is off). Every state comes from what was observed: a server that answered,
 replies running now, the clock and the busy check. Nothing in `ai.uses` is a switch: it changes nothing on the machine.
 
+`own.where` is where the model server is, not a claim that a prompt stays there: a server you run on 127.0.0.1 may
+still pass a prompt on (an Ollama cloud model, a gateway). Whether this machine keeps a prompt to itself is `ai.local` alone
+([below](#does-the-prompt-stay-here)); a page that says so shows `ai.local.says`, never `own.where`.
+
 ## Where your models answer
 
 Once "Let my AI use this computer's models" is on for the machine, on openvibe.link/machines:
@@ -212,6 +217,38 @@ Once "Let my AI use this computer's models" is on for the machine, on openvibe.l
   models as you (SDK 0.67.0).
 
 When the machine is off or its model server is down, the request fails and says so. Nothing else answers in its place.
+
+## Does the prompt stay here?
+
+No page may claim that your machine keeps a prompt to itself until a privacy review has confirmed it (plan card 15
+AW-03). The plugin reports what is confirmed in `describe` as `ai.local`, and a page shows its `says` sentence,
+nothing stronger:
+
+| key | meaning |
+|---|---|
+| `confirmed` | `true` only when every model offered now is confirmed |
+| `models` | the confirmed models |
+| `not_confirmed` | `{model: why}`: `no_review`, `review_not_current`, `own_server`, `pool`, `proxy`, `not_loopback`, `not_ready` |
+| `review` | `none`, `current` or `not_current` |
+| `says` | the sentence to show |
+
+A review can cover only a model the plugin runs itself (`serve`): the pinned llama.cpp build on 127.0.0.1 and a model
+file checked against its sha256. It is recorded in `plugins/ai/openvibe_ai/privacy.py` (`REVIEW`) with the plugin version
+and llama.cpp build it reviewed; another version or build is `not_current`. These are never confirmed:
+
+- **A model server you run** (Ollama, LM Studio, a gateway), even on 127.0.0.1. It may pass a prompt on: Ollama's cloud
+  models answer on ollama.com, and a gateway forwards to a hosted API. The plugin cannot see past it.
+- **A pool.** The head answers, and the work is shared with the other machines.
+- **A proxy** that would carry the request. The plugin's own inference transport uses no proxy (`http_proxy` is
+  ignored, [below](#the-command)), so this applies only to another transport, such as one a test injects.
+
+No review is recorded yet, so today `ai.local.confirmed` is `false` on every machine. A Link from before this (no
+`ai.local`) confirms nothing either. While a served model restarts, its requests fail; they never go to another server.
+
+`ai.local` follows the model as it starts and stops. The first describe is made before setup starts a served model, so
+it says "No model answers on this machine now"; within a second of the model answering, the plugin describes itself
+again and Link sends a status with the new `ai.models`, `ai.ready` and `ai.local`. When the model stops, the next
+status takes back what it said, a confirmation too. Anything the plugin cannot read about this counts as changed.
 
 ## The command
 
@@ -271,7 +308,9 @@ It is off until you set it up, in the plugin's config:
 
 `describe` then says `ai.speech: true`, lists `ai.voices`, and adds the speech model to `ai.models`. The speech model
 is never offered to the network, and a chat or embedding for it is refused. The speech server counts in
-`ai.uses.own.where`, so a speech server on another machine of your network makes it `your network`.
+`ai.uses.own.where`, so a speech server on another machine of your network makes it `your network`. In `ai.local` the
+speech model is never confirmed (`own_server`, like any server you run), so `ai.local.confirmed` is `false` while
+read-aloud is set up.
 
 `ai` `{"model", "input": text, "voice", "speed"?}` → `{model, voice, mime_type, audio}` (base64).
 
@@ -313,6 +352,20 @@ llama.cpp's RPC has no authentication of its own, so the plugin never exposes it
   count), outside its hours, offline or stopped by its kill switch pauses the whole pool, and a member the head stops
   calling pauses itself after three seconds. The kill switch (an stop of any machine) holds the pool until
   its latch is cleared. Network marks the pool's offer not ready when any machine misses a renewal for ten seconds.
+- **You keep working (AW-03).** Between those checks the engine runs below your programs, as a served model does: the
+  namespace starts under `nice -n 10`, so `rpc-server`, `llama-server --rpc` and every process they make inherit it,
+  and its session group is lowered too. The same limit holds: a nice value counts only inside its CPU group. While
+  the engine runs, `ai.pool` carries `nice` (the least lowered of the namespace and everything under it, read from the
+  system) and `nice_scope` (`machine` or `cgroup`, as under `serve`); neither key appears while it is paused or when
+  it cannot be read. Measured by `plugins/ai/tests/test_pool_attended.py`: a member's real namespace runs a throwaway
+  `rpc-server` with 4 busy workers, sharing one core with your own CPU work.
+
+  | Platform | Where | You got, beside one engine worker | Without this change |
+  |---|---|---|---|
+  | Linux x86_64 (Intel i7-10750H, 12 threads, kernel 7.0), bubblewrap, 2026-12-24 | a test run already at nice 15 beside other work (the engine held at 19), one CPU group for both | 38% of the shared core vs 16% (2.4×) | 20% vs 20% (1.0×) |
+
+  Only the platform above was measured. Under the installed service (a CPU group of its own, `nice_scope: cgroup`) the
+  nice does not put the engine below your desktop, as the second row of the `serve` table measured.
 
 ### Setting one up
 

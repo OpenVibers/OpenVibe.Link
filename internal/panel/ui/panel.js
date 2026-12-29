@@ -100,6 +100,7 @@
         if ($('[data-lk-auto-accept]')) $('[data-lk-auto-accept]').checked = settings.auto_accept;
         $('[data-lk-first]').hidden = !s.first_run;
         $('[data-lk-name]').textContent = m.name || 'This computer';
+        $('[data-lk-voice]').textContent = 'Voice: ' + (m.voice || 'unavailable');
         drawCodes(s.codes, m);
         $('[data-lk-status]').textContent = m.paused ? 'Paused: nothing runs until you resume'
             : m.needs_you ? (m.needs_you === 1 ? 'Online · something needs you' : 'Online · ' + m.needs_you + ' things need you')
@@ -112,7 +113,9 @@
         $('[data-lk-running]').replaceChildren.apply($('[data-lk-running]'), running.map(function (r) {
             var li = el('li'); var k = el('span', 'lk-kind', KIND[r.kind] || '•'); k.setAttribute('data-kind', r.kind || ''); k.setAttribute('aria-hidden', 'true');
             var t = el('span'); t.append(el('b', '', r.title || 'Working'), el('small', '', [r.detail, r.started_at ? ago(r.started_at) : ''].filter(Boolean).join(' · ')));
-            var stop = el('button', 'lk-btn is-stop', 'Stop'); stop.type = 'button'; stop.setAttribute('aria-label', 'Stop ' + (r.title || 'this'));
+            // A row may name its own button: the agent's browser is taken over and given back, not stopped.
+            var verb = r.action === 'take' ? 'Take over' : r.action === 'give' ? 'Give back' : 'Stop';
+            var stop = el('button', verb === 'Stop' ? 'lk-btn is-stop' : 'lk-btn is-primary', verb); stop.type = 'button'; stop.setAttribute('aria-label', verb + ': ' + (r.title || 'this'));
             stop.addEventListener('click', function () { stop.disabled = true; send('running/' + encodeURIComponent(r.id) + '/stop').catch(function () { stop.disabled = false; }); });
             li.append(k, t, stop); return li;
         }));
@@ -163,7 +166,21 @@
 
         var act = Array.isArray(s.activity) ? s.activity.slice(0, 30) : [];
         $('[data-lk-activity]').replaceChildren.apply($('[data-lk-activity]'), act.map(function (a) {
-            var li = el('li'); var t = el('time', '', hhmm(a.at)); t.setAttribute('datetime', a.at || ''); li.append(t, el('span', '', a.text || '')); return li;
+            var li = el('li'); var t = el('time', '', hhmm(a.at)); t.setAttribute('datetime', a.at || ''); li.append(t, el('span', '', a.text || ''));
+            // An accepted job's receipt: Watch opens its Codes task, Stop (while it runs) stops the job that receipt accepted;
+            // the Link refuses it once a later job holds the same id.
+            var acts = el('span', 'lk-act-links');
+            if (a.watch && /^https:\/\/openvibe\.codes\//.test(a.watch)) {
+                var w = el('a', 'lk-btn', 'Watch'); w.href = a.watch; w.target = '_blank'; w.rel = 'noopener'; w.setAttribute('aria-label', 'Watch this job');
+                acts.append(w);
+            }
+            if (a.stop) {
+                var stop = el('button', 'lk-btn is-stop', 'Stop'); stop.type = 'button'; stop.setAttribute('aria-label', 'Stop this job');
+                stop.addEventListener('click', function () { stop.disabled = true; send('running/' + encodeURIComponent(a.stop) + '/stop').catch(function () { stop.disabled = false; }); });
+                acts.append(stop);
+            }
+            if (acts.childNodes.length) li.append(acts);
+            return li;
         }));
         $('[data-lk-activity-none]').hidden = act.length > 0;
 
@@ -226,6 +243,7 @@
         root.setAttribute('aria-busy', 'false');
         root.setAttribute('data-state', 'down');
         $('[data-lk-status]').textContent = 'Not connected';
+        $('[data-lk-voice]').textContent = 'Voice: unavailable';
         $('[data-lk-down]').hidden = false;
         drawRoles(lastRoles, true);
     }
@@ -311,14 +329,29 @@
             var path = 'send/clipboard-hold/' + encodeURIComponent(h.hold);
             var renew = setInterval(function () { panelApi(path, 'POST', {}).catch(function () { clearInterval(renew); }); }, 10000);
             function done() { clearInterval(renew); return panelApi(path, 'DELETE').catch(function () {}); }
-            return Promise.resolve().then(work).then(function (v) { return done().then(function () { return v; }); },
+            return Promise.resolve(path).then(work).then(function (v) { return done().then(function () { return v; }); },
                 function (e) { return done().then(function () { throw e; }); });
         });
     }
     function downloadAccepted(item) {
-        return settings.clipboard ? withClipboardHold(function () { return openAccepted(item); }) : openAccepted(item);
+        return settings.clipboard ? withClipboardHold(function (hold) { return openAccepted(item, hold); }) : openAccepted(item, '');
     }
-    function openAccepted(item) {
+    // The window finishes a received clipboard item only when Link saw the clipboard change: the change count is read
+    // just before the write and checked after it (or, where the system keeps none, the text must read back the same).
+    // A browser that says "written" is not enough; without a yes the item stays waiting and the sender keeps waiting.
+    // Where Link cannot look at the clipboard at all ("checked": false), the text is saved as a file instead, as when
+    // the browser refuses the write, so the item does not wait however often the person clicks Accept.
+    function writeClipboard(hold, text) {
+        return panelApi(hold + '/before', 'POST', {}).then(function () {
+            return navigator.clipboard.writeText(text).then(function () {
+                return panelApi(hold + '/landed', 'POST', { text: text }).then(function (r) {
+                    if (r && r.checked === false) return 'unchecked';
+                    if (!r || r.landed !== true) throw new Error('Link could not see the text on this computer\'s clipboard. It is still waiting: try Accept again.');
+                });
+            }, function () { return 'refused'; });
+        });
+    }
+    function openAccepted(item, hold) {
         var path = 'files/' + encodeURIComponent(item.id);
         return Promise.all([moduleLocker(), panelApi('send/key'), panelApi(path + '/accept', 'POST', {})]).then(function (parts) {
             var locker = parts[0], own = parts[1], envelope = unbase64(parts[2].envelope || '');
@@ -328,13 +361,13 @@
             var view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes), n = new DataView(view.buffer, view.byteOffset, view.byteLength).getUint32(0);
             if (n < 2 || n > view.length - 4) throw new Error('The encrypted item is incomplete.');
             var info = JSON.parse(new TextDecoder().decode(view.subarray(4, 4 + n))), fileBytes = view.subarray(4 + n);
-            if (info.kind === 'clipboard' && settings.clipboard && navigator.clipboard && navigator.clipboard.writeText) {
-                var text = new TextDecoder().decode(fileBytes);
-                return navigator.clipboard.writeText(text).then(function () {
+            if (info.kind === 'clipboard' && hold && navigator.clipboard && navigator.clipboard.writeText) {
+                return writeClipboard(hold, new TextDecoder().decode(fileBytes)).then(function (refused) {
+                    if (refused) return saveFile(info, fileBytes, item.id);
                     return panelApi('files/' + encodeURIComponent(item.id) + '/complete', 'POST', {}).then(function () {
                         say('Copied text from ' + (item.sender_name || 'your machine') + ' to this computer\'s clipboard.');
                     });
-                }, function () { return saveFile(info, fileBytes, item.id); });
+                });
             }
             return saveFile(info, fileBytes, item.id);
         });

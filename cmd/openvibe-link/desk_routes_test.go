@@ -64,7 +64,9 @@ func TestDeskCheckShowsTheRoutesAndTheEncoder(t *testing.T) {
 		t.Errorf("json = %s", out.String())
 	}
 
-	deskVAAPI = func(context.Context) error { return errors.New("ffmpeg is not installed; ov-desk needs it for the GPU") }
+	deskVAAPI = func(context.Context) error {
+		return errors.New("ffmpeg is not installed; ov-desk needs it for the GPU")
+	}
 	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"plugins": []}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -253,6 +255,7 @@ func TestDeskCheckAConfigThePluginRefusesOffersNothing(t *testing.T) {
 		`{"level": "ask", "timeout_s": "30"}`,
 		`{"level": "ask", "max_desks": true}`,
 		`{"level": "ask", "desk_pids": [512]}`,
+		`{"level": "ask", "desk_warm": "1"}`,
 		`{"level": "ask", "browser_egress": "direct"}`,
 		`{"level": "ask", "desk_egress": "open"}`,
 		`{"level": "ask", "browser_headless_shell": "chromium"}`,

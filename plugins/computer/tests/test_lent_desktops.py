@@ -122,6 +122,8 @@ class LentDesktopTest(unittest.TestCase):
         self.assertEqual(sorted(caps["platform"]["surfaces"]), ["desk_browser", "desk_desktop"], "the lent desks only")
         desk = caps["desk"]
         self.assertEqual((desk["kinds"], desk["isolation"], desk["window_manager"]), (["browser", "desktop"], "sandbox", "openbox"))
+        self.assertEqual((desk["methods"]["browser"]["rung"], desk["methods"]["desktop"]["rung"]), (3, 1),
+                         "each kind reports its own method: a browser desk's page is rung 3, a lent desktop rung 1")
         self.assertEqual(desk["desktop_limits"], {"memory_mb": 3072, "cpu_millis": 2000, "disk_mb": 1024, "pids": 1024})
         r = self.cmd("desk", {"action": "start", "desk": "desk-a", "kind": "desktop", "width": 1000, "height": 600})
         self.assertEqual(r["op"], "ack", r)
@@ -158,6 +160,7 @@ class LentDesktopTest(unittest.TestCase):
         # Without what a desktop needs, the host lends browsers only and says what is missing.
         caps = self.boot(missing=("Xvfb", "openbox"), desk_shared_kinds=["browser", "desktop"])[0]["capabilities"]
         self.assertEqual(caps["desk"]["kinds"], ["browser"])
+        self.assertEqual(caps["desk"]["method"]["rung"], 3, "a single-kind host keeps its single method label")
         r = self.cmd("desk", {"action": "start", "desk": "desk-a", "kind": "desktop"})
         self.assertEqual(r["fault_code"], "unsupported")
         self.assertIn("Xvfb, openbox", r["message"])
@@ -175,6 +178,41 @@ class LentDesktopTest(unittest.TestCase):
             Runtime(Computer(env={}, platform="linux"), infile=io.StringIO(""), outfile=out).dispatch(
                 {"op": "hello", "config": {"level": "trusted", "desk_isolation": "sandbox", "desk_shared_kinds": bad}})
             self.assertEqual(out.msgs()[-1]["op"], "fault", bad)
+
+    def test_methods_with_native_input_off_match_receipts(self):
+        # Native input off: a lent browser desk still acts through the browser command (rung 3, as its receipt says);
+        # a lent desktop takes native input only, so it advertises nothing and its input stays refused.
+        class ReceiptBrowser(FakePageBrowser):
+            def press(self, key):
+                self.calls.append(("press", key))
+                return {"done": True, "receipt": {"outcome": "input_sent"}}
+
+        page = {"rung": 3, "id": "exact_browser", "name": "Exact browser route", "pointer": False, "focus": False,
+                "clipboard": False, "visible": False, "needs_screen": False}
+        for kinds in (None, ["browser", "desktop"]):
+            with self.subTest(kinds=kinds):
+                config = {"allow_input": False}
+                if kinds:
+                    config["desk_shared_kinds"] = kinds
+                desk = self.boot(**config)[0]["capabilities"]["desk"]
+                self.assertEqual(desk["kinds"], kinds or ["browser"])
+                self.assertEqual(desk["methods"], {"browser": page}, "the browser desk only: no lent native input")
+                self.assertEqual(desk["method"], page)
+                # main's rule (input follows allow_input) and this item's (no agent seat) both hold on a lent desk.
+                self.assertEqual((desk["input"], desk["agent_seat"]), (False, False))
+                self.plugin.browser_factory = lambda b, p, h, env=None: ReceiptBrowser(b, p, h, env)
+                self.assertEqual(self.cmd("desk", {"action": "start", "desk": "desk-b", "kind": "browser"})["op"], "ack")
+                got = self.cmd("browser", {"action": "press", "key": "Enter", "desk": "desk-b"})
+                self.assertEqual(got["op"], "ack", got)
+                self.assertEqual(got["data"]["receipt"]["method"], desk["methods"]["browser"])
+                if kinds:
+                    self.assertEqual(self.cmd("desk", {"action": "start", "desk": "desk-a", "kind": "desktop"})["op"], "ack")
+                    r = self.cmd("input", {"action": "click", "x": 1, "y": 1, "desk": "desk-a"})
+                    self.assertEqual((r["op"], r["fault_code"]), ("nack", "unsupported"), "native input stays off")
+                    r = self.cmd("browser", {"action": "open", "url": "https://example.org/", "desk": "desk-a"})
+                    self.assertEqual((r["op"], r["fault_code"]), ("nack", "unsupported"), "still no browser command there")
+                    [d] = self.started()
+                    self.assertEqual(d.calls, [])
 
     @unittest.skipIf(os.name == "nt", "paths of a Linux desk host")
     def test_the_desktop_sandbox_command(self):
@@ -441,6 +479,52 @@ class HelperPipeTest(unittest.TestCase):
         compile(HELPER, "<helper>", "exec")
 
 
+SEARCH_TRIES = 10
+
+
+def visible_windows(lent, cls, tries=SEARCH_TRIES):
+    """A desktop's visible windows of that class. xdotool search answers not ok, with nothing, both when there are none
+    and when some other window went away while it walked the window tree (an X BadWindow error ends it: a browser that
+    has just shown opens and closes windows of its own). So a not-ok answer is asked again at once, up to tries times,
+    before it counts as none; an ok answer is the answer."""
+    for _ in range(tries):
+        r = lent.xdotool(["xdotool", "search", "--onlyvisible", "--class", cls])
+        if r["ok"]:
+            return r["out"].split()
+    return []
+
+
+class VisibleWindowsTest(unittest.TestCase):
+    """What RealLentDesktopTest reads a desktop's windows with: a search that X ended is not read as no windows."""
+
+    class Searches:
+        def __init__(self, answers):
+            self.answers, self.argvs = list(answers), []
+
+        def xdotool(self, argv):
+            self.argvs.append(argv)
+            return self.answers.pop(0)
+
+    def test_a_search_x_ended_is_asked_again(self):
+        # CI, 12-26: the terminal had the keyboard, but the one search after the click ended in BadWindow while the
+        # browser that had just shown changed its windows, and the test read that as "no terminal on this desktop".
+        bad = {"ok": False, "out": "", "err": "xdotool: exit status: 1 (xdotool search --onlyvisible --class xterm)"}
+        lent = self.Searches([bad, bad, {"ok": True, "out": "6291468\n6291470\n", "err": ""}])
+        self.assertEqual(visible_windows(lent, "xterm"), ["6291468", "6291470"])
+        self.assertEqual(lent.argvs, [["xdotool", "search", "--onlyvisible", "--class", "xterm"]] * 3)
+
+    def test_none_after_every_try_and_no_more(self):
+        bad = {"ok": False, "out": "", "err": "xdotool: exit status: 1"}
+        lent = self.Searches([bad] * (SEARCH_TRIES + 1))
+        self.assertEqual(visible_windows(lent, "chrom"), [])
+        self.assertEqual(len(lent.argvs), SEARCH_TRIES, "a desktop that has none is asked a bounded number of times")
+
+    def test_an_ok_answer_is_the_answer(self):
+        lent = self.Searches([{"ok": True, "out": "", "err": ""}])
+        self.assertEqual(visible_windows(lent, "xterm"), [])
+        self.assertEqual(len(lent.argvs), 1)
+
+
 @unittest.skipUnless(os.environ.get("OPENVIBE_DESK_SANDBOX_TESTS"), "a real lent desktop needs root, a delegated cgroup and the Node")
 class RealLentDesktopTest(unittest.TestCase):
     def host(self, **config):
@@ -510,8 +594,7 @@ class RealLentDesktopTest(unittest.TestCase):
             self.assertEqual(shot["op"], "ack", "%r\nthe sandbox said: %s" % (shot, "\n".join(lent[desk].stderr_tail)))
 
         def shown(desk, cls):
-            """The desktop's visible windows of that class (xdotool search answers nothing, not ok, when there are none)."""
-            return lent[desk].xdotool(["xdotool", "search", "--onlyvisible", "--class", cls])["out"].split()
+            return visible_windows(lent[desk], cls)
 
         def type_line(desk, x, line):
             """What a task's agent does: once its terminal (along the bottom) and its browser (which takes the focus when

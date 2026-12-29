@@ -62,6 +62,10 @@ LLAMA_BUILD = "b11222"
 # A served model runs below the person's own programs (AW-03): someone at the machine keeps working while it answers,
 # and the model just answers more slowly. 10 is nice(1)'s own default.
 YIELD_NICE = 10
+# The kernel takes one autogroup change per 0.1 s from the whole machine, so a server whose first try lost that slot (to
+# another model provisioned at the same time, the pool's engine or any other program) tries again this many times, once
+# each half second while it runs.
+GROUP_TRIES = 20
 ALIAS_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789.-_")
 
 
@@ -339,7 +343,7 @@ class Served:
             try:
                 self.proc = self.popen(yielding(self.argv()), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                        stderr=subprocess.DEVNULL, start_new_session=True)
-                yield_group(self.proc.pid)
+                grouped, tries = yield_group(self.proc.pid), 0
             except OSError as e:
                 self.problem = "llama-server did not start: %s" % e
                 self.stopping.wait(backoff)
@@ -350,6 +354,10 @@ class Served:
                     self.ready, self.problem = True, None
                     self.log("serving %s on 127.0.0.1:%d" % (self.spec["alias"], self.port))
                 self.stopping.wait(0.5)
+                if not grouped and tries < GROUP_TRIES and not self.stopping.is_set() and self.proc.poll() is None:
+                    # Another start took the kernel's 0.1 s autogroup slot: without this the server keeps the person's
+                    # group priority until it restarts, while its own nice says 10. (Still unreaped: the pid is its own.)
+                    grouped, tries = yield_group(self.proc.pid), tries + 1
             self.ready = False
             if self.stopping.is_set():
                 break

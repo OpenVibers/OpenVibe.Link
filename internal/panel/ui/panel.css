@@ -34,6 +34,7 @@ button, input { font: inherit; color: inherit; }
 .lk[data-state="paused"] .lk-ring::after { content: ""; position: absolute; left: 50%; top: 8px; bottom: 8px; width: 3px; margin-left: -1.5px; border-radius: 2px; background: var(--muted); transform: rotate(45deg); }
 .lk[data-needs="1"] .lk-ring-dot { display: block; }
 .lk-who { min-width: 0; }
+[data-lk-voice] { overflow-wrap: anywhere; }
 .lk-who h1 { margin: 0; font-size: 16px; font-weight: 800; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lk-who p { margin: 1px 0 0; color: var(--text-2); font-size: 13px; }
 .lk-pause { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 14px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface-2); cursor: pointer; font-weight: 700; }
@@ -88,6 +89,7 @@ button, input { font: inherit; color: inherit; }
 a.lk-btn { display: inline-flex; align-items: center; text-decoration: none; color: inherit; }
 a.lk-btn.is-primary { color: var(--on-accent); }
 .lk-btn.is-stop { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); }
+@media (pointer: coarse) { .lk-run .lk-btn { min-height: 44px; } }
 
 /* Capabilities: a switch each, and who may use it in one line. */
 .lk-caps { display: grid; gap: 2px; }
@@ -156,6 +158,9 @@ a.lk-btn.is-primary { color: var(--on-accent); }
 .lk-activity li { display: grid; grid-template-columns: 74px minmax(0, 1fr); gap: 10px; padding: 7px 0; border-top: 1px solid var(--line); font-size: 13px; }
 .lk-activity li:first-child { border-top: 0; }
 .lk-activity time { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.lk-activity span { overflow-wrap: anywhere; }
+.lk-activity .lk-act-links { grid-column: 2; display: flex; flex-wrap: wrap; gap: 8px; }
+@media (pointer: coarse) { .lk-activity .lk-btn { min-height: 44px; } }
 
 .lk-foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; color: var(--muted); font-size: 13px; }
 

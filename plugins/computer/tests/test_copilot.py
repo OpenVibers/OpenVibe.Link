@@ -437,7 +437,13 @@ class BrowserCopilotTest(unittest.TestCase):
         self.rt.dispatch({"op": "approval", "id": cid, "approved": False, "edit": {"text": "dogs"}})
         r = reply(self.out, cid)
         self.assertEqual(r["data"], {"done": True, "selector": "#q", "chars": 4, "edited": True,
-                                     "receipt": {"outcome": "input_sent"},
+                                     "receipt": {"outcome": "input_sent",
+                                                 "method": {"rung": 3, "id": "exact_browser", "name": "Exact browser route",
+                                                            "pointer": False, "focus": False, "clipboard": False,
+                                                            "visible": False, "needs_screen": False}},
+                                     "method": {"rung": 3, "id": "exact_browser", "name": "Exact browser route",
+                                                "pointer": False, "focus": False, "clipboard": False,
+                                                "visible": False, "needs_screen": False},
                                      "outline": "not drawn: a browser step is proposed in words: its page is not outlined"})
         self.assertEqual(self.made[0].calls, [("fill", "#q", "dogs")])
 
