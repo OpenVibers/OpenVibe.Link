@@ -68,25 +68,6 @@ class FakeProc:
     kill = terminate
 
 
-class Watched:
-    """A lock that says when a second caller waits for it (the stop, behind a start that holds it)."""
-
-    def __init__(self, owner):
-        self.lock, self.calls = owner.mu, 0
-        self.waiting = threading.Event()
-        owner.mu = self
-
-    def __enter__(self):
-        self.calls += 1
-        if self.calls >= 2:
-            self.waiting.set()
-        self.lock.acquire()
-        return self
-
-    def __exit__(self, *exc):
-        self.lock.release()
-
-
 class DeskModuleTest(unittest.TestCase):
     def make(self, have=("Xvfb", "dbus-daemon", "metacity"), displays=range(90, 100), bus_address=None, break_wm=False,
              **kw):
@@ -294,49 +275,153 @@ class DeskModuleTest(unittest.TestCase):
             self.assertEqual(len(self.started), 3, missing)
             desk.stop()
 
-    def stop_during_registry_wait(self, through_desks):
-        """A desk starting with a registry that never answers, and a stop sent while it waits: the registry is asked
-        once, the stop comes in (and waits for the lock the start holds), then the registry still says no. The fake
-        clock moves only when the desk sleeps. With through_desks the start and the stop are the plugin's own:
-        Desks.start and Desks.stop_all (the kill switch). Answers (the desk's start status, how often the registry
-        was asked, the fake seconds the start waited, the stop's answer)."""
+    def during_registry_wait(self, desk, then, start):
+        """Start a desk whose registry never answers and, while the start asks it the first time, run then() on
+        another thread (the plugin's main thread, which dispatches stop and heartbeat and sends telemetry). The fake
+        clock moves only when the desk sleeps. Answers (whether then() answered while the start still waited, what it
+        answered, how often the registry was asked, the fake seconds the start waited, the start's answer or Fault)."""
         now = [0.0]
-        desk = self.make(have=self.A11Y_TOOLS, accessibility=True, clock=lambda: now[0])
+        desk.clock = lambda: now[0]
         desk.sleep = lambda s: now.__setitem__(0, now[0] + s)
-        desks = Desks(lambda: desk, private=desk)
-        owner = desks if through_desks else desk
-        start = (lambda: desks.start("private")) if through_desks else desk.start
-        stop = desks.stop_all if through_desks else desk.stop
-        stopping = Watched(owner)
-        asked, got, stopped = [], [], []
-        stopper = threading.Thread(target=lambda: stopped.append(stop()), daemon=True)
+        asked, got, done, in_time = [], [], [], []
+        main = threading.Thread(target=lambda: done.append(then()), daemon=True)
 
         def run(argv, **kw):
             asked.append(now[0])
             if len(asked) == 1:
-                stopper.start()
-                self.assertTrue(stopping.waiting.wait(10), "the stop never came to the lock")
+                main.start()
+                main.join(5)   # never longer: a main thread stuck behind the start fails the test, not hangs it
+                in_time.append(not main.is_alive())
             return subprocess.CompletedProcess(argv, 0, "   boolean false\n", "")
         desk.run = run
-        starter = threading.Thread(target=lambda: got.append(start()))
+
+        def go():
+            try:
+                got.append(start())
+            except Fault as error:
+                got.append(error)
+        starter = threading.Thread(target=go)
         starter.start()
         starter.join(30)
-        self.assertFalse(starter.is_alive())
-        self.assertEqual(len(got), 1, "the start answered")
-        stopper.join(30)
-        self.assertEqual(len(stopped), 1, "the stop answered")
-        self.assertFalse(desk.running(), "and the desk it stopped is gone")
-        return got[0], len(asked), now[0], stopped
+        main.join(30)
+        self.assertFalse(starter.is_alive() or main.is_alive())
+        return in_time == [True], done[0], len(asked), now[0], got[0]
 
-    def test_a_stop_ends_the_wait_for_a_registry_at_once(self):
-        # A stop must not wait out START_TIMEOUT_S (8 s) for a registry that does not answer: before, the start kept
-        # asking it for 8 s while the stop waited for the desk's lock.
-        for through_desks in (False, True):   # the desk's own stop, and the kill switch (Desks.stop_all)
-            st, asked, waited, stopped = self.stop_during_registry_wait(through_desks)
-            self.assertFalse(st["accessibility"], "a halted wait is a desk without accessibility")
-            self.assertEqual(asked, 1, "no question to the registry after the stop came in (%s)" % through_desks)
+    def test_the_main_thread_never_waits_for_a_registry(self):
+        # DESK-02 review: the start held the desk's lock and the desks' own through the registry wait (up to 8 s), and
+        # telemetry (running_names), a status, a list and the kill switch wait for those on the main thread, which
+        # also dispatches stop and heartbeat: desk programs kept running after the owner pressed stop.
+        for through_desks in (False, True):
+            desk = self.make(have=self.A11Y_TOOLS, accessibility=True)
+            desks = Desks(lambda: desk, private=desk)
+            if through_desks:   # the plugin's own path: what poll and the kill switch call, while Desks.start runs
+                def then():
+                    seen = (desks.running_names(), desks.used(), desks.status("private"), desks.list()["desks"])
+                    with self.assertRaises(Fault) as e:
+                        desks.env("private")
+                    return seen, e.exception.code, desks.stop_all()
+                start = lambda: desks.start("private")  # noqa: E731
+            else:
+                then, start = desk.stop, desk.start
+            in_time, seen, asked, waited, st = self.during_registry_wait(desk, then, start)
+            self.assertTrue(in_time, "the main thread answered while the start waited for its registry (%s)" % through_desks)
+            if through_desks:
+                (names, used, status, listed), env_code, stopped = seen
+                self.assertEqual((names, listed), ([], []), "a desk still starting is no running desk to telemetry")
+                self.assertEqual(used, 2, "but it counts against max_desks")
+                self.assertEqual(status, {"running": False, "starting": True, "desk": "private", "kind": "desktop"})
+                self.assertEqual(env_code, "not_ready", "nothing is started on a desk without its window manager")
+                self.assertEqual(stopped, ["private"], "the kill switch stopped it")
+            else:
+                self.assertTrue(seen["stopped"])
+            self.assertIsInstance(st, Fault, "a desk stopped as it started is no started desk")
+            self.assertEqual(st.code, "not_ready")
+            self.assertIn("stopped", st.message)
+            self.assertEqual(asked, 1, "no question to the registry after the stop")
             self.assertLess(waited, 1.0)
-            self.assertTrue(all(p.code is not None for p in self.started[2:4]), "its bus and registry were ended")
+            self.assertFalse(desk.running())
+            self.assertEqual(desk.procs, [])
+            self.assertTrue(all(p.code is not None for p in self.started), "Xvfb, both buses and the registry ended")
+            self.assertEqual([os.path.basename(p.argv[0]) for p in self.started],
+                             ["Xvfb", "dbus-daemon", "dbus-daemon", "at-spi2-registryd"], "no window manager after it")
+            self.assertTrue(desk.start()["running"], "the desk starts again after it")
+            desk.stop()
+
+    def test_the_plugins_stop_and_telemetry_run_while_a_registry_does_not_answer(self):
+        # The same through the plugin and its runtime: a desk start command at trusted (its own thread), and on the
+        # main thread the telemetry poll and the owner's stop while its registry does not answer.
+        desk = self.make(have=self.A11Y_TOOLS, accessibility=True)
+
+        def popen(argv, **kw):
+            p = FakeProc(argv, kw)
+            p.returncode = 0
+            p.communicate = lambda timeout=None: (b"", b"")
+            return p
+        plugin = Computer(env={"DISPLAY": ":0"}, platform="linux", desk=desk, desk_factory=lambda: desk, popen=popen,
+                          which=lambda n: "/usr/bin/" + n, screen_size=lambda tool: (2000, 1000))
+        out = Out()
+        rt = Runtime(plugin, infile=io.StringIO(""), outfile=out)
+        rt.dispatch({"op": "hello", "config": {"level": "trusted", "roots": [tempfile.gettempdir()], "notify": False}})
+
+        def then():
+            sensors = plugin.poll()["sensors"]
+            rt.dispatch({"op": "stop", "cause": "local_stop"})
+            return sensors
+
+        def start():
+            rt.dispatch({"op": "command", "id": "s1", "kind": "desk", "value": {"action": "start"}, "deadline_ms": 30000})
+            return reply(out, "s1")
+        in_time, sensors, asked, waited, answer = self.during_registry_wait(desk, then, start)
+        self.assertTrue(in_time, "telemetry and the stop ran while the start waited for its registry")
+        self.assertEqual(sensors["computer_desks"], 0)
+        self.assertEqual(answer["op"], "nack", answer)
+        self.assertEqual(asked, 1)
+        self.assertLess(waited, 1.0)
+        self.assertFalse(desk.running())
+        self.assertTrue(all(p.code is not None for p in self.started), "Xvfb, both buses and the registry ended")
+
+    def test_a_kill_switch_while_a_desk_starts_leaves_no_desk(self):
+        # The kill switch may look at the desks before a start that began earlier has a running desk: that start then
+        # ends what it started and says so, rather than hand out a desk after the stop.
+        desk = self.make()
+        desks = Desks(lambda: desk, private=desk)
+        real, stops = desk.start, []
+
+        def start(*a):
+            # The kill switch, on the main thread, while the desk comes up (joined at most 5 s: one stuck behind the
+            # start fails the test, never hangs it).
+            t = threading.Thread(target=lambda: stops.append(desks.stop_all()), daemon=True)
+            t.start()
+            t.join(5)
+            stops.append(not t.is_alive())
+            return real(*a)
+        desk.start = start
+        with self.assertRaises(Fault) as e:
+            desks.start("private")
+        self.assertEqual(stops, [[], True], "the kill switch answered while the desk came up")
+        self.assertIn("stopped on the machine", e.exception.message)
+        self.assertFalse(desk.running())
+        self.assertEqual(desks.status("private")["running"], False)
+
+    def test_an_accessibility_bus_that_cannot_spawn_keeps_the_desk(self):
+        # DESK-02 review: the second dbus-daemon's OSError escaped before the handler, and the start then tore down
+        # Xvfb and the desk's working session bus: the owner lost the whole desk for an optional bridge.
+        desk = self.make(have=self.A11Y_TOOLS, run=self.registry(), accessibility=True)
+        real = desk.popen
+
+        def popen(argv, **kw):
+            if any(a.startswith("--address=") and a.split(",")[0].rstrip("/").endswith("/a11y") for a in argv):
+                raise OSError("fixture: no second dbus-daemon")
+            return real(argv, **kw)
+        desk.popen = popen
+        st = desk.start()
+        self.assertEqual((st["running"], st["accessibility"]), (True, False), st)
+        self.assertEqual([name for name, _ in desk.procs], ["Xvfb", "dbus-daemon", "metacity"])
+        self.assertTrue(all(p.code is None for p in self.started), "Xvfb, its bus and its window manager still run")
+        env = desk.env()
+        self.assertEqual(env["NO_AT_BRIDGE"], "1")
+        self.assertNotIn("AT_SPI_BUS_ADDRESS", env)
+        self.assertEqual(self.asked, [], "no registry was asked for on a bus that never started")
 
     @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("dbus-daemon") and shutil.which("dbus-send"),
                          "needs the Linux D-Bus test tools (not a host display)")

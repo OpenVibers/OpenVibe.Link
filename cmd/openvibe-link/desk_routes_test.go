@@ -270,6 +270,10 @@ func TestDeskCheckAConfigThePluginRefusesOffersNothing(t *testing.T) {
 		`{"level": "ask", "browser_profile": ["a"]}`,
 		`{"level": "ask", "desk_isolation": "sandbox"}`,
 		`{"level": "trusted", "desk_isolation": "sandbox", "copilot": true}`,
+		`{"level": "ask", "desk_accessibility": "true"}`,
+		`{"level": "ask", "desk_accessibility": 1}`,
+		`{"level": "ask", "desk_accessibility": false, "desk_pids": "1"}`,
+		`{"level": "trusted", "desk_isolation": "sandbox", "desk_accessibility": true}`,
 	}
 	for _, c := range refused {
 		home := t.TempDir()
@@ -291,6 +295,7 @@ func TestDeskCheckAConfigThePluginRefusesOffersNothing(t *testing.T) {
 		`{"level": "ask", "browser_headless_shell": "/opt/shell", "desk_dir": "", "roots": null}`: "private",
 		`{"level": "ask", "desk_stream_allow_sites": null, "desk_stream_detectors": null}`:        "private",
 		`{"level": "ask", "desk_shared_kinds": null, "copilot": null, "browser_profile": 0}`:      "private",
+		`{"level": "ask", "desk_accessibility": true}`:                                            "private",
 	}
 	for c, first := range accepted {
 		home := t.TempDir()

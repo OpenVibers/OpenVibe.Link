@@ -669,9 +669,11 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   second bus of its own (`a11y` in its runtime folder) and `at-spi2-registryd` on it. The desk's programs
   get that bus as `AT_SPI_BUS_ADDRESS`, so a GTK app there publishes its windows' roles, names and boxes. They are
   published on the desk's bus only, never on the owner's. The desk's `status` says `"accessibility": true` only once
-  the registry answers on that bus. A registry that is missing, does not start or does not answer within 8 s gives a
-  desk without it (`false`), and stopping the desk ends both. `describe` says `desk.accessibility`: `at-spi` or
-  `unavailable` (no `at-spi2-registryd`, `dbus-daemon` or `dbus-send`). A desk host for other people refuses the
+  the registry answers on that bus. A registry (or its bus) that is missing, does not start or does not answer within
+  8 s gives a desk without it (`false`), and stopping the desk ends both. That wait holds no lock: telemetry, a
+  status and the kill switch never wait for it, a stop meanwhile ends the desk at once and its start answers that it
+  was stopped. A desk still starting is `"starting": true` in its status, and no running desk to telemetry or a list.
+  `describe` says `desk.accessibility`: `at-spi` or `unavailable` (no `at-spi2-registryd`, `dbus-daemon` or `dbus-send`). A desk host for other people refuses the
   switch: a lent desktop runs no AT-SPI. Tested on a real Xvfb desk with a GTK window (role `frame`, its exact box
   and its button):
   `OPENVIBE_EXPECT_ATSPI=1 python3 plugins/computer/tests/test_desk_accessibility.py -v`.

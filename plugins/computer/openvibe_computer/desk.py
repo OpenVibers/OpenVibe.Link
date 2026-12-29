@@ -351,9 +351,9 @@ class PrivateDesk:
         self.wm = None
         self.runtime = None
         self.a11y = None         # the desk's own AT-SPI bus address, once its registry answers there
-        # Set by a stop before it waits for the desk's lock: a start waiting for its registry gives up at once, so the
-        # kill switch never waits out START_TIMEOUT_S for an accessibility registry that does not answer.
-        self.halted = threading.Event()
+        # The run whose start waits for its registry, without the lock (a token, else None). A stop ends that run at
+        # once; the start then finds it gone and answers that the desk was stopped.
+        self.starting = None
 
     # ---- what this machine has -------------------------------------------------------------------------------------
     def available(self):
@@ -387,6 +387,8 @@ class PrivateDesk:
 
     def start(self, width=1280, height=800):
         with self.mu:
+            if self.starting is not None:
+                raise Fault("not_ready", "the private desk is still starting: ask again once its start answers")
             if self._running():
                 return self._status_locked()
             self._end_locked()
@@ -406,31 +408,54 @@ class PrivateDesk:
                 self.display, self.width, self.height, self.since = n, width, height, self.clock()
                 self.bus = self._start_bus()
                 wanted = self.accessibility() if callable(self.accessibility) else self.accessibility
-                if wanted is True and self.bus:
-                    self.a11y = self._start_a11y()
-                self.wm = self.window_manager()
-                if self.wm:
-                    wm = self.popen([self.wm], env=self._env_locked(), stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-                    self.procs.append((self.wm, wm))
-                    # The desk is handed out once its window manager takes windows: an app started on it at once must
-                    # not be lost. One that never says so (or ends) costs WM_READY_S, never the start.
-                    self._wait_for(lambda: wm.poll() is not None or self.wm_ready(n), WM_READY_S)
-                return self._status_locked()
+                pending = self._spawn_a11y() if wanted is True and self.bus else None
+                if pending is None:
+                    return self._finish_start_locked()
+                run = self.starting = object()
+            except BaseException:
+                self._end_locked()
+                raise
+        # The registry is waited for without the desk's lock (DESK-02): telemetry, a status and the kill switch run on
+        # the plugin's main thread, and they never wait out START_TIMEOUT_S behind a registry that does not answer. A
+        # stop meanwhile ends this run (and the registry with it); the start then answers that it was stopped.
+        address, proc, before, env = pending
+        try:
+            ready = self._registry_ready(run, address, proc, env)
+        except BaseException:
+            with self.mu:
+                if self.starting is run:
+                    self._end_locked()
+            raise
+        with self.mu:
+            if self.starting is not run:
+                raise Fault("not_ready", "the private desk was stopped as it started")
+            self.starting = None
+            try:
+                if ready:
+                    self.a11y = address
+                else:   # a desk without accessibility, never a failed desk: its bus and registry end here
+                    self._end_procs_locked(before)
+                return self._finish_start_locked()
             except BaseException:
                 self._end_locked()
                 raise
 
-    def halt(self):
-        """Ask a start in progress to give up its wait for the registry; the stop that follows ends the desk."""
-        self.halted.set()
+    def _finish_start_locked(self):
+        n = self.display
+        self.wm = self.window_manager()
+        if self.wm:
+            wm = self.popen([self.wm], env=self._env_locked(), stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            self.procs.append((self.wm, wm))
+            # The desk is handed out once its window manager takes windows: an app started on it at once must
+            # not be lost. One that never says so (or ends) costs WM_READY_S, never the start.
+            self._wait_for(lambda: wm.poll() is not None or self.wm_ready(n), WM_READY_S)
+        return self._status_locked()
 
     def stop(self):
-        self.halt()
         with self.mu:
             was = self._running()
             left = self._end_locked()
-            self.halted.clear()
             return dict({"running": False, "stopped": was}, **({"left": left} if left else {}))
 
     def env(self):
@@ -438,6 +463,8 @@ class PrivateDesk:
         with self.mu:
             if not self._running():
                 raise Fault("not_ready", "start the private desk first (desk start)")
+            if self.starting is not None:   # no window manager and no accessibility yet: an app now could be lost
+                raise Fault("not_ready", "the private desk is still starting: ask again once its start answers")
             return self._env_locked()
 
     # ---- internals ------------------------------------------------------------------------------------------------
@@ -489,36 +516,44 @@ class PrivateDesk:
         self.procs.pop()
         return None
 
-    def _start_a11y(self):
-        """AT-SPI on a second bus of the desk's own: its registry, started and ended by handle. The address once the
-        registry owns its name there, else None with what it started ended (a desk without it says so in status)."""
+    def _spawn_a11y(self):
+        """AT-SPI on a second bus of the desk's own: its registry, started and ended by handle. (address, registry,
+        where its processes begin in procs, the env to ask it in), or None with what it started ended: a bus or a
+        registry that cannot start (or a missing one) is a desk without accessibility, never a failed desk."""
         registryd = self.registryd()
         if not registryd:
             return None
         before = len(self.procs)
-        address = self._start_bus("a11y")
         try:
+            address = self._start_bus("a11y")
             if address:
                 env = dict(self._env_locked(), AT_SPI_BUS_ADDRESS=address)
                 proc = self.popen([registryd], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                   stderr=subprocess.DEVNULL, start_new_session=True)
                 self.procs.append(("at-spi2-registryd", proc))
-                if (self._wait_for(lambda: self.halted.is_set() or proc.poll() is not None or self._has_registry(address))
-                        and not self.halted.is_set() and proc.poll() is None):
-                    return address
+                return address, proc, before, self._env_locked()
         except OSError:
-            pass   # a registry that cannot start is a desk without accessibility, never a failed desk
+            pass
+        self._end_procs_locked(before)
+        return None
+
+    def _registry_ready(self, run, address, proc, env):
+        """Whether the registry of this run owns its name, asked until START_TIMEOUT_S without the desk's lock. A stop
+        (the run is gone) or a registry that ended is no at once."""
+        gone = lambda: self.starting is not run or proc.poll() is not None  # noqa: E731
+        return self._wait_for(lambda: gone() or self._has_registry(address, env)) and not gone()
+
+    def _end_procs_locked(self, before):
         for _, proc in reversed(self.procs[before:]):
             self._kill(proc)
         del self.procs[before:]
-        return None
 
-    def _has_registry(self, address):
+    def _has_registry(self, address, env):
         """Whether the registry owns its name on that bus. A failed or unclear answer is no."""
         try:
             got = self.run([self.which("dbus-send"), "--bus=" + address, "--print-reply", "--dest=org.freedesktop.DBus",
                             "/org/freedesktop/DBus", "org.freedesktop.DBus.NameHasOwner", "string:" + REGISTRY_NAME],
-                           env=self._env_locked(), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                            timeout=2)
         except (OSError, subprocess.SubprocessError):
             return False
@@ -528,7 +563,7 @@ class PrivateDesk:
         for _, proc in reversed(self.procs):
             self._kill(proc)
         self.procs = []
-        self.display = self.width = self.height = self.since = self.bus = self.wm = self.a11y = None
+        self.display = self.width = self.height = self.since = self.bus = self.wm = self.a11y = self.starting = None
         if self.runtime:
             runtime, self.runtime = self.runtime, None
             return runtime.cleanup()
@@ -648,7 +683,10 @@ class Desks:
     Two desks never share a display, a bus, a browser profile or a temp folder, so two agents working at once cannot
     see or drive each other's screen. At most `max_desks` whole desks run at once (a browser desk counts as half);
     starting one more is refused, never queued.
-    Starts are serialized, so two desks starting together cannot pick the same display number.
+    Starts are serialized (start_mu), so two desks starting together cannot pick the same display number. A start
+    holds the collection's lock (mu) only to pick and count its desk, never while the desk comes up: telemetry, a
+    status and the kill switch take mu on the plugin's main thread, and a desk whose start waits (its registry, up to
+    START_TIMEOUT_S) must not hold them up.
     """
 
     def __init__(self, factory, private=None, max_desks=2, base_dir=None, browser_factory=None):
@@ -657,7 +695,11 @@ class Desks:
         self.max_desks = max_desks
         self.base_dir = base_dir
         self.mu = threading.Lock()
-        self.halting = threading.Event()   # a stop_all under way: a desk starting now gives up its registry wait
+        self.start_mu = threading.Lock()
+        self.stops = 0   # how many stop_all ran: a desk whose start began before one is stopped when its start ends
+        # Desks whose start has not answered yet (name -> desk). The main thread never calls into one (its lock may be
+        # held, its fields half set): it is no running desk to telemetry, a status or a list, and it has no env yet.
+        self.starting = {}
         self.desks = {}
         self.tmpdirs = {}   # desk name -> its own temp folder (short: under the system's temp folder)
         # Warm browsers kept ready on a desk host (warm.py): each counts as a browser desk, and they give way at once to
@@ -697,7 +739,7 @@ class Desks:
 
     def running_names(self):
         with self.mu:
-            return [n for n, d in self.desks.items() if d.running()]
+            return [n for n, d in self.desks.items() if n not in self.starting and d.running()]
 
     def start(self, name, width=1280, height=800, kind="desktop"):
         self.check(name)
@@ -705,31 +747,44 @@ class Desks:
             raise Fault("bad_value", "kind is desktop or browser")
         if name == "private" and kind != "desktop":
             raise Fault("bad_value", "private is a whole desk: name a browser desk desk-<name>")
-        with self.mu:
-            d = self.desks.get(name)
-            if d is not None and d.running() and kind_of(d) != kind:
-                raise Fault("not_ready", "desk %s already runs as a %s desk: stop it first" % (name, kind_of(d)))
-            if d is None or kind_of(d) != kind:
-                d = self.desks[name] = self.factory() if kind == "desktop" else self.browser_factory()
-            if self.halting.is_set():
-                getattr(d, "halt", lambda: None)()
-            if not d.running():
-                busy = sorted((n, kind_of(other)) for n, other in self.desks.items() if n != name and other.running())
-                need = sum(DESK_COST[k] for _, k in busy) + DESK_COST[kind]
-                spare = self.spare.cost() if self.spare else 0
-                if spare and need + spare > 2 * self.max_desks:
-                    self.spare.give_way(need + spare - 2 * self.max_desks)
-                    spare = self.spare.cost()
-                if need + spare > 2 * self.max_desks:
-                    raise Fault("not_ready", "this machine already runs %s, its limit (max_desks %d; a browser desk counts "
-                                "as half): stop one first" % (", ".join("%s (%s)" % b for b in busy), self.max_desks))
-            st = d.start(width, height)
+        with self.start_mu:
+            with self.mu:
+                d, stops = self._pick(name, kind), self.stops
+                self.starting[name] = d
+            try:
+                st = d.start(width, height)
+            finally:
+                with self.mu:
+                    self.starting.pop(name, None)
+                    stopped = self.stops != stops
+            if stopped:   # the kill switch ran while it came up, and may have looked before this desk ran: end it
+                d.stop()
+                raise Fault("not_ready", "desk %s was stopped on the machine as it started" % name)
         return dict(st, desk=name, kind=kind_of(d))
+
+    def _pick(self, name, kind):
+        """The desk a start of that name and kind uses, made when needed and counted against max_desks. Under mu."""
+        d = self.desks.get(name)
+        if d is not None and d.running() and kind_of(d) != kind:
+            raise Fault("not_ready", "desk %s already runs as a %s desk: stop it first" % (name, kind_of(d)))
+        if d is None or kind_of(d) != kind:
+            d = self.desks[name] = self.factory() if kind == "desktop" else self.browser_factory()
+        if not d.running():
+            busy = sorted((n, kind_of(other)) for n, other in self.desks.items() if n != name and other.running())
+            need = sum(DESK_COST[k] for _, k in busy) + DESK_COST[kind]
+            spare = self.spare.cost() if self.spare else 0
+            if spare and need + spare > 2 * self.max_desks:
+                self.spare.give_way(need + spare - 2 * self.max_desks)
+                spare = self.spare.cost()
+            if need + spare > 2 * self.max_desks:
+                raise Fault("not_ready", "this machine already runs %s, its limit (max_desks %d; a browser desk counts "
+                            "as half): stop one first" % (", ".join("%s (%s)" % b for b in busy), self.max_desks))
+        return d
 
     def used(self):
         """What the running desks take of 2 * max_desks (a whole desk 2, a browser desk 1)."""
         with self.mu:
-            return sum(DESK_COST[kind_of(d)] for d in self.desks.values() if d.running())
+            return sum(DESK_COST[kind_of(d)] for n, d in self.desks.items() if n in self.starting or d.running())
 
     def stop(self, name):
         self.check(name)
@@ -742,20 +797,15 @@ class Desks:
         return dict(out, left=left) if left else out
 
     def stop_all(self):
-        # The kill switch: a desk that is starting holds self.mu while it waits for its registry. Tell every desk first,
-        # without the lock, so that wait ends now (a desk added after this look sees halting in start).
-        self.halting.set()
-        try:
-            for d in list(self.desks.values()):
-                getattr(d, "halt", lambda: None)()
-            with self.mu:
-                desks = list(self.desks.items())
-            stopped = [n for n, d in desks if d.stop().get("stopped")]
-            for n, _ in desks:
-                self._drop_tmp(n)
-            return stopped
-        finally:
-            self.halting.clear()
+        # The kill switch. A desk whose start waits for its registry holds no lock meanwhile: its stop ends it now. One
+        # whose start began before this look and ends after it is stopped by that start (stops).
+        with self.mu:
+            self.stops += 1
+            desks = list(self.desks.items())
+        stopped = [n for n, d in desks if d.stop().get("stopped")]
+        for n, _ in desks:
+            self._drop_tmp(n)
+        return stopped
 
     def status(self, name):
         self.check(name)
@@ -763,11 +813,17 @@ class Desks:
             d = self.desks.get(name)
         if d is None:
             return {"running": False, "available": self.available(), "desk": name}
+        if self._starting(name, d):
+            return {"running": False, "starting": True, "desk": name, "kind": kind_of(d)}
         return dict(d.status(), desk=name, kind=kind_of(d))
+
+    def _starting(self, name, d):
+        with self.mu:
+            return self.starting.get(name) is d
 
     def list(self):
         with self.mu:
-            desks = sorted(self.desks.items())
+            desks = sorted((n, d) for n, d in self.desks.items() if n not in self.starting)
         running = [dict(d.status(), desk=n, kind=kind_of(d)) for n, d in desks if d.running()]
         return {"desks": running, "max_desks": self.max_desks, "available": self.available()}
 
@@ -778,6 +834,8 @@ class Desks:
             d = self.desks.get(name)
         if d is None:
             raise Fault("not_ready", "start the desk first (desk start, desk %s)" % name)
+        if self._starting(name, d):
+            raise Fault("not_ready", "desk %s is still starting: send it again once its start answers" % name)
         env = d.env()
         # A temp folder of the desk's own, made once per run of the desk (0700) and removed when it stops. It sits in
         # the system's temp folder, not under desk_dir: Chrome puts its SingletonSocket in TMPDIR, and a Unix socket's
