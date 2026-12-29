@@ -144,6 +144,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import threading
 import weakref
 import time
@@ -449,6 +450,122 @@ SHELL_STDIN_SHOWN_MAX = 200
 SHELL_TOO_LONG = "the shell line is too long to show in full for approval, so it will not run unshown"
 SHELL_STDIN_TOO_LONG = "the shell's stdin is too long to show in full for approval, so it will not run unshown"
 SHELL_ENCODED_ARGS = "PowerShell's encoded argument list cannot be shown for approval, so it will not run unshown"
+SHELL_POWERSHELL_UNSURE = ("PowerShell's hosts read this argument list differently, so what it decodes cannot be "
+                           "shown for approval and it will not run unshown")
+SHELL_POWERSHELL_UNKNOWN = ("an unknown PowerShell switch comes before an encoded command, so whether PowerShell decodes "
+                            "it cannot be shown for approval and it will not run unshown")
+# PowerShell's host switches as (name, shortest prefix it accepts, kind), in the order its command-line parser
+# (pwsh 7's CommandLineParameterParser) tries them. "value" takes the next argument; "stop" ends the host's switches
+# (-Command takes the rest as its script, -Version runs nothing); "file" takes a script path, the rest being that
+# script's own arguments; "encoded" and "encodedargs" take one base64 argument and parsing goes on.
+PWSH_SWITCHES = (
+    ("version", "v", "stop"), ("help", "h", "flag"), ("?", "?", "flag"), ("login", "l", "flag"),
+    ("noexit", "noe", "flag"), ("noprofile", "nop", "flag"), ("nologo", "nol", "flag"),
+    ("noninteractive", "noni", "flag"), ("socketservermode", "so", "flag"), ("v2socketservermode", "v2so", "flag"),
+    ("servermode", "s", "flag"), ("namedpipeservermode", "nam", "flag"), ("sshservermode", "sshs", "flag"),
+    ("noprofileloadtime", "noprofileloadtime", "flag"), ("interactive", "i", "flag"),
+    ("configurationfile", "configurationfile", "value"), ("configurationname", "config", "value"),
+    ("custompipename", "cus", "value"), ("commandwithargs", "commandwithargs", "stop"), ("cwa", "cwa", "stop"),
+    ("command", "c", "stop"), ("windowstyle", "w", "value"), ("file", "f", "file"),
+    ("outputformat", "o", "value"), ("of", "o", "value"), ("inputformat", "inp", "value"), ("if", "if", "value"),
+    ("executionpolicy", "ex", "value"), ("ep", "ep", "value"), ("encodedcommand", "e", "encoded"),
+    ("ec", "e", "encoded"), ("encodedarguments", "encodeda", "encodedargs"), ("ea", "ea", "encodedargs"),
+    ("settingsfile", "settings", "value"), ("sta", "sta", "flag"), ("mta", "mta", "flag"),
+    ("workingdirectory", "wo", "value"), ("wd", "wd", "value"),
+    ("removeworkingdirectorytrailingcharacter", "removeworkingdirectorytrailingcharacter", "flag"),
+    ("token", "to", "value"), ("utctimestamp", "utc", "value"),
+)
+# The older host's (Windows PowerShell's line, as first published in PowerShell 6.0): -i is -InputFormat and takes a
+# value, -st is -Sta, any dash after the first is dropped, and an unknown switch starts the command, not a file.
+LEGACY_POWERSHELL_SWITCHES = (
+    ("help", "h", "flag"), ("?", "?", "flag"), ("noexit", "noe", "flag"), ("importsystemmodules", "imp", "flag"),
+    ("noprofile", "nop", "flag"), ("nologo", "nol", "flag"), ("noninteractive", "noni", "flag"),
+    ("socketservermode", "so", "flag"), ("servermode", "s", "flag"), ("namedpipeservermode", "nam", "flag"),
+    ("sshservermode", "sshs", "flag"), ("configurationname", "config", "value"), ("command", "c", "stop"),
+    ("windowstyle", "w", "value"), ("file", "f", "file"), ("outputformat", "o", "value"), ("of", "o", "value"),
+    ("inputformat", "i", "value"), ("if", "i", "value"), ("executionpolicy", "ex", "value"), ("ep", "ep", "value"),
+    ("encodedcommand", "e", "encoded"), ("ec", "e", "encoded"), ("encodedarguments", "encodeda", "encodedargs"),
+    ("ea", "ea", "encodedargs"), ("sta", "s", "flag"), ("mta", "mta", "flag"),
+)
+# PowerShell reads a switch after a hyphen, an en dash, an em dash or a horizontal bar, and after a slash.
+POWERSHELL_DASHES = "-\u2013\u2014\u2015"
+
+
+def _dotnet_trim(value):
+    """value without the leading and trailing characters .NET's String.Trim drops (Char.IsWhiteSpace)."""
+    space = lambda ch: ch in "\t\n\x0b\x0c\r\x85" or unicodedata.category(ch) in ("Zs", "Zl", "Zp")
+    start, end = 0, len(value)
+    while start < end and space(value[start]):
+        start += 1
+    while end > start and space(value[end - 1]):
+        end -= 1
+    return value[start:end]
+
+
+def _looks_encoded(arg):
+    """Whether an argument could be read as -EncodedCommand or -EncodedArguments by any PowerShell spelling (loosely:
+    any case folding, any dashes): used only to refuse, never to decode."""
+    key = arg.strip()
+    for _ in range(2):
+        if key[:1] and key[0] in POWERSHELL_DASHES + "/":
+            key = key[1:]
+    key = key.casefold().replace("\u0131", "i")
+    return bool(key) and ("encodedcommand".startswith(key) or "encodedarguments".startswith(key) or key in ("ec", "ea"))
+
+
+def _powershell_host_args(args, switches, legacy):
+    """(index in args of the -EncodedCommand switch PowerShell decodes or None, refusal or None), reading args as
+    PowerShell's host does: switch by switch up to the script. Its first argument that is not a switch is the script
+    path (or command) and it and everything after it belong to the script, shown as written: `pwsh ./report.ps1 -e x`
+    passes `-e x` to report.ps1 and decodes nothing. After an encoded command the host goes on reading switches, so a
+    later -EncodedArguments is still found. A switch neither host knows ends the switches too; one that a later
+    encoded command could follow is refused, since a host that knew it might still decode that command."""
+    at = None
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        key = _dotnet_trim(arg)
+        if not key:
+            i += 1  # an empty argument is skipped
+            continue
+        first = key[0]
+        if first not in POWERSHELL_DASHES and first != "/":
+            return at, None  # the script path or the command: the rest is the script's
+        key = key[1:]
+        if key and key[0] in POWERSHELL_DASHES and (legacy or key[0] == first):
+            key = key[1:]
+        kind = None
+        if key.isascii():
+            low = key.lower()
+            kind = next((k for name, least, k in switches if len(low) >= len(least) and name.startswith(low)), None)
+        if kind is None:
+            if not legacy and arg == "-":
+                i += 1  # pwsh reads its commands from stdin and goes on reading switches
+                continue
+            if any(_looks_encoded(a) for a in args[i + 1:]):
+                return None, SHELL_POWERSHELL_UNKNOWN
+            return at, None
+        if kind == "flag":
+            i += 1
+        elif kind == "value":
+            i += 2
+        elif kind == "file":
+            if i + 1 < len(args) and args[i + 1] == "-":
+                i += 2  # -File - reads stdin, and the host goes on reading switches
+                continue
+            return at, None
+        elif kind == "stop" or (kind == "encoded" and at is not None):
+            return at, None  # -Command's script, or a second command PowerShell refuses to start
+        elif kind == "encoded":
+            if i + 1 >= len(args):
+                return None, None  # no value: PowerShell starts nothing
+            at = i
+            i += 2
+        else:
+            return at, SHELL_ENCODED_ARGS  # before or after an encoded command alike
+    return at, None
+
+
 # Programs whose argv is a shell line (or a script on stdin) whatever its switches: `bash -lc`, `sh -e -c`, `sh -s`.
 POSIX_SHELLS = ("sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish")
 # Stands in the shown argv for an -EncodedCommand payload; the decoded command follows it. shlex.quote never leaves
@@ -3239,28 +3356,21 @@ class Computer(Plugin):
         payload = decoded = None
         if prog in ("powershell", "pwsh"):
             name_of = "PowerShell"
-            for i, a in enumerate(args):
-                # PowerShell takes a switch after -, /, an en or em dash or a horizontal bar, and a second dash.
-                if not a or a[0] not in "-/\u2013\u2014\u2015":
-                    continue
-                name = a[1:]
-                if name and name[0] in "-\u2013\u2014\u2015":
-                    name = name[1:]
-                name = name.lower()
-                if name in ("e", "ec") or (len(name) >= 3 and "encodedcommand".startswith(name)):
-                    payload = i + 2
-                    raw = args[i + 1] if i + 1 < len(args) else ""
-                    try:
-                        # PowerShell's base64 reader skips whitespace; anything else unreadable is refused.
-                        decoded = base64.b64decode("".join(raw.split()), validate=True).decode("utf-16le")
-                    except Exception:
-                        raise Fault("bad_value", "the encoded PowerShell command could not be read to show it for approval")
-                    break
-                if name == "ea" or (len(name) >= 8 and "encodedarguments".startswith(name)):
-                    refuse = SHELL_ENCODED_ARGS
-                    break
-                if name in ("c", "f") or (len(name) >= 3 and ("command".startswith(name) or "file".startswith(name))):
-                    break  # the rest is the script (or the file and its arguments), shown as argv
+            # Read as PowerShell's host reads it (see _powershell_host_args): pwsh is the current host; `powershell` may
+            # be either, so it is read both ways, and where they differ about what is decoded the view cannot say what
+            # runs: an ask is refused (a level that does not ask runs it as main did).
+            at, refuse = _powershell_host_args(args, PWSH_SWITCHES, legacy=False)
+            if prog == "powershell":
+                legacy = _powershell_host_args(args, LEGACY_POWERSHELL_SWITCHES, legacy=True)
+                if at != legacy[0] or bool(refuse) != bool(legacy[1]):
+                    at, refuse = None, refuse or legacy[1] or SHELL_POWERSHELL_UNSURE
+            if at is not None:
+                payload = at + 2
+                try:
+                    # Convert.FromBase64String skips a space, tab, return or newline; anything else unreadable is refused.
+                    decoded = base64.b64decode(re.sub(r"[ \t\r\n]", "", args[at + 1]), validate=True).decode("utf-16le")
+                except Exception:
+                    raise Fault("bad_value", "the encoded PowerShell command could not be read to show it for approval")
         elif prog == "cmd":
             name_of = "cmd"
         elif prog in POSIX_SHELLS:

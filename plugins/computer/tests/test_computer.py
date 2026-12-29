@@ -489,6 +489,8 @@ class ComputerTest(unittest.TestCase):
             ((["bash", "-s"], "echo alpha"), (["bash", "-s"], "echo beta")),
             # A field's value never runs into the next field.
             ((["sh", "-c", "echo a; executable /bin/true"],), (["sh", "-c", "echo a"],)),
+            # After the script path every argument is the script's: its own -e is shown as written, never decoded.
+            ((["pwsh", "./report.ps1", "-e", "QQA="],), (["pwsh", "./report.ps1", "-e", "Q Q A ="],)),
         ]
         for one, other in pairs:
             a, b = summary(*one), summary(*other)
@@ -567,6 +569,80 @@ class ComputerTest(unittest.TestCase):
         missing = os.path.join(self.dir, "no-such-dir", "pwsh")
         r = reply(self.out, self.cmd("exec", {"argv": [missing], "stdin": "z" * 250}))
         self.assertNotIn("too long to show", r.get("message", ""), r)
+
+    def test_powershell_switches_after_the_script_path_are_the_scripts(self):
+        # pwsh reads its own switches only up to the script path; `-e` after it is report.ps1's argument, which
+        # PowerShell passes on as written. The view shows it as written (never a decoded command), two different
+        # values read differently, and a value that is not base64 is not refused. Only summaries are built here, and
+        # the trusted exec names a program that does not exist: nothing runs.
+        self.boot("ask")
+
+        def summary(argv, detached=False):
+            return self.plugin._exec_summary(argv, self.dir, None, "main", detached=detached)
+
+        for detached in (False, True):
+            one = summary(["pwsh", "./report.ps1", "-e", "QQA="], detached)
+            other = summary(["pwsh", "./report.ps1", "-e", "Q Q A ="], detached)
+            draft = summary(["pwsh", "./report.ps1", "-e", "draft"], detached)
+            self.assertNotEqual(one, other, "two different script arguments never read the same")
+            for shown, value in ((one, "QQA="), (other, "'Q Q A ='"), (draft, "draft")):
+                self.assertNotIn("<decoded-command>", shown, "a script's own -e is not decoded")
+                self.assertIn("./report.ps1 -e %s%s" % (value, " on " if detached else ";"), shown,
+                              "the script's arguments are shown as written")
+                self.assertTrue(shown.private)
+                self.assertFalse(shown.refuse, shown)
+        for argv in (["pwsh", "-NoProfile", "./report.ps1", "-e", "draft"],
+                     ["pwsh", "-File", "./report.ps1", "-EncodedCommand", "draft"],
+                     ["powershell", "-ExecutionPolicy", "Bypass", "-File", "C:\\report.ps1", "-ec", "draft"],
+                     ["pwsh", "-Command", "./report.ps1", "-e", "draft"]):
+            shown = summary(argv)
+            self.assertNotIn("<decoded-command>", shown, argv)
+            self.assertIn("draft", shown, argv)
+            self.assertFalse(shown.refuse, argv)
+        # Host switches before the script are still read: their -e is decoded, a value switch's value skipped.
+        enc = base64.b64encode("Get-Date".encode("utf-16le")).decode()
+        for argv in (["pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", "-e", enc],
+                     ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-e", enc],
+                     ["pwsh", "-WorkingDirectory", "./report.ps1", "-e", enc], ["pwsh", "", " -en ", enc]):
+            self.assertIn("<decoded-command> = Get-Date;", summary(argv), argv)
+        # Through the ask the script's arguments reach the approver as written.
+        cid = self.cmd("exec", {"argv": ["pwsh", "./report.ps1", "-e", "draft"]})
+        ev = self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
+        self.assertIn("./report.ps1 -e draft;", ev["summary"])
+        self.rt.dispatch({"op": "approval", "id": cid, "approved": False})
+        self.assertEqual(reply(self.out, cid)["fault_code"], "not_allowed")
+        # At trusted a script argument that is not base64 is not refused as an unreadable encoded command.
+        self.boot("trusted")
+        missing = os.path.join(self.dir, "no-such-dir", "pwsh")
+        r = reply(self.out, self.cmd("exec", {"argv": [missing, "./report.ps1", "-e", "draft"]}))
+        self.assertNotIn("could not be read", r.get("message", ""), r)
+
+    def test_encoded_arguments_after_an_encoded_command_are_refused_at_ask(self):
+        # PowerShell goes on reading its switches after -EncodedCommand, so an -EncodedArguments that follows it is
+        # an opaque argument list the owner cannot read: refused at the ask like one that comes first. Where PowerShell
+        # hosts would read the switches differently, or an unknown switch comes before an encoded command, the view
+        # cannot say what is decoded and the ask is refused too. Nothing runs: refused before any approval.
+        self.boot("ask")
+        enc = base64.b64encode("Get-Date".encode("utf-16le")).decode()
+
+        def summary(argv):
+            return self.plugin._exec_summary(argv, self.dir, None, "main")
+
+        for argv in (["pwsh", "-EncodedCommand", enc, "-EncodedArguments", "AAAA"],
+                     ["powershell", "-e", enc, "-NoProfile", "-ea", "AAAA"],
+                     ["pwsh", "-ea", "AAAA", "-e", enc],
+                     ["powershell", "-i", "Text", "-e", enc],        # -i: -Interactive in pwsh, -InputFormat before
+                     ["powershell", "-WorkingDirectory", "C:\\", "-e", enc],  # a switch only pwsh has
+                     ["powershell", "-Version", "2.0", "-e", enc],    # a switch neither reader knows
+                     ["pwsh", "-\u0131nputformat", "Text", "-e", enc]):  # a dotless i PowerShell folds to I
+            shown = summary(argv)
+            self.assertTrue(shown.refuse, "%r is refused at the ask" % argv)
+        shown = summary(["pwsh", "-EncodedCommand", enc, "-EncodedArguments", "AAAA"])
+        self.assertIn("<decoded-command> = Get-Date;", shown, "the command is still decoded")
+        cid = self.cmd("exec", {"argv": ["pwsh", "-EncodedCommand", enc, "-EncodedArguments", "AAAA"]})
+        r = reply(self.out, cid)
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), r)
+        self.assertIn("encoded argument list", r["message"])
 
     def test_shell_line_approval_is_private_and_stays_out_of_desktop_notices(self):
         self.boot("ask")

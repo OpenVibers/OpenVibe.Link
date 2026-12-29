@@ -69,7 +69,11 @@ menu and `openvibe-link approvals`. Every argument is shown, one quoted value ea
 are doubled so a newline (`\n`) never reads like a backslash and an n (`\\n`), and every other character is shown by its
 code (a no-break space as `\xa0`, a Cyrillic а as `\u0430`), so a lookalike never reads like a space or a letter; an
 `-EncodedCommand` (however it is spelled) is shown decoded in place of its base64, and stdin given to a shell is shown
-in full; an encoded argument list (`-EncodedArguments`) is refused at `ask`. In the tray's menu each line of the request
+in full; an encoded argument list (`-EncodedArguments`, before or after the command) is refused at `ask`. PowerShell's
+own switches are read as its host reads them, up to the script: in `pwsh ./report.ps1 -e draft` the `-e draft` is the
+script's and is shown as written, never decoded. Where that reading is not certain (a switch the host may not know
+before an encoded command, or `powershell`, which may be Windows PowerShell or pwsh, read differently by the two) the
+request is refused at `ask`. In the tray's menu each line of the request
 sits between two `│` marks, so a space where a line is cut stays visible, and underscores (Linux) and ampersands
 (Windows) show as themselves. Desktop notifications and the Link window's activity and running list say only that a
 shell line waits, with no **Approve** button. A shell line too long to show whole (over 400 characters, or stdin over
