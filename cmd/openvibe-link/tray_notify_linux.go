@@ -10,7 +10,6 @@ import (
 	"github.com/godbus/dbus/v5"
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/agent"
-	"github.com/OpenVibers/OpenVibe.Link/internal/safety"
 )
 
 // Desktop notifications over org.freedesktop.Notifications (every Linux desktop): a waiting request with Approve and
@@ -31,8 +30,10 @@ type dbusNotifier struct {
 	mu      sync.Mutex
 	byID    map[string]uint32 // approval id → notification id
 	byNote  map[uint32]string
-	owner   string // the notification server's unique bus name: only its signals count
-	answers chan trayAnswer
+	// denyOnly: notifications shown without an Approve button; an "approve" for one is not taken.
+	denyOnly map[uint32]bool
+	owner    string // the notification server's unique bus name: only its signals count
+	answers  chan trayAnswer
 }
 
 func newDesktopNotifier(log *slog.Logger) notifier {
@@ -42,7 +43,7 @@ func newDesktopNotifier(log *slog.Logger) notifier {
 		return nopNotifier{}
 	}
 	n := &dbusNotifier{conn: conn, obj: conn.Object(notifyName, notifyPath), log: log,
-		byID: map[string]uint32{}, byNote: map[uint32]string{}, answers: make(chan trayAnswer, 8)}
+		byID: map[string]uint32{}, byNote: map[uint32]string{}, denyOnly: map[uint32]bool{}, answers: make(chan trayAnswer, 8)}
 	var caps []string
 	if err := n.obj.Call(notifyIface+".GetCapabilities", 0).Store(&caps); err == nil {
 		for _, c := range caps {
@@ -85,9 +86,9 @@ func (n *dbusNotifier) listen(ch <-chan *dbus.Signal) {
 			nid, _ := sig.Body[0].(uint32)
 			key, _ := sig.Body[1].(string)
 			n.mu.Lock()
-			id := n.byNote[nid]
+			id, denyOnly := n.byNote[nid], n.denyOnly[nid]
 			n.mu.Unlock()
-			if id == "" || (key != "approve" && key != "deny") {
+			if id == "" || (key != "approve" && key != "deny") || (key == "approve" && denyOnly) {
 				continue
 			}
 			select {
@@ -102,6 +103,7 @@ func (n *dbusNotifier) listen(ch <-chan *dbus.Signal) {
 			n.mu.Lock()
 			if id, ok := n.byNote[nid]; ok {
 				delete(n.byNote, nid)
+				delete(n.denyOnly, nid)
 				if n.byID[id] == nid {
 					delete(n.byID, id)
 				}
@@ -119,21 +121,17 @@ func (n *dbusNotifier) text(s string) string {
 }
 
 func (n *dbusNotifier) Ask(a agent.Approval, again string) {
-	body := safety.DisplayText(a.Summary)
-	if again != "" {
-		body = again + "\n" + body
-	}
+	// What the notification may say and offer: a request it cannot show whole, or a private one (a shell line), has
+	// no Approve button and no detail; it points at the tray's menu and `openvibe-link approvals`.
+	notice := noticeOf(a, again, n.actions)
+	body, title := notice.Body, notice.Title
 	var actions []string
 	if n.actions {
-		actions = []string{"approve", "Approve", "deny", "Deny"}
-		if a.Plugin == "machine-access" {
-			actions[1] = "Allow"
+		if notice.Approvable {
+			actions = []string{"approve", notice.Yes, "deny", notice.No}
+		} else {
+			actions = []string{"deny", notice.No}
 		}
-		if a.Copilot {
-			actions[1], actions[3] = "Accept", "Skip"
-		}
-	} else {
-		body += "\nopenvibe-link approve " + safety.QuoteHint(a.ID) + "  (or deny " + safety.QuoteHint(a.ID) + ")"
 	}
 	n.mu.Lock()
 	replaces := n.byID[a.ID]
@@ -144,19 +142,6 @@ func (n *dbusNotifier) Ask(a agent.Approval, again string) {
 	}
 	hints := map[string]dbus.Variant{"urgency": dbus.MakeVariant(byte(2)), "desktop-entry": dbus.MakeVariant("openvibe-link-tray")}
 	var nid uint32
-	title := "OpenVibe: your agent asks"
-	if a.Copilot {
-		title = "OpenVibe: your agent proposes a step"
-		if a.Editable {
-			body += "\nOther text: openvibe-link edit " + safety.QuoteHint(a.ID) + " '<your text>'"
-		}
-	}
-	if a.Plugin == "machine-access" {
-		title = a.Title
-		if title == "" {
-			title = "Machine asks for access"
-		}
-	}
 	err := n.obj.Call(notifyIface+".Notify", 0, "OpenVibe Link", replaces, "dialog-question", title,
 		n.text(body), actions, hints, expire).Store(&nid)
 	if err != nil {
@@ -166,6 +151,7 @@ func (n *dbusNotifier) Ask(a agent.Approval, again string) {
 	n.mu.Lock()
 	n.byID[a.ID] = nid
 	n.byNote[nid] = a.ID
+	n.denyOnly[nid] = !notice.Approvable
 	n.mu.Unlock()
 }
 
@@ -175,6 +161,7 @@ func (n *dbusNotifier) Close(id string) {
 	delete(n.byID, id)
 	if ok {
 		delete(n.byNote, nid)
+		delete(n.denyOnly, nid)
 	}
 	n.mu.Unlock()
 	if ok {
