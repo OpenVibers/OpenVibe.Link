@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -61,7 +62,8 @@ func TestRestartReportsHeldJobsStopped(t *testing.T) {
 	jb.started, jb.startedMS = true, 1_766_000_000_000
 	w1.recordLocked(jb)
 	w1.mu.Unlock()
-	if fi, err := os.Stat(filepath.Join(dir, held.ID+".json")); err != nil || fi.Mode().Perm() != 0o600 {
+	// Windows reports a fixed 0666 for an ordinary file; the 0600 promise is a Unix mode.
+	if fi, err := os.Stat(filepath.Join(dir, held.ID+".json")); err != nil || (runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600) {
 		t.Fatalf("held job's record: %v %v", fi, err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, relayed.ID+".json")); !errors.Is(err, os.ErrNotExist) {
