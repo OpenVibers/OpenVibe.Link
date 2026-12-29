@@ -1006,7 +1006,7 @@ func TestScreenAndDeskStreamRefuseUnknownFieldsAndShowTheDeskTheyName(t *testing
 		value map[string]any
 		want  string
 	}{
-		{protocol.KindScreenStream, start(map[string]any{"secconds": 60}), "screen_stream does not take secconds: it takes action, desk, fps, publish_key, seconds, whip_url"},
+		{protocol.KindScreenStream, start(map[string]any{"secconds": 60}), "screen_stream does not take secconds: it takes action, app, desk, fps, publish_key, seconds, whip_url"},
 		{protocol.KindScreenStream, start(map[string]any{"Seconds": 60}), "screen_stream does not take Seconds:"},
 		{protocol.KindScreenStream, start(map[string]any{"a": 1, "b": 2, "c": 3, "\x1b[2Jd\u202e": 4}), "screen_stream does not take \\x1b[2Jd\\u202e, a, b …:"},
 		{protocol.KindScreenStream, map[string]any{"action": "stop", "sid": "s1"}, "screen_stream does not take sid:"},
@@ -1025,6 +1025,15 @@ func TestScreenAndDeskStreamRefuseUnknownFieldsAndShowTheDeskTheyName(t *testing
 	}
 	if st := e.node.Status().Screen.State; st != video.StateOff || whip.Packets.Load() != 0 {
 		t.Fatalf("a refused command streamed: %q, %d packets", st, whip.Packets.Load())
+	}
+	// Plan 129: a live screen of one app is the computer plugin's unsupported, never the whole screen in its place. The
+	// start rebuilt for the plugin would not carry app, so the core says it, before Live is asked or anything streams.
+	if r := e.computerCmd("app", protocol.KindScreenStream, start(map[string]any{"app": "firefox"}), 10*time.Second); nackCode(r) != protocol.FaultUnsupported || !strings.Contains(r.(protocol.Nack).Message, "not here yet") {
+		b, _ := json.Marshal(r)
+		t.Fatalf("a screen_stream of one app, want unsupported: %s", b)
+	}
+	if st := e.node.Status().Screen.State; st != video.StateOff || whip.Packets.Load() != 0 {
+		t.Fatalf("a screen_stream of one app streamed: %q, %d packets", st, whip.Packets.Load())
 	}
 
 	r := e.computerCmd("d1", protocol.KindScreenStream, start(map[string]any{"desk": "desk-gone"}), 20*time.Second)

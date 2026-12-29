@@ -46,6 +46,16 @@ func unknownFields(kind string, raw json.RawMessage, known ...string) string {
 	return fmt.Sprintf("%s does not take %s%s: it takes %s", kind, strings.Join(named, ", "), more, strings.Join(sorted, ", "))
 }
 
+// hasField says whether a command's value names the field (exactly, as unknownFields matches names).
+func hasField(raw json.RawMessage, name string) bool {
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) != nil {
+		return false
+	}
+	_, ok := obj[name]
+	return ok
+}
+
 // plainName is a field name safe to show on one line, at most max characters: control, format (bidi included) and
 // line-separator characters are escaped as the computer plugin escapes them.
 func plainName(s string, max int) string {

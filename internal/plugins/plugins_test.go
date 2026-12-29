@@ -83,7 +83,12 @@ func fakePlugin(logPath string, in io.Reader, out io.Writer) {
 			if mode == "aihost" { // the ai plugin: the person's own models
 				caps = map[string]any{"ai": map[string]any{"models": []string{"llama3.1:8b"}, "ready": true}}
 			}
-			w.Encode(map[string]any{"op": "describe", "driver": "fake", "version": "1", "capabilities": caps})
+			if mode == "redescribe" { // strict and with a motion kind of its own, to show a refresh cannot drop them
+				w.Encode(map[string]any{"op": "describe", "driver": "fake", "version": "1", "capabilities": map[string]any{"ai": map[string]any{"models": []string{}}},
+					"motion_kinds": []string{"arm"}, "timing": "strict"})
+			} else {
+				w.Encode(map[string]any{"op": "describe", "driver": "fake", "version": "1", "capabilities": caps})
+			}
 			if m["probe"] == true {
 				continue
 			}
@@ -126,6 +131,10 @@ func fakePlugin(logPath string, in io.Reader, out io.Writer) {
 				w.Encode(map[string]any{"op": "ack", "id": m["id"]})
 			case "slow":
 				continue
+			case "redescribe":
+				// describe_again: what it offers now, sent as a describe that would also drop its timing and motion kinds.
+				w.Encode(map[string]any{"op": "describe", "driver": "other", "version": "9", "capabilities": m["value"], "motion_kinds": []string{}})
+				w.Encode(map[string]any{"op": "ack", "id": m["id"]})
 			case "display":
 				w.Encode(map[string]any{"op": "nack", "id": m["id"], "fault_code": "unsupported"})
 			default:
@@ -567,5 +576,58 @@ func TestDuplicatePendingCannotReplaceRequest(t *testing.T) {
 	}
 	if r := wait(); r.OK || r.FaultCode == "" {
 		t.Fatal("duplicate was not refused", r)
+	}
+}
+
+// A plugin that describes itself again (the SDK's describe_again: an ai model became ready after hello) replaces what
+// it offers, and the core is told so that status goes out with it; a describe that changes nothing tells nothing. A
+// refresh never changes how the plugin is driven: its driver, version, strict timing and motion kinds stay.
+func TestADescribeAgainReplacesTheCapabilitiesOnly(t *testing.T) {
+	fx := start(t, "redescribe")
+	fx.waitState(StateReady)
+	p := fx.m.Get("fake")
+	again := func(id, caps string) {
+		t.Helper()
+		if r := p.Command(context.Background(), id, "redescribe", json.RawMessage(caps), 1000); !r.OK {
+			t.Fatalf("%s: %+v", id, r)
+		}
+	}
+	models := func() any {
+		ai, _ := p.Info().Describe.Capabilities["ai"].(map[string]any)
+		return ai["models"]
+	}
+	if fmt.Sprint(models()) != "[]" {
+		t.Fatalf("hello's describe: %v", models())
+	}
+	again("r1", `{"ai":{"models":["tiny"]}}`)
+	fx.waitOutput(OutDescribe)
+	if fmt.Sprint(models()) != "[tiny]" {
+		t.Fatalf("status would still report %v", models())
+	}
+	d := p.Info().Describe
+	if d.Driver != "fake" || d.Version != "1" || d.Timing != "strict" || !p.strictTiming() || !p.motionKind("arm") {
+		t.Fatalf("a refresh changed how the plugin is driven: %+v strict=%v arm=%v", d, p.strictTiming(), p.motionKind("arm"))
+	}
+	// The same capabilities again, then new ones: only the new ones are told (outputs keep the plugin's order).
+	again("r2", `{"ai":{"models":["tiny"]}}`)
+	again("r3", `{"ai":{"models":[]}}`)
+	fx.waitOutput(OutDescribe)
+	if fmt.Sprint(models()) != "[]" {
+		t.Fatalf("the model stopped, yet status would report %v", models())
+	}
+	r := p.Command(context.Background(), "after", "say", nil, 1000)
+	if !r.OK {
+		t.Fatalf("%+v", r)
+	}
+	for {
+		o := fx.waitOutput(OutTelemetry)
+		if s, _ := o.Data["sensors"].(map[string]any); s["last"] == "say" {
+			break
+		}
+	}
+	for _, o := range fx.seen {
+		if o.Kind == OutDescribe {
+			t.Fatal("a describe that changed nothing was told as a change")
+		}
 	}
 }

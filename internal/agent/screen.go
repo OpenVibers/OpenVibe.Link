@@ -121,8 +121,9 @@ type screenValue struct {
 // screenDesk is a desk name as the plugin and Bot spell it.
 var screenDesk = regexp.MustCompile(`^(main|private|desk-[a-z0-9][a-z0-9-]{0,23})$`)
 
-// screenFields are the fields screen_stream reads; any other is refused before anything starts (plan item 13).
-var screenFields = []string{"action", "whip_url", "publish_key", "seconds", "fps", "desk"}
+// screenFields are the fields screen_stream reads; any other is refused before anything starts (plan item 13). app is
+// read only to refuse it as unsupported, as the computer plugin does (plan 129).
+var screenFields = []string{"action", "whip_url", "publish_key", "seconds", "fps", "desk", "app"}
 
 // screenNative is the plugin's answer when ov-desk can show the screen itself: the program, the X display and its
 // authority file. The core runs it (`ov-desk stream`) instead of encoding the plugin's JPEG frames.
@@ -185,6 +186,12 @@ func (n *Agent) screenCommand(c protocol.Command, entry *safety.Entry, received 
 	}
 	if msg := unknownFields(protocol.KindScreenStream, c.Value, screenFields...); msg != "" {
 		nack(protocol.FaultBadValue, msg)
+		return
+	}
+	if hasField(c.Value, "app") {
+		// The computer plugin's answer (plan 129): a live screen of one app is not here yet, and it never streams the
+		// whole screen in its place. Said here too, because the start rebuilt for the plugin would not carry app.
+		nack(protocol.FaultUnsupported, "screen_stream for one app you have open is not here yet: its picture (screen with app) and its mouse and keyboard (input with app)")
 		return
 	}
 	if v.Action != "stop" && mcp.ScreenStreamDeskTwice(c.Value) {

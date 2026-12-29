@@ -91,21 +91,29 @@ type Upload struct {
 // Send uploads the Locker envelope in parts and resumes from the relay's acknowledged part after a dropped
 // connection. Finishing is idempotent on the relay, so a lost finish answer does not make a second item.
 func (c *Client) Send(ctx context.Context, target, envelope string) error {
+	_, err := c.SendItem(ctx, target, envelope)
+	return err
+}
+
+// SendItem is Send that also says which item the receiving machine got: the lan_… id of a direct hand-over or the
+// relay's snd_… id ("" only when a v1 relay did not name it).
+func (c *Client) SendItem(ctx context.Context, target, envelope string) (string, error) {
 	if envelope == "" {
-		return fmt.Errorf("the encrypted item is empty")
+		return "", fmt.Errorf("the encrypted item is empty")
 	}
 	// Same network: hand it over directly, sealed as before. Any problem (off the LAN, a timeout, no shared secret)
 	// falls through to the relay, which keeps the item until the receiver accepts it.
-	if err := c.sendLAN(ctx, target, envelope); err == nil {
-		return nil
+	if id, err := c.sendLAN(ctx, target, envelope); err == nil {
+		return id, nil
 	}
 	upload, err := c.StartUpload(ctx, target, int64(len(envelope)))
 	if err != nil {
 		// A Link newer than the Network it talks to still works: the one-request form is the v1 relay.
+		// It names no item, and a reply without a body is still a delivery.
 		if single := c.do(ctx, http.MethodPost, "/api/v1/link/self/send", map[string]string{"target_node": target, "envelope": envelope}, nil); single == nil {
-			return nil
+			return "", nil
 		}
-		return err
+		return "", err
 	}
 	failures := 0
 	for {
@@ -122,11 +130,11 @@ func (c *Client) Send(ctx context.Context, target, envelope string) error {
 				continue
 			}
 			if ctx.Err() != nil {
-				return fmt.Errorf("sending was stopped")
+				return "", fmt.Errorf("sending was stopped")
 			}
 			failures++
 			if failures > 5 {
-				return fmt.Errorf("the connection kept dropping; the parts already sent are kept for an hour, try again")
+				return "", fmt.Errorf("the connection kept dropping; the parts already sent are kept for an hour, try again")
 			}
 			time.Sleep(time.Duration(failures) * 250 * time.Millisecond)
 			status, statusErr := c.UploadStatus(ctx, upload.ID)
@@ -137,20 +145,19 @@ func (c *Client) Send(ctx context.Context, target, envelope string) error {
 		}
 		item, err := c.FinishUpload(ctx, upload.ID)
 		if err == nil {
-			upload.ItemID = item
-			return nil
+			return item, nil
 		}
 		if ctx.Err() != nil {
-			return fmt.Errorf("sending was stopped")
+			return "", fmt.Errorf("sending was stopped")
 		}
 		failures++
 		if failures > 5 {
-			return fmt.Errorf("the relay did not confirm the item; the parts are kept for an hour, try again")
+			return "", fmt.Errorf("the relay did not confirm the item; the parts are kept for an hour, try again")
 		}
 		status, statusErr := c.UploadStatus(ctx, upload.ID)
 		if statusErr == nil {
 			if status.ItemID != "" {
-				return nil
+				return status.ItemID, nil
 			}
 			upload = status
 		}
