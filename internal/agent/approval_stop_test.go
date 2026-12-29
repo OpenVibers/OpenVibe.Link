@@ -141,4 +141,37 @@ func TestStopHoldsEveryApprove(t *testing.T) {
 	if waits(second) {
 		t.Fatal("Allow after Resume did not reach Network")
 	}
+
+	// The owner's remote stop and the computer's own stop (which outlasts the remote clear) hold it the same way.
+	third := ask()
+	for _, kind := range []string{"remote", "computer"} {
+		if _, err := b.latch.SetRemoteWithComputer("the owner stopped it", kind == "computer"); err != nil {
+			t.Fatal(err)
+		}
+		if kind == "computer" {
+			if _, err := b.latch.ClearRemote(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if st := b.latch.State(); st.Remote != (kind == "remote") || st.Computer != (kind == "computer") || st.Local {
+			t.Fatalf("%s stop: latch %+v", kind, st)
+		}
+		for _, d := range b.panelState().Running {
+			if d.ID == "approval:"+third.ID && d.Detail != "Stopped: deny it here, or answer it on your machines page" {
+				t.Fatalf("the window under the %s stop: %q", kind, d.Detail)
+			}
+		}
+		if _, err := call(bp, localctl.Request{Cmd: localctl.CmdApprove, ID: third.ID}); err == nil || !strings.Contains(err.Error(), "stopped") {
+			t.Fatalf("Allow under the %s stop: %v", kind, err)
+		}
+		if _, err := call(bp, localctl.Request{Cmd: localctl.CmdAccess, ID: "approve", Data: json.RawMessage(`{"id":"` + third.CommandID + `"}`)}); err == nil || !strings.Contains(err.Error(), "stopped") {
+			t.Fatalf("access approve under the %s stop: %v", kind, err)
+		}
+		if !waits(third) {
+			t.Fatalf("a refused Allow under the %s stop still reached Network", kind)
+		}
+		if _, err := call(bp, localctl.Request{Cmd: localctl.CmdResume}); err != nil {
+			t.Fatal(err)
+		}
+	}
 }

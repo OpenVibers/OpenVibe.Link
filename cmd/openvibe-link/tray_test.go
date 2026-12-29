@@ -559,4 +559,35 @@ func TestTraySlotRedrawsWhenTheStopOrTheTextChanges(t *testing.T) {
 	if s := slotFor(trayView{Stopped: true}, long); s.Approvable || !s.Held {
 		t.Fatalf("a request too long for the menu offers Approve, or a stop does not hold it: %+v", s)
 	}
+	// A computer request never gets the hand-over, so only Held tells its live Approve from the greyed-out one.
+	exec := agent.Approval{ID: "c1", Kind: "exec", Summary: "run echo hi"}
+	page := trayView{Online: true, Panel: "https://openvibe.bot/machines"}
+	stopped := page
+	stopped.Stopped = true
+	if live, off := slotFor(page, exec), slotFor(stopped, exec); live.same(off) || off.same(live) {
+		t.Fatalf("a latched stop keeps a computer request's live Approve: %+v", off)
+	}
+	// The next request in the same place with the same words has another nonce: the old Approve must not answer it.
+	next := exec
+	next.ID = "c2"
+	if slotFor(page, exec).same(slotFor(page, next)) {
+		t.Fatal("a new request with the same words keeps the old request's buttons")
+	}
+}
+
+// TestTrayHoldsApproveForEveryStop: the owner's remote stop and the computer's own stop hold Approve in the tray just as
+// the local stop does, with the hand-over for a machine's request; with no stop, nothing is held.
+func TestTrayHoldsApproveForEveryStop(t *testing.T) {
+	list := []agent.Approval{{ID: "c1", Kind: "exec", Summary: "run echo hi"},
+		{ID: "m1", Plugin: "machine-access", Kind: "Machine access", Summary: "Send you files, for 1 hour"}}
+	for name, latch := range map[string]safety.LatchState{"local": {Local: true}, "remote": {Remote: true, RemoteReason: "owner"},
+		"computer": {Computer: true}, "none": {}} {
+		st := &agent.Status{Server: "https://openvibe.bot", Link: agent.LinkStatus{Connected: true}, Latch: latch}
+		v := viewOf(st, list, nil)
+		c, m := slotFor(v, list[0]), slotFor(v, list[1])
+		want := name != "none"
+		if c.Held != want || m.Held != want || c.Browser != "" || (m.Browser != "") != want {
+			t.Fatalf("%s stop: computer %+v, machine %+v", name, c, m)
+		}
+	}
 }
