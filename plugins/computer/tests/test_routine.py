@@ -326,6 +326,26 @@ class PluginTest(unittest.TestCase):
         self.assertEqual((data["state"], data["hold"], data["checkpoint"]), ("held", "confirm", 1))
         self.assertNotIn(SECRET, json.dumps(self.out.msgs()), "no input value is in any answer or event")
 
+    def test_a_routine_asked_for_a_receipt_answers_it_labelled_after_its_clicks_and_fills(self):
+        # Item 17: a routine (a fill and a click under one command) returned before the method was attached, so the
+        # caller that asked for receipt got the steps' effects with no rung. It is labelled rung 3, as a single click is.
+        method = {"rung": 3, "id": "exact_browser", "name": "Exact browser route",
+                  "pointer": False, "focus": False, "clipboard": False, "visible": False, "needs_screen": False}
+        self.boot("full")
+        r = routine()
+        r["steps"][1]["confirm"] = False
+        _, first = self.run_approved({"action": "routine", "routine": r, "inputs": {"note": SECRET}, "receipt": True})
+        data = first["data"]
+        self.assertEqual(self.made[0].page.acts, [("type", 0, SECRET), ("send", 0, None)], "it filled and clicked")
+        self.assertEqual((data["state"], data["method"], data["receipt"]),
+                         ("done", method, {"available": False, "method": method}))
+        self.assertEqual([s["id"] for s in data["steps"]], ["type", "send"], "the routine's own receipt is untouched")
+        self.assertNotIn(SECRET, json.dumps(self.out.msgs()))
+        plain = reply(self.out, self.cmd({"action": "routine", "routine": r, "inputs": {"note": "x"}}))["data"]
+        self.assertEqual(plain["state"], "done")
+        self.assertNotIn("method", plain, "an unrequested receipt adds nothing")
+        self.assertNotIn("receipt", plain)
+
     def test_a_confirmation_is_the_person_at_the_machine_even_at_full(self):
         self.boot("full")
         _, first = self.run_approved({"action": "routine", "routine": routine(), "inputs": {"note": SECRET}})
