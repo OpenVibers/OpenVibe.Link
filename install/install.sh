@@ -889,7 +889,8 @@ BIN = Path(os.environ.get("OPENVIBE_LINK_BINARY", "/usr/local/bin/openvibe-link"
 CTL = "openvibe-link.service"
 UNITS = (CTL, "openvibe-link-update.service", "openvibe-link-update.timer",
          "openvibe-link-headless-shell.service", "openvibe-link-headless-shell.timer")
-ACTIVATION_WAIT = float(os.environ.get("OPENVIBE_LINK_ACTIVATION_WAIT", "30"))
+# The Link answers status only after its start-time bind (up to 30 s, main.go bindOnStartWait); wait past that.
+ACTIVATION_WAIT = float(os.environ.get("OPENVIBE_LINK_ACTIVATION_WAIT", "60"))
 WAIT = float(os.environ.get("OPENVIBE_LINK_UPDATE_WAIT", "5400"))
 STEP = max(0.05, float(os.environ.get("OPENVIBE_LINK_UPDATE_STEP", "20")))
 SEMVER = r"(\d+)\.(\d+)\.(\d+)"
@@ -970,7 +971,8 @@ def write_json(path, value):
 
 
 def version(text):
-    m = re.fullmatch(SEMVER, str(text).strip())
+    # A release is built with its tag name (dist.sh), so the binary and its status say "v0.96.1".
+    m = re.fullmatch("v?" + SEMVER, str(text).strip())
     return list(map(int, m.groups())) if m else None
 
 
@@ -986,7 +988,9 @@ def installed():
         with open_regular(BIN, {OWNER}):
             pass
         r = run([BIN, "--version"])
-        return version(re.sub(r"^openvibe-link ", "", r.stdout.strip())) if r.returncode == 0 else None
+        # "openvibe-link v0.96.1 linux/amd64": the name, the version, then the platform main.go adds.
+        m = re.fullmatch(r"openvibe-link (\S+)(?: [a-z0-9]+/[a-z0-9_]+)?", r.stdout.strip())
+        return version(m.group(1)) if r.returncode == 0 and m else None
     except FileNotFoundError:
         return None
     except subprocess.SubprocessError:

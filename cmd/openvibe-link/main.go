@@ -631,6 +631,13 @@ func saveCredentials(g *globals, c *credentials.Credentials) error {
 	return nil
 }
 
+// bindOnStartWait bounds the bind a starting Link does before it answers on its control socket.
+const bindOnStartWait = 30 * time.Second
+
+// installWait is how long `install` waits for the started service to report its version. The service answers only
+// after bindOnStart, so this outlasts that bind with room for the rest of the start; a slow Bot never fails an install.
+const installWait = bindOnStartWait + 30*time.Second
+
 // bindOnStart binds a Network-paired machine whose device record is missing (the bind at pairing failed) and saves
 // the answer. A refused node credential (ErrLinkRevoked) is returned; any other failure is logged and the Link
 // starts without a device record (no video); the next start binds again.
@@ -641,7 +648,7 @@ func bindOnStart(g *globals, creds *credentials.Credentials, tokens *link.TokenS
 	if creds.Server == "" {
 		creds.Server = server
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), bindOnStartWait)
 	defer cancel()
 	bound, err := link.Bind(ctx, nil, creds, tokens, "openvibe-link/"+version)
 	if errors.Is(err, link.ErrLinkRevoked) {
@@ -837,7 +844,7 @@ func waitForVersion(g *globals, want string) error {
 			return "", err
 		}
 		return s.Version, nil
-	}, want, 15*time.Second)
+	}, want, installWait)
 }
 
 func waitForVersionPoll(status func() (string, error), want string, within time.Duration) error {

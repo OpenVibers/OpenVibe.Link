@@ -369,3 +369,11 @@ func TestWaitForVersionPollRequiresTheRunningVersion(t *testing.T) {
 		t.Fatal("a service that never answers must not satisfy activation")
 	}
 }
+
+func TestInstallWaitOutlastsTheBindOnStart(t *testing.T) {
+	// A Network-paired machine without a device record binds before its control socket answers, for up to
+	// bindOnStartWait; the install must still be waiting when that bind gives up and the service comes up.
+	if installWait < bindOnStartWait+15*time.Second {
+		t.Fatalf("install waits %s for the version, but the start may spend %s binding first", installWait, bindOnStartWait)
+	}
+}

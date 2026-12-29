@@ -42,6 +42,9 @@ spec = importlib.util.spec_from_file_location("update_link", T / "update-link.py
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 OWNER = os.geteuid()
+# The Link binds for up to 30 s (main.go bindOnStartWait) before status answers; activation must wait past that.
+if "OPENVIBE_LINK_ACTIVATION_WAIT" not in os.environ:
+    assert m.ACTIVATION_WAIT >= 45, m.ACTIVATION_WAIT
 OLD, NEW = [0, 76, 0], [0, 80, 0]
 INSTALL = b"# LINK_MANAGED_RELEASE_V1\nfixture only: not an executable installer\n"
 binary, plugins, desk = m.asset_names()
@@ -135,12 +138,13 @@ class Fixture:
         if a[0] == str(m.BIN):
             if a[1] == "--version":
                 version = NEW if m.BIN.read_bytes() == b"updated\n" else OLD
-                return reply(out="openvibe-link %d.%d.%d" % tuple(version))
+                # The real format: dist.sh builds with the tag name and main.go adds the platform.
+                return reply(out="openvibe-link v%d.%d.%d linux/amd64" % tuple(version))
             assert a[1:] == ["status", "--json"], a  # no Stop, Quit, Resume, or other Link action
             if not self.active or self.unknown_status:
                 return reply(out='{"running":false}')
             return reply(out=json.dumps({
-                "version": "%d.%d.%d" % tuple(self.svc), "jobs": self.jobs,
+                "version": "v%d.%d.%d" % tuple(self.svc), "jobs": self.jobs,
                 "screen": {"state": "live" if self.stopped_screen else "off"},
                 "latch": {"local": (m.STATE / "latch.json").exists()},
             }))
@@ -238,6 +242,19 @@ class Fixture:
             assert not new.exists(), new
         assert self.runlog.index(("daemon-reload",)) < max(i for i, call in enumerate(self.runlog) if call == ("start", m.CTL))
 
+
+# What a release really prints (dist.sh builds with the tag; main.go adds the platform) and reports in status.
+assert m.version("v0.96.1") == [0, 96, 1] and m.version("0.96.1") == [0, 96, 1]
+for bad in ("dev", "vv0.96.1", "v0.96", "v0.96.1-3-gabc", "v0.96.1 linux/amd64", "0.96.1\nv0.97.0"):
+    assert m.version(bad) is None, bad
+f = Fixture("release-version-format")
+for out, want in (("openvibe-link v0.96.1 linux/amd64\n", [0, 96, 1]), ("openvibe-link v0.96.1 windows/arm64", [0, 96, 1]),
+                  ("openvibe-link 0.96.1", [0, 96, 1]), ("openvibe-link dev linux/amd64", None),
+                  ("openvibe-link v0.96.1 linux/amd64 extra", None), ("other v0.96.1 linux/amd64", None)):
+    m.run = lambda argv, timeout=30, out=out, **kw: SimpleNamespace(returncode=0, stdout=out)
+    assert m.installed() == want, (out, m.installed())
+m.run = lambda argv, timeout=30, **kw: SimpleNamespace(returncode=0, stdout='{"version": "v0.96.1", "jobs": []}')
+assert m.status() == {"version": "v0.96.1", "jobs": []}
 
 for stopped in (False, True):
     f = Fixture("healthy-" + str(stopped), stopped)
