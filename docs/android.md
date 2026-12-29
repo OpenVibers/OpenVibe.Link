@@ -38,6 +38,15 @@ a key the Android Keystore holds, and nothing on the phone is backed up.
   request (Actor's `device.notify`) says before you answer whether it would pop up on this phone: phone
   notifications come only while **Stay connected** is on, the phone is still paired, and Android allows the app's
   notifications and its **Your agents** channel; otherwise the notice shows in Activity only (`data/NotifyReach.kt`).
+  Under **What you shared**, a photo or location you shared once from this phone has **Take it back**
+  (`POST /api/v1/me/approvals/:id/revoke` on Actor, the same action as its approvals page): Actor deletes the photo or
+  erases the location and tells the agent. The card then says the agent was told only when Actor confirms it
+  (`run_told`); otherwise it says the deletion is done and the notice is not confirmed.
+  Actor's Action Center lists a request only while it waits, so the phone keeps the last 10 it answered for as long
+  as the app runs and the same account is signed in; one shared in a browser, or before the app restarted, is taken
+  back on its page at openvibe.actor. A card shows only after Actor says where it stands, so an Actor without taking
+  back shows no button; a failed or lost answer never says "taken back", and a second tap while one is on its way
+  sends nothing.
 - **Activity**: the Dock's timeline, read-only.
 - **This phone**: what the phone is paired as, **Stay connected** (a foreground service with a notification you can
   always see and stop), **Stop agents on this phone**, **What agents can use**, sign-in, and **Unpair**.
@@ -45,7 +54,7 @@ a key the Android Keystore holds, and nothing on the phone is backed up.
 **Stop agents on this phone** is off until you turn it on. While it is on, the app sends no photo and no location to
 any agent: the buttons are greyed out, and the app refuses the answer itself before anything is sent. It asks
 the switch again right before each send, so a stop turned on while an answer waits for the sign-in to refresh still
-holds. **Decline** still works. The switch is saved as soon as you flip it, so closing the app, a crash or a reboot leaves it on until
+holds. **Decline** and **Take it back** still work, because neither shares anything. The switch is saved as soon as you flip it, so closing the app, a crash or a reboot leaves it on until
 you turn it off; if the phone cannot save it, the switch stays as it was and says so. While it is on, the phone stops
 telling Actor it is online, so within a minute Actor refuses a camera or location request aimed at this phone instead
 of making the agent wait for it. The Stay connected notification says "Agents stopped" meanwhile. While it is on (or
@@ -154,7 +163,7 @@ A second, non-blocking job takes screenshots on an emulator.
 - `android/app/src/test`: the approval categories that need biometrics (`ApprovalRulesTest`), the share-intent
   parsing (`ShareIntentsTest`), the pairing links and PKCE (`PairLinksTest`), camera, location and notification
   access and how location is taken back (`DeviceAccessTest`), the phone's Stop and the hand-over to the browser
-  (`PhoneStopTest`).
+  (`PhoneStopTest`), and Take it back against a stub Actor (`TakeBackTest`, MockWebServer).
 - `go test ./mobile`: pairing against a fake Network and Bot.
 - The rest of the Go tests are unchanged.
 

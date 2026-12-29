@@ -101,6 +101,24 @@ func TestDesktopNotifierAsksAndHearsTheButtons(t *testing.T) {
 	if again := <-f.notify; again[0] != nid {
 		t.Fatalf("asking again replaces the same notification: %v", again)
 	}
+	// A private request (a shell line): no detail in the notification, no Approve button, and an "approve" for it is
+	// not taken; Deny still answers.
+	n.Ask(agent.Approval{ID: "p1", Kind: "exec", Private: true, Summary: "run shell line (sh): echo DECODED-SENTINEL"}, "")
+	priv := <-f.notify
+	if a := priv[3].([]string); len(a) != 2 || a[0] != "deny" || strings.Contains(priv[2].(string), "DECODED-SENTINEL") {
+		t.Fatalf("private notice: %v", priv)
+	}
+	pid := priv[0].(uint32)
+	_ = conn.Emit(notifyPath, notifyIface+".ActionInvoked", pid, "approve")
+	_ = conn.Emit(notifyPath, notifyIface+".ActionInvoked", pid, "deny")
+	select {
+	case a := <-n.Answers():
+		if a.ID != "p1" || a.Approved {
+			t.Fatalf("a deny-only notification answered %+v", a)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the Deny button was not heard")
+	}
 	// The no-actions hint must quote its identifier and escape display controls.
 	desktop := n.(*dbusNotifier)
 	desktop.actions = false

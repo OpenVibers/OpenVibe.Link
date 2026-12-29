@@ -326,6 +326,10 @@ class Plugin:
         for the next ttl_s seconds unless told again. A plugin that notifies the desktop itself can stay quiet then.
         Sent only to the plugin that handles computer kinds."""
 
+    def on_takeover(self, taken):
+        """The person took over the agent's browser in Link's window (taken true), or gave it back (false). Sent only
+        to the plugin that handles computer kinds, and only from the Node itself: no command from the network sets it."""
+
     # Helpers for drivers.
     def complete(self, cid, data=None):
         """Answer a deferred command with ack (and its data). Safe from any thread."""
@@ -347,6 +351,12 @@ class Plugin:
     def emit_video(self, path, format="jpeg", **fields):
         if self.runtime is not None:
             self.runtime.send(dict(op="video", format=format, path=path, **fields))
+
+    def describe_again(self):
+        """Tell the core what describe says now. Call it when that has changed since the last describe (a model became
+        ready or stopped): status reports the capabilities of the last describe sent, and hello's is made before setup.
+        Returns whether it was sent. Call it from the runtime's main thread (poll, handle), like describe itself."""
+        return self.runtime.describe_again() if self.runtime is not None else False
 
     def emit_telemetry(self, **fields):
         if self.runtime is not None:
@@ -387,6 +397,8 @@ class Runtime:
         self.inbox = queue.Queue()
         self.config = {}
         self.probe = False
+        # Whether hello's describe went out: describe_again sends nothing before it.
+        self.described = False
         self.ready = False
         self.estopped = False
         # True from a local_stop until the core's estop confirms it: a resume crossing it on the wire is ignored.
@@ -531,6 +543,11 @@ class Runtime:
                 self.plugin.on_tray(msg.get("attached") is True, msg.get("ttl_s"))
             except Exception as e:
                 self.plugin.log("tray handler failed: %r", e)
+        elif op == "takeover":
+            try:
+                self.plugin.on_takeover(msg.get("taken") is True)
+            except Exception as e:
+                self.plugin.log("takeover handler failed: %r", e)
         elif op == "voice":
             try:
                 self.plugin.on_voice(msg.get("on") is True, str(msg.get("call_word") or ""))
@@ -569,6 +586,14 @@ class Runtime:
         epoch = _epoch(msg.get("halt_epoch"))
         if epoch and epoch > self.halt_epoch:
             self.halt_epoch = epoch
+        self.send(self._describe())
+        self.described = True
+        if self.probe:
+            return
+        self._setup()
+
+    def _describe(self):
+        """The describe line: what the plugin says of itself now (a describe that raises says nothing: {})."""
         try:
             caps = self.plugin.describe(self.config)
         except Exception as e:
@@ -579,10 +604,18 @@ class Runtime:
         if self.strict_timing:
             # The core refuses too, before writing: a motion command never leaves it without its original expiry.
             describe["timing"] = "strict"
-        self.send(describe)
-        if self.probe:
-            return
-        self._setup()
+        return describe
+
+    def describe_again(self):
+        """Send describe again, with what the plugin says now: the core replaces the capabilities it reports in status
+        with these and sends that status at once. Only after hello's describe, never in probe mode or once
+        the plugin is closing. A refresh changes what the plugin offers, never its driver, timing or motion kinds: the
+        core keeps those from the first describe. Returns whether it was sent."""
+        with self.lock:
+            if not self.described or self.probe or self.closed:
+                return False
+            self.send(self._describe())
+            return True
 
     def _setup(self, retrying=False):
         """Set the plugin up; ready on success, else a fault (sent once, not on every retry) and, when the plugin

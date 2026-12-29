@@ -11,6 +11,13 @@ Apple silicon and Intel, Linux x64 and ARM64 (.deb, .rpm, tarball and the `curl 
 Links for every file are on [openvibe.link](https://openvibe.link/#install); the release page has the same files and
 `SHA256SUMS`.
 
+Before a release is published, `scripts/check-release-assets.sh` checks the file the installer downloads on each
+system it supports (Raspberry Pi 32-bit too) and each Windows file. Each one must be in `SHA256SUMS` and built for its
+OS and CPU. Every .deb, .rpm and tarball must be in `SHA256SUMS` under the name openvibe.link links for the tag and
+carry that same program (each tarball with the `SHA256SUMS` that `install.sh --local` checks it against), and the
+copy built for the runner must run and show the tag's version. CI also installs the x64 .deb with apt on every pull
+request. Pairing after an install is not checked yet.
+
 ## Verify a release (checksums, Sigstore, SBOM and provenance)
 
 Every release artifact from the release workflow has its line in **`SHA256SUMS`** (the installer checks the binary
@@ -39,11 +46,11 @@ shasum -a 256 --check --ignore-missing SHA256SUMS    # macOS
 
 Install [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) (for example `brew install cosign` on
 macOS or `go install github.com/sigstore/cosign/v2/cmd/cosign@latest`), set `TAG` to the exact release tag you
-downloaded (for example `v0.93.4`; never a wildcard), then verify the file against that tag and this repository's
+downloaded (for example `v0.96.1`; never a wildcard), then verify the file against that tag and this repository's
 release workflow:
 
 ```sh
-TAG=v0.93.4   # the exact release tag you are verifying
+TAG=v0.96.1   # the exact release tag you are verifying
 cosign verify-blob \
   --bundle openvibe-link-linux-amd64.sigstore.json \
   --certificate-identity "https://github.com/OpenVibers/OpenVibe.Link/.github/workflows/release.yml@refs/tags/${TAG}" \
@@ -64,7 +71,7 @@ To verify that the artifact was built by this repository's release workflow on G
 the GitHub CLI and pin both the release workflow and the tag:
 
 ```sh
-TAG=v0.93.4   # the exact release tag you are verifying
+TAG=v0.96.1   # the exact release tag you are verifying
 gh attestation verify openvibe-link-linux-amd64 \
   --repo OpenVibers/OpenVibe.Link \
   --cert-identity "https://github.com/OpenVibers/OpenVibe.Link/.github/workflows/release.yml@refs/tags/${TAG}" \

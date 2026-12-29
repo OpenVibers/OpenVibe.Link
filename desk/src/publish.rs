@@ -7,7 +7,7 @@
 //! conversion, OpenH264, and WebRTC by str0m (sans-IO: one thread and one UDP socket, no async runtime). A viewer's PLI
 //! or FIR makes the next frame an IDR directly, with no signal in between.
 //!
-//!   ov-desk publish -whip <url> [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500] [-audio] [-seconds 0] [-skip-still]
+//!   ov-desk publish -whip <url> [-display :0] [-fps 15] [-max-width 1600] [-kbps 2500] [-audio] [-seconds 0] [-skip-still] [-encoder vaapi]
 //!   ov-desk publish -whip <url> [-audio] -- rpicam-vid -t 0 --codec h264 --inline -o -      (a camera, v0.78)
 //!
 //! With a command after `--`, the frames are that program's H.264 (Annex B on its stdout: a robot's camera), split into
@@ -21,7 +21,7 @@
 //! It reconnects with backoff (1 s doubling to 30 s), says goodbye to the WHIP resource (DELETE) when it ends, and ends
 //! when stdin closes, on SIGTERM, or after -seconds. Exit 3: it never reached the server over UDP (the core falls back
 //! to its own publisher, which can relay through TURN).
-use crate::stream::{self, Delivery, Options as StreamOptions};
+use crate::stream::{self, is_key, Delivery, Options as StreamOptions};
 use std::io::{BufRead, Write};
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -384,18 +384,6 @@ fn drive(o: &Options, ctl: &Control, rx: &Receiver<(Vec<u8>, Duration)>, frames:
         }
         let _ = o;
     }
-}
-
-/// Whether an access unit holds an IDR slice (NAL type 5).
-pub(crate) fn is_key(au: &[u8]) -> bool {
-    let mut i = 0;
-    while i + 3 < au.len() {
-        if au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1 {
-            if au[i + 3] & 0x1f == 5 { return true; }
-            i += 3;
-        } else { i += 1; }
-    }
-    false
 }
 
 #[cfg(test)]

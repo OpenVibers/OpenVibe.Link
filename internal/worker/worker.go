@@ -194,7 +194,9 @@ func New(cfg config.WorkerConfig, send func(protocol.Message), log *slog.Logger)
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Worker{cfg: cfg, caps: cfg.Caps.WithDefaults(), send: send, log: log, isolate: isolate, jobs: map[string]*job{}}
+	w := &Worker{cfg: cfg, caps: cfg.Caps.WithDefaults(), send: send, log: log, isolate: isolate, jobs: map[string]*job{}}
+	w.recoverLedger()
+	return w
 }
 
 // Probe starts a process the way a job is started and checks every control of the sandbox (docs/worker.md). The class
@@ -272,6 +274,7 @@ func (w *Worker) AdmitFrom(j protocol.Job, origin Origin) (fault, reason string)
 	w.jobs[j.ID] = &job{origin: origin, req: j, fn: fn, sandbox: sandbox, received: time.Now(), ttl: ms(min(j.TTLMS, w.caps.MaxTTLMS)),
 		limits: protocol.JobLimits{WallMS: min(j.Limits.WallMS, w.caps.MaxWallMS), CPUMS: min(j.Limits.CPUMS, w.caps.MaxCPUMS),
 			MemBytes: min(j.Limits.MemBytes, w.caps.MaxMemBytes)}}
+	w.recordLocked(w.jobs[j.ID]) // before the ack goes out
 	return "", ""
 }
 
@@ -395,6 +398,34 @@ func (w *Worker) Cancel(id string) bool {
 	return ok
 }
 
+// CancelOutcome is what CancelHeld found for a job id.
+type CancelOutcome int
+
+const (
+	CancelUnknown  CancelOutcome = iota // the worker holds no job with that id (never here, or forgotten once acked)
+	CancelEnded                         // the job already ended; nothing was stopped and its job_exit is not resent
+	CancelStopping                      // the job was already being stopped (a cancel, the stop latch, a limit)
+	CancelStopped                       // this call stopped it: its job_exit will say cancelled
+)
+
+// CancelHeld is Cancel for a person's own stop: it looks at the job and stops it under one lock, so an answer can never
+// say "stopped" for a job that ended or was forgotten between a check and the cancel.
+func (w *Worker) CancelHeld(id string) CancelOutcome {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	jb, ok := w.jobs[id]
+	switch {
+	case !ok:
+		return CancelUnknown
+	case jb.exit != nil:
+		return CancelEnded
+	case jb.reason != "":
+		return CancelStopping
+	}
+	w.killLocked(jb, protocol.ExitCancelled)
+	return CancelStopped
+}
+
 // ExitAck forgets an ended job: its usage is recorded, so its job_exit is not resent any more.
 func (w *Worker) ExitAck(id string) {
 	w.mu.Lock()
@@ -403,6 +434,7 @@ func (w *Worker) ExitAck(id string) {
 		return
 	}
 	delete(w.jobs, id)
+	w.forgetLocked(id)
 	for i, e := range w.ended {
 		if e == id {
 			w.ended = append(w.ended[:i], w.ended[i+1:]...)
@@ -536,9 +568,11 @@ func (w *Worker) run(jb *job) {
 // endLocked records jb's job_exit, kept until job_exit_ack; past endedMax the oldest ended jobs are forgotten.
 func (w *Worker) endLocked(jb *job, ex protocol.JobExit) {
 	jb.exit = &ex
+	w.recordLocked(jb)
 	w.ended = append(w.ended, ex.ID)
 	for len(w.ended) > endedMax {
 		delete(w.jobs, w.ended[0])
+		w.forgetLocked(w.ended[0])
 		w.ended = w.ended[1:]
 	}
 }
@@ -711,6 +745,7 @@ func (w *Worker) execute(jb *job) protocol.JobExit {
 	}
 	w.mu.Lock()
 	jb.started = true
+	w.recordLocked(jb)
 	if inW != nil {
 		jb.stdin = inW
 	}
