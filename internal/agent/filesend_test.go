@@ -326,8 +326,9 @@ func TestFileSendActsAndAsksTheOwner(t *testing.T) {
 		}
 	}
 	// answer blocks on the approval event the Link relays to Bot (it lists the approval just before), runs before,
-	// and answers it on the machine.
-	answer := func(t *testing.T, e *env, id string, approve bool, before func()) protocol.Event {
+	// and answers it on the machine. It returns that shared event (its summary is redacted) and the summary the owner
+	// reads in the private approval view (`openvibe-link approvals`, the tray).
+	answer := func(t *testing.T, e *env, id string, approve bool, before func()) (protocol.Event, string) {
 		t.Helper()
 		var ev protocol.Event
 		if _, err := e.conn.Expect(protocol.TypeTelemetry, 15*time.Second, func(m protocol.Message) bool {
@@ -345,10 +346,10 @@ func TestFileSendActsAndAsksTheOwner(t *testing.T) {
 		if before != nil {
 			before()
 		}
-		var nonce string
+		var nonce, private string
 		for _, a := range e.node.Approvals() {
 			if a.CommandID == id {
-				nonce = a.ID
+				nonce, private = a.ID, a.Summary
 			}
 		}
 		cmd := localctl.CmdDeny
@@ -358,7 +359,7 @@ func TestFileSendActsAndAsksTheOwner(t *testing.T) {
 		if r, err := localctl.Call(e.paths.SocketPath(), localctl.Request{Cmd: cmd, ID: nonce}, 2*time.Second); err != nil || !r.OK {
 			t.Fatal(err, r.Error)
 		}
-		return ev
+		return ev, private
 	}
 
 	t.Run("observe refuses it", func(t *testing.T) {
@@ -372,7 +373,7 @@ func TestFileSendActsAndAsksTheOwner(t *testing.T) {
 	t.Run("ask sends only what the owner approved", func(t *testing.T) {
 		e, relay, notes := start(t, "ask")
 		sendCmd(t, e, "send-ask", notes)
-		ev := answer(t, e, "send-ask", true, func() {
+		ev, summary := answer(t, e, "send-ask", true, func() {
 			if relay.items() != 0 {
 				t.Fatal("sent before the owner answered")
 			}
@@ -380,7 +381,9 @@ func TestFileSendActsAndAsksTheOwner(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
-		summary, _ := ev.Fields["summary"].(string)
+		if shared := ev.Fields["summary"]; shared != "[redacted]" {
+			t.Fatalf("the shared approval record carries the request's detail: %v", shared)
+		}
 		for _, part := range []string{"send ", notes, "17 bytes", "to your machine Laptop"} {
 			if !strings.Contains(summary, part) {
 				t.Fatalf("the approval %q does not name %q", summary, part)

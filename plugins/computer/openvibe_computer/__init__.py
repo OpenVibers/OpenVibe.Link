@@ -144,6 +144,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import threading
 import weakref
 import time
@@ -426,6 +427,180 @@ def _markup(value):
 def _digest(data):
     """A short content digest for an approval: enough to tell two requests apart, not a secret."""
     return hashlib.sha256(data).hexdigest()[:16]
+
+
+class _ShellSummary(str):
+    """An exec approval summary that shows a shell line (a decoded PowerShell command, `cmd /c`, `sh -c`).
+
+    `private`: its detail stays in the private approval view (the tray menu, `openvibe-link approvals`), never in a
+    desktop notice or the general activity. `refuse`: why it cannot be shown in full; checked only when an approval is
+    asked, so a level that never asks (trusted, full) is not refused for a display limit it never meets."""
+    private = True
+
+    def __new__(cls, text, refuse=None):
+        obj = super().__new__(cls, text)
+        obj.refuse = refuse
+        return obj
+
+
+# A shell line is shown whole for approval or not at all: longer than this (or a stdin script longer than
+# SHELL_STDIN_SHOWN_MAX) and the ask is refused rather than approved from a cut view.
+SHELL_SHOWN_MAX = 400
+SHELL_STDIN_SHOWN_MAX = 200
+SHELL_TOO_LONG = "the shell line is too long to show in full for approval, so it will not run unshown"
+SHELL_STDIN_TOO_LONG = "the shell's stdin is too long to show in full for approval, so it will not run unshown"
+SHELL_ENCODED_ARGS = "PowerShell's encoded argument list cannot be shown for approval, so it will not run unshown"
+SHELL_POWERSHELL_UNSURE = ("PowerShell's hosts read this argument list differently, so what it decodes cannot be "
+                           "shown for approval and it will not run unshown")
+SHELL_POWERSHELL_UNKNOWN = ("an unknown PowerShell switch comes before an encoded command, so whether PowerShell decodes "
+                            "it cannot be shown for approval and it will not run unshown")
+# PowerShell's host switches as (name, shortest prefix it accepts, kind), in the order its command-line parser
+# (pwsh 7's CommandLineParameterParser) tries them. "value" takes the next argument; "stop" ends the host's switches
+# (-Command takes the rest as its script, -Version runs nothing); "file" takes a script path, the rest being that
+# script's own arguments; "encoded" and "encodedargs" take one base64 argument and parsing goes on.
+PWSH_SWITCHES = (
+    ("version", "v", "stop"), ("help", "h", "flag"), ("?", "?", "flag"), ("login", "l", "flag"),
+    ("noexit", "noe", "flag"), ("noprofile", "nop", "flag"), ("nologo", "nol", "flag"),
+    ("noninteractive", "noni", "flag"), ("socketservermode", "so", "flag"), ("v2socketservermode", "v2so", "flag"),
+    ("servermode", "s", "flag"), ("namedpipeservermode", "nam", "flag"), ("sshservermode", "sshs", "flag"),
+    ("noprofileloadtime", "noprofileloadtime", "flag"), ("interactive", "i", "flag"),
+    ("configurationfile", "configurationfile", "value"), ("configurationname", "config", "value"),
+    ("custompipename", "cus", "value"), ("commandwithargs", "commandwithargs", "stop"), ("cwa", "cwa", "stop"),
+    ("command", "c", "stop"), ("windowstyle", "w", "value"), ("file", "f", "file"),
+    ("outputformat", "o", "value"), ("of", "o", "value"), ("inputformat", "inp", "value"), ("if", "if", "value"),
+    ("executionpolicy", "ex", "value"), ("ep", "ep", "value"), ("encodedcommand", "e", "encoded"),
+    ("ec", "e", "encoded"), ("encodedarguments", "encodeda", "encodedargs"), ("ea", "ea", "encodedargs"),
+    ("settingsfile", "settings", "value"), ("sta", "sta", "flag"), ("mta", "mta", "flag"),
+    ("workingdirectory", "wo", "value"), ("wd", "wd", "value"),
+    ("removeworkingdirectorytrailingcharacter", "removeworkingdirectorytrailingcharacter", "flag"),
+    ("token", "to", "value"), ("utctimestamp", "utc", "value"),
+)
+# The older host's (Windows PowerShell's line, as first published in PowerShell 6.0): -i is -InputFormat and takes a
+# value, -st is -Sta, any dash after the first is dropped, and an unknown switch starts the command, not a file.
+LEGACY_POWERSHELL_SWITCHES = (
+    ("help", "h", "flag"), ("?", "?", "flag"), ("noexit", "noe", "flag"), ("importsystemmodules", "imp", "flag"),
+    ("noprofile", "nop", "flag"), ("nologo", "nol", "flag"), ("noninteractive", "noni", "flag"),
+    ("socketservermode", "so", "flag"), ("servermode", "s", "flag"), ("namedpipeservermode", "nam", "flag"),
+    ("sshservermode", "sshs", "flag"), ("configurationname", "config", "value"), ("command", "c", "stop"),
+    ("windowstyle", "w", "value"), ("file", "f", "file"), ("outputformat", "o", "value"), ("of", "o", "value"),
+    ("inputformat", "i", "value"), ("if", "i", "value"), ("executionpolicy", "ex", "value"), ("ep", "ep", "value"),
+    ("encodedcommand", "e", "encoded"), ("ec", "e", "encoded"), ("encodedarguments", "encodeda", "encodedargs"),
+    ("ea", "ea", "encodedargs"), ("sta", "s", "flag"), ("mta", "mta", "flag"),
+)
+# PowerShell reads a switch after a hyphen, an en dash, an em dash or a horizontal bar, and after a slash.
+POWERSHELL_DASHES = "-\u2013\u2014\u2015"
+
+
+def _dotnet_trim(value):
+    """value without the leading and trailing characters .NET's String.Trim drops (Char.IsWhiteSpace)."""
+    space = lambda ch: ch in "\t\n\x0b\x0c\r\x85" or unicodedata.category(ch) in ("Zs", "Zl", "Zp")
+    start, end = 0, len(value)
+    while start < end and space(value[start]):
+        start += 1
+    while end > start and space(value[end - 1]):
+        end -= 1
+    return value[start:end]
+
+
+def _looks_encoded(arg):
+    """Whether an argument could be read as -EncodedCommand or -EncodedArguments by any PowerShell spelling (loosely:
+    any case folding, any dashes): used only to refuse, never to decode."""
+    key = arg.strip()
+    for _ in range(2):
+        if key[:1] and key[0] in POWERSHELL_DASHES + "/":
+            key = key[1:]
+    key = key.casefold().replace("\u0131", "i")
+    return bool(key) and ("encodedcommand".startswith(key) or "encodedarguments".startswith(key) or key in ("ec", "ea"))
+
+
+def _powershell_host_args(args, switches, legacy):
+    """(index in args of the -EncodedCommand switch PowerShell decodes or None, refusal or None), reading args as
+    PowerShell's host does: switch by switch up to the script. Its first argument that is not a switch is the script
+    path (or command) and it and everything after it belong to the script, shown as written: `pwsh ./report.ps1 -e x`
+    passes `-e x` to report.ps1 and decodes nothing. After an encoded command the host goes on reading switches, so a
+    later -EncodedArguments is still found. A switch neither host knows ends the switches too; one that a later
+    encoded command could follow is refused, since a host that knew it might still decode that command."""
+    at = None
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        key = _dotnet_trim(arg)
+        if not key:
+            i += 1  # an empty argument is skipped
+            continue
+        first = key[0]
+        if first not in POWERSHELL_DASHES and first != "/":
+            return at, None  # the script path or the command: the rest is the script's
+        key = key[1:]
+        if key and key[0] in POWERSHELL_DASHES and (legacy or key[0] == first):
+            key = key[1:]
+        kind = None
+        if key.isascii():
+            low = key.lower()
+            kind = next((k for name, least, k in switches if len(low) >= len(least) and name.startswith(low)), None)
+        if kind is None:
+            if not legacy and arg == "-":
+                i += 1  # pwsh reads its commands from stdin and goes on reading switches
+                continue
+            if any(_looks_encoded(a) for a in args[i + 1:]):
+                return None, SHELL_POWERSHELL_UNKNOWN
+            return at, None
+        if kind == "flag":
+            i += 1
+        elif kind == "value":
+            i += 2
+        elif kind == "file":
+            if i + 1 < len(args) and args[i + 1] == "-":
+                i += 2  # -File - reads stdin, and the host goes on reading switches
+                continue
+            return at, None
+        elif kind == "stop" or (kind == "encoded" and at is not None):
+            return at, None  # -Command's script, or a second command PowerShell refuses to start
+        elif kind == "encoded":
+            if i + 1 >= len(args):
+                return None, None  # no value: PowerShell starts nothing
+            at = i
+            i += 2
+        else:
+            return at, SHELL_ENCODED_ARGS  # before or after an encoded command alike
+    return at, None
+
+
+# Programs whose argv is a shell line (or a script on stdin) whatever its switches: `bash -lc`, `sh -e -c`, `sh -s`.
+POSIX_SHELLS = ("sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish")
+# Stands in the shown argv for an -EncodedCommand payload; the decoded command follows it. shlex.quote never leaves
+# `<` bare, so no argument can read as this mark.
+DECODED_MARK = "<decoded-command>"
+PRIVATE_NOTICE = ("Your agent asks to run a shell line. Its detail stays in the approval view: read it in full "
+                  "in the tray's menu or with `%s`, and answer it there." % FULL_VIEW_HINT)
+
+
+def _exact(value):
+    """A value as printable ASCII that reads one way: each backslash doubled, a newline, return or tab as `\\n`, `\\r`,
+    `\\t`, and every other character outside printable ASCII as its code (`\\xHH`, `\\uHHHH`, `\\UHHHHHHHH`). So a
+    newline never looks like a backslash and an n, and a no-break space, a Cyrillic а or a combining mark never looks
+    like a space, a Latin a or nothing: two different values never show the same."""
+    out = []
+    for ch in str(value):
+        code = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif 0x20 <= code <= 0x7e:
+            out.append(ch)
+        elif ch in "\n\r\t":
+            out.append({"\n": "\\n", "\r": "\\r", "\t": "\\t"}[ch])
+        elif code <= 0xff:
+            out.append("\\x%02x" % code)
+        elif code <= 0xffff:
+            out.append("\\u%04x" % code)
+        else:
+            out.append("\\U%08x" % code)
+    return "".join(out)
+
+
+def _exact_quote(value):
+    """One value as a single shell-quoted token of _exact text: where it starts and ends is never in doubt."""
+    return shlex.quote(_exact(value))
 
 
 def _argv_text(argv):
@@ -2381,18 +2556,25 @@ class Computer(Plugin):
             # expiry on the plugin's, so the time left on that deadline is what caps the approval.
             left = cmd.deadline - self._deadline_clock()()
             expires = self.clock() + min(self.approval_timeout_s, left)
+            refuse = getattr(summary, "refuse", None)
+            if refuse:
+                # Never asked from a cut view: a summary that cannot be shown in full is refused here, at the ask.
+                raise Fault("bad_value", refuse)
             with self.mu:
                 if cmd.id in self.pending or cmd.id in self.proposals:
                     raise Fault("not_ready", "an approval with id %s already waits on the machine" % _plain(cmd.id))
                 if len(set(self.pending) | set(self.proposals)) >= MAX_WAITING:
                     raise Fault("not_ready", "%d requests already wait for approval on the machine" % MAX_WAITING)
                 self.pending[cmd.id] = ((run, threaded, cmd.deadline), expires, summary)
-            self.emit_event("approval", id=cmd.id, kind=cmd.kind, summary=summary,
-                            expires_s=max(1, min(self.approval_timeout_s, int(round(expires - self.clock())))))
+            extra = {"private": True} if getattr(summary, "private", False) else {}
+            self.emit_event("approval", id=cmd.id, kind=cmd.kind, summary=str(summary),
+                            expires_s=max(1, min(self.approval_timeout_s, int(round(expires - self.clock())))), **extra)
             self._notify(cmd.id, summary)
-            self.log("waiting for approval %s: %s", cmd.id, summary)
+            # The summary can carry a shell line or a stdin-fed script: full detail lives in the private
+            # approval view only, never in the (shared) plugin log — here and at the denied/approved lines.
+            self.log("waiting for approval %s (%s)", cmd.id, cmd.kind)
             raise Deferred()
-        self.log("%s %s: %s", cmd.kind, cmd.id, summary)
+        self.log("%s %s", cmd.kind, cmd.id)
         if threaded is True:
             return self._start(cmd, run, generation=generation)
         with (contextlib.nullcontext() if threaded == STATE_CHANGE else self._slot()):
@@ -2412,6 +2594,22 @@ class Computer(Plugin):
         editable = copilot and prop.plan is not None and prop.plan.edit is not None
         yes, no = ("Accept", "Skip") if copilot else ("Approve", "Deny")
         title = "OpenVibe: your agent proposes a step" if copilot else "OpenVibe: your agent asks"
+        if getattr(summary, "private", False):
+            # A shell line's detail (a decoded command, a stdin script) is never put in a desktop notice: the notice
+            # says only that one waits, offers no button, and points at the private approval view.
+            if self.platform.startswith("linux") and (self.env.get("DISPLAY") or self.env.get("WAYLAND_DISPLAY")) and self.which("notify-send"):
+                argv = ["notify-send", "--app-name=OpenVibe Link", "--urgency=critical",
+                        "--expire-time=%d" % (self.approval_timeout_s * 1000), "--", title, _markup(PRIVATE_NOTICE)]
+            elif self.platform == "darwin" and self.which("osascript"):
+                argv = ["osascript", "-e", 'display notification "%s" with title "%s"' % (
+                    PRIVATE_NOTICE.replace("\\", "\\\\").replace('"', '\\"'), title)]
+            else:
+                return
+            try:
+                self.popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            except OSError:
+                pass
+            return
         summary = _plain(summary)
         q = shlex.quote(_plain(cid))
         hint = ("accept: openvibe-link approve %s, skip: openvibe-link deny %s" % (q, q) if copilot else
@@ -3017,7 +3215,7 @@ class Computer(Plugin):
         run, threaded, deadline = work
         self.emit_event("approval_done", id=cid, approved=bool(approved))
         if not approved:
-            self.log("denied %s: %s", cid, summary)
+            self.log("denied %s", cid)
             self.fail(cid, "not_allowed", "the owner denied it on the machine")
             return
         try:
@@ -3039,7 +3237,7 @@ class Computer(Plugin):
             # no approved effect runs until the guard is clear.
             self.fail(cid, "not_ready", "the agent is driving the mouse or keyboard right now")
             return
-        self.log("approved %s: %s", cid, summary)
+        self.log("approved %s", cid)
         gated = self._authorized(run, expires, generation, deadline=deadline)
         if threaded is True:
             try:
@@ -3139,6 +3337,54 @@ class Computer(Plugin):
                 go.set()
 
     # ---- exec ------------------------------------------------------------------------------------------------------
+    @staticmethod
+    def _shell_line(argv, stdin):
+        """(shell name, index of an encoded payload or None, decoded command or None, stdin shown or None, refusal)
+        when argv runs a shell, else None.
+
+        `powershell -Command <script>`, `-EncodedCommand <base64>`, `cmd /c <line>` and `sh -c <script>` pass the
+        argv shape check but are shell lines. Every argument of one is material (`sh -c 'rm "$1"' _ <target>`, a
+        PowerShell switch, a cmd switch), so the summary shows the whole argv exactly, an encoded command decoded and
+        a stdin script in full. An encoded command that cannot be read is refused rather than run unshown. `refusal`
+        names a line too long to show in full; it refuses only an ask (see _ShellSummary), never a level that runs
+        without one."""
+        prog = argv[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if prog.endswith(".exe"):
+            prog = prog[:-4]
+        args = argv[1:]
+        refuse = None
+        payload = decoded = None
+        if prog in ("powershell", "pwsh"):
+            name_of = "PowerShell"
+            # Read as PowerShell's host reads it (see _powershell_host_args): pwsh is the current host; `powershell` may
+            # be either, so it is read both ways, and where they differ about what is decoded the view cannot say what
+            # runs: an ask is refused (a level that does not ask runs it as main did).
+            at, refuse = _powershell_host_args(args, PWSH_SWITCHES, legacy=False)
+            if prog == "powershell":
+                legacy = _powershell_host_args(args, LEGACY_POWERSHELL_SWITCHES, legacy=True)
+                if at != legacy[0] or bool(refuse) != bool(legacy[1]):
+                    at, refuse = None, refuse or legacy[1] or SHELL_POWERSHELL_UNSURE
+            if at is not None:
+                payload = at + 2
+                try:
+                    # Convert.FromBase64String skips a space, tab, return or newline; anything else unreadable is refused.
+                    decoded = base64.b64decode(re.sub(r"[ \t\r\n]", "", args[at + 1]), validate=True).decode("utf-16le")
+                except Exception:
+                    raise Fault("bad_value", "the encoded PowerShell command could not be read to show it for approval")
+        elif prog == "cmd":
+            name_of = "cmd"
+        elif prog in POSIX_SHELLS:
+            name_of = prog
+        else:
+            return None
+        shown_stdin = None
+        if stdin:
+            if len(stdin) > SHELL_STDIN_SHOWN_MAX:
+                refuse = refuse or SHELL_STDIN_TOO_LONG
+            else:
+                shown_stdin = stdin
+        return (name_of, payload, decoded, shown_stdin, refuse)
+
     def _exec_summary(self, argv, cwd, stdin, desk, detached=False):
         """What the owner is asked to run: the full argv, the program it resolves to, the cwd, stdin and the fact that
         it runs with everything the account can reach, not only the folders."""
@@ -3151,18 +3397,37 @@ class Computer(Plugin):
             resolved = os.path.realpath(found) if found else "%s (not found on PATH)" % _plain(program)
         account = "%s with everything that account can reach, not only the folders %s" % (
             _account_name(), ", ".join(_plain(r) for r in self.roots) or "allowed")
+        shell = self._shell_line(argv, None if detached else stdin)
+        if shell:
+            # A shell line is shown exactly, every value one quoted token with every character told apart (a newline
+            # from a backslash and an n), so two different requests never read the same. Never approve from a cut
+            # view: one too long to show whole is refused at the ask (normal and detached alike, both built here); a
+            # level that runs it without asking never meets this limit.
+            name, payload, decoded, shown_stdin, refuse = shell
+            line = " ".join(DECODED_MARK if i == payload else _exact_quote(a) for i, a in enumerate(argv))
+            if decoded is not None:
+                line += "; %s = %s" % (DECODED_MARK, _exact_quote(decoded))
+            if not refuse and len(line) > SHELL_SHOWN_MAX:
+                refuse = SHELL_TOO_LONG
+            if shown_stdin is not None:
+                line += "; stdin text %s" % _exact_quote(shown_stdin)
+            lead = "shell line (%s): %s" % (name, line)
+            show = _exact_quote
+            wrap = lambda text: _ShellSummary(text, refuse)
+        else:
+            lead, show, wrap = _argv_text(argv), _plain, str
         if detached:
             where = "the private desk" if desk == "private" else "desk %s" % desk
-            return ("start %s on %s (it keeps running until the desk stops); executable %s; cwd %s; stdin none; "
-                    "runs as %s" % (_argv_text(argv), where, _plain(resolved), _plain(cwd or "none"), account))
+            return wrap("start %s on %s (it keeps running until the desk stops); executable %s; cwd %s; stdin none; "
+                        "runs as %s" % (lead, where, show(resolved), show(cwd or "none"), account))
         where = "" if desk == "main" else (" on the private desk" if desk == "private" else " on desk %s" % desk)
         if stdin is None:
             cinfo = "none"
         else:
             data = stdin.encode("utf-8")
             cinfo = "%d bytes, sha256 %s" % (len(data), _digest(data))
-        return ("run %s; executable %s; cwd %s%s; stdin %s; runs as %s"
-                % (_argv_text(argv), _plain(resolved), _plain(cwd or "none"), where, cinfo, account))
+        return wrap("run %s; executable %s; cwd %s%s; stdin %s; runs as %s"
+                    % (lead, show(resolved), show(cwd or "none"), where, cinfo, account))
 
     @staticmethod
     def _child_preexec(cwd_fd=None):

@@ -403,6 +403,295 @@ class ComputerTest(unittest.TestCase):
         self.assertEqual((r["fault_code"], r["message"]), ("not_allowed", "the owner denied it on the machine"))
         self.assertFalse(os.path.exists(os.path.join(self.dir, "denied.txt")))
 
+    def test_shell_lines_are_marked_and_shown_verbatim_at_ask(self):
+        self.boot("ask")
+        # PowerShell -Command: the script shows verbatim, marked as a shell line.
+        cid = self.cmd("exec", {"argv": ["pwsh", "-Command", "Get-ChildItem; Remove-Item x"]})
+        ev = self.out.wait_for(lambda m: m.get("op") == "event" and m.get("name") == "approval" and m.get("id") == cid)
+        self.assertIn("PowerShell", ev["summary"])
+        self.assertIn("Get-ChildItem; Remove-Item x", ev["summary"])
+        self.rt.dispatch({"op": "approval", "id": cid, "approved": False})
+        self.assertEqual(reply(self.out, cid)["fault_code"], "not_allowed")
+        # POSIX sh -c: marked and verbatim. Denied here like the others: approving would actually launch
+        # bash, a WSL shim on Windows CI runners; this test must stay inert on every platform.
+        cid = self.cmd("exec", {"argv": ["bash", "-c", "echo hi"]})
+        ev = self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
+        self.assertIn("shell", ev["summary"])
+        self.assertIn("echo hi", ev["summary"])
+        self.rt.dispatch({"op": "approval", "id": cid, "approved": False})
+        self.assertEqual(reply(self.out, cid)["fault_code"], "not_allowed")
+        # cmd /c: marked as a shell line too (denied here: no cmd on this machine).
+        cid = self.cmd("exec", {"argv": ["cmd", "/c", "dir"]})
+        ev = self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
+        self.assertIn("shell", ev["summary"])
+        self.assertIn("dir", ev["summary"])
+        self.rt.dispatch({"op": "approval", "id": cid, "approved": False})
+        self.assertEqual(reply(self.out, cid)["fault_code"], "not_allowed")
+
+    def test_encoded_powershell_shows_decoded_at_ask_and_refuses_gibberish(self):
+        self.boot("ask")
+        enc = base64.b64encode("Remove-Item C:\\\\keep".encode("utf-16le")).decode()
+        cid = self.cmd("exec", {"argv": ["powershell", "-EncodedCommand", enc]})
+        ev = self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
+        self.assertIn("PowerShell", ev["summary"])
+        self.assertIn("Remove-Item", ev["summary"], "the approver reads the decoded script, not base64")
+        self.rt.dispatch({"op": "approval", "id": cid, "approved": False})
+        self.assertEqual(reply(self.out, cid)["fault_code"], "not_allowed")
+        self.boot("trusted")
+        r = reply(self.out, self.cmd("exec", {"argv": ["powershell", "-EncodedCommand", "!!!not-base64!!!"]}))
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), "an unreadable encoding never runs unshown")
+
+    def test_shell_line_too_long_to_show_in_full_is_refused(self):
+        self.boot("ask")
+        # A shell script the approval view cannot show in full is refused, never approved cut — normal,
+        # detached and stdin-fed alike (beyond the 400-char shown cap, or 200 chars of stdin script).
+        r = reply(self.out, self.cmd("exec", {"argv": ["pwsh", "-Command", "x" * 450]}))
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), "over-long PowerShell line refused unshown")
+        r = reply(self.out, self.cmd("exec", {"argv": ["bash", "-c", "y" * 450]}))
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), "over-long POSIX line refused unshown")
+        # Detached builds its summary through the same place and is asked through the same _act gate (a desk is
+        # needed to reach it end to end): the summary carries the refusal and never a cut script.
+        summary = self.plugin._exec_summary(["pwsh", "-Command", "x" * 450], self.dir, None, "main", detached=True)
+        self.assertTrue(summary.refuse, "detached over-long line is refused at the ask")
+        self.assertTrue(summary.private)
+        self.assertIn("x" * 450, summary, "whole or refused, never a cut script")
+        r = reply(self.out, self.cmd("exec", {"argv": ["pwsh"], "stdin": "z" * 250}))
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), "over-long stdin script refused unshown")
+
+    def test_private_approval_shows_distinct_safe_dummy_scopes_distinctly(self):
+        # The private approval view is the only place a shell line is read before Approve: two requests that would do
+        # different things must never read the same there, and nothing material may be left out. Every pair below
+        # is two different, harmless requests; none runs (only summaries, and an ask that is denied).
+        self.boot("ask")
+        enc = lambda text: base64.b64encode(text.encode("utf-16le")).decode()
+
+        def summary(argv, stdin=None, detached=False):
+            return self.plugin._exec_summary(argv, self.dir, stdin, "main", detached=detached)
+
+        pairs = [
+            # sh -c's positional arguments are what "$1" runs on.
+            ((["sh", "-c", 'echo "$1"', "_", "alpha"],), (["sh", "-c", 'echo "$1"', "_", "beta"],)),
+            # A newline is a second command; a backslash and an n are not.
+            ((["sh", "-c", "echo ok\nid"],), (["sh", "-c", "echo ok\\nid"],)),
+            # PowerShell's own switches.
+            ((["pwsh", "-NoProfile", "-Command", "Get-Date"],), (["pwsh", "-Command", "Get-Date"],)),
+            ((["pwsh", "-Command", "Get-Date", "-Format", "o"],), (["pwsh", "-Command", "Get-Date"],)),
+            # Everything around an encoded command, and the encoded command itself.
+            ((["powershell", "-ExecutionPolicy", "Bypass", "-EncodedCommand", enc("Get-Date")],),
+             (["powershell", "-EncodedCommand", enc("Get-Date")],)),
+            ((["powershell", "-EncodedCommand", enc("Get-Date\nGet-Host")],),
+             (["powershell", "-EncodedCommand", enc("Get-Date\\nGet-Host")],)),
+            # cmd's switches and how its line is split into arguments.
+            ((["cmd", "/d", "/c", "echo", "a&b"],), (["cmd", "/c", "echo", "a&b"],)),
+            ((["cmd", "/c", "echo", "a&b"],), (["cmd", "/c", "echo a&b"],)),
+            # A stdin script is not an argument that reads like one.
+            ((["pwsh", "-Command", "-"], "Get-Date"), (["pwsh", "-Command", "(script from stdin) Get-Date"],)),
+            ((["bash", "-s"], "echo alpha"), (["bash", "-s"], "echo beta")),
+            # A field's value never runs into the next field.
+            ((["sh", "-c", "echo a; executable /bin/true"],), (["sh", "-c", "echo a"],)),
+            # After the script path every argument is the script's: its own -e is shown as written, never decoded.
+            ((["pwsh", "./report.ps1", "-e", "QQA="],), (["pwsh", "./report.ps1", "-e", "Q Q A ="],)),
+        ]
+        for one, other in pairs:
+            a, b = summary(*one), summary(*other)
+            self.assertNotEqual(a, b, "two different requests read the same: %r / %r" % (one, other))
+            for s in (a, b):
+                self.assertTrue(s.private, "a shell line is private: %r" % s)
+                self.assertFalse(s.refuse, s)
+        for argv in (["sh", "-c", 'echo "$1"', "_", "alpha"], ["pwsh", "-NoProfile", "-Command", "Get-Date"],
+                     ["cmd", "/d", "/c", "echo", "a&b"]):
+            shown = summary(argv)
+            for arg in argv:
+                self.assertIn(arg, shown, "every argument of a shell line is shown")
+        # Spellings of the same shells are shell lines too, an encoded command decoded however it is spelled.
+        for argv in (["bash", "-lc", "echo hi"], ["sh", "-e", "-c", "echo hi"], ["cmd", "/s", "/c", "echo hi"],
+                     ["cmd", "/C", "echo hi"], ["pwsh", "-c", "echo hi"], ["dash", "-c", "echo hi"]):
+            shown = summary(argv)
+            self.assertTrue(getattr(shown, "private", False), "%r is a shell line" % argv)
+            self.assertIn("echo hi", shown)
+        for spelling in ("-e", "-ec", "/EncodedCommand", "--encodedcommand", "\u2013enc"):
+            shown = summary(["pwsh", spelling, enc("Get-Date")])
+            self.assertIn("<decoded-command> = Get-Date;", shown, "%s is decoded for the approver" % spelling)
+        wrapped = enc("Get-Date")
+        self.assertIn("<decoded-command> = Get-Date;", summary(["pwsh", "-EncodedCommand", wrapped[:4] + "\n " + wrapped[4:]]))
+        self.assertTrue(summary(["powershell", "-EncodedArguments", "AAAA"]).refuse, "an opaque argument list is refused")
+        # The same view goes through the ask: the event carries it whole and marked private.
+        cid = self.cmd("exec", {"argv": ["sh", "-c", 'echo "$1"', "_", "DUMMY-SCOPE-ALPHA"]})
+        ev = self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
+        self.assertIn("DUMMY-SCOPE-ALPHA", ev["summary"])
+        self.assertIs(ev.get("private"), True)
+        self.rt.dispatch({"op": "approval", "id": cid, "approved": False})
+        self.assertEqual(reply(self.out, cid)["fault_code"], "not_allowed")
+
+    def test_private_approval_shows_lookalike_characters_distinctly(self):
+        # Two strings that differ only by a character a person cannot tell apart on screen read the same to the
+        # approver: "rm -rf /<no-break space>tmp" removes one odd name, "rm -rf / tmp" removes /. The private view
+        # shows a shell line as printable ASCII only, every other character by its code, so such a pair reads
+        # differently. Only summaries are built; nothing runs.
+        self.boot("ask")
+        enc = lambda text: base64.b64encode(text.encode("utf-16le")).decode()
+
+        def summary(argv, stdin=None, detached=False):
+            return self.plugin._exec_summary(argv, self.dir, stdin, "main", detached=detached)
+
+        pairs = [
+            ((["sh", "-c", "rm -rf /\u00a0DUMMY"],), (["sh", "-c", "rm -rf / DUMMY"],)),          # no-break space
+            ((["sh", "-c", "echo \u0430lpha"],), (["sh", "-c", "echo alpha"],)),                 # Cyrillic а
+            ((["sh", "-c", "echo a\u0301"],), (["sh", "-c", "echo \u00e1"],)),                   # combining mark
+            ((["cmd", "/c", "echo", "a\u2003b"],), (["cmd", "/c", "echo", "a b"],)),             # em space
+            ((["powershell", "-EncodedCommand", enc("Get-Date\u3000-Format o")],),
+             (["powershell", "-EncodedCommand", enc("Get-Date -Format o")],)),                  # ideographic space
+            ((["bash", "-s"], "echo \u0440"), (["bash", "-s"], "echo p")),                       # stdin, Cyrillic р
+            ((["sh", "-c", "echo \U0001d68a"],), (["sh", "-c", "echo a"],)),                     # mathematical a
+        ]
+        for one, other in pairs:
+            a, b = summary(*one), summary(*other)
+            self.assertNotEqual(a, b, (one, other))
+            for s in (a, b):
+                self.assertTrue(s.private, s)
+                self.assertFalse(s.refuse, s)
+                line = s.split("; executable ", 1)[0]
+                self.assertTrue(all(0x20 <= ord(c) <= 0x7e for c in line),
+                                "the shell line reads as printable ASCII only: %r" % line)
+        self.assertIn("/\\xa0DUMMY", summary(["sh", "-c", "rm -rf /\u00a0DUMMY"]))
+        self.assertIn("\\u0430lpha", summary(["sh", "-c", "echo \u0430lpha"]))
+        self.assertIn("\\U0001d68a", summary(["sh", "-c", "echo \U0001d68a"]))
+        # A backslash is still doubled, so a code never reads like the character it stands for.
+        self.assertNotEqual(summary(["sh", "-c", "echo \\xa0"]), summary(["sh", "-c", "echo \u00a0"]))
+
+    def test_display_cap_never_refuses_a_level_that_does_not_ask(self):
+        # Trusted never shows an approval, so the approval view's display limit must not refuse it. Inert on every
+        # platform: the program does not exist, so it fails to start instead of running anything.
+        self.boot("trusted")
+        missing = os.path.join(self.dir, "no-such-dir", "sh")
+        r = reply(self.out, self.cmd("exec", {"argv": [missing, "-c", "y" * 450]}))
+        self.assertNotIn("too long to show", r.get("message", ""), r)
+        missing = os.path.join(self.dir, "no-such-dir", "pwsh")
+        r = reply(self.out, self.cmd("exec", {"argv": [missing], "stdin": "z" * 250}))
+        self.assertNotIn("too long to show", r.get("message", ""), r)
+
+    def test_powershell_switches_after_the_script_path_are_the_scripts(self):
+        # pwsh reads its own switches only up to the script path; `-e` after it is report.ps1's argument, which
+        # PowerShell passes on as written. The view shows it as written (never a decoded command), two different
+        # values read differently, and a value that is not base64 is not refused. Only summaries are built here, and
+        # the trusted exec names a program that does not exist: nothing runs.
+        self.boot("ask")
+
+        def summary(argv, detached=False):
+            return self.plugin._exec_summary(argv, self.dir, None, "main", detached=detached)
+
+        for detached in (False, True):
+            one = summary(["pwsh", "./report.ps1", "-e", "QQA="], detached)
+            other = summary(["pwsh", "./report.ps1", "-e", "Q Q A ="], detached)
+            draft = summary(["pwsh", "./report.ps1", "-e", "draft"], detached)
+            self.assertNotEqual(one, other, "two different script arguments never read the same")
+            for shown, value in ((one, "QQA="), (other, "'Q Q A ='"), (draft, "draft")):
+                self.assertNotIn("<decoded-command>", shown, "a script's own -e is not decoded")
+                self.assertIn("./report.ps1 -e %s%s" % (value, " on " if detached else ";"), shown,
+                              "the script's arguments are shown as written")
+                self.assertTrue(shown.private)
+                self.assertFalse(shown.refuse, shown)
+        for argv in (["pwsh", "-NoProfile", "./report.ps1", "-e", "draft"],
+                     ["pwsh", "-File", "./report.ps1", "-EncodedCommand", "draft"],
+                     ["powershell", "-ExecutionPolicy", "Bypass", "-File", "C:\\report.ps1", "-ec", "draft"],
+                     ["pwsh", "-Command", "./report.ps1", "-e", "draft"]):
+            shown = summary(argv)
+            self.assertNotIn("<decoded-command>", shown, argv)
+            self.assertIn("draft", shown, argv)
+            self.assertFalse(shown.refuse, argv)
+        # Host switches before the script are still read: their -e is decoded, a value switch's value skipped.
+        enc = base64.b64encode("Get-Date".encode("utf-16le")).decode()
+        for argv in (["pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", "-e", enc],
+                     ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-e", enc],
+                     ["pwsh", "-WorkingDirectory", "./report.ps1", "-e", enc], ["pwsh", "", " -en ", enc]):
+            self.assertIn("<decoded-command> = Get-Date;", summary(argv), argv)
+        # Through the ask the script's arguments reach the approver as written.
+        cid = self.cmd("exec", {"argv": ["pwsh", "./report.ps1", "-e", "draft"]})
+        ev = self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
+        self.assertIn("./report.ps1 -e draft;", ev["summary"])
+        self.rt.dispatch({"op": "approval", "id": cid, "approved": False})
+        self.assertEqual(reply(self.out, cid)["fault_code"], "not_allowed")
+        # At trusted a script argument that is not base64 is not refused as an unreadable encoded command.
+        self.boot("trusted")
+        missing = os.path.join(self.dir, "no-such-dir", "pwsh")
+        r = reply(self.out, self.cmd("exec", {"argv": [missing, "./report.ps1", "-e", "draft"]}))
+        self.assertNotIn("could not be read", r.get("message", ""), r)
+
+    def test_encoded_arguments_after_an_encoded_command_are_refused_at_ask(self):
+        # PowerShell goes on reading its switches after -EncodedCommand, so an -EncodedArguments that follows it is
+        # an opaque argument list the owner cannot read: refused at the ask like one that comes first. Where PowerShell
+        # hosts would read the switches differently, or an unknown switch comes before an encoded command, the view
+        # cannot say what is decoded and the ask is refused too. Nothing runs: refused before any approval.
+        self.boot("ask")
+        enc = base64.b64encode("Get-Date".encode("utf-16le")).decode()
+
+        def summary(argv):
+            return self.plugin._exec_summary(argv, self.dir, None, "main")
+
+        for argv in (["pwsh", "-EncodedCommand", enc, "-EncodedArguments", "AAAA"],
+                     ["powershell", "-e", enc, "-NoProfile", "-ea", "AAAA"],
+                     ["pwsh", "-ea", "AAAA", "-e", enc],
+                     ["powershell", "-i", "Text", "-e", enc],        # -i: -Interactive in pwsh, -InputFormat before
+                     ["powershell", "-WorkingDirectory", "C:\\", "-e", enc],  # a switch only pwsh has
+                     ["powershell", "-Version", "2.0", "-e", enc],    # a switch neither reader knows
+                     ["pwsh", "-\u0131nputformat", "Text", "-e", enc]):  # a dotless i PowerShell folds to I
+            shown = summary(argv)
+            self.assertTrue(shown.refuse, "%r is refused at the ask" % argv)
+        shown = summary(["pwsh", "-EncodedCommand", enc, "-EncodedArguments", "AAAA"])
+        self.assertIn("<decoded-command> = Get-Date;", shown, "the command is still decoded")
+        cid = self.cmd("exec", {"argv": ["pwsh", "-EncodedCommand", enc, "-EncodedArguments", "AAAA"]})
+        r = reply(self.out, cid)
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), r)
+        self.assertIn("encoded argument list", r["message"])
+
+    def test_shell_line_approval_is_private_and_stays_out_of_desktop_notices(self):
+        self.boot("ask")
+        prompts = self.desktop()
+        cid = self.cmd("exec", {"argv": ["pwsh", "-Command", "Remove-Item DECODED-SENTINEL"]})
+        ev = self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
+        self.assertIn("DECODED-SENTINEL", ev["summary"], "the private approval view reads the whole script")
+        self.assertIs(ev.get("private"), True, "the core keeps it out of the general activity and notices")
+        self.assertEqual(len(prompts), 1)
+        shown = " ".join(prompts[0].argv)
+        self.assertNotIn("DECODED-SENTINEL", shown, "no shell detail in a desktop notice")
+        self.assertNotIn("--action=approve=Approve", shown, "no Approve on a notice that does not show the request")
+        self.assertIn("openvibe-link approvals", shown)
+        self.rt.dispatch({"op": "approval", "id": cid, "approved": False})
+        self.assertEqual(reply(self.out, cid)["fault_code"], "not_allowed")
+        prompts.clear()
+        cid = self.cmd("exec", {"argv": ["echo", "hi"]})
+        ev = self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
+        self.assertNotIn("private", ev, "an ordinary argv is not marked private")
+        self.rt.dispatch({"op": "approval", "id": cid, "approved": False})
+        reply(self.out, cid)
+
+    def test_shell_detail_stays_out_of_plugin_logs(self):
+        self.boot("ask")
+        logged = []
+        def capture(fmt, *a):
+            try:
+                logged.append(fmt % a if a else fmt)
+            except Exception:
+                logged.append(fmt + " " + " ".join(repr(x) for x in a))
+        original = self.plugin.log
+        self.plugin.log = capture
+        self.addCleanup(lambda: setattr(self.plugin, "log", original))
+        cid = self.cmd("exec", {"argv": ["pwsh", "-Command", "Get-ChildItem; S3CR3T-SCRIPT-TOKEN"]})
+        ev = self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
+        self.assertIn("S3CR3T-SCRIPT-TOKEN", ev["summary"], "the private approval view shows the full script")
+        self.rt.dispatch({"op": "approval", "id": cid, "approved": False})
+        reply(self.out, cid)
+        self.assertTrue(logged, "the ask was logged")
+        self.assertNotIn("S3CR3T-SCRIPT-TOKEN", "\n".join(logged), "plugin logs carry no shell detail")
+
+    def test_plain_argv_summary_stays_a_literal_program_line(self):
+        self.boot("ask")
+        cid = self.cmd("exec", {"argv": ["echo", "hi"]})
+        ev = self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
+        self.assertTrue(ev["summary"].startswith("run echo hi;"), ev["summary"])
+        self.rt.dispatch({"op": "approval", "id": cid, "approved": False})
+        reply(self.out, cid)
+
     def test_fs_send_acts_and_hands_over_the_approved_bytes(self):
         # fs send (bot.command@1 1.3.0) acts: the file leaves this machine. The core sends this op with "to" as the
         # machine it found on the owner's own list.
