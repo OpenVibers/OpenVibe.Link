@@ -6,6 +6,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -18,7 +19,8 @@ from openvibe_computer import SANDBOX_DOWNLOADS, SANDBOX_PROFILE, Computer  # no
 from openvibe_computer import browser as browser_module  # noqa: E402
 from openvibe_computer.browser import Browser, BrowserError  # noqa: E402
 from openvibe_computer import Fault  # noqa: E402
-from openvibe_computer.link_egress import LinkComputer  # noqa: E402
+from openvibe_computer import link_egress  # noqa: E402
+from openvibe_computer.link_egress import LATE, LinkComputer  # noqa: E402
 from openvibe_computer.warm import NEXT_S, RENEW_S, WarmBrowsers  # noqa: E402
 from openvibe_plugin import Runtime  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
@@ -28,8 +30,31 @@ from test_lent_desktops import FakeLent  # noqa: E402
 NODE = "/usr/local/bin/openvibe-link"
 
 
+class LateSandbox:
+    """`openvibe-link desk-sandbox --link-egress-late` as the plugin sees it (its Go side: TestBindLateDesk...): the
+    plugin writes the desk's name on its stdin, it answers on its stdout (None: it never answers)."""
+
+    def __init__(self, page, answer):
+        r_in, w_in = os.pipe()
+        r_out, w_out = os.pipe()
+        self.stdin, self.stdout, self.named = os.fdopen(w_in, "wb"), os.fdopen(r_out, "rb"), []
+
+        def run():
+            with os.fdopen(r_in, "rb") as name, os.fdopen(w_out, "wb") as out:
+                line = name.readline().decode().strip()
+                if line:
+                    self.named.append(line)
+                    page.calls.append(("bound", line))
+                if answer is not None:
+                    out.write(answer)
+                    out.flush()
+                name.read()   # held open until the plugin closes its end
+        threading.Thread(target=run, daemon=True).start()
+
+
 class Page(FakePageBrowser):
     """A browser desk's browser, recorded, that also says what size a desk gave it and runs its start hook."""
+    late_answer = b"bound\n"   # what a warm cloud browser's sandbox answers when a lease names its desk
 
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
@@ -41,6 +66,8 @@ class Page(FakePageBrowser):
     def _started(self):   # the real one starts on its first page or open, then runs its hook once
         if self.spawned is None:
             self.spawned = list(self.sandbox or [])
+            if getattr(self, "egress_late", False):   # spawned with pipes to its sandbox (browser.py)
+                self.proc = LateSandbox(self, self.late_answer)
         hook, self.after_start = self.after_start, None
         if hook:
             hook()
@@ -176,6 +203,99 @@ class WarmDeskTest(unittest.TestCase):
         self.assertTrue(w1.alive() and self.plugin.warm.cost() == 1, "the warm one stays for a desk it fits")
         self.start("desk-a")   # not a cloud desk: its browser starts as a warm one did
         self.assertIs(self.plugin.desk_browsers["desk-a"], w1)
+
+    CLOUD_A, CLOUD_B = "desk-s0123456789abcdef", "desk-sfedcba9876543210"
+
+    def cloud_host(self):
+        """A desk host whose desks are cloud desks: after its first one (cold), warm browsers start as a cloud desk's."""
+        self.boot(cls=LinkComputer, max_desks=4)
+        self.plugin.poll()
+        [plain] = self.made
+        self.start("desk-s000000000000000f")
+        self.cmd("browser", {"action": "open", "url": "https://first.example/", "desk": "desk-s000000000000000f"})
+        self.later()
+        self.assertFalse(plain.alive(), "the plain warm browser ended: no cloud desk would take it")
+        warm = self.made[-1]
+        self.assertIn(LATE, warm.spawned[:warm.spawned.index("--")], "spawned with its bridge in place, unbound")
+        self.assertNotIn("--link-egress-desk", warm.spawned)
+        self.assertEqual((warm.calls, warm.proc.named), ([("page",)], []), "blank, unused, and named to no lease")
+        return warm
+
+    def test_a_cloud_desk_takes_a_warm_browser_started_as_one_its_plan_bound_before_its_first_command(self):
+        warm = self.cloud_host()
+        self.start(self.CLOUD_A)
+        self.assertIs(self.plugin.desk_browsers[self.CLOUD_A], warm)
+        self.assertEqual(warm.proc.named, [], "taken, but nothing goes through it before its first command")
+        url = "https://a.example/"
+        self.assertEqual(self.cmd("browser", {"action": "open", "url": url, "desk": self.CLOUD_A})["op"], "ack")
+        self.assertEqual(warm.proc.named, [self.CLOUD_A], "its sandbox was told the lease's desk, once")
+        self.assertLess(warm.calls.index(("bound", self.CLOUD_A)), warm.calls.index(("open", url)),
+                        "the lease's plan was bound before its first page")
+        self.assertIs(self.plugin.desk_browsers[self.CLOUD_A], warm)
+        self.assertEqual(warm.sandbox[-3:], ["--link-egress-desk", self.CLOUD_A, "--"],
+                         "a restart of it starts as this cloud desk's own browser")
+        self.assertNotIn(LATE, warm.sandbox)
+        self.cmd("browser", {"action": "open", "url": "https://a.example/2", "desk": self.CLOUD_A})
+        self.assertEqual(warm.proc.named, [self.CLOUD_A], "bound once")
+        self.assertTrue(any("desk %s: its browser was ready" % self.CLOUD_A in m and "warm" in m for m in self.logs))
+        self.assertTrue(any("desk %s: its warm browser took this desk's browsing plan in" % self.CLOUD_A in m
+                            for m in self.logs), self.logs)
+
+    def test_two_cloud_leases_never_share_a_warm_browser_or_its_bridge(self):
+        w1 = self.cloud_host()
+        self.start(self.CLOUD_A)
+        self.later()
+        w2 = self.made[-1]
+        self.assertIsNot(w1, w2)
+        self.start(self.CLOUD_B)
+        for desk in (self.CLOUD_A, self.CLOUD_B):
+            self.assertEqual(self.cmd("browser", {"action": "open", "url": "https://x.example/", "desk": desk})["op"], "ack")
+        self.assertEqual((w1.proc.named, w2.proc.named), ([self.CLOUD_A], [self.CLOUD_B]), "each sandbox bound its own lease")
+        self.assertIsNot(w1.proc, w2.proc)
+        self.assertEqual((self.plugin.desk_browsers[self.CLOUD_A], self.plugin.desk_browsers[self.CLOUD_B]), (w1, w2))
+
+    def test_a_plan_that_cannot_be_bound_ends_the_warm_browser_and_a_cold_one_starts(self):
+        for answer in (b"refused\n", None):   # the Link refused it (and ended it), or no answer in time
+            with mock.patch.object(Page, "late_answer", answer), mock.patch.object(link_egress, "BIND_S", 0.2):
+                warm = self.cloud_host()
+                self.start(self.CLOUD_A)
+                self.assertEqual(self.cmd("browser", {"action": "open", "url": "https://a.example/", "desk": self.CLOUD_A})["op"],
+                                 "ack", answer)
+            self.assertFalse(warm.alive(), "ended: it never carried anything")
+            self.assertNotIn(("open", "https://a.example/"), warm.calls)
+            b = self.plugin.desk_browsers[self.CLOUD_A]
+            self.assertIsNot(b, warm)
+            self.assertEqual(b.spawned[b.spawned.index("--link-egress-desk"):][:2], ["--link-egress-desk", self.CLOUD_A],
+                             "the desk's own browser, with its egress from its start")
+            self.assertNotIn(LATE, b.spawned)
+            self.assertTrue(any("could not take this desk's browsing plan" in m for m in self.logs), self.logs)
+
+    def test_a_cloud_warm_browser_goes_to_no_other_desk_nor_to_a_special_lease(self):
+        warm = self.cloud_host()
+        with mock.patch.object(self.plugin, "_set_task_origins",
+                               lambda b, origins: setattr(b, "allowed_origins", tuple(origins or ()))):
+            r = self.cmd("desk", {"action": "start", "desk": self.CLOUD_A, "kind": "browser", "profile": "kept"})
+            self.assertEqual(r["op"], "nack", "a desk host keeps no profiles")
+            self.assertEqual((self.plugin.warm.cost(), warm.proc.named), (1, []), "untouched by a refused lease")
+            self.start(self.CLOUD_B)
+            self.assertIs(self.plugin.desk_browsers[self.CLOUD_B], warm)
+            # Exact origins are fixed in a browser's start: the warm one ends unbound, the task's own starts.
+            warm.allowed_origins = None   # as a real Browser started for no task
+            r = self.cmd("browser", {"action": "open", "url": "https://b.example/", "desk": self.CLOUD_B,
+                                     "origins": ["https://b.example"]})
+            self.assertEqual(r["op"], "ack", r)
+        self.assertFalse(warm.alive())
+        self.assertEqual(warm.proc.named, [], "never bound: it carried nothing")
+        self.assertIsNot(self.plugin.desk_browsers[self.CLOUD_B], warm)
+        self.later()
+        late = self.made[-1]
+        self.assertTrue(late.egress_late)
+        self.start("desk-a")   # not a cloud desk: never one whose bridge waits for a cloud desk's plan
+        self.assertNotIn("desk-a", self.plugin.desk_browsers)
+        self.assertTrue(late.alive())
+        self.later()
+        self.assertFalse(late.alive(), "the next warm ones start as this host's desks now do")
+        self.assertNotIn(LATE, self.made[-1].spawned)
 
     def test_what_gives_way_has_ended_before_the_desk_that_needs_its_room_starts(self):
         self.boot(max_desks=2, desk_shared_kinds=["browser", "desktop"])

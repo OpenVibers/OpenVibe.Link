@@ -607,7 +607,8 @@ class BrowserKindTest(unittest.TestCase):
 class BlindFillCDPTest(unittest.TestCase):
     def test_top_frame_only_and_origin_recheck(self):
         b=Browser("chromium", "/nonexistent"); b._need=lambda:None; b._follow=lambda:None; b.session="S1"
-        b.call=lambda method, params=None, **kw: {"frameTree":{"frame":{"url":"https://example.org/login","id":"top"}},"executionContextId":7}
+        b.call=lambda method, params=None, **kw: {"frameTree":{"frame":{"url":"https://example.org/login","id":"top"}},"executionContextId":7,
+                                                  "result":{"objectId":"doc"},"node":{"nodeName":"#document","children":[]}}
         seen=[]; b._eval=lambda script, **kwargs: seen.append((script,kwargs)) or {"ok":False,"reason":"no_fields"}
         self.assertEqual(b.active_origin(),{"origin":"https://example.org"})
         request_id = "fr_01JAB2C3D4E5F6G7H8J9K0MNPA"
@@ -615,11 +616,47 @@ class BlindFillCDPTest(unittest.TestCase):
         self.assertIn("location.origin !== origin",seen[0][0])
         self.assertIn("document.querySelectorAll('input')",seen[0][0])
         self.assertNotIn("iframe",seen[0][0].lower(),"child frames are never searched")
-        self.assertIn("if(false)",seen[0][0],"submit remains guarded by the user's choice")
+        self.assertIn("const submit = false",seen[0][0],"submit remains guarded by the user's choice")
         self.assertEqual(seen[0][1], {"context_id":7,"sanitize_errors":True,"session":"S1"}, "filled on the page it checked")
         self.assertEqual(b.blind_fill(request_id,"https://example.org","u","p"),{"outcome":"failed","reason":"reused"})
         b.call=lambda method, params=None, **kw: {"frameTree":{"frame":{"url":"http://example.org/login","id":"top"}},"executionContextId":7}
         self.assertEqual(b.active_origin(),{"origin":None},"plain HTTP cannot receive credentials")
+
+    def closed_root_browser(self, answers):
+        b=Browser("chromium", "/nonexistent"); b._need=lambda:None; b._follow=lambda:None; b.session="S1"
+        frame={"frameTree":{"frame":{"url":"https://example.org/login","id":"top"}},"executionContextId":7}
+        b.calls=[]
+        def call(method, params=None, **kw):
+            b.calls.append((method, params))
+            if method == "Runtime.releaseObjectGroup":
+                return {}
+            return dict(frame, **answers.get(method, {}))
+        b.call=call
+        b._eval=lambda script, **kw: self.fail("a page whose closed parts were not handed over is never filled")
+        return b
+
+    def test_blind_fill_hands_over_the_closed_shadow_roots_or_fills_nothing(self):
+        tree={"nodeName":"#document","children":[{"nodeName":"DIV","shadowRoots":[{"shadowRootType":"closed","backendNodeId":41,
+              "children":[{"nodeName":"SPAN","shadowRoots":[{"shadowRootType":"open","backendNodeId":42,"children":[
+              {"nodeName":"B","shadowRoots":[{"shadowRootType":"closed","backendNodeId":43}]}]}]}]}]},
+              {"nodeName":"IFRAME","contentDocument":{"nodeName":"#document","shadowRoots":[{"shadowRootType":"closed","backendNodeId":44}]}}]}
+        b=self.closed_root_browser({"Runtime.evaluate":{"result":{"objectId":"doc"}},"DOM.describeNode":{"node":tree},
+                                    "DOM.resolveNode":{"object":{"objectId":"root"}},"Runtime.callFunctionOn":{"result":{"value":True}}})
+        filled=[]; b._eval=lambda script, **kw: filled.append(kw) or {"ok":True}
+        self.assertEqual(b.blind_fill("fr_01JAB2C3D4E5F6G7H8J9K0MNPB","https://example.org","u","p"),{"outcome":"ok"})
+        self.assertEqual(sorted(p["backendNodeId"] for m, p in b.calls if m == "DOM.resolveNode"), [41, 43], "every closed root of the top page, none of a frame's")
+        self.assertTrue(all(p["executionContextId"] == 7 for m, p in b.calls if m == "DOM.resolveNode"), "handed to the fill's own world")
+        self.assertEqual(filled, [{"context_id":7,"sanitize_errors":True,"session":"S1"}])
+        # The page's tree could not be read, or a root could not be handed over: nothing is filled.
+        for n, answers in enumerate(({"Runtime.evaluate":{"result":{}}},
+                                     {"Runtime.evaluate":{"result":{"objectId":"doc"}},"DOM.describeNode":{}},
+                                     {"Runtime.evaluate":{"result":{"objectId":"doc"}},"DOM.describeNode":{"node":tree},"DOM.resolveNode":{}},
+                                     {"Runtime.evaluate":{"result":{"objectId":"doc"}},"DOM.describeNode":{"node":tree},
+                                      "DOM.resolveNode":{"object":{"objectId":"root"}},"Runtime.callFunctionOn":{"exceptionDetails":{"text":"x"}}})):
+            with self.subTest(n):
+                b=self.closed_root_browser(answers)
+                with self.assertRaises(BrowserError):
+                    b.blind_fill("fr_01JAB2C3D4E5F6G7H8J9K0MN%02d" % n,"https://example.org","u","p")
 
     def test_blind_fill_evaluation_errors_do_not_echo_script_or_secret(self):
         b=Browser.__new__(Browser)
