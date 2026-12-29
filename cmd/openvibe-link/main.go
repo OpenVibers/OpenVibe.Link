@@ -631,6 +631,13 @@ func saveCredentials(g *globals, c *credentials.Credentials) error {
 	return nil
 }
 
+// bindOnStartWait bounds the bind a starting Link does before it answers on its control socket.
+const bindOnStartWait = 30 * time.Second
+
+// installWait is how long `install` waits for the started service to report its version. The service answers only
+// after bindOnStart, so this outlasts that bind with room for the rest of the start; a slow Bot never fails an install.
+const installWait = bindOnStartWait + 30*time.Second
+
 // bindOnStart binds a Network-paired machine whose device record is missing (the bind at pairing failed) and saves
 // the answer. A refused node credential (ErrLinkRevoked) is returned; any other failure is logged and the Link
 // starts without a device record (no video); the next start binds again.
@@ -641,7 +648,7 @@ func bindOnStart(g *globals, creds *credentials.Credentials, tokens *link.TokenS
 	if creds.Server == "" {
 		creds.Server = server
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), bindOnStartWait)
 	defer cancel()
 	bound, err := link.Bind(ctx, nil, creds, tokens, "openvibe-link/"+version)
 	if errors.Is(err, link.ErrLinkRevoked) {
@@ -808,6 +815,9 @@ func cmdInstall(g *globals, user string, stdout io.Writer) error {
 	if err := service.Control(opt, "start"); err != nil {
 		return fmt.Errorf("installed, but could not start: %w", err)
 	}
+	if err := waitForVersion(g, version); err != nil {
+		return err
+	}
 	fmt.Fprintln(stdout, "Installed and started the openvibe-link service.")
 	// The guided first run's clock starts here. Best effort: a record that cannot be written never fails an install.
 	if r, rerr := firstrun.Load(g.paths.FirstRunFile()); rerr == nil && !r.Has(firstrun.StepInstalled) {
@@ -818,6 +828,36 @@ func cmdInstall(g *globals, user string, stdout io.Writer) error {
 		fmt.Fprintln(stdout, "Not paired yet: run `sudo openvibe-link first-run` to pair and finish the setup.")
 	}
 	return nil
+}
+
+// waitForVersion polls the new service's own status until it reports this binary's version. A start the
+// service manager accepted is not proof this version is the one answering: an old unit, or a node that
+// came up on a stale binary, must fail the install here rather than be trusted by version alone later.
+func waitForVersion(g *globals, want string) error {
+	return waitForVersionPoll(func() (string, error) {
+		resp, err := localctl.Call(g.paths.SocketPath(), localctl.Request{Cmd: localctl.CmdStatus}, 2*time.Second)
+		if err != nil {
+			return "", err
+		}
+		var s agent.Status
+		if err := json.Unmarshal(resp.Data, &s); err != nil {
+			return "", err
+		}
+		return s.Version, nil
+	}, want, installWait)
+}
+
+func waitForVersionPoll(status func() (string, error), want string, within time.Duration) error {
+	deadline := time.Now().Add(within)
+	for {
+		if got, err := status(); err == nil && got == want {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("installed, but the service did not come up running version %s", want)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
 }
 
 func cmdStop(g *globals, stdout io.Writer) error {
