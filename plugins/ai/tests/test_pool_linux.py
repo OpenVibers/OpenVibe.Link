@@ -102,6 +102,43 @@ class Isolation(unittest.TestCase):
         self.assertIn("PASS: real llama.cpp", result.stdout)
 
 
+@unittest.skipUnless(sys.platform == "linux", "a socket joined to itself is Linux's TCP simultaneous open")
+class ScenarioProbe(unittest.TestCase):
+    """The scenario's "nothing listens here" probe, on the host's loopback (no namespace needed)."""
+
+    def setUp(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("pool_linux_scenario", SCENARIO)
+        self.scenario = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.scenario)
+
+    def free_port(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            return probe.getsockname()[1]
+
+    def test_a_socket_joined_to_itself_is_a_refusal(self):
+        # What CI hit: the kernel chose the engine's port as the probe's own source port, and the probe connected to
+        # itself. Made deterministic here by binding that source port.
+        port = self.free_port()
+
+        def self_connect(address, timeout=None):
+            conn = socket.socket()
+            conn.settimeout(timeout)
+            conn.bind(address)
+            conn.connect(address)
+            return conn
+        with mock.patch.object(self.scenario.socket, "create_connection", self_connect):
+            self.assertTrue(self.scenario.refused(("127.0.0.1", port)), "nothing listens on port %d" % port)
+
+    def test_a_listener_is_not_a_refusal_and_a_closed_port_is(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            self.assertFalse(self.scenario.refused(listener.getsockname()), "a listener answers")
+        self.assertTrue(self.scenario.refused(("127.0.0.1", self.free_port())))
+
+
 @unittest.skipUnless(sys.platform == "linux", "pool isolation runs on Linux")
 class IsolationChoice(unittest.TestCase):
     """The probes are faked, so these prove the choice and the refusal without making a namespace."""

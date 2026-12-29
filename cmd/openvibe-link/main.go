@@ -12,6 +12,8 @@
 //	openvibe-link resume          release the local kill switch (and a server stop)
 //	openvibe-link quit            end the running node cleanly: every actuator stops, nothing is latched
 //	openvibe-link plugins         list plugins and their capabilities
+//	openvibe-link desk check      the desk routes this computer can offer, whether VA-API can encode the live screen
+//	                              here, and the screen.encoder setting
 //	openvibe-link memory scan [--tools a,b] [--project DIR …] [--json]
 //	                              read the memory files of the coding tools (read-only, local)
 //	openvibe-link skills sync [--tools a,b] [--project DIR …] [--dry-run]
@@ -41,6 +43,7 @@ import (
 	"github.com/OpenVibers/OpenVibe.Link/internal/config"
 	"github.com/OpenVibers/OpenVibe.Link/internal/connect"
 	"github.com/OpenVibers/OpenVibe.Link/internal/credentials"
+	"github.com/OpenVibers/OpenVibe.Link/internal/egress"
 	"github.com/OpenVibers/OpenVibe.Link/internal/firstrun"
 	"github.com/OpenVibers/OpenVibe.Link/internal/link"
 	"github.com/OpenVibers/OpenVibe.Link/internal/localctl"
@@ -91,6 +94,11 @@ Usage:
   openvibe-link panel                print Link's own window's address (loopback, this run's token)
   openvibe-link profile verify community.<name> [--server URL] [--key-id ID]
                     check a community robot profile against the signature Bot made when it was reviewed
+  openvibe-link desk check [--json]
+                    which desk routes this computer can offer an agent (a private workspace, your own screen, the
+                    login screen) and what each still needs, whether the GPU (VA-API) can encode the live screen
+                    here, and which encoder screen.encoder in config.json asks for (openh264 unless set); changes
+                    nothing, before any setup
   openvibe-link desk-sandbox [--memory-mb N] [--cpu-millis N] [--bind PATH]... [--egress public] -- PROGRAM [ARG]...
                     run one desk's browser confined (a desk host that serves other people; the computer plugin
                     calls it, with --remote-debugging-pipe on fds 3 and 4)
@@ -119,6 +127,11 @@ Usage:
                                                     its page on git.openvibe.codes, approved on this computer
   openvibe-link git connect <LINK>                  publish the repositories under --root to OpenVibe Git, read-only,
                                                     until Ctrl-C (the link is on your Git page)
+  openvibe-link mesh preview --domain DOMAIN [--name NAME] [--json]
+                                                    what a private network on a domain you own would give this
+                                                    machine: its name and addresses, your other
+                                                    machines and the grants that would connect them,
+                                                    all unverified; sets nothing up and checks nothing
   openvibe-link version
 
 Global flags (before or after the command):
@@ -150,6 +163,11 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 		}
 		fmt.Fprintf(stdout, usage, version)
 		return 0
+	}
+	// The global flags may come before the command ("openvibe-link --home DIR desk check"): desk parses its own flags,
+	// so they move after its name instead of starting the guided first run.
+	if i := leadingGlobals(args); i > 0 && i < len(args) && args[i] == "desk" {
+		args = append(append([]string{args[i]}, args[i+1:]...), args[:i]...)
 	}
 	// A bare `openvibe-link` (or flags with no command) is the guided first run; it needs its own flag set, because
 	// its flags include the pairing ones and there is no command word to hang them on.
@@ -184,6 +202,9 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 	if cmd == "exchange" { // its own flags: serve, and the seller offer's
 		return cmdExchange(rest, stdout, stderr)
 	}
+	if cmd == "desk" { // its own flags: desk check, read-only
+		return cmdDesk(rest, stdout, stderr)
+	}
 	if cmd == "desk-sandbox" { // its own flags, up to "--": a browser's flags after it are never the Link's
 		return cmdDeskSandbox(rest, stderr)
 	}
@@ -212,7 +233,8 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 		server       = fs.String("server", "", "OpenVibe.Bot origin (pair)")
 		kind         = fs.String("kind", "", "onboard or bridge (pair)")
 		robot        = fs.String("robot", "", "the rob_… id of the robot to pair with, from the installer command (pair)")
-		name         = fs.String("name", "", "a name for this device on openvibe.bot; default: the hostname (pair)")
+		name         = fs.String("name", "", "a name for this device on openvibe.bot; default: the hostname (pair, mesh)")
+		meshDomain   = fs.String("domain", "", "a domain you own (mesh preview)")
 		codeArg      = fs.String("code", "", "the pairing code, instead of the argument (pair)")
 		network      = fs.String("network", "", "OpenVibe.Network origin: pair this machine there (pair)")
 		pairing      = fs.String("pairing", "", "the pair_… id from the installer command (pair, with --network)")
@@ -362,6 +384,12 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 		if errors.Is(err, errUsage) {
 			return 2
 		}
+	case "mesh":
+		if len(positional) != 1 || positional[0] != "preview" {
+			fmt.Fprintln(stderr, "usage: openvibe-link mesh preview --domain DOMAIN [--name NAME] [--json]")
+			return 2
+		}
+		err = cmdMeshPreview(*meshDomain, *name, meshLAN(), meshLister(g), *asJSON, stdout)
 	case "version", "--version":
 		fmt.Fprintf(stdout, "openvibe-link %s %s/%s\n", version, runtime.GOOS, runtime.GOARCH)
 	default:
@@ -955,6 +983,51 @@ func sharesText(shares []connect.Status) string {
 	return b.String()
 }
 
+// browsingText is what this computer's browsing exit did for its owner's cloud desks since Link started (plan 386):
+// an online machine is not proof, a carried connection is. It names no session or site. Times are in the computer's
+// own zone (now's), with the date when it was not today: Link runs for weeks, and a bare "14:02" from days ago reads
+// as this afternoon.
+func browsingText(b *egress.ActivityStatus, now time.Time) string {
+	if b == nil {
+		return ""
+	}
+	at := func(s string) string {
+		t, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			return "?"
+		}
+		t = t.In(now.Location())
+		if y, m, d := t.Date(); y == now.Year() && m == now.Month() && d == now.Day() {
+			return t.Format("15:04")
+		} else if y == now.Year() {
+			return t.Format("Jan 2 15:04")
+		}
+		return t.Format("Jan 2 2006 15:04")
+	}
+	var w strings.Builder
+	w.WriteString("Browsing: ")
+	switch {
+	case b.State == "ready":
+		w.WriteString("ready for your cloud desks")
+	case b.Problem != "":
+		w.WriteString(b.State + " (" + b.Problem + ")")
+	default:
+		w.WriteString(b.State)
+	}
+	if b.State != "off" {
+		if b.Carried == 0 {
+			w.WriteString(", nothing carried yet")
+		} else {
+			fmt.Fprintf(&w, ", %d carried, last at %s", b.Carried, at(b.LastCarriedAt))
+		}
+		if b.Refused > 0 {
+			fmt.Fprintf(&w, ", %d refused, last at %s: %s", b.Refused, at(b.LastRefusedAt), b.LastRefused)
+		}
+	}
+	w.WriteByte('\n')
+	return w.String()
+}
+
 func cmdStatus(g *globals, asJSON bool, stdout io.Writer) error {
 	resp, err := localctl.Call(g.paths.SocketPath(), localctl.Request{Cmd: localctl.CmdStatus}, 2*time.Second)
 	if err != nil {
@@ -968,7 +1041,12 @@ func cmdStatus(g *globals, asJSON bool, stdout io.Writer) error {
 	if err := json.Unmarshal(resp.Data, &s); err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "OpenVibe Link %s, running for %s (service: %s)\n", s.Version, s.Uptime, service.Status(serviceOptions(g, "")))
+	writeRunningStatus(stdout, s, service.Status(serviceOptions(g, "")))
+	return nil
+}
+
+func writeRunningStatus(stdout io.Writer, s agent.Status, serviceName string) {
+	fmt.Fprintf(stdout, "OpenVibe Link %s, running for %s (service: %s)\n", s.Version, s.Uptime, serviceName)
 	if s.Paired {
 		fmt.Fprintf(stdout, "Device:   %s\n", deviceLine(s.DeviceID, s.Principal, s.Server))
 	} else {
@@ -982,6 +1060,8 @@ func cmdStatus(g *globals, asJSON bool, stdout io.Writer) error {
 	}
 	fmt.Fprintf(stdout, "Link:     %s, %d reconnects\n", link, s.Link.Reconnects)
 	fmt.Fprint(stdout, sharesText(s.Shares))
+	fmt.Fprint(stdout, browsingText(s.Browsing, time.Now()))
+	fmt.Fprintf(stdout, "Voice:    %s\n", voiceText(s.Voice))
 	fmt.Fprintf(stdout, "Stop:     %s\n", latchText(s.Latch))
 	fmt.Fprintf(stdout, "Limits:   speed %.2f, turn %.2f, command deadline ≤ %d ms\n", s.Limits.MaxSpeed, s.Limits.MaxTurn, s.Limits.MaxCommandMS)
 	fmt.Fprintf(stdout, "Video:    %s", s.Video.State)
@@ -1020,7 +1100,6 @@ func cmdStatus(g *globals, asJSON bool, stdout io.Writer) error {
 	if b := s.Telemetry.Battery; b != nil {
 		fmt.Fprintf(stdout, "Battery:  %.0f%%\n", *b*100)
 	}
-	return nil
 }
 
 // deviceLine is "dev_… on <server>", with the node principal of a Network-paired machine ("not bound yet" before
@@ -1078,6 +1157,7 @@ func offlineStatus(g *globals, asJSON bool, stdout io.Writer) error {
 		fmt.Fprintln(stdout, "Device:   not paired (openvibe-link pair <CODE>)")
 	}
 	fmt.Fprintf(stdout, "Stop:     %s\n", latchText(o.Latch))
+	fmt.Fprintln(stdout, "Voice:    unavailable")
 	fmt.Fprintf(stdout, "Config:   %s\n", o.Config)
 	return nil
 }

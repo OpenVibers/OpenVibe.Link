@@ -45,6 +45,8 @@ for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
 	cp dist/openvibe-link-plugins.tar.gz "$root/"
 	cp install/install.sh "$root/install.sh"
 	docs "$root"
+	# install.sh --local refuses a folder without SHA256SUMS, or with a file that does not match it.
+	( cd "$root" && if command -v sha256sum >/dev/null 2>&1; then sha256sum -- * >SHA256SUMS; else shasum -a 256 -- * >SHA256SUMS; fi )
 	tar -czf "dist/openvibe-link_${pkgver}_${os}_${arch}.tar.gz" -C "$work" "openvibe-link-$pkgver-$os-$arch"
 	echo "built dist/openvibe-link_${pkgver}_${os}_${arch}.tar.gz"
 done
@@ -80,6 +82,8 @@ EOF
 done
 
 # ---- .rpm: the same contents, built with rpmbuild; CI installs rpm, a local run skips it with a warning ----
+# __os_install_post off: rpm's brp-strip-comment-note rewrites the already stripped x86_64 program, and the .rpm must
+# carry the very program SHA256SUMS and the signatures name (scripts/check-release-assets.sh compares them).
 if command -v rpmbuild >/dev/null 2>&1; then
 	for pair in amd64:x86_64 arm64:aarch64; do
 		arch="${pair%%:*}"
@@ -112,6 +116,7 @@ Source2:        install.md
 AutoReqProv:    no
 %global debug_package %{nil}
 %global _build_id_links none
+%global __os_install_post %{nil}
 
 %description
 OpenVibe Link runs on your computer or server and connects out to OpenVibe: your agents

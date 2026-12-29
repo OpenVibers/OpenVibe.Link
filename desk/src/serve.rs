@@ -13,6 +13,10 @@ use std::time::Duration;
 
 pub struct App { pub name: String, pub argv: Vec<String> }
 
+/// The desk-display protocol this helper speaks, said in its ready message: the computer plugin drives only a helper
+/// of its own protocol (sandbox_desk.PROTO), as the Go helper's deskdisplay.Proto.
+pub const PROTO: u32 = 1;
+
 /// The plugin's apps JSON: [["wm", ["/usr/bin/openbox"]], ["browser", [...]], ...].
 pub fn parse_apps(raw: &str) -> Result<Vec<App>, String> {
     let list: Vec<(String, Vec<String>)> = serde_json::from_str(raw).map_err(|e| format!("apps: {e}"))?;
@@ -102,7 +106,9 @@ pub fn serve(width: usize, height: usize, apps: Vec<App>, input: File, mut outpu
         }
     }
     let (capture, encoder) = d.paths();
-    write(json!({"ready": true, "apps": started, "native": true, "helper": "ov-desk", "capture": capture, "encoder": encoder}));
+    // proto is the desk-display protocol (the plugin's sandbox_desk.PROTO); width and height are the screen X gave us.
+    write(json!({"ready": true, "apps": started, "native": true, "helper": "ov-desk", "capture": capture, "encoder": encoder,
+                 "proto": PROTO, "width": d.width, "height": d.height}));
 
     let result = (|| {
         for line in BufReader::new(input).lines() {
