@@ -133,7 +133,7 @@ func (u *systrayUI) SetSlots(slots []traySlot) {
 	same := len(slots) == len(u.bindings)
 	if same {
 		for i, slot := range slots {
-			if slot != u.bindings[i] {
+			if !slot.same(u.bindings[i]) {
 				same = false
 				break
 			}
@@ -151,6 +151,11 @@ func (u *systrayUI) SetSlots(slots []traySlot) {
 	u.bindings = append([]traySlot(nil), slots...)
 	for _, slot := range slots {
 		item := u.requests.AddSubMenuItem(slot.Label, "")
+		// The whole request, line by line, above its buttons: nothing is approved from the cut label.
+		for _, line := range slot.Detail {
+			d := item.AddSubMenuItem(line, "")
+			d.Disable()
+		}
 		label, no := "Approve", "Deny"
 		if slot.Approval.Plugin == "machine-access" {
 			label = "Allow"
@@ -158,15 +163,18 @@ func (u *systrayUI) SetSlots(slots []traySlot) {
 		if slot.Approval.Copilot {
 			label, no = "Accept", "Skip"
 		}
-		approve := item.AddSubMenuItem(label, "Let it run")
-		if slot.Held {
-			approve.SetTitle(label + " (after Resume)")
-			approve.SetTooltip("Stopped: nothing is approved until you resume")
-			approve.Disable()
+		if slot.Approvable {
+			approve := item.AddSubMenuItem(label, "Let it run")
+			if slot.Held {
+				approve.SetTitle(label + " (after Resume)")
+				approve.SetTooltip("Stopped: nothing is approved until you resume")
+				approve.Disable()
+			} else {
+				forwardTrayClicks(approve.ClickedCh, u.answers, slot.Approval.ID, true)
+			}
 		}
 		deny := item.AddSubMenuItem(no, "Refuse it")
 		u.slots = append(u.slots, item)
-		forwardTrayClicks(approve.ClickedCh, u.answers, slot.Approval.ID, true)
 		forwardTrayClicks(deny.ClickedCh, u.answers, slot.Approval.ID, false)
 		if slot.Browser != "" {
 			open := item.AddSubMenuItem("Answer in a browser", "Your machines page")

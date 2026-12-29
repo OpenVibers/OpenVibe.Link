@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/OpenVibers/OpenVibe.Link/internal/egress"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -25,6 +26,7 @@ import (
 	"github.com/OpenVibers/OpenVibe.Link/internal/plugins"
 	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
 	"github.com/OpenVibers/OpenVibe.Link/internal/send"
+	"github.com/OpenVibers/OpenVibe.Link/internal/worker"
 )
 
 // panelCapabilities are the switches the window shows, in its order. Every one is a switch the daemon already has:
@@ -82,6 +84,11 @@ type panelSend struct {
 	accept   func(string) (string, error)
 	decline  func(string) error
 	complete func(string) error
+	hold     func() (string, error)
+	renew    func(string) bool
+	release  func(string) bool
+	before   func(string) error
+	landed   func(string, string) (bool, error)
 }
 
 func (n *Agent) panelSendOptions(ctx context.Context) panelSend {
@@ -205,6 +212,11 @@ func (n *Agent) panelSendOptions(ctx context.Context) panelSend {
 			}
 			return client.Complete(ctx, id)
 		},
+		hold:    service.HoldClipboard,
+		renew:   service.RenewClipboard,
+		release: service.ReleaseClipboard,
+		before:  func(id string) error { return service.MarkClipboard(ctx, id) },
+		landed:  func(id, text string) (bool, error) { return service.ClipboardLanded(ctx, id, text) },
 	}
 }
 
@@ -295,7 +307,12 @@ func (n *Agent) startPanel(ctx context.Context) {
 	// owner's agents were sent through one of his servers, a shared desk host in a data centre, and every page failed
 	// with ERR_TUNNEL_CONNECTION_FAILED; a rented worker would have been offered the same way).
 	if !n.opt.NoShares && !n.sharesDesks() {
-		go egress.Run(ctx, n.opt.Creds, n.opt.Paths.StateDir)
+		if n.opt.Creds.NetworkPaired() {
+			// This Agent's own exit, so its status never shows another one's (or a finished run's) browsing.
+			act := &egress.Activity{}
+			n.browsing.Store(act)
+			go egress.Run(ctx, n.opt.Creds, n.opt.Paths.StateDir, act)
+		}
 	} else if n.sharesDesks() {
 		n.log.Info("browsing through this machine is off: it is a shared desk host")
 	}
@@ -324,7 +341,14 @@ func (n *Agent) startPanel(ctx context.Context) {
 		SendAccept:    transfer.accept,
 		SendDecline:   transfer.decline,
 		SendComplete:  transfer.complete,
+		OnPageView:    n.notePanelView,
 		Log:           n.log,
+		// A Link that is not paired for Send has no service: the window then says sync is not available.
+		SendClipboardHold:    transfer.hold,
+		SendClipboardRenew:   transfer.renew,
+		SendClipboardRelease: transfer.release,
+		SendClipboardBefore:  transfer.before,
+		SendClipboardLanded:  transfer.landed,
 	})
 	if err != nil {
 		n.log.Warn("Link's window off: cannot listen on 127.0.0.1", "err", err)
@@ -366,15 +390,17 @@ func (n *Agent) panelState() panel.State {
 			OS:       runtime.GOOS,
 			Online:   st.Link.Connected,
 			Paused:   st.Latch.Stopped(),
+			Voice:    st.Voice,
 			NeedsYou: len(n.Approvals()),
 		},
 		Running:      n.panelRunning(st),
 		Capabilities: n.panelCapabilities(st),
+		Roles:        n.panelRoles(st),
 		Shares:       n.panelShares(st),
 		Codes:        n.panelCodes(),
 	}
+	out.Activity = n.panelActivity(st)
 	n.mu.Lock()
-	out.Activity = append([]panel.Activity(nil), n.activity...)
 	out.FirstRun = n.panelFirst == nil || !n.panelFirst.Answered
 	out.Clipboard = n.panelClipboard
 	out.AutoAccept = n.panelAutoAccept
@@ -395,7 +421,7 @@ func (n *Agent) panelRunning(st Status) []panel.Running {
 	out := []panel.Running{}
 	held := st.Latch.Stopped() || st.Latch.Computer
 	for _, a := range n.Approvals() {
-		title := strings.TrimSpace(a.Summary)
+		title := a.publicText()
 		if title == "" {
 			title = "Waiting for your approval"
 		}
@@ -410,7 +436,7 @@ func (n *Agent) panelRunning(st Status) []panel.Running {
 			Detail: detail, StartedAt: time.UnixMilli(a.At).UTC()})
 	}
 	for _, j := range st.Jobs {
-		r := panel.Running{ID: "job:" + j.ID, Kind: "agent", Title: j.Function, Detail: j.State}
+		r := panel.Running{ID: runningJobID(j.ID), Kind: "agent", Title: j.Function, Detail: j.State}
 		if j.StartedMS > 0 {
 			r.StartedAt = time.UnixMilli(j.StartedMS).UTC()
 		}
@@ -429,6 +455,9 @@ func (n *Agent) panelRunning(st Status) []panel.Running {
 		out = append(out, panel.Running{ID: "party:" + partyID, Kind: "desk",
 			Title: "Hosting a party desktop", Detail: partyID})
 	}
+	if r, ok := panelBrowser(st.Telemetry.Sensors); ok {
+		out = append(out, r)
+	}
 	if desks := sensorInt(st.Telemetry.Sensors["computer_desks"]); desks > 0 {
 		title := fmt.Sprintf("%d desks for your agents", desks)
 		if desks == 1 {
@@ -439,6 +468,58 @@ func (n *Agent) panelRunning(st Status) []panel.Running {
 	return out
 }
 
+// panelBrowser is the agent's browser on this machine, from the computer plugin's sensors: how many tabs it works in,
+// and whether the person has taken them over. The row's button takes the browser over or gives it back.
+func panelBrowser(sensors map[string]any) (panel.Running, bool) {
+	tabs := sensorInt(sensors["computer_browser_tabs"])
+	held, _ := sensors["computer_browser_held"].(bool)
+	count := fmt.Sprintf("%d tabs", tabs)
+	if tabs == 1 {
+		count = "1 tab"
+	}
+	switch {
+	case held:
+		return panel.Running{ID: "browser:give", Kind: "agent", Title: "You have the agent's browser",
+			Detail: count + " · the agent waits until you give it back", Action: "give"}, true
+	case tabs > 0:
+		return panel.Running{ID: "browser:take", Kind: "agent", Title: "The agent's browser",
+			Detail: count + " · the agent is using it", Action: "take"}, true
+	}
+	return panel.Running{}, false
+}
+
+// takeBrowser gives the agent's browser on this machine to the person (taken) or back to the agent. It goes to the
+// plugin that handles computer kinds as a message of the Node's own: only this window can send it. Give back hands the
+// person's tabs to the agent, so like an approval it is refused while the agent drives the mouse or keyboard (and
+// InputGuard after): the agent's own click on the open window cannot take the tabs back. Take over stays open then,
+// as Stop does: it only takes power away from the agent.
+func (n *Agent) takeBrowser(taken bool) error {
+	if !taken {
+		n.mu.Lock()
+		driving := n.drivingLocked()
+		n.mu.Unlock()
+		if driving {
+			return errors.New("the agent is using the mouse or keyboard (or just did): give the browser back again in a moment, so that its click cannot do it")
+		}
+	}
+	var p *plugins.Plugin
+	if n.mgr != nil {
+		p = n.mgr.Route(protocol.KindBrowser, "", "")
+	}
+	if p == nil {
+		return errors.New("no browser for agents on this computer")
+	}
+	if err := p.Takeover(taken); err != nil {
+		return err
+	}
+	if taken {
+		n.addActivity("You took over the agent's browser")
+	} else {
+		n.addActivity("You gave the browser back to the agent")
+	}
+	return nil
+}
+
 // panelShares lists the connected shares with the address Connect gave them.
 func (n *Agent) panelShares(st Status) []panel.Share {
 	out := []panel.Share{}
@@ -447,6 +528,146 @@ func (n *Agent) panelShares(st Status) []panel.Share {
 	}
 	return out
 }
+
+// panelRoles says, for each role the owner picked on the hub, what this machine does about it, as one of five states
+// that never blur into each other (panel.RoleAssigned … panel.RoleUnknown), and in plain words why when it is not on.
+// "on" is only said for what is verified ready here right now: the job worker started, a ready plugin that offers the
+// desk or a ready model server, a ready robot driver. A paused computer does nothing, so nothing it was set up for is
+// on. Roles are the hub's: when the link to it is down (or its config has not come since the last connect) the list
+// is the last one it sent, and each role says unknown rather than a state the hub may since have changed. It reads the
+// same facts applyRoles acts on and changes nothing (a role never turns on a feature the local configuration has off).
+func (n *Agent) panelRoles(st Status) []panel.Role {
+	n.mu.Lock()
+	roles := append([]string(nil), n.roles...)
+	current, working := n.configured, n.worker != nil
+	off := make(map[string]bool, len(n.panelOff))
+	for id := range n.panelOff {
+		off[id] = true
+	}
+	n.mu.Unlock()
+	out := []panel.Role{}
+	for _, id := range roles {
+		r := n.panelRole(id, st, working, off)
+		switch {
+		case r.State == panel.RoleUnknown:
+		case !current:
+			r.State, r.LastKnown = panel.RoleUnknown, true
+			r.Note = "Not connected to OpenVibe.Network: this is the last role list it sent"
+		case st.Latch.Local && (r.State == panel.RoleOn || r.State == panel.RoleConfigured):
+			r.State, r.Note = panel.RoleOff, "Paused on this computer: nothing runs until you resume"
+		case st.Latch.Stopped() && (r.State == panel.RoleOn || r.State == panel.RoleConfigured):
+			r.State, r.Note = panel.RoleOff, "Stopped from OpenVibe.Bot: nothing runs until it is cleared there"
+		}
+		r.On = r.State == panel.RoleOn
+		out = append(out, r)
+	}
+	return out
+}
+
+// panelRole is one role's state from this machine's own facts alone (the hub link and the pause are panelRoles').
+// off are the window's switches turned off here: a switch that refuses every command of a role keeps it off, and so
+// does level observe for desks (starting a desk acts, and observe refuses it), whatever the plugin offers.
+func (n *Agent) panelRole(id string, st Status, working bool, off map[string]bool) panel.Role {
+	ready := func(match func(PluginStatus) bool) (configured, on bool, why string) {
+		for _, p := range st.Plugins {
+			if !match(p) {
+				continue
+			}
+			configured = true
+			if p.State == plugins.StateReady {
+				return true, true, ""
+			}
+			if why == "" {
+				why = p.State
+			}
+		}
+		return configured, false, why
+	}
+	r := panel.Role{ID: id, Name: id, State: panel.RoleUnknown, Note: "This version of Link does not know this role"}
+	switch id {
+	case RoleCodesWorker:
+		r.Name = "Runs your coding jobs"
+		switch {
+		case working:
+			r.State, r.Note = panel.RoleOn, "On here"
+		case !n.opt.Config.Worker.Enabled:
+			r.State, r.Note = panel.RoleOff, "Off in this computer's settings"
+		default:
+			r.State, r.Note = panel.RoleConfigured, "Set up here, but jobs cannot run safely in a sandbox here"
+		}
+	case RoleDesksHost:
+		r.Name = "Hosts desks for your agents"
+		if !n.hasDeskHost() {
+			r.State, r.Note = panel.RoleAssigned, "No desk host is set up on this computer"
+			break
+		}
+		_, on, why := ready(func(p PluginStatus) bool {
+			_, desk := p.Capabilities["desk"]
+			return isPlugin(p.Name, "computer") && (desk || p.State != plugins.StateReady)
+		})
+		r.State, r.Note = panelRoleReady(on, why, "the desk host is not ready")
+		if level, _ := st.Telemetry.Sensors["computer_level"].(string); off["desk"] {
+			r.State, r.Note = panel.RoleOff, "Off in this computer's settings: the desk switch is off here"
+		} else if level == "observe" {
+			r.State, r.Note = panel.RoleOff, "Off here: this computer is at level observe, so no desk can start"
+		} else if level == "" && r.State == panel.RoleOn {
+			// Ready, but its level is not known yet (a restarted plugin before its first telemetry): it may be at
+			// observe, and the desk switch (panelCapabilities) shows off until it says, so the role is not on either.
+			r.State, r.Note = panel.RoleConfigured, "Set up here, but the computer has not said its level yet"
+		}
+	case RoleAIHost:
+		r.Name = "Serves your own AI models"
+		if !n.hasAIHost() {
+			r.State, r.Note = panel.RoleAssigned, "No model server is set up on this computer"
+			break
+		}
+		_, on, why := ready(func(p PluginStatus) bool {
+			ai, _ := p.Capabilities["ai"].(map[string]any)
+			up, _ := ai["ready"].(bool)
+			return isPlugin(p.Name, "ai") && (up || p.State != plugins.StateReady)
+		})
+		r.State, r.Note = panelRoleReady(on, why, "the model server has no model ready")
+		if off["ai"] {
+			r.State, r.Note = panel.RoleOff, "Off in this computer's settings: the AI models switch is off here"
+		}
+	case RoleBotRobot:
+		r.Name = "Drives its robot"
+		configured, on, why := ready(func(p PluginStatus) bool {
+			if isPlugin(p.Name, "computer") || isPlugin(p.Name, "ai") || isPlugin(p.Name, "voice") {
+				return false
+			}
+			if p.State != plugins.StateReady {
+				return true // not described yet (or down): it may be the robot's driver
+			}
+			for _, k := range []string{"drive", "ptz", "actuator"} {
+				if _, ok := p.Capabilities[k]; ok {
+					return true
+				}
+			}
+			return false
+		})
+		if !configured {
+			r.State, r.Note = panel.RoleAssigned, "No robot driver is set up on this computer"
+			break
+		}
+		r.State, r.Note = panelRoleReady(on, why, "no robot driver is ready")
+	}
+	return r
+}
+
+// panelRoleReady is a set-up role's state: on when a ready plugin does it, else configured, saying the plugin's state.
+func panelRoleReady(on bool, why, otherwise string) (string, string) {
+	if on {
+		return panel.RoleOn, "On here"
+	}
+	if why != "" {
+		otherwise = "the driver is " + why
+	}
+	return panel.RoleConfigured, "Set up here, but " + otherwise
+}
+
+// isPlugin says whether a configured plugin name is the bundled one (as "name" or its "name.py" entry point).
+func isPlugin(name, bundled string) bool { return name == bundled || name == bundled+".py" }
 
 // panelCapabilities maps the daemon's permission switches to the window's list. A capability is on when a plugin
 // offers it, the computer is not at level observe, and the person has not turned it off here.
@@ -658,21 +879,28 @@ func sensorInt(v any) int {
 	return 0
 }
 
-// addActivity records one line for "What happened here"; the newest 30 are kept.
+// activityKept is how many activity lines the Link keeps, in memory, newest first.
+const activityKept = 30
+
+// addActivity records one line for "What happened here"; the newest activityKept are kept.
 func (n *Agent) addActivity(text string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.appendActivityLocked(text)
 }
 
-func (n *Agent) appendActivityLocked(text string) {
+func (n *Agent) appendActivityLocked(text string) { n.appendLineLocked(text, "", "") }
+
+// appendLineLocked records a line; job is the accepted job an assignment receipt is about and task the Codes task it
+// named, "" for any other line.
+func (n *Agent) appendLineLocked(text, job, task string) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return
 	}
-	n.activity = append([]panel.Activity{{At: time.Now().UTC(), Text: text}}, n.activity...)
-	if len(n.activity) > 30 {
-		n.activity = n.activity[:30]
+	n.activity = append([]activityLine{{Activity: panel.Activity{At: time.Now().UTC(), Text: text}, job: job, task: task}}, n.activity...)
+	if len(n.activity) > activityKept {
+		n.activity = n.activity[:activityKept]
 	}
 }
 
@@ -711,13 +939,9 @@ func (n *Agent) panelStop(id string) error {
 	case strings.HasPrefix(id, "approval:"):
 		return n.answerApproval(strings.TrimPrefix(id, "approval:"), false)
 	case strings.HasPrefix(id, "job:"):
-		jid := strings.TrimPrefix(id, "job:")
-		if n.worker != nil && n.worker.Cancel(jid) {
-			n.addActivity("Stopped a job")
-			return nil
-		}
-		n.jobCancel(protocol.JobCancel{ID: jid})
-		return nil
+		return n.stopJob(strings.TrimPrefix(id, "job:"))
+	case strings.HasPrefix(id, receiptStopPrefix):
+		return n.stopReceipt(strings.TrimPrefix(id, receiptStopPrefix))
 	case strings.HasPrefix(id, "share:"):
 		port, err := strconv.Atoi(strings.TrimPrefix(id, "share:"))
 		if err != nil {
@@ -728,6 +952,8 @@ func (n *Agent) panelStop(id string) error {
 		return n.stopParty(strings.TrimPrefix(id, "party:"))
 	case id == "desks":
 		return errors.New("a desk is stopped by the agent that started it, or by Pause everything")
+	case id == "browser:take" || id == "browser:give":
+		return n.takeBrowser(id == "browser:take")
 	}
 	return fmt.Errorf("nothing is running with the id %q", id)
 }
@@ -743,6 +969,29 @@ var errStoppedApprove = errors.New("stopped: nothing is approved until you resum
 func (n *Agent) approvalsHeld() bool {
 	st := n.latch.State()
 	return st.Stopped() || st.Computer
+}
+
+// stopJob stops the worker job that holds jid now: Running's Stop, and a receipt's once its acceptance is checked. A
+// malformed id, a job the worker does not hold (never here, or forgotten after its end was acknowledged) and a job that
+// already ended are refused, so the panel never says "stopped" for something it did not stop. A job already being
+// stopped answers as stopped, without a second line.
+func (n *Agent) stopJob(jid string) error {
+	if !protocol.ValidJobID(jid) {
+		return errors.New("that is not a job id")
+	}
+	if n.worker == nil {
+		return errors.New("no job runs on this computer: its worker is off")
+	}
+	switch n.worker.CancelHeld(jid) {
+	case worker.CancelStopped:
+		n.addActivity("Stopped a job")
+		return nil
+	case worker.CancelStopping:
+		return nil
+	case worker.CancelEnded:
+		return errors.New("that job already ended")
+	}
+	return errors.New("no job with that id is running on this computer")
 }
 
 // answerApproval lets one waiting request run or refuses it; the tray, the CLI and the window all end here. For a copilot
@@ -826,6 +1075,27 @@ func (n *Agent) answer(nonce string, approved bool, edit *string) error {
 	case a.Copilot:
 		verb = "skipped"
 	}
-	n.addActivity(fmt.Sprintf("You %s: %s", verb, strings.TrimSpace(a.Summary)))
+	n.addActivity(answeredActivity(a, verb))
 	return nil
+}
+
+// answeredActivity is the panel's activity line for an answer: never a private request's detail.
+func answeredActivity(a Approval, verb string) string {
+	return fmt.Sprintf("You %s: %s", verb, a.publicText())
+}
+
+// notePanelView reports one desktop app page view when Link's own window opens, only if analytics is enabled and
+// configured. It never blocks or fails the panel.
+func (n *Agent) notePanelView(method, path string, status int, bytes int64, duration time.Duration) {
+	if n.analytics == nil || method != http.MethodGet || path != "/panel" || status != http.StatusOK {
+		return
+	}
+	at := time.Now()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := n.analytics.PageView(ctx, "openvibe.link", "/panel", http.MethodGet, status, bytes, duration, at); err != nil {
+			n.log.Warn("analytics page view not sent", "err", err)
+		}
+	}()
 }

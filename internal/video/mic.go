@@ -198,10 +198,21 @@ func (m *MicSource) runOnce(ctx context.Context, device string) error {
 	}
 	m.state.Store("live")
 	m.Log.Info("microphone on", "device", device, "motor_denoiser", zaddr != "")
+	var finalCPU atomic.Int64 // total + 1 once Wait has reaped this child
 	if zaddr != "" {
 		stopMotors := make(chan struct{})
 		defer close(stopMotors)
-		go m.followMotors(stopMotors, newZmqReq(zaddr)) // it closes its own connection when stopped
+		liveCPU, done := processCPU(cmd.Process.Pid)
+		clock := func() (time.Duration, bool) {
+			if final := finalCPU.Load(); final > 0 {
+				return time.Duration(final - 1), true
+			}
+			return liveCPU()
+		}
+		go func() {
+			defer done()
+			m.followMotors(stopMotors, newZmqReq(zaddr), clock)
+		}()
 	}
 	// The stall watchdog: no frame for MicStall (after a first grace of twice that) kills ffmpeg; Run starts it again.
 	var lastFrame atomic.Int64
@@ -239,6 +250,9 @@ func (m *MicSource) runOnce(ctx context.Context, device string) error {
 		}
 	})
 	waitErr := cmd.Wait()
+	if state := cmd.ProcessState; state != nil {
+		finalCPU.Store(int64(state.UserTime()+state.SystemTime()) + 1)
+	}
 	if msg := strings.TrimSpace(stderr.String()); msg != "" {
 		return errors.New(msg)
 	}

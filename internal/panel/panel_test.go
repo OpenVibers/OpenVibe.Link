@@ -3,13 +3,17 @@ package panel
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -148,6 +152,7 @@ func TestStateShapeMatchesTheDesign(t *testing.T) {
 		Machine:       &Machine{ID: "dev_1", Name: "Workshop desktop", OS: "linux", Online: true, Paused: false, NeedsYou: 1},
 		Running:       []Running{{ID: "r_1", Kind: "agent", Title: "t", Detail: "d", StartedAt: now}},
 		Capabilities:  []Capability{{ID: "files", Name: "n", Who: "w", On: true}},
+		Roles:         []Role{{ID: "codes.worker", Name: "n", State: RoleOn, On: true, Note: "On here"}},
 		Shares:        []Share{{Port: 3000, URL: "https://x", ExpiresAt: now}},
 		Devices:       []Device{{Name: "d", Kind: "desktop", Online: true, Here: true}},
 		GPU:           &GPU{Name: "RTX", VRAMGB: 24, Models: []Model{{Name: "m", TPS: 41, Loaded: true}}},
@@ -182,7 +187,7 @@ func keysOf(m map[string]json.RawMessage) []string {
 func TestEmptySectionsAreOmitted(t *testing.T) {
 	srv := testServer(t, Options{State: func() State { return State{Machine: &Machine{Name: "x"}} }})
 	w := do(t, srv, http.MethodGet, "/panel/api/state", testToken, "", "")
-	for _, k := range []string{"running", "capabilities", "shares", "devices", "gpu", "earnings_today", "activity"} {
+	for _, k := range []string{"running", "capabilities", "roles", "shares", "devices", "gpu", "earnings_today", "activity"} {
 		if strings.Contains(w.Body.String(), `"`+k+`"`) {
 			t.Fatalf("an empty section (%s) was written: %s", k, w.Body)
 		}
@@ -366,6 +371,103 @@ func TestIncomingItemsNeedAnExplicitAcceptOrDecline(t *testing.T) {
 	}
 }
 
+// The window pauses clipboard sync around a manual clipboard transfer and renews the pause while it works; renewing or
+// ending a pause that already ended is a 404, and a call without the token is refused like every other call.
+func TestClipboardHoldStartsAndEndsOnlyItsOwnPause(t *testing.T) {
+	holds, renewed := map[string]bool{}, 0
+	srv := testServer(t, Options{
+		SendClipboardHold: func() (string, error) { holds["clh_one"] = true; return "clh_one", nil },
+		SendClipboardRenew: func(id string) bool {
+			if holds[id] {
+				renewed++
+			}
+			return holds[id]
+		},
+		SendClipboardRelease: func(id string) bool {
+			ok := holds[id]
+			delete(holds, id)
+			return ok
+		},
+	})
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold", "", "", "{}"); w.Code != http.StatusForbidden || len(holds) != 0 {
+		t.Fatalf("a hold without the token: %d", w.Code)
+	}
+	w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold", testToken, "", "{}")
+	if w.Code != http.StatusCreated || !strings.Contains(w.Body.String(), `"hold":"clh_one"`) || !holds["clh_one"] {
+		t.Fatalf("hold: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, srv, http.MethodDelete, "/panel/api/send/clipboard-hold/clh_other", testToken, "", ""); w.Code != http.StatusNotFound || !holds["clh_one"] {
+		t.Fatalf("another id ended the pause: %d", w.Code)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one", "", "", "{}"); w.Code != http.StatusForbidden || renewed != 0 {
+		t.Fatalf("a renewal without the token: %d", w.Code)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one", testToken, "", "{}"); w.Code != http.StatusNoContent || renewed != 1 {
+		t.Fatalf("renew: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_other", testToken, "", "{}"); w.Code != http.StatusNotFound || holds["clh_other"] {
+		t.Fatalf("renewing another id: %d", w.Code)
+	}
+	if w := do(t, srv, http.MethodDelete, "/panel/api/send/clipboard-hold/clh_one", testToken, "", ""); w.Code != http.StatusNoContent || holds["clh_one"] {
+		t.Fatalf("release: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, srv, http.MethodDelete, "/panel/api/send/clipboard-hold/clh_one", testToken, "", ""); w.Code != http.StatusNotFound {
+		t.Fatalf("a late release: %d", w.Code)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one", testToken, "", "{}"); w.Code != http.StatusNotFound {
+		t.Fatalf("a renewal after the release: %d", w.Code)
+	}
+	if w := do(t, testServer(t, Options{}), http.MethodPost, "/panel/api/send/clipboard-hold", testToken, "", "{}"); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("a Link without Send: %d", w.Code)
+	}
+}
+
+// The window's Accept announces its clipboard write in its hold and asks whether it landed; only a 200 with
+// "landed": true lets it finish the item. An ended hold is a 404 before the write and a 409 after it, never a yes.
+func TestClipboardWriteIsCheckedInItsHold(t *testing.T) {
+	marked, landed := map[string]bool{}, false
+	srv := testServer(t, Options{
+		SendClipboardBefore: func(id string) error {
+			if id != "clh_one" {
+				return errors.New("this clipboard transfer already ended")
+			}
+			marked[id] = true
+			return nil
+		},
+		SendClipboardLanded: func(id, text string) (bool, error) {
+			if !marked[id] {
+				return false, errors.New("this clipboard transfer already ended")
+			}
+			return landed && text == "hello", nil
+		},
+	})
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one/before", "", "", "{}"); w.Code != http.StatusForbidden || marked["clh_one"] {
+		t.Fatalf("before without the token: %d", w.Code)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_old/before", testToken, "", "{}"); w.Code != http.StatusNotFound {
+		t.Fatalf("before in an ended hold: %d", w.Code)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one/before", testToken, "", "{}"); w.Code != http.StatusNoContent || !marked["clh_one"] {
+		t.Fatalf("before: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one/landed", testToken, "", "{}"); w.Code != http.StatusBadRequest {
+		t.Fatalf("landed without text: %d", w.Code)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one/landed", testToken, "", `{"text":"hello"}`); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"landed":false`) {
+		t.Fatalf("a write that did not land: %d %s", w.Code, w.Body)
+	}
+	landed = true
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one/landed", testToken, "", `{"text":"hello"}`); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"landed":true`) {
+		t.Fatalf("a write that landed: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_old/landed", testToken, "", `{"text":"hello"}`); w.Code != http.StatusConflict || strings.Contains(w.Body.String(), "landed") {
+		t.Fatalf("a check in an ended hold: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, testServer(t, Options{}), http.MethodPost, "/panel/api/send/clipboard-hold/clh_one/landed", testToken, "", `{"text":"hello"}`); w.Code != http.StatusNotFound {
+		t.Fatalf("a Link without Send: %d", w.Code)
+	}
+}
+
 func TestAPIUnknownPathIs404(t *testing.T) {
 	srv := testServer(t, Options{})
 	if w := do(t, srv, http.MethodGet, "/panel/api/nope", testToken, "", ""); w.Code != http.StatusNotFound {
@@ -403,5 +505,103 @@ func TestTransferSwitchesStartOffAndCanBeTurnedOn(t *testing.T) {
 	}
 	if st := state(); !st.Clipboard || !st.AutoAccept {
 		t.Fatalf("the switches did not turn on: clipboard=%v auto_accept=%v", st.Clipboard, st.AutoAccept)
+	}
+}
+
+type uncheckedClipboard struct{}
+
+func (uncheckedClipboard) Error() string   { return "Link cannot read this computer's clipboard" }
+func (uncheckedClipboard) Unchecked() bool { return true }
+
+// When Link cannot look at this clipboard at all, landed says "checked": false (so the window saves the text as a
+// file), not a 409 that leaves the item waiting forever, and never "landed": true.
+func TestClipboardWriteLinkCannotCheckIsUnchecked(t *testing.T) {
+	srv := testServer(t, Options{
+		SendClipboardLanded: func(id, text string) (bool, error) { return false, fmt.Errorf("checking: %w", uncheckedClipboard{}) },
+	})
+	w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one/landed", testToken, "", `{"text":"hello"}`)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"checked":false`) || !strings.Contains(w.Body.String(), `"landed":false`) {
+		t.Fatalf("a write Link cannot check: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one/landed", "", "", `{"text":"hello"}`); w.Code != http.StatusForbidden {
+		t.Fatalf("without the token: %d", w.Code)
+	}
+}
+
+// A role's note is small text: it must reach WCAG AA (4.5:1) on the role's own background, in the dark and the light
+// scheme alike (the light --muted on --surface-2 was 4.21:1).
+func TestRoleNoteContrast(t *testing.T) {
+	raw, err := fs.ReadFile(Assets(), "ui/panel.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	css := string(raw)
+	rule := func(sel, prop string) string {
+		m := regexp.MustCompile(regexp.QuoteMeta(sel) + `\s*\{[^}]*?` + prop + `:\s*var\((--[a-z0-9-]+)\)`).FindStringSubmatch(css)
+		if m == nil {
+			t.Fatalf("no %s in %q", prop, sel)
+		}
+		return m[1]
+	}
+	fg, bg := rule(".lk-roles small", "color"), rule(".lk-roles li", "background")
+	light := css[strings.Index(css, "@media (prefers-color-scheme: light)"):]
+	for name, block := range map[string]string{"dark": css[:strings.Index(css, "@media")], "light": light[:strings.Index(light, "\n}")]} {
+		token := func(v string) string {
+			m := regexp.MustCompile(regexp.QuoteMeta(v) + `:\s*(#[0-9a-fA-F]{6})`).FindStringSubmatch(block)
+			if m == nil {
+				t.Fatalf("%s: no %s", name, v)
+			}
+			return m[1]
+		}
+		if r := contrast(token(fg), token(bg)); r < 4.5 {
+			t.Errorf("%s: the role note (%s %s on %s %s) is %.2f:1, want at least 4.5:1", name, fg, token(fg), bg, token(bg), r)
+		}
+	}
+}
+
+// contrast is the WCAG 2 contrast ratio of two #rrggbb colours.
+func contrast(a, b string) float64 {
+	lum := func(hex string) float64 {
+		var c [3]float64
+		for i := range c {
+			v, _ := strconv.ParseUint(hex[1+2*i:3+2*i], 16, 8)
+			x := float64(v) / 255
+			if x <= 0.04045 {
+				c[i] = x / 12.92
+			} else {
+				c[i] = math.Pow((x+0.055)/1.055, 2.4)
+			}
+		}
+		return 0.2126*c[0] + 0.7152*c[1] + 0.0722*c[2]
+	}
+	la, lb := lum(a), lum(b)
+	return (math.Max(la, lb) + 0.05) / (math.Min(la, lb) + 0.05)
+}
+
+func TestPanelPageViewHook(t *testing.T) {
+	type view struct {
+		method, path string
+		status       int
+		bytes        int64
+		duration     time.Duration
+	}
+	var views []view
+	srv := testServer(t, Options{State: func() State { return State{} }, OnPageView: func(method, path string, status int, bytes int64, duration time.Duration) {
+		views = append(views, view{method, path, status, bytes, duration})
+	}})
+	w := do(t, srv, http.MethodGet, "/panel/", "", "", "")
+	if w.Code != http.StatusOK || len(views) != 1 {
+		t.Fatalf("GET /panel/ code %d views %+v", w.Code, views)
+	}
+	if views[0].method != http.MethodGet || views[0].path != "/panel" || views[0].status != http.StatusOK || views[0].bytes != int64(w.Body.Len()) || views[0].duration < 0 {
+		t.Fatalf("view %+v", views[0])
+	}
+	do(t, srv, http.MethodHead, "/panel/", "", "", "")
+	do(t, srv, http.MethodGet, "/panel/panel.css", "", "", "")
+	do(t, srv, http.MethodGet, "/panel/panel.js", "", "", "")
+	do(t, srv, http.MethodGet, "/panel/api/state", testToken, "", "")
+	do(t, srv, http.MethodGet, "/panel/nope", "", "", "")
+	if len(views) != 1 {
+		t.Fatalf("non-page requests counted as page views: %+v", views)
 	}
 }

@@ -79,17 +79,21 @@ func TestMicWaitsForAMicrophonePluggedInLater(t *testing.T) {
 	old, oldPoll := findMicrophone, MicPoll
 	defer func() { findMicrophone, MicPoll = old, oldPoll }()
 	MicPoll = 10 * time.Millisecond
+	// The third look ends the run, so the count never depends on how late a busy machine wakes a 10 ms timer (a Windows
+	// runner once fitted only two looks into a fixed 80 ms, 2026-12-27). The deadline only catches a loop that stopped.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	var asked atomic.Int32
 	findMicrophone = func(setting string) string {
 		if setting != "auto" {
 			t.Errorf("looked up %q", setting)
 		}
-		asked.Add(1)
+		if asked.Add(1) == 3 {
+			cancel()
+		}
 		return "" // nothing plugged in yet
 	}
 	m := NewMicSourceFor("auto", "", nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
-	defer cancel()
 	m.Run(ctx)
 	if asked.Load() < 3 {
 		t.Fatalf("looked for a microphone %d times; it keeps looking while none is plugged in", asked.Load())
