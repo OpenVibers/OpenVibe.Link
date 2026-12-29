@@ -36,6 +36,11 @@ type Plan struct {
 	Cap        int64    `json:"monthly_bytes"`
 	Excluded   []string `json:"excluded_sites"`
 	Routes     []Route  `json:"routes"`
+	// StableCredentials is Network's word that reading this desk's plan again hands back the same session and
+	// credential for an unchanged assignment (Network#1572). Without it (Network main issues a new credential and
+	// replaces the old on every read) a running desk does not re-read a plan that holds a link credential. Off unless
+	// Network sends it.
+	StableCredentials bool `json:"stable_credentials"`
 }
 
 // Route sends one site (and its subdomains) through a chosen device, whatever the plan's main mode says.

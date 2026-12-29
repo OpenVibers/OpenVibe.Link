@@ -116,7 +116,8 @@ func cmdDeskSandbox(args []string, stderr io.Writer) int {
 			proxyCtx, cancelProxy := context.WithCancel(ctx)
 			// Refresh the plan while the desk runs: a removed or reassigned route must stop
 			// applying here, not only at the next desk launch. A warm browser's desk is refreshed
-			// once a lease bound it.
+			// once a lease bound it. A plan holding a link credential is re-read only when Network
+			// keeps credentials stable: Network main replaces them on every read.
 			var server *http.Server
 			if *late {
 				var bind func(string, linkegress.Plan) error

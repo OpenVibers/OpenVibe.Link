@@ -120,7 +120,8 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	current.Store(grant)
 	// A grant opened as a per-site route session (main switch off in its first reply) stays one:
 	// a later reply can narrow its scope but never widen it to the main switch's, whatever the
-	// rules change to.
+	// rules change to. (Network main sends the main switch's value on route sessions too, so
+	// there a route session opened with the switch on is not told apart from the main one.)
 	mainGrant := grant.Enabled
 	// The address this connection dialed, so a grant change that stops
 	// covering it closes the existing stream too (Network#1572), not only
@@ -394,10 +395,13 @@ func winningSiteRoute(routes []SiteRoute, host string) *SiteRoute {
 // this exit — and with no winning rule the main switch alone decides.
 //
 // A rule exits here only when it names this device, the one Network approved the
-// grant for. Network resolves "home" to that device in the grant (Network#1572); an
-// unresolved "home" or "none" names no approved device and is refused, whichever
-// exit receives it. Network sets the main switch only on the desk's own (main)
-// session, never on a per-site route session.
+// grant for, or "your own address": Network main sends the stored rules unresolved,
+// with via "home", and its own open() counts a "home" rule as served by any of the
+// owner's machines it approved, so "home" exits here too (Network#1572 resolves it to
+// one device id, which then must be this one). "none" (no machine online) and another
+// machine's id are refused. Network main also copies the main switch into a per-site
+// route session's grant, so with the switch on a route session reaches unruled sites
+// here as the main session does; only Network#1572 clears it for route sessions.
 func exitAllowed(g Grant, link, address string) bool {
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
@@ -409,7 +413,7 @@ func exitAllowed(g Grant, link, address string) bool {
 		}
 	}
 	if w := winningSiteRoute(g.SiteRoutes, host); w != nil {
-		return link != "" && w.Via == link && g.Device() == link
+		return link != "" && (w.Via == link || w.Via == "home") && g.Device() == link
 	}
 	return g.Enabled
 }
@@ -599,15 +603,36 @@ func (h *planHolder) refreshOnce(refresh func() (Plan, error)) {
 	h.failClosed()
 }
 
+// rereadable reports whether reading the desk's plan again cannot cut what p carries. Network main
+// issues a new credential on every read and refuses the old one at the exit's next re-check, so a
+// re-read while p routes anything through a computer would close every connection there within
+// seconds. Only a plan with no link path, or one whose Network keeps credentials stable, is re-read.
+func rereadable(p Plan) bool {
+	if p.StableCredentials {
+		return true
+	}
+	if p.Mode == "link" {
+		return false
+	}
+	for _, route := range p.Routes {
+		if route.Mode == "link" {
+			return false
+		}
+	}
+	return true
+}
+
 // refreshEvery refreshes on every tick, whether or not the desk is making requests, so idle and
-// busy connections alike follow a changed plan.
+// busy connections alike follow a changed plan, as long as the plan it holds may be re-read.
 func (h *planHolder) refreshEvery(ctx context.Context, refresh func() (Plan, error), ticks <-chan time.Time) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticks:
-			h.refreshOnce(refresh)
+			if p, _, _ := h.get(); rereadable(p) {
+				h.refreshOnce(refresh)
+			}
 		}
 	}
 }
@@ -618,6 +643,8 @@ func Bridge(ctx context.Context, listener net.Listener, p Plan, testDial ...Dial
 
 // BridgeWithRefresh is Bridge with a live plan source (the desk client), asked every five seconds
 // on its own, so a removed, reassigned or excluded route also closes the connections already open.
+// A plan that holds a link credential is not re-read unless Network keeps credentials stable
+// (rereadable); the exit still re-checks each such connection with Network every five seconds.
 func BridgeWithRefresh(ctx context.Context, listener net.Listener, p Plan, refresh func() (Plan, error), testDial ...DialFunc) *http.Server {
 	ticker := time.NewTicker(5 * time.Second)
 	go func() { <-ctx.Done(); ticker.Stop() }()
@@ -640,7 +667,7 @@ func LateBridge(ctx context.Context, listener net.Listener, testDial ...DialFunc
 
 // LateBridgeWithRefresh is LateBridge whose bound desk then follows its plan as a cold desk's BridgeWithRefresh
 // does: once bind(desk, plan) took the lease, refresh(desk) is asked every five seconds, so a removed, reassigned or
-// excluded route reaches a warm browser too. Nothing is asked before the bind.
+// excluded route reaches a warm browser too, under the same rereadable rule. Nothing is asked before the bind.
 func LateBridgeWithRefresh(ctx context.Context, listener net.Listener, refresh func(desk string) (Plan, error), testDial ...DialFunc) (*http.Server, func(string, Plan) error) {
 	return lateBridgeWithTicks(ctx, listener, refresh, func() <-chan time.Time {
 		ticker := time.NewTicker(5 * time.Second)

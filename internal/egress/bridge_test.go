@@ -423,10 +423,13 @@ func TestExitAllowedWinningRule(t *testing.T) {
 		{"excluded beats home winner", Grant{Enabled: true, Node: "n1", Excluded: []string{"web.example"}, SiteRoutes: []SiteRoute{{Site: "web.example", Via: "n1"}}}, "web.example:443", false},
 		{"global off, rule removed", Grant{Enabled: false, Node: "n1"}, "web.example:443", false},
 		{"global off, home winner kept", Grant{Enabled: false, Node: "n1", SiteRoutes: []SiteRoute{{Site: "web.example", Via: "n1"}}}, "web.example:443", true},
-		// Review W5 (4): "home" exits only at the device Network resolved it to. An unresolved
-		// "home" (or "none": no machine online) names no approved device, on a main or a site grant.
-		{"main grant, unresolved home refused", Grant{Enabled: true, Node: "n1", SiteRoutes: []SiteRoute{{Site: "web.example", Via: "home"}}}, "web.example:443", false},
-		{"site grant, unresolved home refused", Grant{Enabled: false, Node: "n1", SiteRoutes: []SiteRoute{{Site: "web.example", Via: "home"}}}, "web.example:443", false},
+		// Review 12-22 (2): Network main sends "home" unresolved; it is the owner's own address and
+		// exits at this approved device, on a main or a site grant. A resolved "home" names one device
+		// (Network#1572), and "none" (no machine online) names none.
+		{"main grant, unresolved home allowed", Grant{Enabled: true, Node: "n1", SiteRoutes: []SiteRoute{{Site: "web.example", Via: "home"}}}, "web.example:443", true},
+		{"site grant, unresolved home allowed", Grant{Enabled: false, Node: "n1", SiteRoutes: []SiteRoute{{Site: "web.example", Via: "home"}}}, "web.example:443", true},
+		{"unresolved home for another device refused", Grant{Enabled: true, Node: "n2", SiteRoutes: []SiteRoute{{Site: "web.example", Via: "home"}}}, "web.example:443", false},
+		{"excluded beats unresolved home", Grant{Enabled: true, Node: "n1", Excluded: []string{"web.example"}, SiteRoutes: []SiteRoute{{Site: "web.example", Via: "home"}}}, "web.example:443", false},
 		{"site grant, home resolved to another machine refused", Grant{Enabled: false, Node: "n1", SiteRoutes: []SiteRoute{{Site: "web.example", Via: "n2"}}}, "web.example:443", false},
 		{"home resolved to none refused", Grant{Enabled: true, Node: "n1", SiteRoutes: []SiteRoute{{Site: "web.example", Via: "none"}}}, "web.example:443", false},
 		{"grant for another device refused", Grant{Enabled: true, Node: "n2", SiteRoutes: []SiteRoute{{Site: "web.example", Via: "n1"}}}, "web.example:443", false},
@@ -500,8 +503,13 @@ func TestExitClosesExistingConnectionWhenGrantRevokesHost(t *testing.T) {
 
 // tickBridge runs a Bridge whose plan refresh the test drives. tick returns only once the refresh
 // it started has been applied: the loop takes the second send only after the first refresh returned.
+// Its desk is a Network that keeps credentials stable across reads (Network#1572), so every plan
+// may be re-read; TestBridgeKeepsLinkCredentialAgainstRotatingNetwork covers Network main.
 func tickBridge(t *testing.T, initial Plan, refresh func() (Plan, error), directDial DialFunc) (string, func()) {
 	t.Helper()
+	initial.StableCredentials = true
+	read := refresh
+	refresh = func() (Plan, error) { p, err := read(); p.StableCredentials = true; return p, err }
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -956,7 +964,8 @@ func TestLateBridgesKeepEachLeaseAndItsOptOut(t *testing.T) {
 func TestLateBridgeRefreshesTheBoundDesksPlan(t *testing.T) {
 	credential := strings.Repeat("r", 43)
 	relay, targets := fakeRelay(t, "route-session", credential)
-	routed := Plan{Mode: "direct", Offline: "wait", Routes: []Route{{Site: "web.example", Mode: "link", Relay: relay, Session: "route-session", Credential: credential}}}
+	// A Network that keeps credentials stable (Network#1572): a plan holding a link credential may be re-read.
+	routed := Plan{Mode: "direct", Offline: "wait", StableCredentials: true, Routes: []Route{{Site: "web.example", Mode: "link", Relay: relay, Session: "route-session", Credential: credential}}}
 	source := newPlanSource(routed)
 	asked := make(chan string, 4)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -995,12 +1004,192 @@ func TestLateBridgeRefreshesTheBoundDesksPlan(t *testing.T) {
 			t.Fatal("the bound warm bridge does not refresh its plan")
 		}
 	}
-	if got := <-asked; got != "desk-s0123456789abcdef" {
-		t.Fatalf("refresh asked for %q, not the bound desk", got)
+	select {
+	case got := <-asked:
+		if got != "desk-s0123456789abcdef" {
+			t.Fatalf("refresh asked for %q, not the bound desk", got)
+		}
+	default:
+		t.Fatal("the bound warm bridge did not re-read its desk's plan")
 	}
 	expectClosed(t, "route removed", conn, br)
 	expectRefused(t, "route removed", address, "web.example:443")
 	if direct.Load() {
 		t.Fatal("a warm bridge dialed a site directly")
+	}
+}
+
+// mainNetwork is Network main's desk read and exit check (server/link/egress.js before Network#1572): every desk read
+// issues a new main credential and replaces the stored one, and the exit's open accepts only the newest.
+type mainNetwork struct {
+	reads   atomic.Int32
+	current atomic.Pointer[string]
+	relay   string
+	targets chan string
+}
+
+func newMainNetwork(t *testing.T) *mainNetwork {
+	t.Helper()
+	m := &mainNetwork{targets: make(chan string, 8)}
+	none := ""
+	m.current.Store(&none)
+	network := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var b map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		if b["session_id"] != "s" || b["credential"] == "" || b["credential"] != *m.current.Load() {
+			w.WriteHeader(403)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(Grant{Session: "s", Node: "n", Enabled: true, Cap: 100000, Expires: time.Now().Add(time.Minute).UnixMilli()})
+	}))
+	t.Cleanup(network.Close)
+	budget, _ := NewBudget(filepath.Join(t.TempDir(), "usage"))
+	endpoint := httptest.NewServer(&Endpoint{Client: &Client{Base: network.URL}, Link: "n", Budget: budget, Pause: func() bool { return false }, Dial: func(ctx context.Context, s string) (net.Conn, error) {
+		select {
+		case m.targets <- s:
+		default:
+		}
+		return echoDial(ctx, s)
+	}})
+	t.Cleanup(endpoint.Close)
+	m.relay = "ws" + strings.TrimPrefix(endpoint.URL, "http") + "/__ov_egress"
+	return m
+}
+
+// desk is one GET of the desk's plan: a new credential, as Network main issues on every read.
+func (m *mainNetwork) desk() (Plan, error) {
+	n := m.reads.Add(1)
+	credential := fmt.Sprintf("%043d", n)
+	m.current.Store(&credential)
+	return Plan{Mode: "link", Relay: m.relay, Session: "s", Credential: credential, Offline: "wait"}, nil
+}
+
+// sendTicks hands the refresh loop two ticks; the second is taken only once the first was handled.
+func sendTicks(t *testing.T, ticks chan<- time.Time) {
+	t.Helper()
+	for i := 0; i < 2; i++ {
+		select {
+		case ticks <- time.Time{}:
+		case <-time.After(3 * time.Second):
+			t.Fatal("the bridge's refresh loop does not take its ticks")
+		}
+	}
+}
+
+// Review 12-22 (1): against Network main, which issues a new credential on every desk read, a running desk that
+// holds a link credential does not re-read its plan, so the open tunnel through the computer and the exit's own
+// re-check keep the credential they started with. A plan with no link path (nothing a new credential could cut) is
+// still followed, so a desk that started direct picks up its computer once it is online.
+func TestBridgeKeepsLinkCredentialAgainstRotatingNetwork(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		startsDirect bool
+	}{
+		{"desk started on its computer", false},
+		{"desk started direct, computer came online", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newMainNetwork(t)
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			ticks := make(chan time.Time)
+			var direct atomic.Int32
+			initial := Plan{Mode: "direct", Offline: "wait"}
+			if !tc.startsDirect {
+				initial, _ = m.desk() // the launch read, as desk_sandbox makes it
+			}
+			server := bridgeWithTicks(ctx, listener, initial, m.desk, ticks, func(ctx context.Context, s string) (net.Conn, error) {
+				direct.Add(1)
+				return echoDial(ctx, s)
+			})
+			t.Cleanup(func() { _ = server.Close(); cancel() })
+			address := listener.Addr().String()
+			if tc.startsDirect {
+				sendTicks(t, ticks) // the computer is online now: the first read gives the link plan
+			}
+			conn, br, response := proxyConnect(t, address)
+			defer conn.Close()
+			if response.StatusCode != 200 || <-m.targets != "web.example:443" {
+				t.Fatalf("tunnel through the computer refused: %d", response.StatusCode)
+			}
+			expectOpen(t, "before", conn, br)
+			sendTicks(t, ticks)
+			sendTicks(t, ticks)
+			if got := m.reads.Load(); got != 1 {
+				t.Fatalf("the desk re-read its plan %d times while it held a link credential; Network main replaced it each time", got-1)
+			}
+			expectOpen(t, "after the refresh ticks", conn, br)
+			again, _, response2 := proxyConnect(t, address)
+			again.Close()
+			if response2.StatusCode != 200 {
+				t.Fatalf("a new request after the refresh ticks failed: %d", response2.StatusCode)
+			}
+			if direct.Load() != 0 {
+				t.Fatal("a site was dialed directly")
+			}
+		})
+	}
+}
+
+// Review 12-22 (2): Network main returns the stored rules unresolved, so a site routed through "home" reaches the exit
+// as via "home". On the desk's main session (main switch on) and on a route session alike it loads through this
+// computer, as Network's own open() treats it; "none" and another machine's id are still refused.
+func TestExitServesUnresolvedHomeRule(t *testing.T) {
+	credential := strings.Repeat("c", 43)
+	home := []SiteRoute{{Site: "web.example", Via: "home"}}
+	for _, tc := range []struct {
+		name    string
+		grant   Grant
+		allowed bool
+	}{
+		{"main switch on", Grant{Session: "s", Node: "n", Enabled: true, SiteRoutes: home}, true},
+		{"route session, main switch off", Grant{Session: "s", Node: "n", Enabled: false, SiteRoutes: home}, true},
+		{"home resolved to none", Grant{Session: "s", Node: "n", Enabled: true, SiteRoutes: []SiteRoute{{Site: "web.example", Via: "none"}}}, false},
+		{"another machine's rule", Grant{Session: "s", Node: "n", Enabled: true, SiteRoutes: []SiteRoute{{Site: "web.example", Via: "lnk_other"}}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			grant := tc.grant
+			grant.Cap, grant.Expires = 100000, time.Now().Add(time.Minute).UnixMilli()
+			relay, targets := fakeScopeRelay(t, grant)
+			address, closeBridge := bridgeListener(t, Plan{Mode: "link", Relay: relay, Session: "s", Credential: credential, Offline: "wait"}, nil)
+			defer closeBridge()
+			conn, br, response := proxyConnect(t, address)
+			defer conn.Close()
+			if (response.StatusCode == 200) != tc.allowed {
+				t.Fatalf("status %d, allowed %v", response.StatusCode, tc.allowed)
+			}
+			if tc.allowed {
+				if got := <-targets; got != "web.example:443" {
+					t.Fatalf("dialed %q", got)
+				}
+				expectOpen(t, tc.name, conn, br)
+			} else if len(targets) != 0 {
+				t.Fatal("a refused site was dialed at the exit")
+			}
+		})
+	}
+}
+
+// Review 12-22 (1): the desk plan's stable_credentials word is read from Network's reply, and is off when absent (every
+// reply Network main sends today), so such a plan holding a link path is not re-read.
+func TestDeskReadsStableCredentials(t *testing.T) {
+	for _, tc := range []struct {
+		reply      string
+		stable     bool
+		rereadable bool
+	}{
+		{`{"mode":"direct","offline_choice":"wait","routes":[{"site":"web.example","mode":"link","relay_url":"wss://r.openvibe.link/__ov_egress","session_id":"r","credential":"` + strings.Repeat("r", 43) + `"}]}`, false, false},
+		{`{"mode":"direct","offline_choice":"wait","stable_credentials":true,"routes":[{"site":"web.example","mode":"link","relay_url":"wss://r.openvibe.link/__ov_egress","session_id":"r","credential":"` + strings.Repeat("r", 43) + `"}]}`, true, true},
+		{`{"mode":"direct","offline_choice":"wait"}`, false, true},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, tc.reply) }))
+		p, err := (&Client{Base: server.URL, Tokens: fakeTokens{}}).Desk(context.Background(), "desk-1")
+		server.Close()
+		if err != nil || p.StableCredentials != tc.stable || rereadable(p) != tc.rereadable {
+			t.Fatalf("%s: err %v, stable %v, rereadable %v", tc.reply, err, p.StableCredentials, rereadable(p))
+		}
 	}
 }
