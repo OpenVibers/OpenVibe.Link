@@ -541,6 +541,24 @@ class BrowserKindTest(unittest.TestCase):
             self.assertEqual(len(self.made), 1)
             self.assertEqual(len(self.made[0].calls), len(actions) * 2, "no extra browser work for metadata")
 
+    def test_close_and_a_guide_with_no_browser_label_the_receipt_they_were_asked_for(self):
+        # close acts (it ends the browser) and returned only done before the method was attached; a guide_end with no
+        # browser left returned early the same way. A requested receipt is labelled on both, an unrequested one is not.
+        for headless in (True, False):
+            with self.subTest(headless=headless):
+                self.boot("trusted", browser_headless=headless)
+                expected = self.host_method(headless)
+                reply(self.out, self.cmd({"action": "open", "url": "https://example.org/a"}))
+                data = reply(self.out, self.cmd({"action": "close", "receipt": True}))["data"]
+                self.assertEqual(self.made[0].calls[-1], ("close",), "it closed the browser")
+                self.assertEqual(data, {"done": True, "method": expected,
+                                        "receipt": {"available": False, "method": expected}})
+                data = reply(self.out, self.cmd({"action": "guide_end", "receipt": True}))["data"]
+                self.assertEqual(data, {"done": True, "was_shown": False, "method": expected,
+                                        "receipt": {"available": False, "method": expected}})
+                self.assertEqual(reply(self.out, self.cmd({"action": "close", "receipt": False}))["data"], {"done": True})
+                self.assertEqual(len(self.made), 1, "the guide and the label start no browser")
+
     def test_trusted_drives_it_and_the_profile_is_its_own(self):
         self.boot("trusted")
         self.assertEqual(reply(self.out, self.cmd({"action": "open", "url": "https://example.org/a"}))["data"]["url"], "https://example.org/a")

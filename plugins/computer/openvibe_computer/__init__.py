@@ -3845,6 +3845,21 @@ class Computer(Plugin):
                 fence()
                 yield
 
+        def labelled(out, b):
+            """Browser actions carry their receipt with them (browser.py); label it (and a requested fallback, without
+            taking any extra capture) rung 3. Every answer run() gives goes through here: the browser command kind on a
+            browser desk, a whole desk and the machine browser, a routine (many clicks and fills under one command), a
+            close and a guide with no browser left to check. A failed command raises and carries no receipt."""
+            if isinstance(out, dict) and (v.get("receipt") is True or "receipt" in out):
+                method = method_for("page", own_display=bool(env),
+                                    browser_headless=getattr(b, "headless", self.browser_headless))
+                if isinstance(out.get("receipt"), dict):
+                    out["receipt"] = {**out["receipt"], "method": method}
+                elif "receipt" not in out:
+                    out["receipt"] = {"available": False, "method": method}
+                out["method"] = method
+            return out
+
         def run():
             self._check_identity()
             try:
@@ -3852,14 +3867,16 @@ class Computer(Plugin):
             except BrowserError as e:
                 raise Fault(e.code, e.message)
             if action == "close":
+                closed = None
                 if env:
                     with self._desk_lifecycle_lock(desk):
                         fence()   # it may have waited for the desk while the person took it over
                         self._check_desk_instance(desk, env)
                         self._close_desk_browser(desk)
                 else:
+                    closed = self.browser   # the one it closes: whether it was headed decides what the label says
                     self._close_browser()
-                return {"done": True}
+                return labelled({"done": True}, closed)
             if action in ("guide_check", "guide_end"):
                 # These never start a browser: after a close (or before any guide) there is no outline to check or end.
                 with self.mu:
@@ -3868,7 +3885,7 @@ class Computer(Plugin):
                 # (the field's state, an image's size) is not this task's to read or end.
                 if (b is None or not b.alive() or getattr(b, "retired", False)
                         or (origins is not None and getattr(b, "allowed_origins", None) != tuple(origins))):
-                    return guide_verdict(None, None) if action == "guide_check" else {"done": True, "was_shown": False}
+                    return labelled(guide_verdict(None, None) if action == "guide_check" else {"done": True, "was_shown": False}, b)
             else:
                 b = browser()
             sent = None
@@ -3930,7 +3947,7 @@ class Computer(Plugin):
                     elif action == "press":
                         out = b.press(key)
                     elif action == "routine":
-                        return routine_run(b)
+                        return labelled(routine_run(b), b)
                     else:
                         out = b.back()
                     self._browser_result(b, out)
@@ -3944,18 +3961,7 @@ class Computer(Plugin):
                         current = out.get("url")
                         if origins is not None and isinstance(current, str) and current not in ("", "about:blank") and not origins_allow(current, origins):
                             raise Fault("not_allowed", "the browser left the task's origins")
-                        # Browser actions carry their receipt with them (browser.py); label it (and a requested
-                        # fallback, without taking any extra capture) rung 3 here too — the browser command kind
-                        # on a browser desk, a whole desk and the machine browser all return through this one run.
-                        if v.get("receipt") is True or "receipt" in out:
-                            method = method_for("page", own_display=bool(env),
-                                                browser_headless=getattr(b, "headless", self.browser_headless))
-                            if isinstance(out.get("receipt"), dict):
-                                out["receipt"] = {**out["receipt"], "method": method}
-                            elif "receipt" not in out:
-                                out["receipt"] = {"available": False, "method": method}
-                            out["method"] = method
-                    return out
+                    return labelled(out, b)
             except BrowserError as e:
                 if taken and acting and getattr(sent, "messages", 0):
                     # The takeover stopped it part way: what it already sent (a click, a key, a navigation) may have
