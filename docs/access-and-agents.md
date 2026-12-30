@@ -43,11 +43,11 @@ Set `agents_talk: true` in Link's config to turn on **Let my agents talk**. It i
 `machine_use_details` keeps the tool list short: an agent asks for the one operation it is about to run instead of
 reading every one up front. The `openvibe-link mcp` process answers it itself, from the same action list and the same
 limits the relay checks (no Link, no network), so its answer cannot list an operation the relay refuses. The answer
-(`version` `openvibe-link.machine_use_details@4`) says once how limits are counted (`units`: `maxLength` counts
+(`version` `openvibe-link.machine_use_details@5`) says once how limits are counted (`units`: `maxLength` counts
 characters, `x-max-bytes` and every `*_bytes` count UTF-8 bytes) and gives, for each operation:
 
 - `data`: a JSON Schema (2020-12) of every field the target takes, with its type, bounds and default, under a versioned
-  `$id` (`openvibe-link:machine_use/<scope>.<action>@4`), and its conditions in `allOf` (`if`/`then`): what one action
+  `$id` (`openvibe-link:machine_use/<scope>.<action>@5`), and its conditions in `allOf` (`if`/`then`): what one action
   needs or refuses, for example `screen_stream` start needs `whip_url` and `publish_key`, a point `input` takes `target`
   or `x` and `y` but not both, `exec` with `detach` needs a desk other than `main` and no `stdin`, a `function` or
   `code` job needs an `artifact`. A field the target counts in bytes (an agent task's text, an envelope, `stdin`,
@@ -55,10 +55,16 @@ characters, `x-max-bytes` and every `*_bytes` count UTF-8 bytes) and gives, for 
   (`platform.job@1` for a worker `run`, `live.agent-stream@1` for `desk.stream`);
 - `switch`: the target switch that refuses it (a test holds each one to the switch the target really checks);
 - `policy`: what the target checks, per operation and per action inside it. `screen_stream` and `desk.stream` start
-  with no level check (they run at `observe` without asking the owner); `screen_stream` streams the target's main
-  screen, or the running desk its `desk` names (a desk that does not run is refused, never shown as the main screen;
-  `take` and `give` are refused from a grant), publishes to the `whip_url` in `data` and replaces any running screen stream, except one the person took a desk
-  over from (then a grant's start and stop are refused, `not_allowed`); `desk.stream` opens a stream on OpenVibe.Live with the visibility in
+  with no level check (they run at `observe` without asking the owner); `screen_stream` streams the `desk` named (`main`, the
+  default, is the target's own screen; a desk that does not run is refused with `not_ready`, never shown as the main
+  screen; before a start that names
+  any other desk the asking Link asks the target `{"action":"features"}` and sends the start only when it answers
+  `{"features":["desk"]}`, since an older target drops the desk and would stream its owner's own screen; the `openvibe-link mcp` process sends
+  that start to the running Link under a name an older running Link refuses, and the target publishes it only when its
+  computer plugin's answer names the desk; a start that gives `desk` more than once is refused before anything is asked
+  or sent; a stop is sent without asking; `take` and `give` are refused from a grant), publishes to the `whip_url` in
+  `data` and replaces any running screen stream, except one the person took a desk over from (then a grant's start and
+  stop are refused, `not_allowed`); `desk.stream` opens a stream on OpenVibe.Live with the visibility in
   `data` (`private` unless it says `unlisted` or `public`);
 - `limits` and the scope's `transport`, each saying what it counts: the call's JSON-RPC line at most 1,048,576 bytes,
   data's JSON at most 1,048,576 bytes, the request sent to the target at most 262,144 bytes of JSON, the answer's data
@@ -85,7 +91,8 @@ characters, `x-max-bytes` and every `*_bytes` count UTF-8 bytes) and gives, for 
   line in the target's Codes task list for the day; a stream's frames at its stream address or on OpenVibe.Live.
 
 For `computer`, `data.level` (`ask` when left out) is refused when the target's own level is lower and never changes
-it: the target's own level decides what waits for its owner.
+it: the target's own level decides what waits for its owner. `desk` takes no `level`: the target does not check one
+there, and drops a `level` that an older Link's details offered for it, so the desk still starts or is asked for.
 
 Set `mcp_batch: true` in Link's config to add one more tool, `machine_use_batch`. It is off by default. It runs up to 8 `machine_use` steps on one machine in order (for example look, click, look again) and returns one combined answer, so the agent reads one result instead of one per step:
 

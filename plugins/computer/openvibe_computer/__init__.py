@@ -343,6 +343,16 @@ KNOWN_FIELDS = {
                           "profile", "site", "request_id", "origin", "username", "password", "code", "submit",
                           "copilot", "desk", "tab", "routine", "inputs", "resume", "confirm", "why", "expect",
                           "receipt"}),
+    # A "widht" would start a 1280 px desk and a "secconds" stream for the default ten minutes. desk is bot.command@1's
+    # list; screen_stream and desk.stream come from the core, which checks the caller's fields first (internal/agent
+    # fields.go), passes a screen_stream start's desk on (and to a stop the sid of the capture it ends: a start whose
+    # answer came after a newer start or stop) and "by": "machine" to a start or stop another machine's grant sent,
+    # adds the sid of the stream it registered to every desk.stream start, stop and curtain, and the visibility and
+    # title it created on Live to a start (the plugin does not use those two). screen_stream's app is read only to
+    # refuse it as unsupported (plan 129): never the whole screen in place of one app.
+    "screen_stream": frozenset({"action", "seconds", "fps", "desk", "sid", "by", "app"}),
+    "desk": frozenset({"action", "desk", "kind", "width", "height", "profile"}),
+    "desk.stream": frozenset({"action", "desk", "allow_sites", "visibility", "title", "sid", "up", "reason"}),
 }
 
 
@@ -1742,9 +1752,9 @@ class Computer(Plugin):
 
     @staticmethod
     def _known_fields(kind, v):
-        """Refuse a probe, fs, input, screen or browser command that carries a field its kind does not read, naming
-        the field (escaped, at most three). The field's name is checked only, never its value, so a refused secret
-        (a blind fill's password sent to the wrong kind) is not repeated in the answer."""
+        """Refuse a probe, fs, input, screen, browser, screen_stream, desk or desk.stream command that carries a field
+        its kind does not read, naming the field (escaped, at most three). The field's name is checked only, never its
+        value, so a refused secret (a blind fill's password sent to the wrong kind) is not repeated in the answer."""
         known = KNOWN_FIELDS.get(kind)
         if known is None:
             return
@@ -5443,7 +5453,11 @@ class Computer(Plugin):
     def _screen_stream(self, v, env=None, desk=None, page=False):
         action = v.get("action")
         if action == "stop":
-            return {"streaming": False, "stopped": self._end_stream_for(v, "stopped by its owner")}
+            # With a sid, the core ends only that capture: one whose start it did not publish, never a newer one.
+            sid = v.get("sid")
+            if sid is not None and (not isinstance(sid, str) or not sid):
+                raise Fault("bad_value", "sid is the id of a screen stream")
+            return {"streaming": False, "stopped": self._end_stream_for(v, "stopped by its owner", sid=sid)}
         if action != "start":
             raise Fault("bad_value", "action is start or stop")
         with self.mu:   # refused before anything is prepared; checked again as it ends the old one
@@ -5474,8 +5488,10 @@ class Computer(Plugin):
                 self.stream = stream
             stream["thread"].start()
             self._notify_stream(seconds)
+            # sid_scoped: this plugin's frames name their capture and a stop with a sid ends only that one, so the core
+            # may rely on both (a plugin without it gets neither).
             return {"streaming": True, "sid": stream["sid"], "seconds": seconds, "fps": fps, "tool": "ov-desk",
-                    "desk": "main", "native": native}
+                    "desk": "main", "native": native, "sid_scoped": True}
         frames = tempfile.mkdtemp(prefix="openvibe-screen-stream-")  # 0700, this account only
         stream = {"sid": os.urandom(8).hex(), "until": self.clock() + seconds, "fps": fps, "tool": tool, "dir": frames,
                   "stop": threading.Event(), "env": env, "desk": desk, "capture": None}
@@ -5487,7 +5503,7 @@ class Computer(Plugin):
         if not env:   # the private desk is not the owner's screen: nothing of theirs goes live
             self._notify_stream(seconds)
         return {"streaming": True, "sid": stream["sid"], "seconds": seconds, "fps": fps, "tool": tool[0],
-                "desk": (desk or "private") if env else "main"}
+                "desk": (desk or "private") if env else "main", "sid_scoped": True}
 
     def _native_stream(self):
         """ov-desk for the live screen, where it can show it: an X11 session (DISPLAY, no WAYLAND_DISPLAY) on Linux with
@@ -5530,27 +5546,28 @@ class Computer(Plugin):
             raise Fault("not_allowed", "the person took over a desk from this live screen: another machine's grant "
                                        "does not end or replace it")
 
-    def _end_stream_for(self, v, reason):
-        """_end_stream for a screen_stream start or stop. From another machine's grant the check that no desk is held
-        from it and the ending are one step under self.mu, which a take holds too: a take either lands first (refused
-        here) or finds the live screen ended."""
+    def _end_stream_for(self, v, reason, sid=None):
+        """_end_stream for a screen_stream start or stop (a stop with a sid ends only that capture). From another
+        machine's grant the check that no desk is held from it and the ending are one step under self.mu, which a take
+        holds too: a take either lands first (refused here) or finds the live screen ended."""
         if v.get("by") != "machine":
-            return self._end_stream(reason)
+            return self._end_stream(reason, sid=sid)
         with self.mu:
             self._grant_spares_held(v)
             with self.stream_mu:
                 stream = self.stream
-            ended = self._end_stream(reason, join=False)
+            ended = self._end_stream(reason, join=False, sid=sid)
         thread = stream.get("thread") if ended and stream is not None else None
         if thread is not None and thread is not threading.current_thread() and thread.is_alive():
             thread.join(CAPTURE_JOIN_S)
         return ended
 
-    def _end_stream(self, reason, desk=None, join=True):
-        """End the matching live screen, if one runs; do not join a page capture while holding its lifecycle lock."""
+    def _end_stream(self, reason, desk=None, join=True, sid=None):
+        """End the matching live screen (by desk or by its sid), if one runs; do not join a page capture while holding
+        its lifecycle lock."""
         with self.stream_mu:
             stream = self.stream
-            if stream is None or (desk is not None and stream["desk"] != desk):
+            if stream is None or (desk is not None and stream["desk"] != desk) or (sid is not None and stream["sid"] != sid):
                 return False
             self.stream = None
             stream["reason"] = reason
@@ -5578,7 +5595,8 @@ class Computer(Plugin):
                         break
                     n += 1
                     failures = 0
-                    self.emit_video(path, stream="screen")
+                    # The core publishes a frame only for the capture whose sid its start's answer named.
+                    self.emit_video(path, stream="screen", sid=stream["sid"])
                 except Fault as f:
                     failures += 1
                     if failures >= STREAM_MAX_FAILURES:

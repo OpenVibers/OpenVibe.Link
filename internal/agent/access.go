@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/access"
 	"github.com/OpenVibers/OpenVibe.Link/internal/localctl"
+	"github.com/OpenVibers/OpenVibe.Link/internal/mcp"
 	"github.com/OpenVibers/OpenVibe.Link/internal/mesh"
 	"github.com/OpenVibers/OpenVibe.Link/internal/mono"
 	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
@@ -330,7 +332,9 @@ func (n *Agent) mcpControl(name, caller string, raw json.RawMessage) localctl.Re
 		return localctl.Response{OK: true, Data: publicData(data)}
 	case "agent_tell", "agent_ask":
 		return n.sendAgentTask(name, caller, raw)
-	case "machine_use":
+	case "machine_use", mcp.MachineUseDesk:
+		// MachineUseDesk is the MCP process's name for a screen_stream start that names a desk: a Link from before it
+		// refuses the name, so that start never goes out unasked from it (plan item 13). This one asks the target first.
 		return n.machineUse(raw)
 	}
 	return localctl.Response{Error: "unknown MCP tool"}
@@ -429,6 +433,65 @@ func (n *Agent) machineUse(raw json.RawMessage) localctl.Response {
 			return localctl.Response{Error: err.Error()}
 		}
 	}
+	if args.Scope == "screen" && args.Action == protocol.KindScreenStream {
+		probe := func(data json.RawMessage) localctl.Response {
+			return n.relayUse(args.Machine, args.Scope, args.Action, data, level)
+		}
+		if err := screenDeskSupported(args.Data, probe); err != nil {
+			return localctl.Response{Error: err.Error()}
+		}
+	}
+	return n.relayUse(args.Machine, args.Scope, args.Action, args.Data, level)
+}
+
+// screenStreamProbe is what the caller asks the target before a screen_stream that names a desk: a target that streams
+// the desk named answers {"features":["desk"]}. A Link from before that answers "action is start or stop" (or has no
+// screen_stream at all), so the answer is a positive yes, never a silence read as one.
+var screenStreamProbe = json.RawMessage(`{"action":"features"}`)
+
+// screenDeskSupported refuses a screen_stream that names a desk other than main unless the target says first that it
+// streams the desk named. A Link from before plan item 13 drops the desk and streams its owner's own screen instead:
+// the caller asked for a private desk and would publish the person's screen. Nothing is asked for data that names no
+// desk (main, the person's own screen, is what every target streams). desk is matched in any letter case, as an older
+// target's encoding/json would match "action" in any case; this target refuses a "Desk" itself (unknownFields).
+// Data that gives desk more than once is refused (mcp.ErrDeskTwice) before anything is asked or sent.
+// A stop is never asked about: it starts nothing on any target (an older one drops the desk and stops), and a stop
+// held back for the question would leave the owner's live screen streaming.
+func screenDeskSupported(data json.RawMessage, ask func(json.RawMessage) localctl.Response) error {
+	if mcp.ScreenStreamStop(data) {
+		return nil
+	}
+	if mcp.ScreenStreamDeskTwice(data) {
+		// The MCP process refuses it too, but one from before plan item 13 sends it as machine_use: a map reads the
+		// last desk (a null: main) where the target's struct keeps the first, and an older target streams the owner.
+		return mcp.ErrDeskTwice
+	}
+	if !mcp.ScreenStreamNamesDesk(data) {
+		return nil
+	}
+	answer := ask(screenStreamProbe)
+	if !answer.OK {
+		return fmt.Errorf("the target did not confirm it streams the desk named (%s); nothing was started: update the target's Link", answer.Error)
+	}
+	var got struct {
+		Result struct {
+			Data struct {
+				Features []string `json:"features"`
+			} `json:"data"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(answer.Data, &got) == nil && slices.Contains(got.Result.Data.Features, "desk") {
+		return nil
+	}
+	return errors.New("the target did not confirm it streams the desk named; nothing was started: update the target's Link")
+}
+
+// relayUse runs one operation on another machine through Bot's relay, under this machine's grant for the scope.
+func (n *Agent) relayUse(machine, scope, action string, data json.RawMessage, level string) localctl.Response {
+	args := struct {
+		Machine, Scope, Action string
+		Data                   json.RawMessage
+	}{machine, scope, action, data}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	grants, err := n.accessClient.Grants(ctx)
 	cancel()
@@ -853,8 +916,11 @@ func (n *Agent) dispatchRelay(session *machineRelay, scope string, request relay
 			return true, nil, errors.New("invalid command data")
 		}
 		value := request.Data
-		if scope == "computer" {
-			// A Link from before plan item 13 also leaves the level in the data; the plugin would refuse it there.
+		if scope == "computer" || (scope == "desk" && request.Action == protocol.KindDesk) {
+			// A Link from before plan item 13 also leaves the level in the data; the plugin would refuse it there. The
+			// desk action's details offered a level too (machine_use_details@4) that nothing checked: a desk start that
+			// followed them must still be asked for, not refused for a field the caller was told to send. desk.stream
+			// was never offered a level: a level in it is refused relayed as it is sent directly (unknownFields).
 			value = withoutRelayLevel(value)
 		}
 		n.mu.Lock()

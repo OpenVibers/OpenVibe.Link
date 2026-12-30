@@ -155,6 +155,40 @@ A program runs in its own process group with the Link account's rights, at most 
 from `screencapture` (macOS), `grim` (Wayland) or `import`, `scrot` or `gnome-screenshot` (X11), so the Link must run in
 your graphical session for `screen`; without one the plugin simply does not offer it.
 
+`screen_stream`, `desk` and `desk.stream` take only the fields they read. The core checks `screen_stream` (`action`,
+`whip_url`, `publish_key`, `seconds`, `fps`, `desk`) and `desk.stream` (`action`, `title`, `task`, `visibility`,
+`allow_sites`, `desk`, `up`, `reason`) as the caller sent them, before it rebuilds them for the plugin; the plugin
+checks `desk` (`action`, `desk`, `kind`, `width`, `height`, `profile`) and again what the core passes on. Any other
+field, a misspelled one too, is refused with `bad_value` naming it, before Live or the owner is asked or anything
+starts. A `screen_stream` with `app` (one app's live screen) is refused with `unsupported` by the core and the plugin
+alike: it is not here yet, and the whole screen is never streamed in its place. A `screen_stream` start's `desk` reaches the plugin: a desk's live screen shows that desk (refused while it
+does not run), never the person's own screen; `{"action":"features"}` answers `{"features":["desk"]}` so a caller
+can tell this from an older Link, which drops the desk (machine_use asks before every relayed start that names a
+desk, and refuses it without that answer; a stop is never held back for the question). The `openvibe-link mcp`
+process sends such a start to the running Link as `machine_use_desk`, a name a running Link from before this refuses,
+so a Link updated on disk but not yet restarted never relays it unasked. A start that gives `desk` more than once (`"desk":"private","desk":null`, or the key in two letter cases) is
+refused by the `mcp` process, by the asking Link and by the target before anything is asked or sent: decoders disagree
+on which one counts, and an older target would stream the person's own screen. The target publishes a desk's stream only
+when the computer plugin's answer names that desk: an older plugin installed on its own drops the desk and captures
+the person's own screen, so its start is refused with `unsupported` and the plugin told to stop. Only the newest
+`screen_stream` start or stop that took effect counts: a start whose answer is read after a newer start or stop
+took effect (starts that overlap, a private desk and then the person's own screen) is refused with `expired`
+(with `local_stop` or `estopped` when a stop latched while its answer was awaited),
+nothing of it is published, and the plugin is told to stop that capture by its `sid`, never the newer one. The
+person's own start or stop takes effect as it is handed on; a start or stop from another machine's grant only once the
+plugin agreed: refused (a desk is held from the live screen), it supersedes nothing, so the person's start is still
+published and the capture they hold a desk from is never ended. The core marks a grant's start and stop for the
+plugin with `"by": "machine"`, and the stop that ends a superseded capture too when it or what superseded it was a
+grant's; a caller's own `by` is an unknown field and refused by the core's check, so only the core can set it. The
+computer plugin answers a start with `"sid_scoped": true`: each frame names the capture it belongs to (`sid`) and
+feeds only the stream whose start's answer named it, and a stop with a `sid` ends only that capture. A plugin from
+before this (the core updated on its own) says no `sid_scoped`: its untagged frames feed the stream its start
+published (a desk's too), and it is never sent a stop by `sid`, which it would read as "stop whatever runs": a capture
+a newer start was handed on after is left to that start. The `desk` action, relayed, still has the `level` that machine_use_details@4
+offered taken out; `desk.stream` never took one, and a `level` in it is refused relayed as it is sent directly. Like every computer command, a `screen_stream` or `desk.stream` that
+arrives after its `deadline_ms` is refused with `expired` before the plugin or OpenVibe.Live sees it; only a stop and a
+`desk.stream` curtain raised (`up: true`), which end or hide a stream, still run late.
+
 ### Sending a file to your other machine
 
 `{"op": "send", "path", "to"}` hands one file to another of your own machines through Link Send. It is off until you
@@ -478,8 +512,10 @@ You can watch your machine's screen live on openvibe.bot (**Your machines** → 
   while that deadline lasts.
 - **You are told.** The desktop says when it starts ("Your screen is live on OpenVibe"), and `openvibe-link status`
   shows `Screen: live … until …` while it runs.
-- **It ends** when its time is up, when you press Stop, when capturing fails five times in a row, and at once on
-  `openvibe-link stop` or an stop. While a stop is latched, a new start is refused.
+- **It ends** when its time is up, when you press Stop, when capturing fails five times in a row, when the computer
+  plugin's process goes down (a stream of its frames: the capture died with it), and at once on `openvibe-link stop`
+  or an stop. While a stop is latched, a new start is refused. A start superseded before its answer came is told to
+  stop once no newer start the plugin said yes to replaced it, so a refused newer start never leaves it capturing.
 - **Levels.** It runs at every level, like a screenshot. To never offer it, set `allow_screen_stream: false`.
 - **Without Pillow** the capture tool must write JPEG itself: `screencapture`, `grim`, `import` and `scrot` do;
   `gnome-screenshot` does not.
