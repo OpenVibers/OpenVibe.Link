@@ -884,8 +884,11 @@ OFF = Path(os.environ.get("OPENVIBE_LINK_NO_AUTO_UPDATE", str(UPDATE / "no-auto-
 STATE = Path(os.environ.get("OPENVIBE_LINK_STATE", "/var/lib/openvibe-link"))
 CONF = Path(os.environ.get("OPENVIBE_LINK_CONF", "/etc/openvibe-link"))
 UNIT_DIR = Path(os.environ.get("OPENVIBE_LINK_UNITS", "/etc/systemd/system"))
-HELPERS = Path(os.environ.get("OPENVIBE_LINK_HELPERS", "/usr/local/lib/openvibe-link"))
+# Fedora's image-based systems keep /usr/local as a link into /var: the folder it stands for is what is checked and used.
+HELPERS = Path(os.path.realpath(os.environ.get("OPENVIBE_LINK_HELPERS", "/usr/local/lib/openvibe-link")))
 BIN = Path(os.environ.get("OPENVIBE_LINK_BINARY", "/usr/local/bin/openvibe-link"))
+BIN = Path(os.path.realpath(BIN.parent)) / BIN.name
+LOCAL = Path(os.path.realpath("/usr/local"))
 CTL = "openvibe-link.service"
 UNITS = (CTL, "openvibe-link-update.service", "openvibe-link-update.timer",
          "openvibe-link-headless-shell.service", "openvibe-link-headless-shell.timer")
@@ -922,11 +925,20 @@ def check(st, owners, kind, label):
     return st
 
 
+def shared(p):
+    """The machine's own folders for programs, /usr/local, its bin and its lib: not ours to judge. Node unpacked there leaves them with the
+    number of the machine that built it, a Debian upgraded over the years lets the group staff write, some people take them over for npm.
+    Whoever may write there chooses what this machine runs with or without an update. Everything of the Link's own stays strict."""
+    return p in (LOCAL, BIN.parent, HELPERS.parent)
+
+
 def parents(path):
     if not path.is_absolute() or ".." in path.parts:
         raise ValueError("updater paths must be absolute and canonical")
     for p in reversed(path.parents):
         st = p.lstat()
+        if shared(p) and stat.S_ISDIR(st.st_mode) and not st.st_mode & 0o002:
+            continue
         # A sticky shared ancestor may hold a private, verified leaf (including a temporary test root).
         if st.st_uid not in (0, OWNER) or not stat.S_ISDIR(st.st_mode) or (
                 st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX):
@@ -1064,12 +1076,58 @@ def service_start(v, reload_units=False):
     return not run(["systemctl", "start", CTL], timeout=60).returncode and activated(v)
 
 
+DB_ENDINGS = tuple(ext + tail for ext in (".db", ".sqlite", ".sqlite3")
+                   for tail in ("", "-wal", "-shm", "-journal"))
+
+
+def adopt(fd, name, deep=True):
+    """Gives one item to the account the service runs as; a folder first, then what is in it, so nobody else can change a folder that is
+    being read. Works on what was opened, never on a name that may have changed since; a link is given itself, never followed."""
+    st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    if stat.S_ISLNK(st.st_mode):
+        if st.st_uid != OWNER:
+            os.chown(name, OWNER, os.getegid(), dir_fd=fd, follow_symlinks=False)
+        return
+    is_dir = stat.S_ISDIR(st.st_mode)
+    src = os.open(name, os.O_RDONLY | os.O_NONBLOCK | (DIRECTORY if is_dir else NOFOLLOW), dir_fd=fd)
+    try:
+        got = os.fstat(src)
+        check(got, {got.st_uid}, stat.S_ISDIR if is_dir else stat.S_ISREG, name)
+        if got.st_uid != OWNER:
+            os.fchown(src, OWNER, os.getegid())
+        if is_dir and deep:
+            for n in sorted(os.listdir(src)):
+                adopt(src, n)
+    finally:
+        os.close(src)
+
+
+def adopt_install():
+    """Link 0.97.1: a machine set up with an account of its own that later became a worker runs its service as root, while its folders stayed
+    with that account and its plugins kept the number of the machine that built them. The snapshot takes only what the service's account
+    owns, so what the service already runs is handed to it first. Everything the snapshot does not read stays as it is."""
+    for top in (STATE, CONF):
+        parents(top)
+        fd = os.open(top.parent, os.O_RDONLY | DIRECTORY)
+        try:
+            adopt(fd, top.name, deep=(top == CONF))
+        except FileNotFoundError:
+            pass   # the snapshot decides about what is missing
+        finally:
+            os.close(fd)
+    fd = live_parent(STATE / "_", {OWNER})
+    try:
+        for n in sorted(os.listdir(fd)):
+            if n in ("plugins", "venv", "firstrun.json") or n.endswith(DB_ENDINGS):
+                adopt(fd, n)
+    finally:
+        os.close(fd)
+
+
 def db_names(user_uid):
     fd = live_parent(STATE / "_", {OWNER, user_uid})
     try:
-        endings = tuple(ext + tail for ext in (".db", ".sqlite", ".sqlite3")
-                        for tail in ("", "-wal", "-shm", "-journal"))
-        names = [n for n in os.listdir(fd) if n.endswith(endings)]
+        names = [n for n in os.listdir(fd) if n.endswith(DB_ENDINGS)]
         for name in names:
             check(os.stat(name, dir_fd=fd, follow_symlinks=False), {OWNER, user_uid}, stat.S_ISREG, name)
         return sorted(names)
@@ -1118,7 +1176,10 @@ def live_parent(path, owners):
     parents(root)
     fd = os.open(root, os.O_RDONLY | DIRECTORY)
     try:
-        check(os.fstat(fd), owners, stat.S_ISDIR, root)
+        if not shared(root):   # parents() looks at what is above it; a shared folder open to everybody was refused there
+            check(os.fstat(fd), owners, stat.S_ISDIR, root)
+        elif os.fstat(fd).st_mode & 0o002:
+            raise ValueError("unsafe updater input: " + str(root))
         return fd
     except BaseException:
         os.close(fd)
@@ -1335,6 +1396,41 @@ def stage_release(stage, tag):
     return script
 
 
+def write_args(text):
+    temp = tempfile.NamedTemporaryFile(dir=UPDATE, delete=False)
+    with temp:
+        temp.write((text + "\n").encode())
+        temp.flush()
+        os.fsync(temp.fileno())
+    os.replace(temp.name, ARGS)
+    sync_dir(UPDATE)
+
+
+def bring_preferences():
+    """Link 0.97.1: until 0.96.1 the saved flags and "no automatic updates" were kept beside the config. They come over once, before anything
+    asks for them: without this the update after 0.97.0 stopped at a missing file, and a choice to stay on a version was forgotten."""
+    try:
+        ARGS.lstat()
+        return
+    except FileNotFoundError:
+        pass
+    try:
+        (CONF / "no-auto-update").lstat()
+        set_policy("0")
+    except FileNotFoundError:
+        pass
+    text = ""
+    try:
+        with open_regular(CONF / "install-args", {OWNER}) as f:
+            text = f.read(60001).decode().strip("\n")
+        shlex.split(text)
+        if len(text) > 60000:
+            text = ""
+    except (OSError, ValueError):
+        text = ""   # nothing there, or not the installer's own file: an update keeps the running role and config, flags or not
+    write_args(text)
+
+
 def set_policy(policy):
     if policy == "0":
         write_json(OFF, {})
@@ -1408,6 +1504,8 @@ def update(lock_fd, manual=None, policy="keep"):
     try:
         if not quiesce():
             raise ValueError("service did not quiesce; no snapshot or swap performed")
+        if uid == OWNER:
+            adopt_install()
         backup(uid)
         mark(ph, "staged")
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -1477,6 +1575,7 @@ def main(argv=()):
             except BlockingIOError:
                 print("another update or recovery is running", file=sys.stderr)
                 return 1 if argv else 0
+            bring_preferences()
             if not argv:
                 return update(fd)
             if len(argv) == 3 and argv[0] == "--manual":
@@ -1492,13 +1591,7 @@ def main(argv=()):
                             or saved.get("policy") not in ("0", "1", "keep")):
                         raise ValueError("invalid installer preference record")
                     # Plain text retains compatibility with prior private install-args.
-                    temp = tempfile.NamedTemporaryFile(dir=UPDATE, delete=False)
-                    with temp:
-                        temp.write((saved["args"] + "\n").encode())
-                        temp.flush()
-                        os.fsync(temp.fileno())
-                    os.replace(temp.name, ARGS)
-                    sync_dir(UPDATE)
+                    write_args(saved["args"])
                     set_policy(saved["policy"])
                     sys.stdin.read(1)  # do not release before provisioning is finished
                 return 0
@@ -1806,6 +1899,8 @@ command -v python3 >/dev/null 2>&1 || die "python3 is needed for the plugins (su
 $SUDO rm -rf "$STATE/plugins"
 $SUDO mkdir -p "$STATE/plugins"
 $SUDO tar -xzf "$TMP/openvibe-link-plugins.tar.gz" -C "$STATE/plugins"
+# Only their owner may change them, however the bundle was packed: the next update's snapshot insists on it.
+$SUDO chmod -R go-w "$STATE/plugins"
 NEW_VENV=0
 if [ ! -x "$STATE/venv/bin/python" ]; then
 	# A fresh Ubuntu or Debian server (a rented VPS) has python3 without venv: add it rather than stop (12-05, a TierHive
@@ -1824,6 +1919,14 @@ if [ "$OS" = linux ] && [ -n "$SVC_USER" ]; then
 	[ "$MANAGED" = 1 ] || $SUDO chown "$SVC_USER": "$STATE"
 	$SUDO chown -hR "$SVC_USER": "$STATE/plugins"
 	if [ "$NEW_VENV" = 1 ]; then $SUDO chown -hR "$SVC_USER": "$STATE/venv"; fi
+elif [ -z "$SVC_USER" ]; then
+	# The service runs as root: its folders, its plugins and their environment are root's, whoever they belonged to before (an
+	# account of a first install; the bundle's own numbers). In an update the updater has already done all but the new plugins.
+	$SUDO chown -hR 0:0 "$STATE/plugins"
+	if [ "$MANAGED" != 1 ]; then
+		$SUDO chown 0:0 "$STATE"
+		$SUDO chown -hR 0:0 "$CONF" "$STATE/venv"
+	fi
 fi
 # An installed plugin environment is writable by its service user. The root updater must never execute it as root.
 plugin_as_user() {

@@ -399,6 +399,118 @@ put(marker, b"untouched\n")
 f.expect(1, "update not applied")
 assert marker.read_bytes() == b"untouched\n" and not f.invocations and f.active
 
+# A service that runs as root whose folders belong to somebody else (an account of a first install, the bundle's own numbers): the
+# updater hands over what the service runs, then updates as on any other machine. Owners are kept per inode here: this test is not root.
+f = Fixture("folders-of-a-first-install")
+real = {n: getattr(os, n) for n in ("stat", "fstat", "chown", "fchown")}
+ELSE, theirs, given = OWNER + 1001, set(), []
+put(m.STATE / "jobs-note.json", b"not part of the snapshot\n")
+for p in (m.STATE, m.STATE / "link.db", m.CONF, m.CONF / "config.json", *(m.STATE / "plugins").rglob("*"), m.STATE / "plugins",
+          m.STATE / "venv", *(m.STATE / "venv").rglob("*"), m.STATE / "jobs-note.json"):
+    theirs.add(p.lstat().st_ino)
+
+
+def seen(st):
+    if st.st_ino not in theirs:
+        return st
+    names = ("st_mode", "st_ino", "st_dev", "st_nlink", "st_gid", "st_size")
+    return SimpleNamespace(st_uid=ELSE, **{n: getattr(st, n) for n in names})
+
+
+def hand(st, uid, what):
+    assert uid == OWNER and st.st_ino in theirs, what
+    theirs.discard(st.st_ino)
+    given.append(str(what))
+
+
+os.stat = lambda p, **kw: seen(real["stat"](p, **kw))
+os.fstat = lambda fd: seen(real["fstat"](fd))
+os.fchown = lambda fd, uid, gid: hand(real["fstat"](fd), uid, os.readlink("/proc/self/fd/%d" % fd))
+os.chown = lambda p, uid, gid, *, dir_fd, follow_symlinks: hand(real["stat"](p, dir_fd=dir_fd, follow_symlinks=follow_symlinks), uid, p) \
+    if not follow_symlinks else (_ for _ in ()).throw(AssertionError("a link was followed"))
+note = (m.STATE / "jobs-note.json").stat().st_ino
+try:
+    f.expect(0, "activation confirmed")
+finally:
+    for n, fn in real.items():
+        setattr(os, n, fn)
+assert f.readphase() == "done" and len(f.invocations) == 1
+assert note in theirs and not any("jobs-note" in x for x in given), "only what the snapshot reads changes hands"
+assert "python" in given, "the environment's link is given itself"
+order = [x for x in given if "/state/plugins" in x]
+assert order and order[0].endswith("/plugins"), ("a folder first, then what is in it", order)
+
+# A folder anybody may write to is refused before anything in it changes hands.
+f = Fixture("open-folder")
+(m.STATE / "plugins").chmod(0o777)
+f.expect(1, "unsafe updater input")
+assert not f.invocations and f.active
+
+# A second name for a file is not the service's own: refused.
+f = Fixture("second-name")
+os.link(m.STATE / "plugins" / "plugin.py", f.root / "elsewhere")
+f.expect(1, "unsafe updater input")
+assert not f.invocations and f.active
+
+# The machine's own folders for programs may belong to somebody else (Node unpacked into /usr/local) or to a group (an old Debian);
+# open to everybody they are refused.
+f = Fixture("programs-of-somebody-else")
+theirs = {m.BIN.parent.lstat().st_ino, m.HELPERS.parent.lstat().st_ino} - {f.root.lstat().st_ino}
+os.stat = lambda p, **kw: seen(real["stat"](p, **kw))
+os.fstat = lambda fd: seen(real["fstat"](fd))
+try:
+    assert theirs and os.stat(m.BIN.parent).st_uid == ELSE
+    f.expect(0, "activation confirmed")
+finally:
+    for n, fn in real.items():
+        setattr(os, n, fn)
+assert f.readphase() == "done" and len(f.invocations) == 1
+
+f = Fixture("programs-of-a-group")
+m.BIN.parent.chmod(0o2775)
+f.expect(0, "activation confirmed")
+assert f.readphase() == "done"
+
+f = Fixture("programs-of-everybody")
+m.BIN.parent.chmod(0o777)
+f.expect(1, "unsafe updater directory")
+assert not f.invocations and f.active
+
+# The Link's own folder of helpers stays strict.
+f = Fixture("helpers-of-a-group")
+m.HELPERS.chmod(0o775)
+f.expect(1, "unsafe updater")
+assert not f.invocations and f.active
+
+# The first run after a move from 0.96.1 or older: the flags and the choice not to update were kept beside the config.
+OLD_ARGS = b" '--worker' '--name' 'Bea'\n"
+f = Fixture("flags-come-over")
+m.ARGS.unlink()
+put(m.CONF / "install-args", OLD_ARGS)
+f.expect(0, "activation confirmed")
+assert f.readphase() == "done" and m.ARGS.read_bytes() == OLD_ARGS and not m.OFF.exists()
+assert stat.S_IMODE(m.ARGS.stat().st_mode) == 0o600
+
+f = Fixture("staying-put-comes-over")
+m.ARGS.unlink()
+put(m.CONF / "install-args", OLD_ARGS)
+put(m.CONF / "no-auto-update", b"")
+f.expect(0, "updates are off")
+assert m.OFF.exists() and m.ARGS.read_bytes() == OLD_ARGS and not f.invocations and not f.fetches
+m.OFF.unlink()   # turned on again later: the old file is not asked a second time
+f.expect(0, "activation confirmed")
+
+f = Fixture("no-flags-anywhere")
+m.ARGS.unlink()
+f.expect(0, "activation confirmed")
+assert f.readphase() == "done" and m.ARGS.read_bytes() == b"\n"
+
+f = Fixture("flags-that-do-not-read")
+m.ARGS.unlink()
+put(m.CONF / "install-args", b" '--name' 'Bea\n")
+f.expect(0, "activation confirmed")
+assert m.ARGS.read_bytes() == b"\n", "a damaged file does not keep a machine on its version"
+
 f = Fixture("untrusted-backup")
 f.which_install = "crash"
 try:
