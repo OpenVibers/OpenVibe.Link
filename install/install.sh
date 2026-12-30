@@ -884,8 +884,11 @@ OFF = Path(os.environ.get("OPENVIBE_LINK_NO_AUTO_UPDATE", str(UPDATE / "no-auto-
 STATE = Path(os.environ.get("OPENVIBE_LINK_STATE", "/var/lib/openvibe-link"))
 CONF = Path(os.environ.get("OPENVIBE_LINK_CONF", "/etc/openvibe-link"))
 UNIT_DIR = Path(os.environ.get("OPENVIBE_LINK_UNITS", "/etc/systemd/system"))
-HELPERS = Path(os.environ.get("OPENVIBE_LINK_HELPERS", "/usr/local/lib/openvibe-link"))
+# Fedora's image-based systems keep /usr/local as a link into /var: the folder it stands for is what is checked and used.
+HELPERS = Path(os.path.realpath(os.environ.get("OPENVIBE_LINK_HELPERS", "/usr/local/lib/openvibe-link")))
 BIN = Path(os.environ.get("OPENVIBE_LINK_BINARY", "/usr/local/bin/openvibe-link"))
+BIN = Path(os.path.realpath(BIN.parent)) / BIN.name
+LOCAL = Path(os.path.realpath("/usr/local"))
 CTL = "openvibe-link.service"
 UNITS = (CTL, "openvibe-link-update.service", "openvibe-link-update.timer",
          "openvibe-link-headless-shell.service", "openvibe-link-headless-shell.timer")
@@ -922,11 +925,20 @@ def check(st, owners, kind, label):
     return st
 
 
+def shared(p):
+    """The machine's own folders for programs, /usr/local, its bin and its lib: not ours to judge. Node unpacked there leaves them with the
+    number of the machine that built it, a Debian upgraded over the years lets the group staff write, some people take them over for npm.
+    Whoever may write there chooses what this machine runs with or without an update. Everything of the Link's own stays strict."""
+    return p in (LOCAL, BIN.parent, HELPERS.parent)
+
+
 def parents(path):
     if not path.is_absolute() or ".." in path.parts:
         raise ValueError("updater paths must be absolute and canonical")
     for p in reversed(path.parents):
         st = p.lstat()
+        if shared(p) and stat.S_ISDIR(st.st_mode) and not st.st_mode & 0o002:
+            continue
         # A sticky shared ancestor may hold a private, verified leaf (including a temporary test root).
         if st.st_uid not in (0, OWNER) or not stat.S_ISDIR(st.st_mode) or (
                 st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX):
@@ -1164,7 +1176,10 @@ def live_parent(path, owners):
     parents(root)
     fd = os.open(root, os.O_RDONLY | DIRECTORY)
     try:
-        check(os.fstat(fd), owners, stat.S_ISDIR, root)
+        if not shared(root):   # parents() looks at what is above it; a shared folder open to everybody was refused there
+            check(os.fstat(fd), owners, stat.S_ISDIR, root)
+        elif os.fstat(fd).st_mode & 0o002:
+            raise ValueError("unsafe updater input: " + str(root))
         return fd
     except BaseException:
         os.close(fd)

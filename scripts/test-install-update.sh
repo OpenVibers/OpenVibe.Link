@@ -452,6 +452,36 @@ os.link(m.STATE / "plugins" / "plugin.py", f.root / "elsewhere")
 f.expect(1, "unsafe updater input")
 assert not f.invocations and f.active
 
+# The machine's own folders for programs may belong to somebody else (Node unpacked into /usr/local) or to a group (an old Debian);
+# open to everybody they are refused.
+f = Fixture("programs-of-somebody-else")
+theirs = {m.BIN.parent.lstat().st_ino, m.HELPERS.parent.lstat().st_ino} - {f.root.lstat().st_ino}
+os.stat = lambda p, **kw: seen(real["stat"](p, **kw))
+os.fstat = lambda fd: seen(real["fstat"](fd))
+try:
+    assert theirs and os.stat(m.BIN.parent).st_uid == ELSE
+    f.expect(0, "activation confirmed")
+finally:
+    for n, fn in real.items():
+        setattr(os, n, fn)
+assert f.readphase() == "done" and len(f.invocations) == 1
+
+f = Fixture("programs-of-a-group")
+m.BIN.parent.chmod(0o2775)
+f.expect(0, "activation confirmed")
+assert f.readphase() == "done"
+
+f = Fixture("programs-of-everybody")
+m.BIN.parent.chmod(0o777)
+f.expect(1, "unsafe updater directory")
+assert not f.invocations and f.active
+
+# The Link's own folder of helpers stays strict.
+f = Fixture("helpers-of-a-group")
+m.HELPERS.chmod(0o775)
+f.expect(1, "unsafe updater")
+assert not f.invocations and f.active
+
 f = Fixture("untrusted-backup")
 f.which_install = "crash"
 try:
