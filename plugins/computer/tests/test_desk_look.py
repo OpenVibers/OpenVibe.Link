@@ -59,6 +59,7 @@ class DeskLookArgvTest(unittest.TestCase):
         self.plugin = host(lambda n: "/usr/bin/" + n)
         self.plugin._desktop_browser = lambda: "/usr/bin/chromium"
 
+    @unittest.skipIf(os.name == "nt", "paths of a Linux desk host: realpath under /usr, /bin/bash")
     def test_the_desktop_in_openvibes_look(self):
         apps = dict(self.plugin._desktop_apps(1280, 800))
         self.assertEqual(list(apps), ["wm", "ground", "browser", "terminal"])
@@ -120,6 +121,7 @@ class DeskLookArgvTest(unittest.TestCase):
         self.assertEqual(desk_look.shell_argv("/bin/sh"), ["/bin/sh"])
         self.assertIsNone(desk_look.ground_app(None), "no ImageMagick: no ground, as before")
 
+    @unittest.skipIf(os.name == "nt", "paths of a Linux desk host: on Windows there is never a ground to leave out")
     def test_without_imagemagick_the_desktop_starts_as_before(self):
         plugin = host(lambda n: None if n == "display" else "/usr/bin/" + n)
         self.assertNotIn("ground", [a[0] for a in plugin._desktop_apps(1280, 800)])
