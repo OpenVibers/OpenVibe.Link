@@ -183,6 +183,248 @@ class DeskModuleTest(unittest.TestCase):
         self.assertFalse(os.path.exists(self.started[0].kw["env"]["XDG_RUNTIME_DIR"]))
         self.assertTrue(all(p.code is not None for p in self.started))
 
+    A11Y_TOOLS = ("Xvfb", "dbus-daemon", "dbus-send", "metacity", "at-spi2-registryd")
+
+    def registry(self, answer="   boolean true\n", code=0):
+        """dbus-send's answer to NameHasOwner(org.a11y.atspi.Registry), recorded; an exception is raised as is."""
+        self.asked = []
+
+        def run(argv, **kw):
+            self.asked.append((argv, kw))
+            if isinstance(answer, BaseException):
+                raise answer
+            return subprocess.CompletedProcess(argv, code, answer, "")
+        return run
+
+    def test_accessibility_runs_on_the_desks_own_bus_only_when_asked(self):
+        desk = self.make(have=self.A11Y_TOOLS, run=self.registry())
+        self.assertFalse(desk.start()["accessibility"], "off by default")
+        self.assertEqual([os.path.basename(p.argv[0]) for p in self.started], ["Xvfb", "dbus-daemon", "metacity"])
+        env = desk.env()
+        self.assertEqual(env["NO_AT_BRIDGE"], "1")
+        self.assertNotIn("AT_SPI_BUS_ADDRESS", env)
+        desk.stop()
+
+        wanted = [True]
+        desk = self.make(have=self.A11Y_TOOLS, run=self.registry(), accessibility=lambda: wanted[0])
+        # A temp folder whose name D-Bus must escape (a space and a comma, as a Windows runner's C:\ path has its own).
+        odd = tempfile.mkdtemp(prefix="ov fixture,tmp-")
+        self.addCleanup(shutil.rmtree, odd, True)
+        with mock.patch("openvibe_computer.desk.short_tmp_root", return_value=odd):
+            st = desk.start()
+        self.assertTrue(st["accessibility"], st)
+        self.assertEqual([os.path.basename(p.argv[0]) for p in self.started],
+                         ["Xvfb", "dbus-daemon", "dbus-daemon", "at-spi2-registryd", "metacity"])
+        env = desk.env()
+        runtime = env["XDG_RUNTIME_DIR"]
+        self.assertEqual(os.path.dirname(runtime), odd)
+        own = env["AT_SPI_BUS_ADDRESS"]
+        endpoint, guid = own.split(",")
+        # The desk's own socket, written as a D-Bus address: a byte that would end or split the value is escaped.
+        self.assertEqual(unquote(endpoint), "unix:path=" + os.path.join(runtime, "a11y"),
+                         "the desk's apps publish to the desk's own bus")
+        self.assertNotRegex(endpoint[len("unix:path="):], r"[\s,;=:\\]|%(?![0-9A-F]{2})", "escaped as D-Bus needs")
+        self.assertEqual(guid, "guid=" + "a" * 32)
+        self.assertNotIn("NO_AT_BRIDGE", env)
+        self.assertNotIn("ATSPI_BUS_ADDRESS", env, "never the owner's")
+        registryd = self.started[3]
+        self.assertEqual(registryd.argv, ["/usr/bin/at-spi2-registryd"])
+        self.assertTrue(registryd.kw["start_new_session"], "its own process group, ended by handle")
+        self.assertEqual(registryd.kw["env"]["AT_SPI_BUS_ADDRESS"], own)
+        self.assertEqual(registryd.kw["env"]["DISPLAY"], env["DISPLAY"])
+        argv, _ = self.asked[0]
+        self.assertEqual(argv[1], "--bus=" + own, "readiness is asked of the desk's own bus")
+        self.assertEqual(argv[-1], "string:org.a11y.atspi.Registry")
+        self.assertEqual(desk.start()["accessibility"], True)
+        self.assertEqual(len(self.started), 5, "a second start keeps the running desk's registry, not a second one")
+        desk.stop()
+        self.assertTrue(all(p.code is not None for p in self.started), "the registry and its bus end with the desk")
+        self.assertFalse(os.path.exists(runtime))
+
+        wanted[0] = False   # the switch is read at each start
+        self.assertFalse(desk.start()["accessibility"])
+        self.assertEqual(desk.env()["NO_AT_BRIDGE"], "1")
+
+    def test_a_registry_that_does_not_answer_is_no_accessibility(self):
+        for run in (self.registry("   boolean false\n"), self.registry("", code=1),
+                    self.registry(OSError("no dbus-send")), self.registry(subprocess.TimeoutExpired("dbus-send", 2))):
+            ticks = iter(range(10 ** 6))   # each look at the clock is a second later: the wait runs out, not hangs
+            desk = self.make(have=self.A11Y_TOOLS, run=run, accessibility=True, clock=lambda: next(ticks))
+            st = desk.start()
+            self.assertTrue(st["running"])
+            self.assertFalse(st["accessibility"], "an error or a no is never read as a running registry")
+            self.assertEqual([name for name, _ in desk.procs], ["Xvfb", "dbus-daemon", "metacity"])
+            self.assertTrue(all(p.code is not None for p in self.started[2:4]), "its bus and registry were ended")
+            env = desk.env()
+            self.assertEqual(env["NO_AT_BRIDGE"], "1")
+            self.assertNotIn("AT_SPI_BUS_ADDRESS", env)
+            desk.stop()
+        def popen(argv, **kw):
+            if argv[0].endswith("at-spi2-registryd"):
+                raise OSError("fixture registry cannot start")
+            return real(argv, **kw)
+        desk = self.make(have=self.A11Y_TOOLS, run=self.registry(), accessibility=True)
+        real, desk.popen = desk.popen, popen
+        st = desk.start()
+        self.assertEqual((st["running"], st["accessibility"]), (True, False))
+        self.assertIsNotNone(self.started[2].code, "the accessibility bus it started for the registry was ended")
+        desk.stop()
+        for missing in ("at-spi2-registryd", "dbus-send"):
+            desk = self.make(have=tuple(t for t in self.A11Y_TOOLS if t != missing), run=self.registry(), accessibility=True)
+            self.assertFalse(desk.start()["accessibility"], missing)
+            self.assertEqual(len(self.started), 3, missing)
+            desk.stop()
+
+    def during_registry_wait(self, desk, then, start):
+        """Start a desk whose registry never answers and, while the start asks it the first time, run then() on
+        another thread (the plugin's main thread, which dispatches stop and heartbeat and sends telemetry). The fake
+        clock moves only when the desk sleeps. Answers (whether then() answered while the start still waited, what it
+        answered, how often the registry was asked, the fake seconds the start waited, the start's answer or Fault)."""
+        now = [0.0]
+        desk.clock = lambda: now[0]
+        desk.sleep = lambda s: now.__setitem__(0, now[0] + s)
+        asked, got, done, in_time = [], [], [], []
+        main = threading.Thread(target=lambda: done.append(then()), daemon=True)
+
+        def run(argv, **kw):
+            asked.append(now[0])
+            if len(asked) == 1:
+                main.start()
+                main.join(5)   # never longer: a main thread stuck behind the start fails the test, not hangs it
+                in_time.append(not main.is_alive())
+            return subprocess.CompletedProcess(argv, 0, "   boolean false\n", "")
+        desk.run = run
+
+        def go():
+            try:
+                got.append(start())
+            except Fault as error:
+                got.append(error)
+        starter = threading.Thread(target=go)
+        starter.start()
+        starter.join(30)
+        main.join(30)
+        self.assertFalse(starter.is_alive() or main.is_alive())
+        return in_time == [True], done[0], len(asked), now[0], got[0]
+
+    def test_the_main_thread_never_waits_for_a_registry(self):
+        # DESK-02 review: the start held the desk's lock and the desks' own through the registry wait (up to 8 s), and
+        # telemetry (running_names), a status, a list and the kill switch wait for those on the main thread, which
+        # also dispatches stop and heartbeat: desk programs kept running after the owner pressed stop.
+        for through_desks in (False, True):
+            desk = self.make(have=self.A11Y_TOOLS, accessibility=True)
+            desks = Desks(lambda: desk, private=desk)
+            if through_desks:   # the plugin's own path: what poll and the kill switch call, while Desks.start runs
+                def then():
+                    seen = (desks.running_names(), desks.used(), desks.status("private"), desks.list()["desks"])
+                    with self.assertRaises(Fault) as e:
+                        desks.env("private")
+                    return seen, e.exception.code, desks.stop_all()
+                start = lambda: desks.start("private")  # noqa: E731
+            else:
+                then, start = desk.stop, desk.start
+            in_time, seen, asked, waited, st = self.during_registry_wait(desk, then, start)
+            self.assertTrue(in_time, "the main thread answered while the start waited for its registry (%s)" % through_desks)
+            if through_desks:
+                (names, used, status, listed), env_code, stopped = seen
+                self.assertEqual((names, listed), ([], []), "a desk still starting is no running desk to telemetry")
+                self.assertEqual(used, 2, "but it counts against max_desks")
+                self.assertEqual(status, {"running": False, "starting": True, "desk": "private", "kind": "desktop"})
+                self.assertEqual(env_code, "not_ready", "nothing is started on a desk without its window manager")
+                self.assertEqual(stopped, ["private"], "the kill switch stopped it")
+            else:
+                self.assertTrue(seen["stopped"])
+            self.assertIsInstance(st, Fault, "a desk stopped as it started is no started desk")
+            self.assertEqual(st.code, "not_ready")
+            self.assertIn("stopped", st.message)
+            self.assertEqual(asked, 1, "no question to the registry after the stop")
+            self.assertLess(waited, 1.0)
+            self.assertFalse(desk.running())
+            self.assertEqual(desk.procs, [])
+            self.assertTrue(all(p.code is not None for p in self.started), "Xvfb, both buses and the registry ended")
+            self.assertEqual([os.path.basename(p.argv[0]) for p in self.started],
+                             ["Xvfb", "dbus-daemon", "dbus-daemon", "at-spi2-registryd"], "no window manager after it")
+            self.assertTrue(desk.start()["running"], "the desk starts again after it")
+            desk.stop()
+
+    def test_the_plugins_stop_and_telemetry_run_while_a_registry_does_not_answer(self):
+        # The same through the plugin and its runtime: a desk start command at trusted (its own thread), and on the
+        # main thread the telemetry poll and the owner's stop while its registry does not answer.
+        desk = self.make(have=self.A11Y_TOOLS, accessibility=True)
+
+        def popen(argv, **kw):
+            p = FakeProc(argv, kw)
+            p.returncode = 0
+            p.communicate = lambda timeout=None: (b"", b"")
+            return p
+        plugin = Computer(env={"DISPLAY": ":0"}, platform="linux", desk=desk, desk_factory=lambda: desk, popen=popen,
+                          which=lambda n: "/usr/bin/" + n, screen_size=lambda tool: (2000, 1000))
+        out = Out()
+        rt = Runtime(plugin, infile=io.StringIO(""), outfile=out)
+        rt.dispatch({"op": "hello", "config": {"level": "trusted", "roots": [tempfile.gettempdir()], "notify": False}})
+
+        def then():
+            sensors = plugin.poll()["sensors"]
+            rt.dispatch({"op": "stop", "cause": "local_stop"})
+            return sensors
+
+        def start():
+            rt.dispatch({"op": "command", "id": "s1", "kind": "desk", "value": {"action": "start"}, "deadline_ms": 30000})
+            return reply(out, "s1")
+        in_time, sensors, asked, waited, answer = self.during_registry_wait(desk, then, start)
+        self.assertTrue(in_time, "telemetry and the stop ran while the start waited for its registry")
+        self.assertEqual(sensors["computer_desks"], 0)
+        self.assertEqual(answer["op"], "nack", answer)
+        self.assertEqual(asked, 1)
+        self.assertLess(waited, 1.0)
+        self.assertFalse(desk.running())
+        self.assertTrue(all(p.code is not None for p in self.started), "Xvfb, both buses and the registry ended")
+
+    def test_a_kill_switch_while_a_desk_starts_leaves_no_desk(self):
+        # The kill switch may look at the desks before a start that began earlier has a running desk: that start then
+        # ends what it started and says so, rather than hand out a desk after the stop.
+        desk = self.make()
+        desks = Desks(lambda: desk, private=desk)
+        real, stops = desk.start, []
+
+        def start(*a):
+            # The kill switch, on the main thread, while the desk comes up (joined at most 5 s: one stuck behind the
+            # start fails the test, never hangs it).
+            t = threading.Thread(target=lambda: stops.append(desks.stop_all()), daemon=True)
+            t.start()
+            t.join(5)
+            stops.append(not t.is_alive())
+            return real(*a)
+        desk.start = start
+        with self.assertRaises(Fault) as e:
+            desks.start("private")
+        self.assertEqual(stops, [[], True], "the kill switch answered while the desk came up")
+        self.assertIn("stopped on the machine", e.exception.message)
+        self.assertFalse(desk.running())
+        self.assertEqual(desks.status("private")["running"], False)
+
+    def test_an_accessibility_bus_that_cannot_spawn_keeps_the_desk(self):
+        # DESK-02 review: the second dbus-daemon's OSError escaped before the handler, and the start then tore down
+        # Xvfb and the desk's working session bus: the owner lost the whole desk for an optional bridge.
+        desk = self.make(have=self.A11Y_TOOLS, run=self.registry(), accessibility=True)
+        real = desk.popen
+
+        def popen(argv, **kw):
+            # The desk's own a11y socket as the desk names it (os.path.join: backslashes on Windows), never "/a11y".
+            a11y = "--address=unix:path=" + os.path.join(desk.runtime.name, "a11y")
+            if any(unquote(a) == a11y for a in argv):
+                raise OSError("fixture: no second dbus-daemon")
+            return real(argv, **kw)
+        desk.popen = popen
+        st = desk.start()
+        self.assertEqual((st["running"], st["accessibility"]), (True, False), st)
+        self.assertEqual([name for name, _ in desk.procs], ["Xvfb", "dbus-daemon", "metacity"])
+        self.assertTrue(all(p.code is None for p in self.started), "Xvfb, its bus and its window manager still run")
+        env = desk.env()
+        self.assertEqual(env["NO_AT_BRIDGE"], "1")
+        self.assertNotIn("AT_SPI_BUS_ADDRESS", env)
+        self.assertEqual(self.asked, [], "no registry was asked for on a bus that never started")
+
     @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("dbus-daemon") and shutil.which("dbus-send"),
                          "needs the Linux D-Bus test tools (not a host display)")
     def test_real_bus_answers_only_at_its_own_test_socket(self):
@@ -544,6 +786,29 @@ class DeskPluginTest(unittest.TestCase):
         caps = self.boot("trusted", allow_browser=False, allow_input=False)[0]["capabilities"]["desk"]
         self.assertEqual(caps["methods"], {})
         self.assertNotIn("method", caps)
+
+    def test_desk_accessibility_is_off_by_default_and_never_for_a_lent_desk(self):
+        caps = self.boot("trusted")[0]["capabilities"]
+        self.assertNotIn("accessibility", caps["desk"])
+        self.assertFalse(self.plugin.desk_accessibility)
+        caps = self.boot("trusted", desk_accessibility=True)[0]["capabilities"]
+        self.assertEqual(caps["desk"]["accessibility"], "unavailable", "asked for, but this machine has no registry")
+        self.desk.registryd = lambda: "/usr/libexec/at-spi2-registryd"
+        config = {"level": "trusted", "roots": [tempfile.gettempdir()], "notify": False, "desk_accessibility": True}
+        self.assertEqual(self.plugin.describe(config)["desk"]["accessibility"], "at-spi")
+        for bad in ("yes", 1):
+            with self.assertRaises(Fault) as e:
+                self.plugin._configure(dict(config, desk_accessibility=bad))
+            self.assertEqual(e.exception.code, "bad_value")
+        with self.assertRaises(Fault) as e:
+            self.plugin._configure(dict(config, desk_isolation="sandbox"))
+        self.assertIn("lent", e.exception.message)
+        # The plugin's own desks read the switch when they start, not when they were made.
+        plugin = Computer(env={"DISPLAY": ":0"}, platform="linux", which=lambda n: None)
+        self.assertFalse(plugin.desk.accessibility())
+        plugin._configure(config)
+        self.assertTrue(plugin.desk.accessibility())
+        self.assertTrue(plugin.desk_factory().accessibility())
 
     def test_observe_reports_but_does_not_start(self):
         self.boot("observe")

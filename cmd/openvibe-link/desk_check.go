@@ -419,6 +419,14 @@ func computerConfigProblem(c map[string]any, level string) string {
 			return "copilot needs a person at the machine to accept each step: a desk host for other people has none"
 		}
 	}
+	// desk_accessibility: true, false or null (the default, off); never on a desk host for other people.
+	a11y, a11yBool := c["desk_accessibility"].(bool)
+	if c["desk_accessibility"] != nil && !a11yBool {
+		return "desk_accessibility is true or false"
+	}
+	if iso, _ := pluginWord(c["desk_isolation"], "none"); a11y && iso == "sandbox" {
+		return "desk_accessibility is for the owner's desks: a desk lent to other people runs no AT-SPI"
+	}
 	if bad := number("desk_memory_mb", "desk_cpu_millis", "desk_disk_mb", "desk_pids", "desk_warm"); bad != "" {
 		return bad
 	}
