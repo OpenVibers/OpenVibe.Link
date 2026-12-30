@@ -42,6 +42,15 @@ and asks the running Link (over its local socket) for the list, which the Link r
 for each machine and the grants without their tokens. It writes nothing, here or on Network. Without a running, paired
 Link the rest still prints and the list says why it is missing.
 
+Link's window (`openvibe-link panel`, loopback only) shows the same list as a read-only **Your private network**
+section: each of your other machines, whether Network last saw it online, and each current grant with this machine in
+plain words ("This computer may use it: send files", "It may use this computer: watch the screen · 1 h 59 min left"),
+or "Not connected to this computer". When Network's grant list was cut off (`grants_incomplete`) it says so under the
+list and never shows a machine as not connected: one without a listed grant reads "No current grant among those Network
+listed; an older one may still connect it". It has no proposed names (the window has no domain) and no buttons. It reads the
+same two lists through the same code as the preview (`GET /panel/api/network`), every 30 seconds while the window is
+visible. A failed read clears the list and says why, and a grant whose end passes between reads drops out.
+
 **Everything it prints is unverified**, and it says so on each line (and under `status` in `--json`): the domain's
 ownership (no TXT record is looked up), the names (proposed, not registered or answered anywhere), the addresses (read
 here, never tried from another machine), approval (no machine or agent is approved for the network; an access grant is
