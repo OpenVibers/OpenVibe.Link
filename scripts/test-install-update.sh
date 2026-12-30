@@ -482,6 +482,35 @@ m.HELPERS.chmod(0o775)
 f.expect(1, "unsafe updater")
 assert not f.invocations and f.active
 
+# The first run after a move from 0.96.1 or older: the flags and the choice not to update were kept beside the config.
+OLD_ARGS = b" '--worker' '--name' 'Bea'\n"
+f = Fixture("flags-come-over")
+m.ARGS.unlink()
+put(m.CONF / "install-args", OLD_ARGS)
+f.expect(0, "activation confirmed")
+assert f.readphase() == "done" and m.ARGS.read_bytes() == OLD_ARGS and not m.OFF.exists()
+assert stat.S_IMODE(m.ARGS.stat().st_mode) == 0o600
+
+f = Fixture("staying-put-comes-over")
+m.ARGS.unlink()
+put(m.CONF / "install-args", OLD_ARGS)
+put(m.CONF / "no-auto-update", b"")
+f.expect(0, "updates are off")
+assert m.OFF.exists() and m.ARGS.read_bytes() == OLD_ARGS and not f.invocations and not f.fetches
+m.OFF.unlink()   # turned on again later: the old file is not asked a second time
+f.expect(0, "activation confirmed")
+
+f = Fixture("no-flags-anywhere")
+m.ARGS.unlink()
+f.expect(0, "activation confirmed")
+assert f.readphase() == "done" and m.ARGS.read_bytes() == b"\n"
+
+f = Fixture("flags-that-do-not-read")
+m.ARGS.unlink()
+put(m.CONF / "install-args", b" '--name' 'Bea\n")
+f.expect(0, "activation confirmed")
+assert m.ARGS.read_bytes() == b"\n", "a damaged file does not keep a machine on its version"
+
 f = Fixture("untrusted-backup")
 f.which_install = "crash"
 try:

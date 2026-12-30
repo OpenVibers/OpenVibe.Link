@@ -1396,6 +1396,41 @@ def stage_release(stage, tag):
     return script
 
 
+def write_args(text):
+    temp = tempfile.NamedTemporaryFile(dir=UPDATE, delete=False)
+    with temp:
+        temp.write((text + "\n").encode())
+        temp.flush()
+        os.fsync(temp.fileno())
+    os.replace(temp.name, ARGS)
+    sync_dir(UPDATE)
+
+
+def bring_preferences():
+    """Link 0.97.1: until 0.96.1 the saved flags and "no automatic updates" were kept beside the config. They come over once, before anything
+    asks for them: without this the update after 0.97.0 stopped at a missing file, and a choice to stay on a version was forgotten."""
+    try:
+        ARGS.lstat()
+        return
+    except FileNotFoundError:
+        pass
+    try:
+        (CONF / "no-auto-update").lstat()
+        set_policy("0")
+    except FileNotFoundError:
+        pass
+    text = ""
+    try:
+        with open_regular(CONF / "install-args", {OWNER}) as f:
+            text = f.read(60001).decode().strip("\n")
+        shlex.split(text)
+        if len(text) > 60000:
+            text = ""
+    except (OSError, ValueError):
+        text = ""   # nothing there, or not the installer's own file: an update keeps the running role and config, flags or not
+    write_args(text)
+
+
 def set_policy(policy):
     if policy == "0":
         write_json(OFF, {})
@@ -1540,6 +1575,7 @@ def main(argv=()):
             except BlockingIOError:
                 print("another update or recovery is running", file=sys.stderr)
                 return 1 if argv else 0
+            bring_preferences()
             if not argv:
                 return update(fd)
             if len(argv) == 3 and argv[0] == "--manual":
@@ -1555,13 +1591,7 @@ def main(argv=()):
                             or saved.get("policy") not in ("0", "1", "keep")):
                         raise ValueError("invalid installer preference record")
                     # Plain text retains compatibility with prior private install-args.
-                    temp = tempfile.NamedTemporaryFile(dir=UPDATE, delete=False)
-                    with temp:
-                        temp.write((saved["args"] + "\n").encode())
-                        temp.flush()
-                        os.fsync(temp.fileno())
-                    os.replace(temp.name, ARGS)
-                    sync_dir(UPDATE)
+                    write_args(saved["args"])
                     set_policy(saved["policy"])
                     sys.stdin.read(1)  # do not release before provisioning is finished
                 return 0
