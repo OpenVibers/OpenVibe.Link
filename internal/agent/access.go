@@ -1491,13 +1491,17 @@ func (n *Agent) pollAccessRequests(ctx context.Context) {
 }
 
 // One look at the requests at a time: an answer that was on its way before a newer request came would take that request off the list, and it
-// would come back under another id.
+// would come back under another id. An answer the owner gave while a look was on its way is the same: that look may have read the list before
+// Network wrote the answer, so it does not put the request back.
 func (n *Agent) refreshAccessRequests(ctx context.Context) {
 	if n.accessClient == nil || n.opt.Creds == nil {
 		return
 	}
 	n.accessLook.Lock()
 	defer n.accessLook.Unlock()
+	n.mu.Lock()
+	began := n.accessAnswers
+	n.mu.Unlock()
 	callCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	raw, err := n.accessClient.List(callCtx)
@@ -1505,20 +1509,29 @@ func (n *Agent) refreshAccessRequests(ctx context.Context) {
 		n.log.Debug("machine access requests unavailable", "err", err)
 		return
 	}
+	// A reply without the list (an empty body, `{}`, `null`) is not "nothing waits": the requests keep their place.
 	var result struct {
-		Requests []incomingAccessRequest `json:"requests"`
+		Requests *[]incomingAccessRequest `json:"requests"`
 	}
-	if json.Unmarshal(raw, &result) != nil {
+	if json.Unmarshal(raw, &result) != nil || result.Requests == nil {
+		n.log.Debug("machine access requests unavailable", "err", "no requests in Network's answer")
 		return
 	}
 	want := map[string]incomingAccessRequest{}
-	for _, request := range result.Requests {
+	for _, request := range *result.Requests {
 		if request.Status == "pending" && request.ToPrincipal == n.opt.Creds.Principal {
 			want[request.ID] = request
 		}
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	for id, answered := range n.accessAnswered {
+		if answered > began {
+			delete(want, id) // answered after this look began: what it read may be older than the answer
+		} else {
+			delete(n.accessAnswered, id) // this look began after the answer, so it read Network with it
+		}
+	}
 	for id, a := range n.approvals {
 		if a.Plugin == "machine-access" {
 			if _, ok := want[id]; !ok {
@@ -1568,6 +1581,11 @@ func (n *Agent) answerAccessApproval(a Approval, approved bool) error {
 	if current, ok := n.approvals[a.CommandID]; ok && current.ID == a.ID {
 		delete(n.approvals, a.CommandID)
 	}
+	n.accessAnswers++
+	if n.accessAnswered == nil {
+		n.accessAnswered = map[string]uint64{}
+	}
+	n.accessAnswered[a.CommandID] = n.accessAnswers
 	n.mu.Unlock()
 	verb := "denied"
 	if approved {

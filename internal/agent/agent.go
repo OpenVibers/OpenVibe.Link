@@ -201,6 +201,11 @@ type Agent struct {
 	grantVerifier *access.Verifier
 	accessClient  *access.Client
 	accessLook    sync.Mutex // one look at the machine-access requests at a time (refreshAccessRequests)
+	// accessAnswers counts the machine-access answers Network took; accessAnswered keeps, per request, the count its answer
+	// made, until a look that began after it has settled the list (both under mu).
+	accessAnswers  uint64
+	accessAnswered map[string]uint64
+
 	localAgents   map[string]localAgent
 	relayWaiting  map[string]chan relayReply
 	relayOpening  map[string]chan relayOpened
