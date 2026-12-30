@@ -303,12 +303,14 @@ jobs:
           grep -qE '[0-9]+ passed' /tmp/chs.log && ! grep -q skipped /tmp/chs.log
       # Copilot's outline on a real X11 display (Link automations step 2): the test's own Xvfb, read back with xwininfo,
       # clicked with xdotool; and a click at a fresh desk's centre, where its pointer already is, seen landing by xev
-      # (DESK-02). OPENVIBE_EXPECT_X11 makes a missing tool a failure, not a skip.
+      # (DESK-02); and a lent desktop's look read back from its screen (desk_look: the terminal's text 7:1, no pure black
+      # or white over 2 %). OPENVIBE_EXPECT_X11 makes a missing tool a failure, not a skip.
       - name: computer plugin copilot outline and desk click (Xvfb)
         if: matrix.python == '3.11'
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb x11-utils xdotool
-          OPENVIBE_EXPECT_X11=1 python -m pytest -q -rs plugins/computer/tests/test_copilot_x11.py plugins/computer/tests/test_desk_input_x11.py | tee /tmp/x11.log
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb x11-utils xdotool openbox xterm imagemagick fonts-dejavu-core
+          OPENVIBE_EXPECT_X11=1 python -m pytest -q -rs plugins/computer/tests/test_copilot_x11.py plugins/computer/tests/test_desk_input_x11.py \
+            plugins/computer/tests/test_desk_look.py | tee /tmp/x11.log
           grep -qE '[0-9]+ passed' /tmp/x11.log && ! grep -q skipped /tmp/x11.log
       # A real gvfs FUSE mount in a real desk's runtime folder (DESK-02): stop unmounts it, or keeps it and says so.
       - name: computer plugin desk stop with a gvfs mount (Xvfb, gvfsd-fuse)
