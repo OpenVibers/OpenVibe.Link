@@ -1064,12 +1064,58 @@ def service_start(v, reload_units=False):
     return not run(["systemctl", "start", CTL], timeout=60).returncode and activated(v)
 
 
+DB_ENDINGS = tuple(ext + tail for ext in (".db", ".sqlite", ".sqlite3")
+                   for tail in ("", "-wal", "-shm", "-journal"))
+
+
+def adopt(fd, name, deep=True):
+    """Gives one item to the account the service runs as; a folder first, then what is in it, so nobody else can change a folder that is
+    being read. Works on what was opened, never on a name that may have changed since; a link is given itself, never followed."""
+    st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    if stat.S_ISLNK(st.st_mode):
+        if st.st_uid != OWNER:
+            os.chown(name, OWNER, os.getegid(), dir_fd=fd, follow_symlinks=False)
+        return
+    is_dir = stat.S_ISDIR(st.st_mode)
+    src = os.open(name, os.O_RDONLY | os.O_NONBLOCK | (DIRECTORY if is_dir else NOFOLLOW), dir_fd=fd)
+    try:
+        got = os.fstat(src)
+        check(got, {got.st_uid}, stat.S_ISDIR if is_dir else stat.S_ISREG, name)
+        if got.st_uid != OWNER:
+            os.fchown(src, OWNER, os.getegid())
+        if is_dir and deep:
+            for n in sorted(os.listdir(src)):
+                adopt(src, n)
+    finally:
+        os.close(src)
+
+
+def adopt_install():
+    """Link 0.97.1: a machine set up with an account of its own that later became a worker runs its service as root, while its folders stayed
+    with that account and its plugins kept the number of the machine that built them. The snapshot takes only what the service's account
+    owns, so what the service already runs is handed to it first. Everything the snapshot does not read stays as it is."""
+    for top in (STATE, CONF):
+        parents(top)
+        fd = os.open(top.parent, os.O_RDONLY | DIRECTORY)
+        try:
+            adopt(fd, top.name, deep=(top == CONF))
+        except FileNotFoundError:
+            pass   # the snapshot decides about what is missing
+        finally:
+            os.close(fd)
+    fd = live_parent(STATE / "_", {OWNER})
+    try:
+        for n in sorted(os.listdir(fd)):
+            if n in ("plugins", "venv", "firstrun.json") or n.endswith(DB_ENDINGS):
+                adopt(fd, n)
+    finally:
+        os.close(fd)
+
+
 def db_names(user_uid):
     fd = live_parent(STATE / "_", {OWNER, user_uid})
     try:
-        endings = tuple(ext + tail for ext in (".db", ".sqlite", ".sqlite3")
-                        for tail in ("", "-wal", "-shm", "-journal"))
-        names = [n for n in os.listdir(fd) if n.endswith(endings)]
+        names = [n for n in os.listdir(fd) if n.endswith(DB_ENDINGS)]
         for name in names:
             check(os.stat(name, dir_fd=fd, follow_symlinks=False), {OWNER, user_uid}, stat.S_ISREG, name)
         return sorted(names)
@@ -1408,6 +1454,8 @@ def update(lock_fd, manual=None, policy="keep"):
     try:
         if not quiesce():
             raise ValueError("service did not quiesce; no snapshot or swap performed")
+        if uid == OWNER:
+            adopt_install()
         backup(uid)
         mark(ph, "staged")
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -1824,6 +1872,14 @@ if [ "$OS" = linux ] && [ -n "$SVC_USER" ]; then
 	[ "$MANAGED" = 1 ] || $SUDO chown "$SVC_USER": "$STATE"
 	$SUDO chown -hR "$SVC_USER": "$STATE/plugins"
 	if [ "$NEW_VENV" = 1 ]; then $SUDO chown -hR "$SVC_USER": "$STATE/venv"; fi
+elif [ -z "$SVC_USER" ]; then
+	# The service runs as root: its folders, its plugins and their environment are root's, whoever they belonged to before (an
+	# account of a first install; the bundle's own numbers). In an update the updater has already done all but the new plugins.
+	$SUDO chown -hR 0:0 "$STATE/plugins"
+	if [ "$MANAGED" != 1 ]; then
+		$SUDO chown 0:0 "$STATE"
+		$SUDO chown -hR 0:0 "$CONF" "$STATE/venv"
+	fi
 fi
 # An installed plugin environment is writable by its service user. The root updater must never execute it as root.
 plugin_as_user() {
