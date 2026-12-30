@@ -114,13 +114,21 @@ func cmdDeskSandbox(args []string, stderr io.Writer) int {
 				return "", nil, e
 			}
 			proxyCtx, cancelProxy := context.WithCancel(ctx)
+			// Refresh the plan while the desk runs: a removed or reassigned route must stop
+			// applying here, not only at the next desk launch. A warm browser's desk is refreshed
+			// once a lease bound it. A plan holding a link credential is re-read only when Network
+			// keeps credentials stable: Network main replaces them on every read.
 			var server *http.Server
 			if *late {
-				var bind func(linkegress.Plan) error
-				server, bind = linkegress.LateBridge(proxyCtx, listener)
+				var bind func(string, linkegress.Plan) error
+				server, bind = linkegress.LateBridgeWithRefresh(proxyCtx, listener, func(desk string) (linkegress.Plan, error) {
+					return client.Desk(proxyCtx, desk)
+				})
 				go bindLateDesk(ctx, os.Stdin, os.Stdout, client.Desk, bind, end)
 			} else {
-				server = linkegress.Bridge(proxyCtx, listener, plan)
+				server = linkegress.BridgeWithRefresh(proxyCtx, listener, plan, func() (linkegress.Plan, error) {
+					return client.Desk(proxyCtx, *linkDesk)
+				})
 			}
 			return listener.Addr().String(), func() { cancelProxy(); _ = server.Close() }, nil
 		}
@@ -137,14 +145,15 @@ func cmdDeskSandbox(args []string, stderr io.Writer) int {
 
 // bindLateDesk binds a warm browser's bridge to the one cloud desk that took it: it reads that desk's name, one line on
 // in (from the plugin; the browser in the sandbox has no way to it), reads the desk's plan from the Network as a cold
-// start does, and answers "bound" on out once the bridge carries that plan. A name that is not a cloud desk, no name, a
-// plan that cannot be had or bound: "refused", and end() ends the desk with its browser, which never reached anything.
+// start does, and answers "bound" on out once the bridge carries that plan (it follows that desk's plan from then on).
+// A name that is not a cloud desk, no name, a plan that cannot be had or bound: "refused", and end() ends the desk
+// with its browser, which never reached anything.
 func bindLateDesk(ctx context.Context, in io.Reader, out io.Writer, plan func(context.Context, string) (linkegress.Plan, error),
-	bind func(linkegress.Plan) error, end func()) {
+	bind func(string, linkegress.Plan) error, end func()) {
 	line, err := bufio.NewReader(io.LimitReader(in, 64)).ReadString('\n')
 	desk := strings.TrimSpace(line)
 	if err == nil && linkegress.IsCloudDesk(desk) {
-		if p, e := plan(ctx, desk); e == nil && bind(p) == nil {
+		if p, e := plan(ctx, desk); e == nil && bind(desk, p) == nil {
 			_, _ = io.WriteString(out, "bound\n")
 			return
 		}

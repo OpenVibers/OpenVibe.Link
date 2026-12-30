@@ -202,11 +202,17 @@ func TestPipeDelayNeverExtendsADeadline(t *testing.T) {
 
 // Test D: the core's writer queue (a full pipe while the plugin is not reading) and then the pipe delay, together.
 func TestWriterQueueThenPipeDelay(t *testing.T) {
-	fx := startIPC(t, false, "IPC_DELAY_MS=200", "HOLD_MS=300")
+	// The plugin's hold starts as soon as the writer sends "hold"; late's 250 ms only start once hold and the 1 MiB fill
+	// are queued (Begin encodes, re-parses and hashes the fill: 130-160 ms under -race here, more than 268 ms on a busy
+	// CI runner, where a 300 ms hold let late reach handle() with 18 ms left). A 600 ms hold lets late run out in the
+	// writer queue with up to 350 ms of that, and keeps the plugin's silence (the hold plus combo's 200 ms in the pipe)
+	// under the runtime's 1 s heartbeat timeout. The filler is encoded before held, so that time is not counted.
+	const holdFor, pipeDelay = 600 * time.Millisecond, 200 * time.Millisecond
+	fx := startIPC(t, false, "IPC_DELAY_MS=200", "HOLD_MS=600")
 	ctx := context.Background()
-	held := mono.Now() // the plugin starts its 300 ms hold no earlier than this
-	hold := fx.p.Begin(ctx, "hold", "hold", nil, 3000)
 	filler, _ := json.Marshal(map[string]any{"text": strings.Repeat("x", 1<<20)})
+	held := mono.Now() // the plugin starts its hold no earlier than this
+	hold := fx.p.Begin(ctx, "hold", "hold", nil, 3000)
 	fill := fx.p.Begin(ctx, "fill", "say", filler, 5000)
 	queued := mono.Now()
 	late := fx.p.BeginWith(ctx, "late", protocol.KindDrive, nil, queued.Add(250*time.Millisecond), nil, 0, nil)
@@ -224,10 +230,10 @@ func TestWriterQueueThenPipeDelay(t *testing.T) {
 		DeadlineMS int `json:"deadline_ms"`
 	}
 	_ = json.Unmarshal(r.Data, &got)
-	// The pipe was held for 300 ms from when the plugin read "hold" (after held), then combo's line waited 200 ms more
+	// The pipe was held for 600 ms from when the plugin read "hold" (after held), then combo's line waited 200 ms more
 	// before the runtime got it (late was never written: its 250 ms ran out in the writer queue). So at most
-	// (queued + 1500 ms) − (held + 500 ms) can be left: about 1000 ms, plus the few ms between held and queued.
-	maxLeft := queued.Add(1500 * time.Millisecond).Sub(held.Add(500 * time.Millisecond))
+	// (queued + 1500 ms) − (held + 800 ms) can be left: about 700 ms, plus the time between held and queued.
+	maxLeft := queued.Add(1500 * time.Millisecond).Sub(held.Add(holdFor + pipeDelay))
 	if got.DeadlineMS < 1 || time.Duration(got.DeadlineMS)*time.Millisecond > maxLeft {
 		t.Fatalf("combo was handled with deadline_ms %d; at most %v can be left", got.DeadlineMS, maxLeft)
 	}

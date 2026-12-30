@@ -96,6 +96,10 @@ desktop session, not in the service, and talks to the Link over the same local s
 - a new request raises a notification with **Approve** and **Deny** buttons (Linux, any desktop with
   org.freedesktop.Notifications; without buttons it names the command to answer with). One longer than 300 characters,
   or a shell line, shows no detail and only **Deny**: read and answer it in the menu or with `openvibe-link approvals`.
+- while a stop is latched, **Approve** (and **Allow**, **Accept**) is greyed out and says "(after Resume)": only
+  **Deny** answers, and a notification raised then says so. A machine's access request also gets **Answer in a
+  browser** while stopped or offline: it opens your machines page on the Bot this Link is paired with, never an address
+  the request carried. Link's window shows the same: "Stopped: you can only deny it until you resume".
 
 KDE, XFCE, Cinnamon and MATE show tray icons; GNOME needs the AppIndicator extension, and its notifications still ask.
 While the tray runs, the plugin's own prompts below stay quiet.
@@ -114,8 +118,10 @@ that a request is waiting on the machine.
 
 **Kill switch:** `openvibe-link stop` (and an owner's stop) drops the plugin to `observe`: what runs is killed, what
 waits is denied, the agent's browser is closed, and the core also refuses `exec`, file writes, `input` and the browser's
-acting actions until `openvibe-link resume`. `halt` kills what runs. An stop on this computer always needs that local
-resume: the owner's remote clear (`estop` `latched:false`, or a config without `estop_latched`) releases the robot's remote
+acting actions until `openvibe-link resume`. The stop also holds every answer on this machine: `approve`, `edit`, the
+tray's Approve and `openvibe-link access approve` are refused (nothing reaches Network) and `deny` still goes, across a
+restart until the local resume, like the phone's **Stop agents on this phone**. `halt` kills what runs. An stop on
+this computer always needs that local resume: the owner's remote clear (`estop` `latched:false`, or a config without `estop_latched`) releases the robot's remote
 latch, never this computer.
 
 **When the controller changes:** a `halt` (the turn ended: a release, a handoff, a timeout, an unbind) or the link to Bot
@@ -1095,6 +1101,17 @@ only where both are on.
   (`desk-sandbox --ptys`, v0.65.1: a new devpts instance and `/dev/tty`, nothing of the host's terminals) and a real
   shell (the sandbox user's login shell is nologin); each program's output is kept in the desk's `/tmp` (the helper's
   `logs`), so a desktop that shows nothing says why.
+- **It looks finished** (`desk_look.py`, 2026-12-29). The terminal is xterm in a scalable 15 px monospace font, UTF-8,
+  on OpenVibe's background (`#0a0f1c`, text `#e8eefc`, the accent `#3b82f6` and 16 colours from the same tokens), with
+  a prompt that shows the folder. The ground behind the windows is the same background (an 8×8 picture X tiles; a
+  whole-screen one with the mark stays in the X server twice, +8 MB at 1280×800). openbox draws slim dark title bars
+  with 10 px close, maximise and minimise buttons. The browser opens a local start page (dark, the mark, "Where to?")
+  that the desk's shell writes into its own HOME, so nothing is fetched. The browser fills the top and the terminal
+  the bottom, with no gap between them. All of it is arguments to the programs the desk already starts; a desk without
+  ImageMagick's `display`, a scalable font, openbox or xterm starts as before. Measured 2026-12-29 at 1280×800 on the
+  Python helper (6 runs each): time to running 0.857 s before, 0.869 s after (medians); the desk without its browser
+  59.6 MB before, 65.1 MB after (PSS: Xvfb +1.3, xterm +2.8, openbox +1.2), and the browser +5 MB (median of 8
+  runs side by side; Chrome alone swings between about 205 and 305 MB from one run to the next).
 - **Screen, mouse and keyboard only.** `screen` and `input` on a desktop go to the helper over the sandbox's pipe (fds 3
   and 4). Where the sandbox sees the Link's own binary (installed under /usr or /opt), the helper is Go
   (`openvibe-link desk-display`, v0.67): it sends a JPEG already at the asked width and size, and does the mouse and

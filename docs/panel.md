@@ -32,6 +32,7 @@ A restart makes a new port and a new token: an old link stops working.
 | Call | What it does | Today |
 |---|---|---|
 | `GET /panel/api/state` | Everything the page shows | Machine (with its paired id), running (waiting approvals, jobs, connected shares, desks), capabilities, roles, shares, Codes (the agent CLIs here and the worker's tasks today), activity |
+| `GET /panel/api/network` | "Your private network": your other machines and the current grants between each and this one | Read-only: the same two Network reads as `mesh preview`, no write; `503` with the reason when the read fails or this machine is not paired through Network |
 | `POST /panel/api/pause` `{ "paused": true }` | The local kill switch, the same latch as `openvibe-link stop` / the tray | Real |
 | `POST /panel/api/running/:id/stop` | Stops one running thing | Waiting approvals (deny), jobs (cancel), shares (end); `409` for a malformed job id, a job the worker does not hold, one that already ended, or no worker; `browser:take` and `browser:give` take over the agent's browser and give it back ([computer.md](computer.md#taking-over-the-agents-browser-plan-item-22)) |
 | `POST /panel/api/codes/tasks/:id/stop` | Stops a local Codes task | Real: cancels the Run job in the worker, the same way Codes' own stop does; `409` when it is not running here or its Run job already ended |

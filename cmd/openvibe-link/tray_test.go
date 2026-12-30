@@ -248,6 +248,7 @@ type fakeNode struct {
 	answered []string
 	tray     []bool
 	stopped  bool
+	offline  bool
 }
 
 func (f *fakeNode) handle(r localctl.Request) localctl.Response {
@@ -255,7 +256,7 @@ func (f *fakeNode) handle(r localctl.Request) localctl.Response {
 	defer f.mu.Unlock()
 	switch r.Cmd {
 	case localctl.CmdStatus:
-		st := agent.Status{Server: "https://openvibe.bot", Link: agent.LinkStatus{Connected: true}, Latch: safety.LatchState{Local: f.stopped}}
+		st := agent.Status{Server: "https://openvibe.bot", Link: agent.LinkStatus{Connected: !f.offline}, Latch: safety.LatchState{Local: f.stopped}}
 		st.Telemetry.Sensors = map[string]any{"computer_level": "ask"}
 		b, _ := json.Marshal(st)
 		return localctl.Response{OK: true, Data: b}
@@ -450,6 +451,68 @@ func TestTrayClickRetainsRenderedNonce(t *testing.T) {
 	}
 }
 
+// TestTrayStopHoldsApproveAndHandsOver: a latched stop turns every Approve off (only Deny answers) and a new request's
+// notification says so; a machine's request gets "Answer in a browser" while stopped or offline, always the paired
+// Bot's machines page; after Resume and online, Approve is back and there is no hand-over.
+func TestTrayStopHoldsApproveAndHandsOver(t *testing.T) {
+	dir, err := os.MkdirTemp("", "ovt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	sock := filepath.Join(dir, "n.sock")
+	f := &fakeNode{stopped: true, list: []agent.Approval{
+		{ID: "c1", Kind: "exec", Summary: "run echo hi"},
+		{ID: "m1", Plugin: "machine-access", Kind: "Machine access", Summary: "Send you files, for 1 hour"},
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = localctl.Serve(ctx, sock, f.handle) }()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(sock); err == nil {
+			break
+		}
+	}
+	ui, notes := &fakeUI{}, &fakeNotes{}
+	core := newTrayCore(sock, ui, notes)
+	slots := func() map[string]traySlot {
+		core.tick()
+		out := map[string]traySlot{}
+		for _, s := range ui.bindings {
+			out[s.Approval.ID] = s
+		}
+		return out
+	}
+	const page = "https://openvibe.bot/machines"
+	got := slots()
+	if !got["c1"].Held || !got["m1"].Held || got["c1"].Browser != "" || got["m1"].Browser != page {
+		t.Fatalf("stopped: %+v", got)
+	}
+	if strings.Join(notes.asked, ",") != "c1 again,m1 again" {
+		t.Fatalf("a request raised while stopped says so: %v", notes.asked)
+	}
+	f.mu.Lock()
+	f.stopped = false
+	f.mu.Unlock()
+	if got = slots(); got["c1"].Held || got["m1"].Held || got["m1"].Browser != "" {
+		t.Fatalf("resumed and online: %+v", got)
+	}
+	f.mu.Lock()
+	f.offline = true
+	f.mu.Unlock()
+	if got = slots(); got["m1"].Held || got["m1"].Browser != page || got["c1"].Browser != "" {
+		t.Fatalf("offline: %+v", got)
+	}
+	opens := make(chan string, 1)
+	clicks := make(chan struct{}, 1)
+	forwardTrayOpens(clicks, opens, got["m1"].Browser)
+	clicks <- struct{}{}
+	close(clicks)
+	if u := <-opens; u != page {
+		t.Fatalf("Answer in a browser opened %q", u)
+	}
+}
+
 func TestStatusAndTrayShowLocalVoiceWithoutAControl(t *testing.T) {
 	for _, label := range []string{"set to listen for “hey desk”", "paused by stop", "off", "not ready", "unavailable"} {
 		t.Run(label, func(t *testing.T) {
@@ -464,5 +527,67 @@ func TestStatusAndTrayShowLocalVoiceWithoutAControl(t *testing.T) {
 				t.Fatalf("status: %q", out.String())
 			}
 		})
+	}
+}
+
+// TestTraySlotRedrawsWhenTheStopOrTheTextChanges: the menu keeps a drawn slot only while everything it draws is the
+// same; a stop latched or cleared (Held), the hand-over appearing (Browser), or a different whole text redraws it, so a
+// greyed-out Approve never stays live or stale.
+func TestTraySlotRedrawsWhenTheStopOrTheTextChanges(t *testing.T) {
+	a := agent.Approval{ID: "m1", Plugin: "machine-access", Summary: "Send you files, for 1 hour"}
+	run := slotFor(trayView{Online: true, Panel: "https://openvibe.bot/machines"}, a)
+	if !run.same(slotFor(trayView{Online: true, Panel: "https://openvibe.bot/machines"}, a)) {
+		t.Fatal("an unchanged slot redraws")
+	}
+	held := slotFor(trayView{Stopped: true, Online: true, Panel: "https://openvibe.bot/machines"}, a)
+	if run.same(held) || held.same(run) {
+		t.Fatalf("a latched stop keeps the live Approve: %+v", held)
+	}
+	offline := slotFor(trayView{Panel: "https://openvibe.bot/machines"}, a)
+	if run.same(offline) || offline.Held || offline.Browser == "" {
+		t.Fatalf("going offline keeps the slot without its hand-over: %+v", offline)
+	}
+	b := a
+	b.Summary = strings.Repeat("y", trayLineRunes) + "z"
+	c := a
+	c.Summary = strings.Repeat("y", trayLineRunes) + "w"
+	if slotFor(trayView{Online: true}, b).same(slotFor(trayView{Online: true}, c)) {
+		t.Fatal("a different whole text keeps the old menu")
+	}
+	long := a
+	long.Summary = strings.Repeat("x", trayLineRunes*trayDetailLines+1)
+	if s := slotFor(trayView{Stopped: true}, long); s.Approvable || !s.Held {
+		t.Fatalf("a request too long for the menu offers Approve, or a stop does not hold it: %+v", s)
+	}
+	// A computer request never gets the hand-over, so only Held tells its live Approve from the greyed-out one.
+	exec := agent.Approval{ID: "c1", Kind: "exec", Summary: "run echo hi"}
+	page := trayView{Online: true, Panel: "https://openvibe.bot/machines"}
+	stopped := page
+	stopped.Stopped = true
+	if live, off := slotFor(page, exec), slotFor(stopped, exec); live.same(off) || off.same(live) {
+		t.Fatalf("a latched stop keeps a computer request's live Approve: %+v", off)
+	}
+	// The next request in the same place with the same words has another nonce: the old Approve must not answer it.
+	next := exec
+	next.ID = "c2"
+	if slotFor(page, exec).same(slotFor(page, next)) {
+		t.Fatal("a new request with the same words keeps the old request's buttons")
+	}
+}
+
+// TestTrayHoldsApproveForEveryStop: the owner's remote stop and the computer's own stop hold Approve in the tray just as
+// the local stop does, with the hand-over for a machine's request; with no stop, nothing is held.
+func TestTrayHoldsApproveForEveryStop(t *testing.T) {
+	list := []agent.Approval{{ID: "c1", Kind: "exec", Summary: "run echo hi"},
+		{ID: "m1", Plugin: "machine-access", Kind: "Machine access", Summary: "Send you files, for 1 hour"}}
+	for name, latch := range map[string]safety.LatchState{"local": {Local: true}, "remote": {Remote: true, RemoteReason: "owner"},
+		"computer": {Computer: true}, "none": {}} {
+		st := &agent.Status{Server: "https://openvibe.bot", Link: agent.LinkStatus{Connected: true}, Latch: latch}
+		v := viewOf(st, list, nil)
+		c, m := slotFor(v, list[0]), slotFor(v, list[1])
+		want := name != "none"
+		if c.Held != want || m.Held != want || c.Browser != "" || (m.Browser != "") != want {
+			t.Fatalf("%s stop: computer %+v, machine %+v", name, c, m)
+		}
 	}
 }

@@ -34,6 +34,7 @@ type systrayUI struct {
 	requests               *systray.MenuItem
 	slots                  []*systray.MenuItem
 	answers                chan trayAnswer
+	opens                  chan string // a slot's "Answer in a browser": the address bound when it was drawn
 	state, tooltip, headTx string
 	levelTx                string
 	bindings               []traySlot
@@ -52,6 +53,7 @@ func (u *systrayUI) build() {
 	u.requests = systray.AddMenuItem("Waiting requests", "Approve or deny what your agent asks")
 	u.requests.Hide()
 	u.answers = make(chan trayAnswer, 16)
+	u.opens = make(chan string, 4)
 
 	systray.AddSeparator()
 	u.stop = systray.AddMenuItem("Stop everything", "The kill switch: stop every actuator, observe only, until you resume")
@@ -131,7 +133,7 @@ func (u *systrayUI) SetSlots(slots []traySlot) {
 	same := len(slots) == len(u.bindings)
 	if same {
 		for i, slot := range slots {
-			if slot.Approval.ID != u.bindings[i].Approval.ID || slot.Label != u.bindings[i].Label {
+			if !slot.same(u.bindings[i]) {
 				same = false
 				break
 			}
@@ -163,11 +165,21 @@ func (u *systrayUI) SetSlots(slots []traySlot) {
 		}
 		if slot.Approvable {
 			approve := item.AddSubMenuItem(label, "Let it run")
-			forwardTrayClicks(approve.ClickedCh, u.answers, slot.Approval.ID, true)
+			if slot.Held {
+				approve.SetTitle(label + " (after Resume)")
+				approve.SetTooltip("Stopped: nothing is approved until you resume")
+				approve.Disable()
+			} else {
+				forwardTrayClicks(approve.ClickedCh, u.answers, slot.Approval.ID, true)
+			}
 		}
 		deny := item.AddSubMenuItem(no, "Refuse it")
 		u.slots = append(u.slots, item)
 		forwardTrayClicks(deny.ClickedCh, u.answers, slot.Approval.ID, false)
+		if slot.Browser != "" {
+			open := item.AddSubMenuItem("Answer in a browser", "Your machines page")
+			forwardTrayOpens(open.ClickedCh, u.opens, slot.Browser)
+		}
 	}
 	if len(slots) == 0 {
 		u.requests.Hide()
@@ -222,6 +234,8 @@ func trayLoop(core *trayCore, ui *systrayUI, stopSig <-chan os.Signal, g *global
 		select {
 		case <-t.C:
 			core.tick()
+		case u := <-ui.opens:
+			openURL(u)
 		case a := <-ui.answers:
 			_ = core.answerByID(a.ID, a.Approved)
 			core.tick()

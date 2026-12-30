@@ -341,6 +341,7 @@ func (n *Agent) startPanel(ctx context.Context) {
 		SendAccept:    transfer.accept,
 		SendDecline:   transfer.decline,
 		SendComplete:  transfer.complete,
+		Network:       n.panelNetwork,
 		OnPageView:    n.notePanelView,
 		Log:           n.log,
 		// A Link that is not paired for Send has no service: the window then says sync is not available.
@@ -419,13 +420,21 @@ func machineID(st Status) string {
 // panelRunning lists what the tray already shows as running or waiting: approvals, jobs, connected shares and desks.
 func (n *Agent) panelRunning(st Status) []panel.Running {
 	out := []panel.Running{}
+	held := st.Latch.Stopped() || st.Latch.Computer
 	for _, a := range n.Approvals() {
 		title := a.publicText()
 		if title == "" {
 			title = "Waiting for your approval"
 		}
+		detail := "Waiting for your approval"
+		switch {
+		case held && a.Plugin == "machine-access":
+			detail = "Stopped: deny it here, or answer it on your machines page"
+		case held:
+			detail = "Stopped: you can only deny it until you resume"
+		}
 		out = append(out, panel.Running{ID: "approval:" + a.ID, Kind: "agent", Title: title,
-			Detail: "Waiting for your approval", StartedAt: time.UnixMilli(a.At).UTC()})
+			Detail: detail, StartedAt: time.UnixMilli(a.At).UTC()})
 	}
 	for _, j := range st.Jobs {
 		r := panel.Running{ID: runningJobID(j.ID), Kind: "agent", Title: j.Function, Detail: j.State}
@@ -950,6 +959,19 @@ func (n *Agent) panelStop(id string) error {
 	return fmt.Errorf("nothing is running with the id %q", id)
 }
 
+// errStoppedApprove is the answer to an Approve, Accept, edit or Allow while a stop is latched: the stop lasts until a
+// local resume, so nothing waiting is let through here, and Deny still goes (the phone's "Stop agents on this phone"
+// does the same). A machine's request can still be answered on the machines page in a browser.
+var errStoppedApprove = errors.New("stopped: nothing is approved until you resume (openvibe-link resume). Deny still works, " +
+	"and a machine's request can be answered on your machines page")
+
+// approvalsHeld: a stop is latched (this machine's, the owner's remote one, or the computer's), read at the moment of
+// the answer so a stop pressed while a request waited holds.
+func (n *Agent) approvalsHeld() bool {
+	st := n.latch.State()
+	return st.Stopped() || st.Computer
+}
+
 // stopJob stops the worker job that holds jid now: Running's Stop, and a receipt's once its acceptance is checked. A
 // malformed id, a job the worker does not hold (never here, or forgotten after its end was acknowledged) and a job that
 // already ended are refused, so the panel never says "stopped" for something it did not stop. A job already being
@@ -992,6 +1014,9 @@ func (n *Agent) editApproval(nonce, text string) error {
 }
 
 func (n *Agent) answer(nonce string, approved bool, edit *string) error {
+	if approved && n.approvalsHeld() {
+		return errStoppedApprove
+	}
 	n.mu.Lock()
 	for _, a := range n.approvals {
 		if a.ID == nonce && a.Plugin == "machine-access" {

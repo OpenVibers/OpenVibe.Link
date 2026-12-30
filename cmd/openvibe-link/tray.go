@@ -59,6 +59,7 @@ type trayView struct {
 	Header  string // the first, disabled menu line
 	Level   string // the computer plugin's level, "" without it
 	Stopped bool
+	Online  bool
 	Waiting []agent.Approval
 	Panel   string // the machines page on the Bot this Link is paired with, "" if unknown
 }
@@ -73,6 +74,7 @@ func viewOf(st *agent.Status, list []agent.Approval, err error) trayView {
 		v.Level = lv
 	}
 	v.Stopped = st.Latch.Local || st.Latch.Remote || st.Latch.Computer
+	v.Online = st.Link.Connected
 	link := "offline"
 	if st.Link.Connected {
 		link = "online"
@@ -201,6 +203,39 @@ type traySlot struct {
 	Detail     []string
 	Approvable bool
 	Approval   agent.Approval
+	// Held: a stop is latched, so Approve is off (the Link refuses it too) and only Deny answers here.
+	Held bool
+	// Browser is "Answer in a browser" for a machine's request while stopped or offline: the machines page of the
+	// Bot this Link is paired with, never an address the request carried. "" for none.
+	Browser string
+}
+
+// same reports whether two slots draw the same menu (Detail is a slice, so the struct is not comparable).
+func (s traySlot) same(o traySlot) bool {
+	if s.Label != o.Label || s.Approvable != o.Approvable || s.Approval != o.Approval || s.Held != o.Held ||
+		s.Browser != o.Browser || len(s.Detail) != len(o.Detail) {
+		return false
+	}
+	for i := range s.Detail {
+		if s.Detail[i] != o.Detail[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// trayHeldNote heads a notification raised while a stop is latched.
+const trayHeldNote = "Stopped: Approve waits until you resume. Deny still works."
+
+// slotFor is one waiting request's menu line, its whole text and its buttons as the menu, the stop and the link allow
+// them now (the phone's "Stop agents on this phone" and its "Answer in a browser" work the same way).
+func slotFor(v trayView, a agent.Approval) traySlot {
+	detail, whole := slotDetail(a)
+	s := traySlot{Label: slotLabel(a), Detail: detail, Approvable: whole, Approval: a, Held: v.Stopped}
+	if a.Plugin == "machine-access" && (v.Stopped || !v.Online) && v.Panel != "" {
+		s.Browser = v.Panel
+	}
+	return s
 }
 
 // trayNotice is a desktop notification for a waiting request: Approvable only when its body shows the request whole
@@ -352,15 +387,18 @@ func (t *trayCore) tick() trayView {
 		t.note.Close(id)
 	}
 	for _, a := range fresh {
-		t.note.Ask(a, "")
+		if v.Stopped {
+			t.note.Ask(a, trayHeldNote)
+		} else {
+			t.note.Ask(a, "")
+		}
 	}
 	slots := make([]traySlot, 0, traySlots)
 	for i, a := range v.Waiting {
 		if i == traySlots {
 			break
 		}
-		detail, whole := slotDetail(a)
-		slots = append(slots, traySlot{Label: slotLabel(a), Detail: detail, Approvable: whole, Approval: a})
+		slots = append(slots, slotFor(v, a))
 	}
 	t.ui.SetIcon(v.State)
 	t.ui.SetTooltip(v.Tooltip)
@@ -583,6 +621,18 @@ func forwardTrayClicks(clicks <-chan struct{}, answers chan<- trayAnswer, nonce 
 		for range clicks {
 			select {
 			case answers <- trayAnswer{ID: nonce, Approved: approved}:
+			default:
+			}
+		}
+	}()
+}
+
+// forwardTrayOpens is forwardTrayClicks for "Answer in a browser": the address is the one drawn with the item.
+func forwardTrayOpens(clicks <-chan struct{}, opens chan<- string, u string) {
+	go func() {
+		for range clicks {
+			select {
+			case opens <- u:
 			default:
 			}
 		}
