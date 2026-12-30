@@ -161,7 +161,8 @@ from .origins import OriginError, allowed as origins_allow, parse_origins
 from .curtain import (Curtain, EnvPrintDetector, Hotkey, PasswordFieldDetector, SecretFileDetector, SiteDetector,
                       _active_window, install_sigusr1)
 from .desk import DESK_NAME, MAX_DESKS_CAP, BrowserDesk, Desks, PrivateDesk, default_max_desks
-from .sandbox_desk import SandboxDesktop
+from . import desk_look
+from .sandbox_desk import SandboxDesktop, _under_usr
 from .method import method_for
 from .warm import SPARE_MB, WarmBrowsers, mem_available_mb
 from .egress import EgressProxy, not_public
@@ -315,7 +316,8 @@ X11_MODIFIERS = {"ctrl": "ctrl", "alt": "alt", "shift": "shift", "cmd": "super",
 # `openvibe-link desk-sandbox`, which replaces Chrome's own sandbox (it cannot nest inside ours) and has no /dev/shm;
 # its profile and downloads live in the sandbox's /tmp, gone with the desk; its environment is only this.
 SANDBOX_CHROME_ARGS = ("--no-sandbox", "--no-zygote", "--disable-dev-shm-usage", "--disable-gpu")
-SANDBOX_PROFILE = "/tmp/desk/profile"
+SANDBOX_HOME = "/tmp/desk"
+SANDBOX_PROFILE = SANDBOX_HOME + "/profile"
 SANDBOX_DOWNLOADS = "/tmp/desk/downloads"
 SANDBOX_ENV = ("HOME=/tmp/desk", "TMPDIR=/tmp/desk", "PATH=/usr/bin:/bin", "LANG=C.UTF-8", "DBUS_SESSION_BUS_ADDRESS=disabled:")
 # What a shared desk host's own commands may be: its browser desks and what acts on them, never the machine itself.
@@ -1890,32 +1892,32 @@ class Computer(Plugin):
         return real
 
     def _desktop_apps(self, width, height):
-        """What a lent desktop opens on its display, in order: its window manager, a browser and a terminal."""
+        """What a lent desktop opens on its display, in order: its window manager, its ground, a browser and a terminal,
+        in OpenVibe's look (desk_look)."""
         probe = self.sandbox_desktop_factory()
         apps = []
         wm = probe.window_manager()
         if wm:
-            apps.append(["wm", [os.path.realpath(self.which(wm))]])
-        # The browser across the top three quarters, the terminal along the bottom: both in view at the start (on
-        # ov-node-01 the terminal opened behind the browser, 11-14). --test-type drops the bar that warns of
+            apps.append(["wm", desk_look.wm_argv(os.path.realpath(self.which(wm)))])
+        ground = desk_look.ground_app(_under_usr(self.which("display")))
+        if ground:
+            apps.append(ground)
+        # The browser across the top, the terminal along the bottom: both in view at the start (on ov-node-01 the
+        # terminal opened behind the browser, 11-14), meeting without a gap. --test-type drops the bar that warns of
         # --no-sandbox: the desk's own sandbox stands in for Chrome's.
-        top = max(240, height * 3 // 4)
+        top = desk_look.terminal_top(height)
         browser = self._desktop_browser()
         if browser:
-            apps.append(["browser", [browser] + self._browser_args() + [
+            apps.append(["browser", desk_look.browser_argv([browser] + self._browser_args() + [
                 "--test-type", "--user-data-dir=" + SANDBOX_PROFILE, "--no-first-run", "--no-default-browser-check",
                 "--disable-background-networking", "--disable-sync", "--disable-component-update", "--password-store=basic",
-                "--window-position=0,0", "--window-size=%d,%d" % (width, top), "about:blank"]])
+                "--window-position=0,0", "--window-size=%d,%d" % (width, top)], SANDBOX_HOME)])
         term = probe.terminal()
         if term:
-            argv = [term]
-            if os.path.basename(term) == "xterm":   # the fixed font is 6×13: as wide as the screen, the rest of its height
-                argv += ["-geometry", "%dx%d+0-0" % (max(40, width // 6 - 2), max(5, (height - top) // 13 - 2))]
             # A shell of its own: the sandbox's user logs in to nothing (its passwd shell is nologin, which ends the
             # terminal at once).
             shell = "/bin/bash" if os.path.exists("/bin/bash") else "/bin/sh"
-            argv += ["-e", shell]
-            apps.append(["terminal", argv])
+            apps.append(["terminal", desk_look.terminal_argv(term, width, height, top) + ["-e"] + desk_look.shell_argv(shell)])
         return apps
 
     def _sandbox_argv(self, binary):

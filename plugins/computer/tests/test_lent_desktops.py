@@ -225,11 +225,13 @@ class LentDesktopTest(unittest.TestCase):
         self.assertIn(("--setenv", "HOME=/tmp/desk"), pairs)
         self.assertEqual(argv[-1], "--")
         apps = self.plugin._desktop_apps(1280, 800)
-        self.assertEqual([a[0] for a in apps], ["wm", "browser", "terminal"])
-        browser = apps[1][1]
-        self.assertEqual(apps[2][1][:3], ["/usr/bin/xterm", "-geometry", "211x13+0-0"], "the terminal along the bottom, in view")
-        self.assertEqual(apps[2][1][3], "-e", "with a shell of its own: the sandbox user's login shell is nologin")
-        self.assertIn("--window-size=1280,600", browser)
+        self.assertEqual([a[0] for a in apps], ["wm", "ground", "browser", "terminal"])
+        browser = apps[2][1]
+        term = apps[3][1]
+        self.assertEqual(term[:3], ["/usr/bin/xterm", "-geometry", "141x9+0-0"], "the terminal along the bottom, in view")
+        self.assertEqual(term[term.index("-e") + 1:][-1], "/bin/bash" if os.path.exists("/bin/bash") else "/bin/sh",
+                         "with a shell of its own: the sandbox user's login shell is nologin")
+        self.assertIn("--window-size=1280,605", browser)
         self.assertIn("--user-data-dir=/tmp/desk/profile", browser)
         self.assertIn("--no-sandbox", browser, "the desk's sandbox replaces Chrome's own")
         self.assertNotIn("--headless=new", browser, "a window on the desktop")
