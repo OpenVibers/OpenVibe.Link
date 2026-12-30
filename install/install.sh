@@ -1899,6 +1899,8 @@ command -v python3 >/dev/null 2>&1 || die "python3 is needed for the plugins (su
 $SUDO rm -rf "$STATE/plugins"
 $SUDO mkdir -p "$STATE/plugins"
 $SUDO tar -xzf "$TMP/openvibe-link-plugins.tar.gz" -C "$STATE/plugins"
+# Only their owner may change them, however the bundle was packed: the next update's snapshot insists on it.
+$SUDO chmod -R go-w "$STATE/plugins"
 NEW_VENV=0
 if [ ! -x "$STATE/venv/bin/python" ]; then
 	# A fresh Ubuntu or Debian server (a rented VPS) has python3 without venv: add it rather than stop (12-05, a TierHive

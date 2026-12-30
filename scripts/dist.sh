@@ -44,8 +44,9 @@ elif [ "${OV_DESK_REQUIRED:-0}" = 1 ]; then
 else
 	echo "dist: no cargo, ov-desk skipped"
 fi
-# The plugin bundle: the Python packages without their tests, owned by root (the building machine's numbers mean nothing elsewhere).
-if tar --version 2>/dev/null | grep -q 'GNU tar'; then OWNED="--owner=0 --group=0 --numeric-owner"; else OWNED="--uid 0 --gid 0"; fi
+# The plugin bundle: the Python packages without their tests, owned by root and writable by nobody else (the building
+# machine's numbers and its umask mean nothing elsewhere).
+if tar --version 2>/dev/null | grep -q 'GNU tar'; then OWNED="--owner=0 --group=0 --numeric-owner --mode=go-w"; else OWNED="--uid 0 --gid 0"; fi
 # shellcheck disable=SC2086 # several flags
 tar $OWNED -czf dist/openvibe-link-plugins.tar.gz -C plugins \
 	--exclude=tests --exclude=__pycache__ --exclude='*.egg-info' --exclude=.pytest_cache --exclude=build \
