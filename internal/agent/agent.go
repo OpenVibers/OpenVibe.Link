@@ -200,6 +200,7 @@ type Agent struct {
 	accessInbox   *access.Inbox
 	grantVerifier *access.Verifier
 	accessClient  *access.Client
+	accessLook    sync.Mutex // one look at the machine-access requests at a time (refreshAccessRequests)
 	localAgents   map[string]localAgent
 	relayWaiting  map[string]chan relayReply
 	relayOpening  map[string]chan relayOpened

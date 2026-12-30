@@ -1490,10 +1490,14 @@ func (n *Agent) pollAccessRequests(ctx context.Context) {
 	}
 }
 
+// One look at the requests at a time: an answer that was on its way before a newer request came would take that request off the list, and it
+// would come back under another id.
 func (n *Agent) refreshAccessRequests(ctx context.Context) {
 	if n.accessClient == nil || n.opt.Creds == nil {
 		return
 	}
+	n.accessLook.Lock()
+	defer n.accessLook.Unlock()
 	callCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	raw, err := n.accessClient.List(callCtx)
