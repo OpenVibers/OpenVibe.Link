@@ -14,6 +14,7 @@ fragment: `/panel/#t=<token>`. The page sends that token as `X-Link-Panel` on ev
 
 | Call | Body | What it does |
 |---|---|---|
+| `GET /panel/api/pairing-words` | — | First run only: Network's public explanation and settings links for this machine, independent of the state poll. |
 | `GET /panel/api/state` | — | Everything the window shows (below). Polled every 3 s while the window is visible. |
 | `POST /panel/api/pause` | `{ "paused": true }` | The local kill switch: it stops everything at once and always wins over any remote request. |
 | `POST /panel/api/running/:id/stop` | — | Stops one running thing. |

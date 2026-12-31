@@ -86,6 +86,35 @@
         }));
         root.querySelector('[data-lk-sec="roles"]').hidden = roles.length === 0;
     }
+    // Once per first-run screen, never on every three-second refresh. A stale reply
+    // must not paint a previous machine's settings links, or reopen a dismissed step.
+    var pairingRequest = null;
+    function pairingWords(first, id) {
+        var box = $('[data-lk-pair-words]');
+        if (!box) return;
+        if (!first) {
+            if (pairingRequest) box.replaceChildren();
+            pairingRequest = null;
+            return;
+        }
+        if (pairingRequest && pairingRequest.id === id) return;
+        var mine = pairingRequest = { id: id };
+        box.replaceChildren();
+        panelApi('pairing-words').then(function (words) {
+            if (pairingRequest !== mine || !words) return;
+            var links = el('div', 'lk-pair-links');
+            (words.links || []).forEach(function (link) {
+                var a = el('a', '', link.text);
+                a.href = link.href;
+                a.target = '_blank';
+                a.rel = 'noopener noreferrer';
+                links.append(a);
+            });
+            box.replaceChildren(el('p', '', words.text), links);
+        }).catch(function () {
+            if (pairingRequest === mine) box.textContent = 'Pairing explanation unavailable. Check your sharing settings.';
+        });
+    }
     function draw(s) {
         var m = s.machine || {};
         var running = Array.isArray(s.running) ? s.running : [];
@@ -99,6 +128,7 @@
         if ($('[data-lk-clipboard]')) $('[data-lk-clipboard]').checked = settings.clipboard;
         if ($('[data-lk-auto-accept]')) $('[data-lk-auto-accept]').checked = settings.auto_accept;
         $('[data-lk-first]').hidden = !s.first_run;
+        pairingWords(s.first_run, m.id);
         $('[data-lk-name]').textContent = m.name || 'This computer';
         $('[data-lk-voice]').textContent = 'Voice: ' + (m.voice || 'unavailable');
         drawCodes(s.codes, m);

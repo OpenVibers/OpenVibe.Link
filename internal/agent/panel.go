@@ -20,8 +20,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/access"
+	"github.com/OpenVibers/OpenVibe.Link/internal/config"
 	"github.com/OpenVibers/OpenVibe.Link/internal/firstrun"
 	"github.com/OpenVibers/OpenVibe.Link/internal/link"
+	"github.com/OpenVibers/OpenVibe.Link/internal/pairwords"
 	"github.com/OpenVibers/OpenVibe.Link/internal/panel"
 	"github.com/OpenVibers/OpenVibe.Link/internal/plugins"
 	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
@@ -322,7 +324,14 @@ func (n *Agent) startPanel(ctx context.Context) {
 		return
 	}
 	transfer := n.panelSendOptions(ctx)
+	// Never send a custom server's device ID to the public Network.
+	var words func(context.Context, string) (pairwords.Notice, error)
+	if c := n.opt.Creds; c == nil || (strings.TrimRight(c.Server, "/") == config.DefaultServer &&
+		(c.Network == "" || strings.TrimRight(c.Network, "/") == pairwords.OfficialOrigin)) {
+		words = pairwords.Read
+	}
 	srv, err := panel.Listen(panel.Options{
+		PairingWords:  words,
 		Token:         token,
 		State:         n.panelState,
 		Pause:         n.panelPause,

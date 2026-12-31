@@ -7,6 +7,7 @@
 package panel
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"embed"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/firstrun"
 	"github.com/OpenVibers/OpenVibe.Link/internal/mesh"
+	"github.com/OpenVibers/OpenVibe.Link/internal/pairwords"
 )
 
 //go:embed ui/index.html ui/panel.css ui/panel.js
@@ -236,7 +238,8 @@ type Options struct {
 	// Token is the per-run secret the page sends as X-Link-Panel. Required.
 	Token string
 	// State answers GET /panel/api/state.
-	State func() State
+	State        func() State
+	PairingWords func(context.Context, string) (pairwords.Notice, error)
 	// Pause is the local kill switch, the same one the tray's Stop everything and Resume use.
 	Pause func(paused bool) error
 	// Stop stops one running thing by the id State used.
@@ -397,6 +400,24 @@ func (s *Server) api() http.Handler {
 				st = s.opt.State()
 			}
 			writeJSON(w, http.StatusOK, st)
+		case path == "pairing-words" && r.Method == http.MethodGet:
+			// Keep this bounded public read separate from the panel's frequent state polls.
+			// Use the current machine only. A browser cannot supply an ID or a destination.
+			if s.opt.State == nil || s.opt.PairingWords == nil {
+				writeJSON(w, http.StatusNotFound, errBody("setup unavailable"))
+				return
+			}
+			st := s.opt.State()
+			if !st.FirstRun || st.Machine == nil {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			words, err := s.opt.PairingWords(r.Context(), st.Machine.ID)
+			if err != nil {
+				writeJSON(w, http.StatusServiceUnavailable, errBody("pairing explanation unavailable"))
+				return
+			}
+			writeJSON(w, http.StatusOK, words)
 		case path == "network" && r.Method == http.MethodGet:
 			if s.opt.Network == nil {
 				writeJSON(w, http.StatusServiceUnavailable, errBody("this Link cannot list your private network"))

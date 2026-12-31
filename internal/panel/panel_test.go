@@ -1,6 +1,7 @@
 package panel
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/mesh"
+	"github.com/OpenVibers/OpenVibe.Link/internal/pairwords"
 )
 
 const testToken = "test-token-for-the-panel"
@@ -700,5 +702,32 @@ func TestPanelPageViewHook(t *testing.T) {
 	do(t, srv, http.MethodGet, "/panel/nope", "", "", "")
 	if len(views) != 1 {
 		t.Fatalf("non-page requests counted as page views: %+v", views)
+	}
+}
+
+func TestPairingWordsFirstRunOnly(t *testing.T) {
+	first := true
+	var calls int
+	srv := testServer(t, Options{
+		State: func() State { return State{Machine: &Machine{ID: "fixture"}, FirstRun: first} },
+		PairingWords: func(_ context.Context, id string) (pairwords.Notice, error) {
+			calls++
+			if id != "fixture" {
+				t.Fatalf("wrong machine: %s", id)
+			}
+			return pairwords.Notice{Text: "Example", Links: []pairwords.Link{{Text: "Example", Href: "https://openvibe.link/machines"}}}, nil
+		},
+	})
+	get := func() *httptest.ResponseRecorder {
+		return do(t, srv, "GET", "/panel/api/pairing-words", testToken, srv.Origin(), "")
+	}
+	w := get()
+	var n pairwords.Notice
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &n) != nil || n.Text != "Example" || len(n.Links) != 1 {
+		t.Fatal("missing notice")
+	}
+	first = false
+	if get().Code != 204 || calls != 1 {
+		t.Fatal("first-run notice fetched after dismissal")
 	}
 }

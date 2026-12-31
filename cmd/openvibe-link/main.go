@@ -47,6 +47,7 @@ import (
 	"github.com/OpenVibers/OpenVibe.Link/internal/firstrun"
 	"github.com/OpenVibers/OpenVibe.Link/internal/link"
 	"github.com/OpenVibers/OpenVibe.Link/internal/localctl"
+	"github.com/OpenVibers/OpenVibe.Link/internal/pairwords"
 	"github.com/OpenVibers/OpenVibe.Link/internal/plugins"
 	"github.com/OpenVibers/OpenVibe.Link/internal/profilesig"
 	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
@@ -569,7 +570,13 @@ func cmdPair(g *globals, a pairArgs, stdout io.Writer) error {
 	fmt.Fprintf(stdout, "Paired as %s (robot %s). Credential saved to %s (mode 600).\n", creds.DeviceID, creds.RobotID, g.paths.CredentialFile())
 	fmt.Fprintln(stdout, "Confirm the device on openvibe.bot, then start it: `openvibe-link run` or `sudo openvibe-link install`.")
 	reportCommunityProfile(ctx, cfg.Server, creds.Profile, stdout)
-	return finishPair(g, a, cfg, noConfig, stdout)
+	if err := finishPair(g, a, cfg, noConfig, stdout); err != nil {
+		return err
+	}
+	if strings.TrimSuffix(cfg.Server, "/") == config.DefaultServer {
+		pairwords.Print(ctx, stdout, creds.DeviceID)
+	}
+	return nil
 }
 
 // cmdPairNetwork pairs through OpenVibe.Network: it redeems the code at <network>/api/v1/link-pairing, stores the
@@ -603,6 +610,7 @@ func cmdPairNetwork(g *globals, a pairArgs, stdout io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(stdout, "Paired on %s as %s. Credential saved to %s (mode 600).\n", network, creds.Principal, g.paths.CredentialFile())
+	displayID := creds.DeviceID
 	if bound, err := link.Bind(ctx, nil, creds, link.NewTokenSource(creds, nil, ua), ua); err != nil {
 		if errors.Is(err, link.ErrLinkRevoked) {
 			return err
@@ -612,6 +620,7 @@ func cmdPairNetwork(g *globals, a pairArgs, stdout io.Writer) error {
 		if err := saveCredentials(g, bound); err != nil {
 			return err
 		}
+		displayID = bound.DeviceID
 		if bound.RobotID != "" {
 			fmt.Fprintf(stdout, "Bound as %s (robot %s).\n", bound.DeviceID, bound.RobotID)
 			reportCommunityProfile(ctx, creds.Server, bound.Profile, stdout)
@@ -620,7 +629,13 @@ func cmdPairNetwork(g *globals, a pairArgs, stdout io.Writer) error {
 		}
 	}
 	fmt.Fprintln(stdout, "Start it: `openvibe-link run` or `sudo openvibe-link install`.")
-	return finishPair(g, a, cfg, noConfig, stdout)
+	if err := finishPair(g, a, cfg, noConfig, stdout); err != nil {
+		return err
+	}
+	if network == pairwords.OfficialOrigin {
+		pairwords.Print(ctx, stdout, displayID)
+	}
+	return nil
 }
 
 func saveCredentials(g *globals, c *credentials.Credentials) error {
