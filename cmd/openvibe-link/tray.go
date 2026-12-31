@@ -239,17 +239,20 @@ func slotFor(v trayView, a agent.Approval) traySlot {
 }
 
 // trayNotice is a desktop notification for a waiting request: Approvable only when its body shows the request whole
-// (and the request is not private: a shell line's detail never goes into a notification).
+// (and the request is not private: a shell line's detail never goes into a notification) and no stop holds it. Browser
+// is the slot's "Answer in a browser" address, "" for none.
 type trayNotice struct {
 	Title, Body string
 	Approvable  bool
 	Yes, No     string
+	Browser     string
 }
 
-// noticeOf builds the notification for a request; actions says whether the desktop shows buttons. again marks a second
-// asking after a refused answer.
-func noticeOf(a agent.Approval, again string, actions bool) trayNotice {
-	n := trayNotice{Title: "OpenVibe: your agent asks", Yes: "Approve", No: "Deny", Approvable: true}
+// noticeOf builds the notification for a request as its slot allows it now; actions says whether the desktop shows
+// buttons. again marks a second asking after a refused answer, or the stop that holds it.
+func noticeOf(s traySlot, again string, actions bool) trayNotice {
+	a := s.Approval
+	n := trayNotice{Title: "OpenVibe: your agent asks", Yes: "Approve", No: "Deny", Approvable: true, Browser: s.Browser}
 	if a.Plugin == "machine-access" {
 		n.Yes = "Allow"
 	}
@@ -269,6 +272,10 @@ func noticeOf(a agent.Approval, again string, actions bool) trayNotice {
 		n.Approvable = false
 	case len([]rune(body)) > trayNoticeMax:
 		body = "This request is too long to show whole here. Read it in full in " + trayFullView + ", and answer it there."
+		n.Approvable = false
+	}
+	if s.Held {
+		// The Link refuses it too: no surface offers an Approve the stop holds.
 		n.Approvable = false
 	}
 	if again != "" {
@@ -299,10 +306,11 @@ type trayUI interface {
 	SetPanel(bool)
 }
 
-// notifier raises and takes down desktop notifications (D-Bus on Linux; nothing elsewhere).
+// notifier raises and takes down desktop notifications (D-Bus on Linux, a dialog on macOS; nothing on Windows).
 type notifier interface {
-	// Ask shows a request with Approve and Deny; again marks a second asking after a refused answer.
-	Ask(a agent.Approval, again string)
+	// Ask shows a request with the buttons its slot allows now (no Approve while a stop holds it); again marks a
+	// second asking after a refused answer, or the stop.
+	Ask(s traySlot, again string)
 	Close(id string)
 	Info(title, body string)
 	// Answers carries {id, approved} when a notification's button is pressed; nil if there are none.
@@ -317,7 +325,7 @@ type trayAnswer struct {
 
 type nopNotifier struct{}
 
-func (nopNotifier) Ask(agent.Approval, string) {}
+func (nopNotifier) Ask(traySlot, string)       {}
 func (nopNotifier) Close(string)               {}
 func (nopNotifier) Info(string, string)        {}
 func (nopNotifier) Answers() <-chan trayAnswer { return nil }
@@ -331,14 +339,22 @@ type trayCore struct {
 	pollMu sync.Mutex // serialize concurrent UI refreshes
 	mu     sync.Mutex
 	view   trayView
-	shown  map[string]bool // approval ids with a notification up
+	shown  map[string]string // approval id with a notification up → what it offered (noticeKey)
+	// claim: tell the Link a tray shows every request, so the computer plugin's own prompts stay quiet. The macOS
+	// dialogs do not claim it: they ask for a machine's requests only, and the plugin keeps asking for its own.
+	claim bool
 }
 
 func newTrayCore(sock string, ui trayUI, note notifier) *trayCore {
 	if note == nil {
 		note = nopNotifier{}
 	}
-	return &trayCore{sock: sock, ui: ui, note: note, shown: map[string]bool{}}
+	return &trayCore{sock: sock, ui: ui, note: note, shown: map[string]string{}, claim: true}
+}
+
+// noticeKey is what a request's notification offers beyond its text: a different one asks again.
+func noticeKey(s traySlot) string {
+	return fmt.Sprintf("held=%t browser=%s", s.Held, s.Browser)
 }
 
 func (t *trayCore) call(req localctl.Request) (localctl.Response, error) {
@@ -362,18 +378,23 @@ func (t *trayCore) tick() trayView {
 		if resp, aerr := t.call(localctl.Request{Cmd: localctl.CmdApprovals}); aerr == nil {
 			_ = json.Unmarshal(resp.Data, &list)
 		}
-		_, _ = t.call(localctl.Request{Cmd: localctl.CmdTray, On: true})
+		if t.claim {
+			_, _ = t.call(localctl.Request{Cmd: localctl.CmdTray, On: true})
+		}
 	}
 	v := viewOf(st, list, err)
 	t.mu.Lock()
 	t.view = v
-	fresh, gone := []agent.Approval{}, []string{}
+	fresh, gone := []traySlot{}, []string{}
 	now := map[string]bool{}
 	for _, a := range list {
 		now[a.ID] = true
-		if !t.shown[a.ID] {
-			fresh = append(fresh, a)
-			t.shown[a.ID] = true
+		// A stop latched or cleared, or the hand-over coming or going, asks again: a notification raised before the
+		// stop never keeps its Approve, and one raised while stopped gets it back at Resume.
+		s := slotFor(v, a)
+		if key := noticeKey(s); t.shown[a.ID] != key {
+			fresh = append(fresh, s)
+			t.shown[a.ID] = key
 		}
 	}
 	for id := range t.shown {
@@ -386,11 +407,11 @@ func (t *trayCore) tick() trayView {
 	for _, id := range gone {
 		t.note.Close(id)
 	}
-	for _, a := range fresh {
-		if v.Stopped {
-			t.note.Ask(a, trayHeldNote)
+	for _, s := range fresh {
+		if s.Held {
+			t.note.Ask(s, trayHeldNote)
 		} else {
-			t.note.Ask(a, "")
+			t.note.Ask(s, "")
 		}
 	}
 	slots := make([]traySlot, 0, traySlots)
@@ -419,7 +440,10 @@ func (t *trayCore) answer(a agent.Approval, approved bool) error {
 	_, err := t.call(localctl.Request{Cmd: cmd, ID: a.ID})
 	if err != nil {
 		if approved && strings.Contains(err.Error(), "mouse or keyboard") {
-			t.note.Ask(a, "Not taken: the agent was using the mouse or keyboard. Answer again if it was you.")
+			t.mu.Lock()
+			s := slotFor(t.view, a)
+			t.mu.Unlock()
+			t.note.Ask(s, "Not taken: the agent was using the mouse or keyboard. Answer again if it was you.")
 		} else {
 			t.note.Info("OpenVibe Link", err.Error())
 		}
@@ -462,13 +486,15 @@ func (t *trayCore) resume() error {
 
 // quit tells the Link the tray is gone (the plugin prompts again) and takes the notifications down.
 func (t *trayCore) quit() {
-	_, _ = t.call(localctl.Request{Cmd: localctl.CmdTray, On: false})
+	if t.claim {
+		_, _ = t.call(localctl.Request{Cmd: localctl.CmdTray, On: false})
+	}
 	t.mu.Lock()
 	ids := make([]string, 0, len(t.shown))
 	for id := range t.shown {
 		ids = append(ids, id)
 	}
-	t.shown = map[string]bool{}
+	t.shown = map[string]string{}
 	t.mu.Unlock()
 	for _, id := range ids {
 		t.note.Close(id)

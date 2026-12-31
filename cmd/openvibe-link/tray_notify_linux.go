@@ -8,8 +8,6 @@ import (
 	"sync"
 
 	"github.com/godbus/dbus/v5"
-
-	"github.com/OpenVibers/OpenVibe.Link/internal/agent"
 )
 
 // Desktop notifications over org.freedesktop.Notifications (every Linux desktop): a waiting request with Approve and
@@ -120,10 +118,11 @@ func (n *dbusNotifier) text(s string) string {
 	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(s)
 }
 
-func (n *dbusNotifier) Ask(a agent.Approval, again string) {
+func (n *dbusNotifier) Ask(s traySlot, again string) {
+	a := s.Approval
 	// What the notification may say and offer: a request it cannot show whole, or a private one (a shell line), has
 	// no Approve button and no detail; it points at the tray's menu and `openvibe-link approvals`.
-	notice := noticeOf(a, again, n.actions)
+	notice := noticeOf(s, again, n.actions)
 	body, title := notice.Body, notice.Title
 	var actions []string
 	if n.actions {

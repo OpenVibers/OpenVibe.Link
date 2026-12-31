@@ -1,4 +1,4 @@
-//go:build !linux && !windows
+//go:build !linux && !windows && !darwin
 
 package main
 
@@ -7,9 +7,9 @@ import (
 	"io"
 )
 
-// The tray library needs cgo on macOS and the release builds without it: there the computer plugin asks with a
-// dialog for each request instead (docs/computer.md).
-var errTrayPlatform = errors.New("the tray is for Linux and Windows; on macOS the computer plugin asks with a dialog for each request (Approve or Deny)")
+// The tray is for Linux and Windows (a menu) and macOS (a dialog for each machine's request); elsewhere the requests
+// wait for `openvibe-link approvals`.
+var errTrayPlatform = errors.New("the tray is for Linux, Windows and macOS; here answer with openvibe-link approvals")
 
 func runTray(*globals) error                              { return errTrayPlatform }
 func trayAutostart(bool, string, string, io.Writer) error { return errTrayPlatform }
