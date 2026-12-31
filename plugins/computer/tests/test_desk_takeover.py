@@ -140,6 +140,24 @@ class DeskTakeoverTest(unittest.TestCase):
         self.assertEqual(self.cmd("screen_stream", action="take", desk="../x")["fault_code"], "bad_value")
         self.assertEqual(self.open("desk-a")["op"], "ack")
 
+    def test_a_guide_on_a_desk_with_no_page_open_starts_no_browser(self):
+        # A guide outlines a field on a page the agent opened. On a desk with none it says "open a URL first" instead
+        # of starting a blank browser there for the person to look at (LinkDeskTakeoverTest: through its override too).
+        def guide():
+            return self.cmd("browser", action="guide", selector="#avatar", why="Choose your profile photo", desk="desk-a")
+        for _ in ("none yet", "after close"):
+            r = guide()
+            self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_ready"), r)
+            self.assertIn("open a URL first", r["message"])
+            self.assertEqual([b for b in self.made if b.alive()], [], "no browser was started on the desk for it")
+            self.assertEqual(self.open("desk-a")["op"], "ack")
+            drawn = []
+            self.made[-1].guide = lambda selector, why, expect=None, left=None: drawn.append(selector) or {
+                "state": "waiting", "say": None, "selector": selector}
+            self.assertEqual(guide()["op"], "ack")
+            self.assertEqual(drawn, ["#avatar"], "with a page open it is drawn there")
+            self.assertEqual(self.cmd("browser", action="close", desk="desk-a")["op"], "ack")
+
     def test_the_agents_steps_wait_while_the_person_has_the_desk(self):
         self.assertEqual(self.open("desk-a")["op"], "ack")
         a = self.made[0]

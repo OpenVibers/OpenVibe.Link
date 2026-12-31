@@ -580,6 +580,9 @@ the approval also shows what xdotool is given when it differs ("press cmd+enter 
 - **A guided takeover** (`guide`, plan item 24). When an agent hands its person one step on its browser, such as a
   photo to upload, `{ "action": "guide", "selector", "why", "expect"? }` outlines that one field on the page and shows
   `why` (one sentence, at most 160 characters) just above or below it.
+  - **Only on a page already open.** A guide never starts a browser: with none open (none yet, closed, ended on its
+    own), on this machine or on a desk, or only another task's (bound to other `origins`, or a desk's warm browser that
+    has had no command yet), it answers `not_ready` ("open a URL first") and nothing is started, closed or drawn.
   - **Never covers it.** The ring sits just outside the field, the words stay on the screen (at 390 px as at 1280 px,
     beside a field taller than the screen too), and neither takes a click. A file field the page hides behind its own
     button is outlined at that button: its label, or the one visible element that holds it and no other field. A field

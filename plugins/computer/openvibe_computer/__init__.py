@@ -266,6 +266,7 @@ RECEIPT_THRESHOLD = 24
 EXEC_FIELDS = ("argv", "cwd", "timeout_s", "stdin", "desk", "detach")
 EXEC_TIMEOUT_MAX = 600   # bot.command@1's timeout_s maximum; the owner's timeout_s caps it further
 INPUT_ACTIONS = frozenset({"move", "click", "double_click", "right_click", "scroll", "type", "key"})
+NO_PAGE_OPEN = "the agent has no page open in its browser for this task: open a URL first, then guide"
 BROWSER_READS = frozenset({"read", "screenshot", "close", "active_origin", "guide", "guide_check", "guide_end"})
 # page_check (plan §AD.25): opens a page like open does (so it is an act at level ask) and answers it as a phone and a
 # desktop draw it, dark and light, with measured faults and pictures.
@@ -2183,11 +2184,12 @@ class Computer(Plugin):
             if any(current.get(key) != previous_env.get(key) for key in ("TMPDIR", "XDG_RUNTIME_DIR")):
                 raise Fault("not_ready", "this desk was stopped or replaced")
 
-    def _desk_browser(self, desk, binary=None, env=None, origins=None, fence=None):
+    def _desk_browser(self, desk, binary=None, env=None, origins=None, fence=None, start=True):
         """The agent's browser on a desk, started on first use: shown on a whole desk's display, headless on a browser
         desk (its window the desk's size: its page is the desk's screen). Its own profile, downloads and temp folder.
         fence: an agent's step checks again here, after waiting for the desk, before it starts or replaces a browser
-        the person may have taken over meanwhile."""
+        the person may have taken over meanwhile. start=False (a guide): only the browser already open for this task;
+        none, a dead one or one for other origins is refused (not_ready), never started or replaced."""
         with self._desk_lifecycle_lock(desk), self.browser_mu:
             if fence is not None:
                 fence()
@@ -2206,6 +2208,8 @@ class Computer(Plugin):
             if b is not None and b.alive() and (origins is None or b.allowed_origins == tuple(origins)):
                 self._set_downloads(b, desk)
                 return b
+            if not start:
+                raise Fault("not_ready", NO_PAGE_OPEN)
             # A dead or differently scoped browser may still be held by an earlier action or capture.
             if b is not None:
                 self._close_desk_browser(desk)
@@ -4100,9 +4104,11 @@ class Computer(Plugin):
                 taken.append(True)
                 raise
 
-        def browser():
+        def browser(start=True):
+            """The agent's browser for this step. start=False (a guide): only one already open for this task, else
+            not_ready, checked under the same lock that starts one, so a close meanwhile never leaves a blank one."""
             if env:   # on a desk: its own browser (shown on a whole desk, headless on a browser desk)
-                return self._desk_browser(desk, binary, env, origins, fence=fence)
+                return self._desk_browser(desk, binary, env, origins, fence=fence, start=start)
             with self.browser_mu:
                 # It may have waited for this lock while the person took over: never replace or start their browser then.
                 try:
@@ -4111,6 +4117,9 @@ class Computer(Plugin):
                     raise Fault(e.code, e.message)
                 if getattr(self.browser, "retired", False):
                     raise Fault("not_ready", "close this browser again before reopening it")
+                if not start and (self.browser is None or not self.browser.alive() or (
+                        origins is not None and self.browser.allowed_origins != tuple(origins))):
+                    raise Fault("not_ready", NO_PAGE_OPEN)
                 if self.browser is not None and self.browser.alive() and origins is not None and self.browser.allowed_origins != tuple(origins):
                     self._close_browser()
                 if self.browser is None or not self.browser.alive():
@@ -4177,7 +4186,9 @@ class Computer(Plugin):
                         or (origins is not None and getattr(b, "allowed_origins", None) != tuple(origins))):
                     return labelled(guide_verdict(None, None) if action == "guide_check" else {"done": True, "was_shown": False}, b)
             else:
-                b = browser()
+                # A guide outlines a field on a page the agent already opened: with none open it never starts a blank
+                # browser for the person to look at (nor replaces another task's), it answers "open a URL first".
+                b = browser(start=action != "guide")
             sent = None
             try:
                 # One action at a time in each browser; two desks' browsers act in parallel. The fence runs once the
