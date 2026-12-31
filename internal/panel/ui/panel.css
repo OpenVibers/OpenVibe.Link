@@ -177,6 +177,10 @@ a.lk-btn.is-primary { color: var(--on-accent); }
 /* The first run: one question across the window, answers as cards you tick. */
 .lk-first { padding: 18px; border-radius: 20px; border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line)); background: radial-gradient(120% 140% at 0% 0%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 60%), var(--surface); }
 .lk-first h2 { margin: 0; font-size: 20px; font-weight: 850; letter-spacing: -.01em; text-transform: none; color: var(--text); }
+[data-lk-pair-words] { overflow-wrap: anywhere; }
+[data-lk-pair-words] p { margin: 0; }
+.lk-pair-links { display: flex; flex-wrap: wrap; gap: 0 16px; margin-bottom: 12px; }
+.lk-pair-links a { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
 .lk-first-lede { margin: 4px 0 14px; color: var(--text-2); }
 .lk-uses { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; margin: 0; }
 @media (max-width: 900px) { .lk-uses { grid-template-columns: minmax(0, 1fr); } }

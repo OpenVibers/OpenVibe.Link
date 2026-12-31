@@ -32,7 +32,7 @@ function windowUnderTest(network) {
     const root = new El('main');
     root.querySelector = (sel) => { if (!found.has(sel)) found.set(sel, new El('x')); return found.get(sel); };
     const docListeners = {};
-    const loads = [];
+    const loads = [], notices = [];
     const sandbox = {
         document: {
             querySelector: (sel) => (sel === '.lk' ? root : null),
@@ -47,6 +47,7 @@ function windowUnderTest(network) {
         setInterval: () => 0,
         setTimeout: () => 0,
         fetch: (url) => {
+            if (url === '/panel/api/pairing-words') return new Promise(resolve => notices.push(body => resolve({ ok: true, json: async () => body })));
             if (url === '/panel/api/network' && network) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(network) });
             if (url !== '/panel/api/state') return new Promise(() => {});
             return new Promise((resolve, reject) => loads.push({
@@ -59,7 +60,8 @@ function windowUnderTest(network) {
     vm.runInNewContext(source, sandbox, { filename: 'panel.js' });
     const roles = () => found.get('[data-lk-roles]').children.map((li) => ({ state: li.getAttribute('data-state'), on: li.className === 'is-on', text: li.textContent }));
     return {
-        loads,
+        loads, notices,
+        words: () => root.querySelector('[data-lk-pair-words]'),
         roles,
         voice: () => root.querySelector("[data-lk-voice]").textContent,
         rolesHidden: () => found.get('[data-lk-sec="roles"]').hidden,
@@ -182,4 +184,23 @@ test('voice status shows the local call word, replaces it on stop, and forgets i
     w.loads[4].answer({ machine: {} }); // Older daemon supplies no voice state.
     await settle();
     assert.equal(w.voice(), 'Voice: unavailable');
+});
+
+test('first run shows the current public pairing line and links, not a late answer', async () => {
+    const w = windowUnderTest();
+    const state = id => ({ first_run: true, machine: { id } });
+    w.loads[0].answer(state('one')); await settle();
+    assert.equal(w.notices.length, 1);
+    w.refresh(); w.loads[1].answer(state('two')); await settle();
+    const href = 'https://openvibe.link/#browsing';
+    w.notices[1]({ text: 'Use <this> connection.', links: [{ text: 'connection', href }] });
+    await settle();
+    w.notices[0]({ text: 'Old machine' }); await settle();
+    assert.equal(w.words().children[0].textContent, 'Use <this> connection.');
+    assert.equal(w.words().children[1].children[0].href, href);
+    assert.equal(w.words().children[1].children[0].textContent, 'connection');
+    w.refresh(); w.loads[2].answer(state('two')); await settle();
+    assert.equal(w.notices.length, 2, 'ordinary panel polling does not refetch the notice');
+    w.refresh(); w.loads[3].answer({ first_run: false }); await settle();
+    assert.equal(w.words().textContent, '');
 });
