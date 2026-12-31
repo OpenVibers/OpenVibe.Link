@@ -6,7 +6,8 @@ credentials stay in the Node's proxy process and never enter Chrome's arguments 
 import threading
 import time
 
-from openvibe_computer import Computer
+from openvibe_computer import NO_PAGE_OPEN, Computer
+from openvibe_plugin import Fault
 
 LATE = "--link-egress-late"   # desk-sandbox: a warm browser whose bridge reaches nothing until a lease binds its plan
 BIND_S = 15.0                 # the most a lease waits for its plan to be bound (the Network's reply takes up to 10 s)
@@ -25,9 +26,13 @@ class LinkComputer(Computer):
     # given": Computer's Go and Back on ov-node-01 did nothing). fence (plan item 22) is the browser command's check that
     # the person has not taken the desk over; without it here every browser command on a desk answered "unexpected
     # keyword argument 'fence'".
-    def _desk_browser(self, desk, binary=None, env=None, origins=None, fence=None):
-        browser = super()._desk_browser(desk, binary=binary, env=env, origins=origins, fence=fence)
+    # start=False (a guide): only a browser the agent already opened a page in; a warm one still waiting for its plan
+    # has had no command yet, so it has no page: refused (not_ready), never bound or started cold for a guide.
+    def _desk_browser(self, desk, binary=None, env=None, origins=None, fence=None, start=True):
+        browser = super()._desk_browser(desk, binary=binary, env=env, origins=origins, fence=fence, start=start)
         if getattr(browser, "egress_late", False):
+            if not start:
+                raise Fault("not_ready", NO_PAGE_OPEN)
             return self._bind_warm(desk, browser, binary, env, origins, fence)
         if self._shared() and is_cloud_desk(desk):
             if browser.sandbox and "--link-egress-desk" not in browser.sandbox:
