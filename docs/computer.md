@@ -778,6 +778,25 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   size the number was answered at before it may have shown another picture: input aimed at that size is refused with
   `expired`, and input without `width` and `height` must give them. A copilot step acts where its outline was
   accepted. Without `seq`, input works as before.
+- **Does the desk work? The acceptance check** (plan item 170, a test fixture only: nothing in the plugin changes).
+  `openvibe-link desk check` says which desks this machine can offer. It does not say that a desk shows a page you
+  can use. `plugins/computer/tests/desk_acceptance.py` checks that. It starts a browser desk through the plugin's
+  own commands and opens a page of its own. Then it writes one `link.desk-page-acceptance@1` record with five checks:
+
+  | check | passed when |
+  |---|---|
+  | `opened` | the page opened on the desk: its address, and its words with this run's random word |
+  | `painted` | the picture has a `frame`, is not `blank`, and shows the page's green band where the page draws it |
+  | `read` | the page's fenced words hold this run's word |
+  | `click` | a click aimed at the button in the picture (its `seq`, `width`, `height`) pressed it exactly once, and the next picture is newer |
+  | `type` | a click on the field and the typed words reach it exactly, and the next picture is newer |
+
+  Each check is `passed`, `failed` (the machine answered, and it was wrong or refused) or `unknown` (no answer, or a
+  picture with no `frame`). The record passes only when all five pass. A size alone is never `painted`. A page that
+  did not open runs no read, click or typing. The desk is always stopped at the end, and a stop that returns home proves
+  nothing. The 12-13 results are the failing cases: a white canvas with a size, no page opened. Run it where a
+  Chromium-family browser and Pillow are installed: `python3 plugins/computer/tests/desk_acceptance.py`. CI runs it in
+  `test_desk_acceptance.py`.
 - **Several desks at once** (Link v0.19.0, the Desks plan's step D1). Every `desk` command and every `screen`,
   `screen_stream`, `input` and `browser` command may name a desk: `"desk": "desk-<name>"` (lower-case letters, digits
   and dashes, up to 24 after `desk-`; `private` is the first desk, as before). Each desk is a separate computer for
