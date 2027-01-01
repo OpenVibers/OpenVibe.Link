@@ -327,7 +327,8 @@ func restreamStart(paths config.Paths, server string, threads int, stdout, stder
 			tok, err := ts.Token(ctx)
 			return tok.Reveal(), err
 		},
-		Sender: restream.Options{FFmpeg: ff, Encoder: encoder, Threads: threads, AllowPrivate: set.AllowPrivate},
+		Sender: restream.Options{FFmpeg: ff, Encoder: encoder, Threads: threads,
+			AllowPrivateNow: func() bool { return restream.LoadSettings(paths.StateDir).AllowPrivate }},
 		Status: report})
 }
 
@@ -357,7 +358,7 @@ func restreamReporter(stateDir, server string, set restream.Settings, stdout io.
 		on := 0
 		snap.Places = []restream.State{}
 		for _, o := range outs {
-			snap.Places = append(snap.Places, restream.State{Place: o.Name, State: o.State, Attempts: o.Attempts, LastError: o.LastError, Kbps: o.Kbps})
+			snap.Places = append(snap.Places, restream.State{Place: o.Name, State: o.State, Attempts: o.Attempts, LastError: o.LastError, Waits: o.Waits, Kbps: o.Kbps})
 			if o.State != "failed" && o.State != "refused" && o.State != "stopped" {
 				on++
 			}
@@ -405,6 +406,9 @@ func restreamStatus(paths config.Paths, asJSON bool, stdout io.Writer) error {
 		}
 		if o.LastError != "" {
 			line += ": " + o.LastError
+		}
+		if o.State == "waiting" && o.Waits != "" {
+			line += ": " + o.Waits
 		}
 		fmt.Fprintln(stdout, line)
 	}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"os/exec"
 	"strings"
 	"sync"
@@ -39,14 +40,17 @@ var DefaultBackoff = Backoff{Base: 5 * time.Second, Max: 2 * time.Minute, RapidC
 type Options struct {
 	FFmpeg       string
 	AllowPrivate bool // only from Link's own panel on this machine
-	Backoff      Backoff
-	Resolve      func(context.Context, string) ([]net.IPAddr, error)
-	Dial         func(context.Context, string, string) (net.Conn, error)
-	Encoder      string         // "vaapi" when `desk check` reports it, else libx264 (encode.go)
-	Threads      int            // libx264's threads for each extra encode; 0 is 2, as OpenRestream's
-	Budget       *egress.Budget // the Link's one Budget (egress.Serve's): what goes out is counted there, day and month
-	spawned      func([]string) // tests
-	tick         time.Duration  // tests; 1 s
+	// AllowPrivateNow is the panel's switch as it stands: asked for each place, and every second while one inside a
+	// network is sent to, so turning it off ends that place at once.
+	AllowPrivateNow func() bool
+	Backoff         Backoff
+	Resolve         func(context.Context, string) ([]net.IPAddr, error)
+	Dial            func(context.Context, string, string) (net.Conn, error)
+	Encoder         string         // "vaapi" when `desk check` reports it, else libx264 (encode.go)
+	Threads         int            // libx264's threads for each extra encode; 0 is 2, as OpenRestream's
+	Budget          *egress.Budget // the Link's one Budget (egress.Serve's): what goes out is counted there, day and month
+	spawned         func([]string) // tests
+	tick            time.Duration  // tests; 1 s
 }
 
 // State is what the person sees for one place.
@@ -173,6 +177,25 @@ func (s *Sender) place(ctx context.Context, i int, p Place, f *feeds) {
 			st.State, st.LastError = map[bool]string{true: "refused", false: "failed"}[err == errRefused], err.Error()
 		})
 		return
+	}
+	if a, err := netip.ParseAddrPort(t.addr); err == nil && !egress.Public(a.Addr()) {
+		var end context.CancelFunc
+		var off atomic.Bool
+		ctx, end = context.WithCancel(ctx)
+		defer func() {
+			end()
+			if off.Load() {
+				s.set(i, func(st *State) { st.State, st.LastError = "refused", errRefused.Error() })
+			}
+		}()
+		go func() {
+			for sleep(ctx, time.Second) {
+				if !s.private() {
+					off.Store(true)
+					end()
+				}
+			}
+		}()
 	}
 	feed, release := f.take(p.Need)
 	defer release()

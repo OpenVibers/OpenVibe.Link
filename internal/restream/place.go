@@ -78,6 +78,11 @@ func (s *Sender) check(ctx context.Context, p Place) (target, error) {
 		tcURL: scheme + "://" + net.JoinHostPort(host, port) + "/" + app}, nil
 }
 
+// private: may this machine send to addresses inside a network? Only its own panel says so.
+func (s *Sender) private() bool {
+	return s.opt.AllowPrivate || (s.opt.AllowPrivateNow != nil && s.opt.AllowPrivateNow())
+}
+
 // resolve looks a host up once; every address it has must be public unless this machine's panel allowed the others.
 // The place is then dialled at the first, never looked up again.
 func (s *Sender) resolve(ctx context.Context, host string) (netip.Addr, error) {
@@ -96,7 +101,7 @@ func (s *Sender) resolve(ctx context.Context, host string) (netip.Addr, error) {
 		}
 	}
 	for _, ip := range ips {
-		if !s.opt.AllowPrivate && !egress.Public(ip) {
+		if !egress.Public(ip) && !s.private() {
 			return netip.Addr{}, errRefused
 		}
 	}

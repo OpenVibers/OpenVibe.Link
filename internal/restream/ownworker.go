@@ -27,7 +27,7 @@ type OwnOptions struct {
 	Version string
 	Sender  Options
 	HTTP    *http.Client
-	// Status gets every output's state after each heartbeat, for `restream status`, and the sender for the panel's
+	// Status gets every output's state after each heartbeat and every five seconds, for `restream status`, and the sender for the panel's
 	// snapshot. It never holds a key.
 	Status func([]OutputState, *Sender)
 	// feedFor is for tests only: a feed of their own for a session while OpenRestream's heartbeat names none.
@@ -42,6 +42,7 @@ type OutputState struct {
 	State     string  `json:"state"`
 	Attempts  int     `json:"attempts"`
 	LastError string  `json:"last_error,omitempty"`
+	Waits     string  `json:"waits,omitempty"` // why it waits (a limit), in plain words
 	Frame     int64   `json:"frame"`
 	FPS       float64 `json:"fps"`
 	OutMS     int64   `json:"out_ms"`
@@ -135,6 +136,8 @@ func RunOwn(ctx context.Context, opt OwnOptions) error {
 	}()
 	tick := time.NewTicker(w.heartbeat)
 	defer tick.Stop()
+	show := time.NewTicker(showEvery) // the panel takes a snapshot older than 15 s for a restream that ended
+	defer show.Stop()
 	for {
 		var err error
 		if w.id == "" {
@@ -151,13 +154,23 @@ func RunOwn(ctx context.Context, opt OwnOptions) error {
 		if err != nil && ctx.Err() == nil {
 			return err
 		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-tick.C:
+		for waiting := true; waiting; {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-tick.C:
+				waiting = false
+			case <-show.C:
+				if opt.Status != nil && w.id != "" {
+					opt.Status(w.states(), w.s)
+				}
+			}
 		}
 	}
 }
+
+// showEvery is how often the panel's snapshot is written whatever OpenRestream's heartbeat is (up to a minute).
+var showEvery = 5 * time.Second
 
 func loopback(host string) bool {
 	ip := net.ParseIP(host)
@@ -471,7 +484,7 @@ func (w *ownWorker) states() []OutputState {
 	for id, h := range w.outs {
 		st := all[h.idx]
 		out = append(out, OutputState{OutputID: id, Epoch: h.epoch, Name: h.name, State: st.State, Attempts: st.Attempts,
-			LastError: st.LastError, Frame: st.Frame, FPS: st.FPS, OutMS: st.OutMS, Kbps: st.Kbps})
+			LastError: st.LastError, Waits: st.Waits, Frame: st.Frame, FPS: st.FPS, OutMS: st.OutMS, Kbps: st.Kbps})
 	}
 	w.mu.Unlock()
 	for _, p := range w.problems {

@@ -96,7 +96,7 @@ func TestTheInstallCommandIsTheSameInLinkAndInstallSh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := string(script)
+	body := strings.ReplaceAll(string(script), "\r\n", "\n") // a Windows checkout
 	i := strings.Index(body, "\nffmpeg_hint() {")
 	j := strings.Index(body[i+1:], "\n}\n")
 	if i < 0 || j < 0 {
