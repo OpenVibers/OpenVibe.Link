@@ -2,7 +2,9 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OpenVibers/OpenVibe.Link/internal/config"
+	"github.com/OpenVibers/OpenVibe.Link/internal/panel"
 	"github.com/OpenVibers/OpenVibe.Link/internal/restream"
 )
 
@@ -70,5 +74,48 @@ func TestUploadTestKeepsItsResultAndWaitsForSendingToStop(t *testing.T) {
 	}
 	if s := restream.LoadSettings(dir); !s.AllowPrivate || s.Upload == nil || s.Upload.Kbps != u.Kbps {
 		t.Fatalf("kept: %+v", s)
+	}
+}
+
+// A stop latched while the upload test runs ends it at once, like a file send, and keeps no result: the test is not
+// left uploading for the rest of its 8 s after Pause or `openvibe-link stop`.
+func TestAStopDuringTheUploadTestEndsItAndKeepsNothing(t *testing.T) {
+	dir := t.TempDir()
+	n, err := New(Options{Config: &config.Config{}, Paths: config.HomePaths(dir), Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		CodesAgents: func() []panel.CodesAgent { return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stopped atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		buf := make([]byte, 64<<10)
+		for {
+			if _, err := io.ReadFull(r.Body, buf); err != nil {
+				break
+			}
+			if !stopped.Swap(true) {
+				if _, err := n.latch.SetLocal(); err != nil { // what Pause and `openvibe-link stop` latch
+					t.Error(err)
+				}
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	start := time.Now()
+	u, err := n.watchedUploadTest(context.Background(), srv.URL, srv.Client())
+	if !errors.Is(err, errPausedDuringTest) || u.Kbps != 0 || !stopped.Load() {
+		t.Fatalf("a stop during the test: %+v %v", u, err)
+	}
+	if took := time.Since(start); took > restream.UploadTestFor/2 {
+		t.Fatalf("the test went on for %s after the stop", took)
+	}
+	if s := restream.LoadSettings(n.opt.Paths.StateDir); s.Upload != nil {
+		t.Fatalf("a stopped test was kept: %+v", s.Upload)
+	}
+	// Paused already: refused before a byte goes out.
+	stopped.Store(false)
+	if _, err := n.watchedUploadTest(context.Background(), srv.URL, srv.Client()); err == nil || err.Error() != "Link is paused: resume it first" || stopped.Load() {
+		t.Fatalf("while paused: %v", err)
 	}
 }

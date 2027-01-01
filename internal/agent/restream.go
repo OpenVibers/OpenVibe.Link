@@ -9,6 +9,7 @@ import (
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/panel"
 	"github.com/OpenVibers/OpenVibe.Link/internal/restream"
+	"github.com/OpenVibers/OpenVibe.Link/internal/safety"
 )
 
 // One upload test at a time on this machine, and one writer of restream.json.
@@ -49,10 +50,48 @@ func restreamPanel(dir string, ff restream.FFmpeg, now time.Time) *panel.Restrea
 
 // restreamUploadTest is the panel's "Test my upload" button. Nothing else calls it.
 func (n *Agent) restreamUploadTest(ctx context.Context) (restream.Upload, error) {
-	if n.Status().Latch.Stopped() {
+	return n.watchedUploadTest(ctx, restream.DefaultUploadTest, nil)
+}
+
+// errPausedDuringTest: a stop latched while the test ran. Like a file send, the test ends at once (onLatch) and keeps
+// nothing.
+var errPausedDuringTest = errors.New("Link was paused: the upload test stopped and nothing was kept")
+
+func (n *Agent) watchedUploadTest(ctx context.Context, url string, client *http.Client) (restream.Upload, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	n.mu.Lock()
+	if n.restreamTests == nil {
+		n.restreamTests = map[*context.CancelCauseFunc]bool{}
+	}
+	n.restreamTests[&cancel] = true
+	n.mu.Unlock()
+	defer func() {
+		n.mu.Lock()
+		delete(n.restreamTests, &cancel)
+		n.mu.Unlock()
+	}()
+	// Checked after the test is watched: a stop latched in between is seen here or ends it through onLatch.
+	if n.latch.State().Stopped() {
 		return restream.Upload{}, errors.New("Link is paused: resume it first")
 	}
-	return uploadTest(ctx, n.opt.Paths.StateDir, restream.DefaultUploadTest, nil)
+	u, err := uploadTest(ctx, n.opt.Paths.StateDir, url, client)
+	if errors.Is(context.Cause(ctx), errPausedDuringTest) {
+		return restream.Upload{}, errPausedDuringTest
+	}
+	return u, err
+}
+
+// endRestreamTests ends every upload test in flight when st is a stop (the latch's own callback).
+func (n *Agent) endRestreamTests(st safety.LatchState) {
+	if !st.Stopped() {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for c := range n.restreamTests {
+		(*c)(errPausedDuringTest)
+	}
 }
 
 func uploadTest(ctx context.Context, dir, url string, client *http.Client) (restream.Upload, error) {
@@ -65,6 +104,10 @@ func uploadTest(ctx context.Context, dir, url string, client *http.Client) (rest
 	}
 	u, err := restream.MeasureUpload(ctx, client, url, restream.UploadTestFor)
 	if err != nil {
+		return restream.Upload{}, err
+	}
+	// Ended while its answer came (a stop, the window gone): the result is not kept.
+	if err := ctx.Err(); err != nil {
 		return restream.Upload{}, err
 	}
 	return u, changeRestream(dir, func(s *restream.Settings) { s.Upload = &u })

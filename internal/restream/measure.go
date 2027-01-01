@@ -60,7 +60,12 @@ func MeasureUpload(ctx context.Context, client *http.Client, url string, d time.
 	if resp.StatusCode/100 != 2 {
 		return Upload{}, errors.New("OpenVibe did not take the upload test (HTTP " + strconv.Itoa(resp.StatusCode) + ")")
 	}
-	n, took := body.result()
+	n, took, done := body.result()
+	if !done {
+		// The answer came before the test had sent its bytes (a proxy, a login page, a server that reads nothing): what
+		// went into the buffers did not arrive, so it measures nothing and nothing is kept.
+		return Upload{}, errors.New("OpenVibe answered before the upload test was done: nothing was measured")
+	}
 	if n == 0 || took <= 0 {
 		return Upload{}, errors.New("the upload test sent nothing")
 	}
@@ -75,6 +80,7 @@ type timedBody struct {
 	mu    sync.Mutex
 	start time.Time
 	n     int64
+	done  bool // the body ended (d passed or max sent) before the answer
 }
 
 func (b *timedBody) Read(p []byte) (int, error) {
@@ -84,6 +90,7 @@ func (b *timedBody) Read(p []byte) (int, error) {
 		b.start = time.Now()
 	}
 	if b.n >= b.max || time.Since(b.start) >= b.d {
+		b.done = true
 		return 0, io.EOF
 	}
 	k := copy(p, b.block[b.n%int64(len(b.block)):])
@@ -92,13 +99,13 @@ func (b *timedBody) Read(p []byte) (int, error) {
 	return k, nil
 }
 
-func (b *timedBody) result() (int64, time.Duration) {
+func (b *timedBody) result() (int64, time.Duration, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.start.IsZero() {
-		return 0, 0
+		return 0, 0, b.done
 	}
-	return b.n, time.Since(b.start)
+	return b.n, time.Since(b.start), b.done
 }
 
 // Fits is about how many places an upload carries at a quality, keeping a fifth of it for everything else.

@@ -64,8 +64,9 @@ It would still never learn the key. Someone who can do that on your machine can 
 nothing in Link starts it by itself. It sends random bytes to `POST https://openre.stream/api/v1/own-workers/upload-test`
 for 8 s (never more than 64 MB), with no credential, and counts them against the time until the answer. Bytes
 still in a buffer when the 8 s end count only once they arrived. The panel refuses it while Link is paused, while a
-restream sends (it would take the places' upload), or while another test runs. OpenRestream answers that route
-with `204` once it has read the body, and keeps nothing.
+restream sends (it would take the places' upload), or while another test runs; a pause during the test ends it at
+once and keeps nothing. OpenRestream answers that route with `204` once it has read the body, and keeps nothing. An
+answer that comes before the test has sent its bytes (a proxy, a sign-in page) measured nothing and is not kept.
 
 **About N places** (`restream.Fits`) keeps a fifth of the upload free for everything else, at "your quality": what
 one live place carries now, or 6 Mbit/s (1080p at 30 frames) before a stream says its own. `restream.Warning` is

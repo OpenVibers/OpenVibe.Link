@@ -173,6 +173,8 @@ type Agent struct {
 	inputEnded time.Time
 	// fileSendStops ends each fs send upload in flight the moment a stop is latched (onLatch), not on a later poll.
 	fileSendStops map[*fileSendStop]bool
+	// restreamTests ends the panel's upload test in flight the moment a stop is latched (onLatch).
+	restreamTests map[*context.CancelCauseFunc]bool
 	// headlightAt: the last accepted headlight instants on this machine (at most HeadlightPerSecond), for the shared
 	// 2 requests/second budget. It is one budget for Bot's commands and the owner's local controls.
 	headlightAt []mono.Instant
@@ -1467,6 +1469,7 @@ func (n *Agent) onLatch(st safety.LatchState) {
 	}
 	n.applyPluginLatch(st, true)
 	n.endFileSends(st)
+	n.endRestreamTests(st)
 	n.tellVoice(nil) // a stop closes the voice plugins' microphone; a resume reopens it only while the owner's switch is on
 
 	n.sendEstopState()

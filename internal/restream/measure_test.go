@@ -57,6 +57,23 @@ func TestTheUploadTestMeasuresWhatArrived(t *testing.T) {
 	}
 }
 
+// A server that answers 2xx before it took the bytes (a proxy, a login page, a route that reads nothing) measured
+// nothing: what sat in the buffers never arrived. It must not be kept as an upload of many Gbit/s.
+func TestAnAnswerBeforeTheBytesArrivedMeasuresNothing(t *testing.T) {
+	for name, read := range map[string]int64{"reads nothing": 0, "reads 256 KB": 256 << 10} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.CopyN(io.Discard, r.Body, read)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<html>welcome</html>"))
+		}))
+		u, err := MeasureUpload(context.Background(), srv.Client(), srv.URL, time.Second)
+		srv.Close()
+		if err == nil || err.Error() != "OpenVibe answered before the upload test was done: nothing was measured" || u.Kbps != 0 {
+			t.Fatalf("%s: kept %d kbit/s, err %v", name, u.Kbps, err)
+		}
+	}
+}
+
 func TestAboutNPlacesAndTheWarningBeforeStart(t *testing.T) {
 	if n := Fits(20000, 6000); n != 2 {
 		t.Fatalf("20 Mbit/s at 6 Mbit/s keeps a fifth free: %d", n)
