@@ -48,7 +48,7 @@ type Options struct {
 	Dial            func(context.Context, string, string) (net.Conn, error)
 	Encoder         string         // "vaapi" when `desk check` reports it, else libx264 (encode.go)
 	Threads         int            // libx264's threads for each extra encode; 0 is 2, as OpenRestream's
-	Budget          *egress.Budget // the Link's one Budget (egress.Serve's): what goes out is counted there, day and month
+	Budget          *egress.Budget // egress.NewBudget of the Link's usage file, the one egress.Serve counts in: day and month
 	spawned         func([]string) // tests
 	tick            time.Duration  // tests; 1 s
 }

@@ -40,6 +40,20 @@ func TestDeskSandboxCommand(t *testing.T) {
 	}
 }
 
+// --link-egress-app is a lent cloud desktop's: without the cloud desk it names nothing to bridge, and a warm browser
+// has no apps, so both are refused with the usage before anything starts.
+func TestDeskSandboxLinkEgressAppNeedsItsDesk(t *testing.T) {
+	for _, args := range [][]string{
+		{"desk-sandbox", "--link-egress-app", "browser", "--", "/bin/true"},
+		{"desk-sandbox", "--link-egress-late", "--link-egress-app", "browser", "--", "/bin/true"},
+	} {
+		var out, errb bytes.Buffer
+		if code := run(args, &out, &errb); code != 2 || !strings.Contains(errb.String(), "--link-egress-app NAME") {
+			t.Fatalf("%q: code %d, stderr %q", args, code, errb.String())
+		}
+	}
+}
+
 // A warm browser's desk-sandbox binds the one cloud desk named on its stdin, and nothing else: a name that is not a
 // cloud desk, no name, a plan the Network does not give or a bridge already bound answer "refused" and end the desk.
 func TestBindLateDeskBindsOneCloudDeskOrEndsIt(t *testing.T) {

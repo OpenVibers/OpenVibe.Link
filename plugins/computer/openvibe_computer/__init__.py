@@ -322,6 +322,13 @@ SANDBOX_CHROME_ARGS = ("--no-sandbox", "--no-zygote", "--disable-dev-shm-usage",
 SANDBOX_HOME = "/tmp/desk"
 SANDBOX_PROFILE = SANDBOX_HOME + "/profile"
 SANDBOX_DOWNLOADS = "/tmp/desk/downloads"
+
+
+def is_cloud_desk(name):
+    """A cloud desk assigned by Run (internal/egress IsCloudDesk): its egress goes through the Network's plan."""
+    return isinstance(name, str) and name.startswith("desk-s") and len(name) == 22
+
+
 SANDBOX_ENV = ("HOME=/tmp/desk", "TMPDIR=/tmp/desk", "PATH=/usr/bin:/bin", "LANG=C.UTF-8", "DBUS_SESSION_BUS_ADDRESS=disabled:")
 # What a shared desk host's own commands may be: its browser desks and what acts on them, never the machine itself.
 # No screen_stream: the live view goes to the machine owner's one stream, which is the host's operator's, not the
@@ -1060,6 +1067,11 @@ class Computer(Plugin):
             if "desktop" in kinds:
                 desk["window_manager"] = self.sandbox_desktop_factory().window_manager()
                 desk["desktop_limits"] = dict(self.desktop_limits)
+                if self.desk_egress == "public":
+                    # A cloud desktop starts with its plan's bridge alone (_desktop_sandbox_argv): every program in its
+                    # sandbox reaches that bridge and nothing else. Bot lends a desktop on a machine kept for its owner
+                    # only with this (Bot #973); under desk_egress none a desktop reaches nothing, and says nothing here.
+                    desk["desktop_egress"] = "plan"
             # What this OS allows, for the lent desks only: each is isolated, and nothing of the machine is offered.
             return {"desk": desk, "platform": support.describe_lent(self.platform, kinds, self.allow_input)}
         caps = {"files": {"level": self.level, "roots": self.roots, "max_read_bytes": self.max_read}}
@@ -1802,8 +1814,10 @@ class Computer(Plugin):
 
     # ---- a desktop lent to other people (Node v0.65) -----------------------------------------------------------
     def _new_sandbox_desktop(self):
-        return SandboxDesktop(sandbox_argv=self._desktop_sandbox_argv, apps=self._desktop_apps, which=self.which, popen=self.popen,
-                              native=self._native_display())
+        # Desks names the desktop (its desk) before it starts: a cloud desk's goes out through its plan's bridge.
+        d = SandboxDesktop(sandbox_argv=lambda: self._desktop_sandbox_argv(d.desk), apps=self._desktop_apps, which=self.which,
+                           popen=self.popen, native=self._native_display())
+        return d
 
     def _native_display(self):
         """The native desktop helper, where the sandbox sees it (under /usr, /bin or /opt): ov-desk, the Rust helper
@@ -1879,9 +1893,11 @@ class Computer(Plugin):
             if os.path.exists(out):
                 os.unlink(out)
 
-    def _desktop_sandbox_argv(self):
+    def _desktop_sandbox_argv(self, desk=None):
         """The `openvibe-link desk-sandbox … --` a lent desktop runs under: the desktop's own limits, the browser's install
-        directory and the fonts' configuration read-only, the public internet only (desk_egress)."""
+        directory and the fonts' configuration read-only, the public internet only (desk_egress). A cloud desk (Run's
+        desk-s…) gets no --egress public: its plan's bridge (--link-egress-desk) is all its programs reach, and its
+        browser app is told of it (--link-egress-app browser), as a cloud browser desk's browser is."""
         node = self.env.get("OPENVIBE_LINK_EXE") or self.which("openvibe-link")
         if not node:
             raise Fault("unsupported", "openvibe-link was not found to sandbox the desktop (the Node sets OPENVIBE_LINK_EXE)")
@@ -1897,7 +1913,9 @@ class Computer(Plugin):
         lim = self.desktop_limits
         argv = [node, "desk-sandbox", "--memory-mb", str(lim["memory_mb"]), "--cpu-millis", str(lim["cpu_millis"]),
                 "--disk-mb", str(lim["disk_mb"]), "--pids", str(lim["pids"]), "--ptys"]   # its terminal needs ptys of its own
-        if self.desk_egress == "public":
+        if self.desk_egress == "public" and self._shared() and is_cloud_desk(desk):
+            argv += ["--link-egress-desk", desk, "--link-egress-app", "browser"]
+        elif self.desk_egress == "public":
             argv += ["--egress", "public"]
         for b in binds:
             argv += ["--bind", b]
