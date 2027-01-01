@@ -30,7 +30,10 @@ type OwnOptions struct {
 	Encoders []string
 	// Here is the places whose keys are kept only on this machine and that are on, read again at every report, so a
 	// place turned off here stops within one report.
-	Here   func() []Place
+	Here func() []Place
+	// Lends is this machine's yes to carry others' places (lend.go), read again at every report: a lend ended in the
+	// panel stops that person's places within one report.
+	Lends  func() []Lend
 	Sender Options
 	HTTP   *http.Client
 	// Status gets every output's state after each report, for `restream status`. It never holds a key.
@@ -42,6 +45,7 @@ type OutputState struct {
 	OutputID  string  `json:"output_id"`
 	Epoch     int64   `json:"epoch"`
 	Name      string  `json:"name,omitempty"`
+	For       string  `json:"for,omitempty"` // the one who borrows this machine, for a place of theirs
 	State     string  `json:"state"`
 	Attempts  int     `json:"attempts"`
 	LastError string  `json:"last_error,omitempty"`
@@ -60,6 +64,7 @@ type output struct {
 	Need     string `json:"need"`
 	Sealed   string `json:"sealed"`
 	KeysHere bool   `json:"keys_here"`
+	For      string `json:"for"` // "" is this machine's own person; else the one it is lent to
 }
 
 // running is one output on this machine, at one epoch.
@@ -68,6 +73,7 @@ type running struct {
 	name     string
 	idx      int
 	keysHere bool
+	who      string
 	cancel   context.CancelFunc
 }
 
@@ -86,6 +92,8 @@ type ownWorker struct {
 	outs          map[string]*running
 	stale         map[string]int64 // output → the epoch a 409 took from this machine: never started again
 	problems      map[string]OutputState
+	used          map[string]float64 // output → the kbit/s it sent when it last ran here (a lend's upload)
+	known         []output           // the last outputs answer, so a lend still ends when OpenVibe does not answer
 	lastOK        time.Time
 }
 
@@ -103,8 +111,11 @@ func RunOwn(ctx context.Context, opt OwnOptions) error {
 	if opt.Here == nil {
 		opt.Here = func() []Place { return nil }
 	}
+	if opt.Lends == nil {
+		opt.Lends = func() []Lend { return nil }
+	}
 	w := &ownWorker{opt: opt, base: base, s: New(opt.Sender), outs: map[string]*running{},
-		stale: map[string]int64{}, problems: map[string]OutputState{}}
+		stale: map[string]int64{}, problems: map[string]OutputState{}, used: map[string]float64{}}
 	key, err := ecdh.P256().GenerateKey(rand.Reader)
 	if err != nil {
 		return err
@@ -149,7 +160,7 @@ func (w *ownWorker) register(ctx context.Context) error {
 		ReportMS   int64  `json:"report_ms"`
 	}
 	code, err := w.call(ctx, http.MethodPost, "/api/v1/own-workers/register", map[string]any{"machine": w.opt.Machine,
-		"version": w.opt.Version, "run_key": pub, "here": here,
+		"version": w.opt.Version, "run_key": pub, "here": here, "lends": w.lendsSaid(),
 		"can": map[string]any{"upload_kbps": 0, "encoders": w.opt.Encoders}}, &out)
 	if err != nil {
 		return err
@@ -182,16 +193,21 @@ func (w *ownWorker) once(ctx context.Context) error {
 	path := "/api/v1/own-workers/" + w.id
 	code, err := w.call(ctx, http.MethodGet, path+"/outputs?generation="+strconv.FormatInt(w.generation, 10), nil, &list)
 	if err == nil && code == http.StatusOK {
-		w.reconcile(ctx, list.Feed, list.Outputs)
+		w.known = list.Outputs
+		no := w.lent(list.Outputs)
+		w.giveBack(ctx, no)
+		w.reconcile(ctx, list.Feed, list.Outputs, no)
 	} else if err == nil && gone(code) {
 		return fmt.Errorf("OpenVibe ended this machine's restream run (HTTP %d)", code)
+	} else {
+		w.giveBack(ctx, w.lent(w.known))
 	}
 	w.turnedOffHere(ctx)
 	states := w.states()
 	var stale struct {
 		Stale []string `json:"stale"`
 	}
-	code, err = w.call(ctx, http.MethodPost, path+"/progress", map[string]any{"generation": w.generation, "outputs": states}, &stale)
+	code, err = w.call(ctx, http.MethodPost, path+"/progress", map[string]any{"generation": w.generation, "outputs": states, "lends": w.lendsSaid()}, &stale)
 	switch {
 	case err != nil:
 	case code == http.StatusConflict:
@@ -223,7 +239,7 @@ func gone(code int) bool {
 }
 
 // reconcile starts what OpenVibe wants running here and stops what it no longer wants.
-func (w *ownWorker) reconcile(ctx context.Context, feed *string, outs []output) {
+func (w *ownWorker) reconcile(ctx context.Context, feed *string, outs []output, no map[string]OutputState) {
 	f := ""
 	if feed != nil {
 		f = *feed
@@ -247,6 +263,10 @@ func (w *ownWorker) reconcile(ctx context.Context, feed *string, outs []output) 
 	want := map[string]output{}
 	for _, o := range outs {
 		if o.Desired == "run" && o.OutputID != "" && w.stale[o.OutputID] != o.Epoch {
+			if n, ok := no[o.OutputID]; ok {
+				w.problems[o.OutputID] = n
+				continue
+			}
 			want[o.OutputID] = o
 		}
 	}
@@ -262,7 +282,7 @@ func (w *ownWorker) reconcile(ctx context.Context, feed *string, outs []output) 
 		w.stop(id)
 	}
 	for id := range w.problems {
-		if _, ok := want[id]; !ok {
+		if _, ok := want[id]; !ok && no[id].State == "" {
 			delete(w.problems, id)
 		}
 	}
@@ -288,7 +308,7 @@ func (w *ownWorker) reconcile(ctx context.Context, feed *string, outs []output) 
 }
 
 func (w *ownWorker) problem(o output, why string) {
-	w.problems[o.OutputID] = OutputState{OutputID: o.OutputID, Epoch: o.Epoch, Name: o.Name, State: "failed", LastError: why}
+	w.problems[o.OutputID] = OutputState{OutputID: o.OutputID, Epoch: o.Epoch, Name: o.Name, For: o.For, State: "failed", LastError: why}
 }
 
 // source checks the feed: RTMP or SRT from the coordinator's own host (or one under it), read with only the
@@ -312,7 +332,7 @@ func (w *ownWorker) source(feed string) (Source, error) {
 
 // place is what one output needs on this machine: its sealed server and key opened in memory, or the key kept here.
 func (w *ownWorker) place(o output) (Place, error) {
-	p := Place{ID: o.Name, Platform: o.Platform, Need: o.Need}
+	p := Place{ID: o.Name, Platform: o.Platform, Need: o.Need, Lent: o.For != ""}
 	if p.ID == "" {
 		p.ID = o.OutputID
 	}
@@ -352,7 +372,7 @@ func (w *ownWorker) start(ctx context.Context, o output, p Place) {
 	defer w.mu.Unlock()
 	idx := w.s.add(p.ID) // a state of its own for each epoch: an old one still stopping never writes over it
 	octx, cancel := context.WithCancel(ctx)
-	w.outs[o.OutputID] = &running{epoch: o.Epoch, name: p.ID, idx: idx, keysHere: o.KeysHere, cancel: cancel}
+	w.outs[o.OutputID] = &running{epoch: o.Epoch, name: p.ID, idx: idx, keysHere: o.KeysHere, who: LendName(o.For), cancel: cancel}
 	f := w.feeds
 	w.s.procs.Add(1)
 	go func() { defer w.s.procs.Done(); w.s.place(octx, idx, p, f) }()
@@ -414,7 +434,7 @@ func (w *ownWorker) states() []OutputState {
 	w.mu.Lock()
 	for id, r := range w.outs {
 		st := all[r.idx]
-		out = append(out, OutputState{OutputID: id, Epoch: r.epoch, Name: r.name, State: st.State, Attempts: st.Attempts,
+		out = append(out, OutputState{OutputID: id, Epoch: r.epoch, Name: r.name, For: r.who, State: st.State, Attempts: st.Attempts,
 			LastError: st.LastError, Frame: st.Frame, OutMS: st.OutMS, Kbps: st.Kbps})
 	}
 	w.mu.Unlock()

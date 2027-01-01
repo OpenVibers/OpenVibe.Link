@@ -342,7 +342,14 @@ func restreamStart(paths config.Paths, server string, threads int, stdout, stder
 			tok, err := ts.Token(ctx)
 			return tok.Reveal(), err
 		},
-		Here:   here,
+		Here: here,
+		Lends: func() []restream.Lend { // made only in Link's panel here; a file that cannot be read lends nothing
+			lends, err := restream.LoadLends(paths.ConfigDir)
+			if err != nil {
+				fmt.Fprintln(stderr, "restream:", err)
+			}
+			return lends
+		},
 		Sender: restream.Options{FFmpeg: ff, Encoder: encoder, Threads: threads},
 		Status: func(outs []restream.OutputState) {
 			b, _ := json.Marshal(map[string]any{"updated_at": time.Now().UTC(), "server": server, "outputs": outs})
@@ -376,6 +383,9 @@ func restreamStatus(paths config.Paths, asJSON bool, stdout io.Writer) error {
 	}
 	for _, o := range st.Outputs {
 		line := fmt.Sprintf("%-20s %-9s", o.Name, o.State)
+		if o.For != "" {
+			line += " for " + o.For
+		}
 		if o.Kbps > 0 {
 			line += fmt.Sprintf(" %.0f kbit/s", o.Kbps)
 		}

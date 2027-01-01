@@ -112,6 +112,59 @@ two streams. A machine that loses its connection stops its outputs when its own 
 be told. Link does this: with no answered progress for `lease_ms` it stops every output. It starts them again from
 the next outputs answer.
 
+## Lend this machine
+
+A person may lend their machine to somebody they name, so that somebody's places go out from it for free. The yes is
+given only in Link's own panel on that machine (**Lend this machine**). It says:
+
+- **For whom:** their OpenVibe name (`@sam` and `sam` are the same).
+- **Places at most:** how many of their places may go out from here at once.
+- **Upload at most:** what their places may send together, in Mbit/s. Empty means no limit of its own.
+- **Hours:** from and to, on this machine's clock (it may pass midnight). Empty means any hour.
+- **Ends:** when it ends by itself. **End now** ends it at any time.
+
+The lends live in `<config>/restream-lends.json`, mode 0600. Nothing from the network writes them. `restream start`
+reads them again at every report and tells OpenVibe in `register` and in every `progress` as
+`lends: [{to, places, upload_kbps, hours, until, open, why}]`. An output of somebody else carries `for: <their name>`
+in the outputs answer (empty `for` is the machine's own person). Link checks each one against the file here, not
+against what OpenVibe says:
+
+- Nobody it is not lent to, and nothing outside the hours or after the end: `refused`, with the reason.
+- Their places go in their order. The first that fit in the places and the upload run; the rest are `waiting`
+  ("waits: this machine is lent for 2 places at once"). The upload is what each place sent the last time it ran
+  here. A place that goes over it is stopped and waits until it fits again. The lender's own places are never
+  counted against a lend, and a borrower's place never makes them wait.
+- When a lend ends, is ended, or its hours are over, every one of that person's places stops within one report. It is
+  given back with `POST …/stop` and the reason, so OpenVibe's server can carry it instead.
+- A borrower's place goes only over `rtmps://` (Twitch always does) and only to a public address, even when the
+  lender allowed home addresses for their own places. So the key is never readable on the lender's line, and a
+  borrower can never send into the lender's home network.
+- A borrower never has a key kept here (`keys_here`), and never an own command.
+
+### What the lender can still find out
+
+Link never shows, logs or stores a borrower's keys: they come sealed to that run, are opened in memory, and are written
+only into the TLS connection to the platform. The panel and `restream status` show their places' names, states and
+bitrates, never a server's key. But whoever controls a machine controls what runs on it. Somebody who wants to,
+with a debugger, a changed build of Link or a look at the memory, could read a key while it is in use. They can always
+see the video itself, which platforms it goes to and at what addresses, when and for how long, and how much it sends.
+So a lend is for somebody you trust with your stream, not with your account. The borrower should reset their stream
+keys after a lend they no longer trust.
+
+The one sentence the borrower is told before they choose a friend's machine (OpenRestream's part, see below):
+
+> Alex's machine sends your stream, and Link never shows Alex your keys, but whoever controls a machine can read what
+> passes through it, so reset your stream keys when the lend ends.
+
+(Alex is the lender here, and Sam the one who borrows.)
+
+### What OpenRestream does (next)
+
+The coordinator resolves each `lends[].to` to an account. It shows that person "Alex's machine" as a place to run in
+"Where it runs", with the sentence above. It gives them outputs on this machine only while the last progress says the
+lend is `open`, with `for` set to the name as the lender wrote it, and seals each key to this run. When it gets a
+`/stop` with a lend reason, it moves that output to OpenVibe's machines.
+
 ## On a server without a screen
 
 ```sh

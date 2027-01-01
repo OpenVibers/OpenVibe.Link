@@ -27,7 +27,7 @@ class El {
 }
 
 // The window, with fetch answered by the test: every state load waits until the test settles it.
-function windowUnderTest(network) {
+function windowUnderTest(network, lends) {
     const found = new Map();
     const root = new El('main');
     root.querySelector = (sel) => { if (!found.has(sel)) found.set(sel, new El('x')); return found.get(sel); };
@@ -46,7 +46,8 @@ function windowUnderTest(network) {
         Option: function Option(text, value) { const o = new El('option'); o.own = text; o.value = value; return o; },
         setInterval: () => 0,
         setTimeout: () => 0,
-        fetch: (url) => {
+        fetch: (url, init) => {
+            if (url.startsWith('/panel/api/restream/lends') && lends) { lends.asked.push([(init && init.method) || 'GET', url, init && init.body]); return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(lends.answer) }); }
             if (url === '/panel/api/pairing-words') return new Promise(resolve => notices.push(body => resolve({ ok: true, json: async () => body })));
             if (url === '/panel/api/network' && network) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(network) });
             if (url !== '/panel/api/state') return new Promise(() => {});
@@ -68,6 +69,9 @@ function windowUnderTest(network) {
         network: () => found.get('[data-lk-net]').children.map((li) => li.children.map((c) => (c.tagName === 'ul' ? c.children.map((g) => g.textContent) : c.textContent))),
         networkSay: () => { const p = found.get('[data-lk-net-say]'); return p.hidden ? '' : p.textContent; },
         refresh: () => docListeners.visibilitychange.forEach((f) => f()),
+        lendForm: () => found.get('[data-lk-lend-form]'),
+        lends: () => found.get('[data-lk-lends]').children,
+        lendSay: () => found.get('[data-lk-lend-say]').textContent,
     };
 }
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -203,4 +207,28 @@ test('first run shows the current public pairing line and links, not a late answ
     assert.equal(w.notices.length, 2, 'ordinary panel polling does not refetch the notice');
     w.refresh(); w.loads[3].answer({ first_run: false }); await settle();
     assert.equal(w.words().textContent, '');
+});
+
+test('Lend this machine: each lend says what it allows and whether it carries now, and ends at once', async () => {
+    const lends = { asked: [], answer: { lends: [{ to: 'sam', places: 2, upload_kbps: 6000, hours: '18:00-23:00', until: '0001-01-01T00:00:00Z', open: false, why: 'outside the hours it is lent (18:00-23:00)' }] } };
+    const w = windowUnderTest(null, lends);
+    await settle();
+    const [li] = w.lends();
+    assert.match(li.textContent, /^Lent to sam2 places · 6 Mbit\/s · 18:00 to 23:00Nothing goes out for them now: outside the hours it is lent \(18:00-23:00\)\.End now$/);
+    li.children[1].listeners.click[0]();
+    await settle();
+    assert.deepEqual(lends.asked.at(-2).slice(0, 2), ['DELETE', '/panel/api/restream/lends/sam']);
+    assert.equal(w.lendSay(), 'Ended. sam\'s places stop within a few seconds.');
+
+    const field = (value) => ({ value });
+    const form = Object.assign(w.lendForm(), { to: field(' @Sam '), places: field('3'), upload: field('2.5'), from: field('18:00'), until_hour: field(''), ends: field('') });
+    form.listeners.submit[0].call(form, { preventDefault() {} });
+    assert.equal(w.lendSay(), 'Give both hours, or neither for any hour.');
+    form.until_hour.value = '23:00';
+    const before = lends.asked.length;
+    form.listeners.submit[0].call(form, { preventDefault() {} });
+    await settle();
+    const [method, url, sent] = lends.asked[before];
+    assert.deepEqual([method, url, JSON.parse(sent)], ['POST', '/panel/api/restream/lends', { to: 'sam', places: 3, upload_kbps: 2500, hours: '18:00-23:00' }]);
+    assert.equal(w.lendSay(), 'Lent to sam. End it here at any time.');
 });

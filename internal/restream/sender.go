@@ -3,6 +3,7 @@ package restream
 import (
 	"bufio"
 	"context"
+	"crypto/x509"
 	"errors"
 	"io"
 	"net"
@@ -40,6 +41,7 @@ type Options struct {
 	Encoder      string         // "vaapi" when `desk check` reports it, else libx264 (encode.go)
 	Threads      int            // libx264's threads for each extra encode; 0 is 2, as OpenRestream's
 	spawned      func([]string) // tests
+	roots        *x509.CertPool // tests: the fake platform's TLS
 }
 
 // State is what the person sees for one place.
@@ -128,7 +130,7 @@ func (s *Sender) place(ctx context.Context, i int, p Place, f *feeds) {
 	t, err := s.check(ctx, p)
 	if err != nil {
 		s.set(i, func(st *State) {
-			st.State, st.LastError = map[bool]string{true: "refused", false: "failed"}[err == errRefused], err.Error()
+			st.State, st.LastError = map[bool]string{true: "refused", false: "failed"}[err == errRefused || err == errLentTLS || err == errLentPublic], err.Error()
 		})
 		return
 	}

@@ -21,6 +21,7 @@ import (
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/mesh"
 	"github.com/OpenVibers/OpenVibe.Link/internal/pairwords"
+	"github.com/OpenVibers/OpenVibe.Link/internal/restream"
 )
 
 const testToken = "test-token-for-the-panel"
@@ -729,5 +730,51 @@ func TestPairingWordsFirstRunOnly(t *testing.T) {
 	first = false
 	if get().Code != 204 || calls != 1 {
 		t.Fatal("first-run notice fetched after dismissal")
+	}
+}
+
+func TestALendIsMadeAndEndedOnlyThroughThisWindow(t *testing.T) {
+	dir := t.TempDir()
+	srv := testServer(t, Options{
+		Lends:   func() ([]restream.Lend, error) { return restream.LoadLends(dir) },
+		Lend:    func(l restream.Lend) error { return restream.SaveLend(dir, l, time.Now()) },
+		EndLend: func(to string) error { return restream.EndLend(dir, to) },
+	})
+	body := `{"to":"@Sam","places":3,"upload_kbps":6000,"hours":"18:00-23:00"}`
+	if w := do(t, srv, http.MethodPost, "/panel/api/restream/lends", "", "", body); w.Code != http.StatusForbidden {
+		t.Fatalf("no token, no lend: %d", w.Code)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/restream/lends", testToken, "https://openvibe.link", body); w.Code != http.StatusForbidden {
+		t.Fatalf("a page of the web cannot lend this machine: %d", w.Code)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/restream/lends", testToken, "", `{"to":"sam","places":0}`); w.Code != http.StatusBadRequest ||
+		!strings.Contains(w.Body.String(), "lend 1 to 100 places") {
+		t.Fatalf("the lender is told what is wrong: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/restream/lends", testToken, srv.Origin(), body); w.Code != http.StatusOK {
+		t.Fatalf("lend: %d %s", w.Code, w.Body)
+	}
+	w := do(t, srv, http.MethodGet, "/panel/api/restream/lends", testToken, "", "")
+	var got struct {
+		Lends []struct {
+			To     string `json:"to"`
+			Places int    `json:"places"`
+			Upload int    `json:"upload_kbps"`
+			Hours  string `json:"hours"`
+			Why    string `json:"why"`
+		} `json:"lends"`
+	}
+	if json.Unmarshal(w.Body.Bytes(), &got) != nil || len(got.Lends) != 1 || got.Lends[0].To != "sam" || got.Lends[0].Places != 3 ||
+		got.Lends[0].Upload != 6000 || got.Lends[0].Hours != "18:00-23:00" {
+		t.Fatalf("the window lists the lend: %s", w.Body)
+	}
+	if w := do(t, srv, http.MethodDelete, "/panel/api/restream/lends/sam", testToken, "", ""); w.Code != http.StatusNoContent {
+		t.Fatalf("End now: %d %s", w.Code, w.Body)
+	}
+	if lends, _ := restream.LoadLends(dir); len(lends) != 0 {
+		t.Fatalf("ended: %+v", lends)
+	}
+	if w := do(t, srv, http.MethodDelete, "/panel/api/restream/lends/sam", testToken, "", ""); w.Code != http.StatusNotFound {
+		t.Fatalf("nothing left to end: %d", w.Code)
 	}
 }

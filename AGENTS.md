@@ -109,6 +109,9 @@ matter, not a service deploy.
 
 - **Never add an inbound listener** (other than the loopback panel) or a shared secret/key. Pairing is a one-time code
   and the credential goes in the `Authorization` header only.
+- **A restream lend is the lender's yes on this machine only** (`<config>/restream-lends.json`, written by the panel):
+  Link checks every borrowed output against it, whatever OpenVibe says; a borrower's place goes only over `rtmps://`
+  to a public address and never has a key kept here (docs/restream.md, "Lend this machine").
 - **Never let a network role or a remote command turn on a local feature**; the local config is the upper bound.
   Approvals at `ask` must be answerable (tray/notification/CLI) and deny by default.
 - **A plugin that keeps moving when its stdin closes is a safety bug.** Every driver must stop on stdin close, deadline

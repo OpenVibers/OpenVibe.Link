@@ -1,0 +1,224 @@
+package restream
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+)
+
+// Lend is this machine's yes to carry somebody else's restreams (docs/restream.md, "Lend this machine"). It is made
+// and ended only in Link's own panel on this machine and kept in <config>/restream-lends.json. Nothing from the
+// network writes it: OpenVibe is told it, and a lend OpenVibe names that is not here carries nothing.
+type Lend struct {
+	To         string    `json:"to"`                    // the OpenVibe name of the one who borrows, as the lender typed it
+	Places     int       `json:"places"`                // at most this many of their places at once
+	UploadKbps int       `json:"upload_kbps,omitempty"` // what their places may send together; 0 is no limit of its own
+	Hours      string    `json:"hours,omitempty"`       // "18:00-23:00" on this machine's clock, may pass midnight; "" is any hour
+	Until      time.Time `json:"until,omitzero"`        // it ends by itself then; zero: when the lender ends it
+	Since      time.Time `json:"since"`
+}
+
+// LendsFile is where the lends of this machine are kept, in its config directory.
+const LendsFile = "restream-lends.json"
+
+var lendName = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{1,31}$`)
+
+// LendName is a name as it is compared: "@Sam" and "sam" are the same person.
+func LendName(s string) string { return strings.ToLower(strings.TrimPrefix(strings.TrimSpace(s), "@")) }
+
+// Valid says what is wrong with a lend, in words for the lender.
+func (l Lend) Valid() error {
+	switch {
+	case !lendName.MatchString(l.To):
+		return errors.New("name the one who borrows by their OpenVibe name: 2 to 32 letters, digits, dots, dashes or underscores")
+	case l.Places < 1 || l.Places > 100:
+		return errors.New("lend 1 to 100 places")
+	case l.UploadKbps < 0 || l.UploadKbps > 10_000_000:
+		return errors.New("the upload is 0 (no limit of its own) to 10,000 Mbit/s")
+	}
+	if _, _, err := lendHours(l.Hours); err != nil {
+		return err
+	}
+	return nil
+}
+
+func lendHours(h string) (from, to int, err error) {
+	if h == "" {
+		return 0, 0, nil
+	}
+	var fh, fm, th, tm int
+	if n, _ := fmt.Sscanf(h, "%d:%d-%d:%d", &fh, &fm, &th, &tm); n != 4 || fh > 23 || th > 23 || fm > 59 || tm > 59 ||
+		fh < 0 || th < 0 || fm < 0 || tm < 0 || fh*60+fm == th*60+tm || h != fmt.Sprintf("%02d:%02d-%02d:%02d", fh, fm, th, tm) {
+		return 0, 0, errors.New(`the hours are like "18:00-23:00", or empty for any hour`)
+	}
+	return fh*60 + fm, th*60 + tm, nil
+}
+
+// Open says whether the lend carries anything now, and if not, why, in words for both of them.
+func (l Lend) Open(now time.Time) (bool, string) {
+	if !l.Until.IsZero() && !now.Before(l.Until) {
+		return false, "the lend ended"
+	}
+	from, to, err := lendHours(l.Hours)
+	if err != nil {
+		return false, err.Error()
+	}
+	if m := now.Hour()*60 + now.Minute(); l.Hours != "" && !(from < to && m >= from && m < to) && !(from > to && (m >= from || m < to)) {
+		return false, "outside the hours it is lent (" + l.Hours + ")"
+	}
+	return true, ""
+}
+
+// LoadLends reads this machine's lends. No file is no lend.
+func LoadLends(dir string) ([]Lend, error) {
+	b, err := os.ReadFile(filepath.Join(dir, LendsFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	var f struct {
+		Lends []Lend `json:"lends"`
+	}
+	if err != nil || json.Unmarshal(b, &f) != nil {
+		return nil, fmt.Errorf("%s could not be read", filepath.Join(dir, LendsFile))
+	}
+	return f.Lends, nil
+}
+
+// SaveLend keeps a lend, in place of one to the same person. Only Link's own panel on this machine calls it.
+func SaveLend(dir string, l Lend, now time.Time) error {
+	l.To = LendName(l.To)
+	if err := l.Valid(); err != nil {
+		return err
+	}
+	if !l.Until.IsZero() && !l.Until.After(now) {
+		return errors.New("the end is already past")
+	}
+	lends, err := LoadLends(dir)
+	if err != nil {
+		return err
+	}
+	l.Since = now.UTC()
+	lends = append(slices.DeleteFunc(lends, func(o Lend) bool { return o.To == l.To }), l)
+	return writeLends(dir, lends)
+}
+
+// EndLend ends the lend to one person at once: `restream start` stops their places within one report.
+func EndLend(dir, to string) error {
+	lends, err := LoadLends(dir)
+	if err != nil {
+		return err
+	}
+	to = LendName(to)
+	kept := slices.DeleteFunc(lends, func(o Lend) bool { return o.To == to })
+	if len(kept) == len(lends) {
+		return fmt.Errorf("this machine is not lent to %s", to)
+	}
+	return writeLends(dir, kept)
+}
+
+// writeLends writes the file whole, mode 0600: another user of this machine can neither read nor add a lend.
+func writeLends(dir string, lends []Lend) error {
+	b, _ := json.MarshalIndent(map[string]any{"version": 1, "lends": append([]Lend{}, lends...)}, "", "  ")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".lends-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_ = tmp.Chmod(0o600)
+	if _, err := tmp.Write(append(b, '\n')); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), filepath.Join(dir, LendsFile))
+}
+
+// lendsSaid is what OpenVibe is told of this machine's lends, so the coordinator gives it the places of those people
+// only, and only while a lend is open. Told is not trusted: lent() checks every output against the file here.
+func (w *ownWorker) lendsSaid() []map[string]any {
+	out := []map[string]any{}
+	for _, l := range w.opt.Lends() {
+		open, why := l.Open(time.Now())
+		out = append(out, map[string]any{"to": l.To, "places": l.Places, "upload_kbps": l.UploadKbps, "hours": l.Hours,
+			"until": l.Until, "open": open, "why": why})
+	}
+	return out
+}
+
+// lent decides, for one report, which of the borrowers' outputs may not run here now, and why. Their places go in
+// their order: the first that fit in the lend's places and upload run, the rest wait. The machine's own person's
+// outputs are never counted against a lend.
+func (w *ownWorker) lent(outs []output) map[string]OutputState {
+	lends, now, no := w.opt.Lends(), time.Now(), map[string]OutputState{}
+	measured := w.s.States()
+	w.mu.Lock()
+	for id, r := range w.outs {
+		if k := measured[r.idx].Kbps; k > 0 {
+			w.used[id] = k
+		}
+	}
+	w.mu.Unlock()
+	byWho := map[string][]output{}
+	for _, o := range outs {
+		if o.For != "" && o.Desired == "run" {
+			byWho[LendName(o.For)] = append(byWho[LendName(o.For)], o)
+		}
+	}
+	for who, theirs := range byWho {
+		say := func(o output, state, why string) {
+			no[o.OutputID] = OutputState{OutputID: o.OutputID, Epoch: o.Epoch, Name: o.Name, For: who, State: state, LastError: why}
+		}
+		i := slices.IndexFunc(lends, func(l Lend) bool { return l.To == who })
+		open, why := false, "this machine is not lent to "+who
+		if i >= 0 {
+			open, why = lends[i].Open(now)
+		}
+		slices.SortStableFunc(theirs, func(a, b output) int { return a.Order - b.Order })
+		n, sum := 0, 0.0
+		for _, o := range theirs {
+			switch {
+			case !open:
+				say(o, "refused", why)
+			case o.KeysHere:
+				say(o, "refused", "a lent machine never keeps somebody else's keys")
+			case n >= lends[i].Places:
+				say(o, "waiting", fmt.Sprintf("waits: this machine is lent for %d places at once", lends[i].Places))
+			case lends[i].UploadKbps > 0 && sum+w.used[o.OutputID] > float64(lends[i].UploadKbps) ||
+				lends[i].UploadKbps > 0 && w.used[o.OutputID] == 0 && sum >= float64(lends[i].UploadKbps):
+				say(o, "waiting", fmt.Sprintf("waits: the places before it use the lent upload of %g Mbit/s", float64(lends[i].UploadKbps)/1000))
+			default:
+				n, sum = n+1, sum+w.used[o.OutputID]
+			}
+		}
+	}
+	return no
+}
+
+// giveBack stops each running output that may not run here any more and tells OpenVibe why, so it can go through
+// OpenVibe's server instead; the borrower's stream is never left waiting on a lend that ended.
+func (w *ownWorker) giveBack(ctx context.Context, no map[string]OutputState) {
+	for id, n := range no {
+		w.mu.Lock()
+		r := w.outs[id]
+		w.mu.Unlock()
+		if r == nil || r.epoch != n.Epoch {
+			continue
+		}
+		w.stop(id)
+		_, _ = w.call(ctx, http.MethodPost, "/api/v1/own-workers/"+w.id+"/stop", map[string]any{"generation": w.generation,
+			"output_id": id, "epoch": r.epoch, "reason": n.LastError}, nil)
+	}
+}

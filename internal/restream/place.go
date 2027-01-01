@@ -25,6 +25,9 @@ type Place struct {
 	Server   string // rtmp:// or rtmps://host[:port]/app
 	Key      string
 	Need     string // "" passes the picture on as it is; else a preset of encode.go, one encode shared by all with it
+	// Lent is a place of somebody this machine is lent to: rtmps:// and public addresses only, whatever the panel
+	// allows for the machine's own person, so the key is never readable on the lender's line or sent into their home.
+	Lent bool
 }
 
 // target is a checked place: the one address that is dialled, and what ffmpeg is told (never the key).
@@ -35,6 +38,12 @@ type target struct {
 }
 
 var errRefused = errors.New("this place is inside a network: allow that in Link's panel on this machine")
+
+// A lent machine's two refusals (Place.Lent).
+var (
+	errLentTLS    = errors.New("a lent machine sends only over rtmps://, so the key cannot be read on its line")
+	errLentPublic = errors.New("a lent machine sends only to public addresses")
+)
 
 // check resolves a place once and refuses addresses inside a network unless this machine's panel allowed them.
 func (s *Sender) check(ctx context.Context, p Place) (target, error) {
@@ -51,6 +60,9 @@ func (s *Sender) check(ctx context.Context, p Place) (target, error) {
 	}
 	if p.Key == "" {
 		return target{}, errors.New("this place has no key")
+	}
+	if p.Lent && scheme != "rtmps" {
+		return target{}, errLentTLS
 	}
 	if _, ok := presets[p.Need]; p.Need != "" && !ok {
 		return target{}, errors.New("this place asks for a quality Link does not know")
@@ -79,6 +91,9 @@ func (s *Sender) check(ctx context.Context, p Place) (target, error) {
 		}
 	}
 	for _, ip := range ips {
+		if p.Lent && !egress.Public(ip) {
+			return target{}, errLentPublic
+		}
 		if !s.opt.AllowPrivate && !egress.Public(ip) {
 			return target{}, errRefused
 		}
@@ -125,7 +140,7 @@ func (s *Sender) relay(ctx context.Context, t target, ph, key []byte) (int, <-ch
 			return
 		}
 		if t.tls {
-			up = tls.Client(up, &tls.Config{ServerName: t.host, MinVersion: tls.VersionTLS12})
+			up = tls.Client(up, &tls.Config{ServerName: t.host, MinVersion: tls.VersionTLS12, RootCAs: s.opt.roots})
 		}
 		defer up.Close()
 		var closed atomic.Bool
