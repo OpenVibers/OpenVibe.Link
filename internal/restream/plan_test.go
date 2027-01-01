@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -16,8 +17,19 @@ var (
 	when   = time.Date(2027, 1, 1, 20, 15, 5, 0, time.UTC)
 	places = []Place{{ID: "Twitch", Platform: "twitch", Key: "live_secret_1"}, {ID: "Kick", Platform: "kick", Key: "sk_secret_2"},
 		{ID: "YouTube", Platform: "youtube", Key: "yt-secret-3"}, {ID: "TikTok", Platform: "tiktok", Key: "tt-secret-4"}}
-	device = Device{Cores: 8, FreeBytes: 100e9, Recordings: "/home/me/OpenVibe recordings", UploadKbps: 40000}
+	device = Device{Cores: 8, FreeBytes: 100e9, Recordings: absDir("/home/me/OpenVibe recordings"), UploadKbps: 40000}
 )
+
+// absDir is a slash path as an absolute folder on this system: Windows needs a drive, or it is no folder at all.
+func absDir(slash string) string {
+	if runtime.GOOS == "windows" {
+		return `C:` + filepath.FromSlash(slash)
+	}
+	return slash
+}
+
+// inRecordings is name in the fixture's recordings folder, as ffmpeg is given it.
+func inRecordings(name string) string { return "file:" + filepath.Join(device.Recordings, name) }
 
 func mustPlan(t *testing.T, branches string, dev Device) Plan {
 	t.Helper()
@@ -70,15 +82,15 @@ func TestPlannerTable(t *testing.T) {
 		{"two needs: one decode, split, two encodes", `{"name": "a", "blocks": [{"type": "video", "height": 720}, {"type": "send", "places": ["Twitch"]}]}, {"name": "b", "blocks": [{"type": "crop", "shape": "square"}, {"type": "send", "places": ["Kick"]}]}`,
 			1, 2, 1, "Twitch:0/0 Kick:0/1", []string{"[0:v:0]split=2[s0][s1]", "pipe:3", "pipe:4"}},
 		{"an encode sent and recorded: tee", `{"name": "a", "blocks": [{"type": "text", "text": "Hello #1!", "corner": "bottom-right"}, ` + send + `, {"type": "record", "name": "show", "format": "mp4"}]}`,
-			1, 1, 0, "Twitch:0/0 Kick:0/0 YouTube:0/0 TikTok:0/0", []string{"-f", "tee", `[f=mpegts:onfail=abort]pipe:3|[f=mp4:onfail=ignore:movflags=+frag_keyframe+empty_moov+default_base_moof]file:/home/me/OpenVibe recordings/show-2027-01-01-201505.mp4`, "drawtext=text=Hello #1!:x=w-tw-10:y=h-th-10"}},
+			1, 1, 0, "Twitch:0/0 Kick:0/0 YouTube:0/0 TikTok:0/0", []string{"-f", "tee", `[f=mpegts:onfail=abort]pipe:3|[f=mp4:onfail=ignore:movflags=+frag_keyframe+empty_moov+default_base_moof]` + strings.ReplaceAll(inRecordings("show-2027-01-01-201505.mp4"), `\`, `\\`), "drawtext=text=Hello #1!:x=w-tw-10:y=h-th-10"}},
 		{"a copy on the disk: copied, not encoded", `{"name": "a", "blocks": [{"type": "pass"}, ` + send + `, {"type": "record", "name": "stream"}]}`,
-			1, 0, 0, "Twitch:-1/0 Kick:-1/0 YouTube:-1/0 TikTok:-1/0", []string{"file:/home/me/OpenVibe recordings/stream-2027-01-01-201505.mkv", "matroska"}},
+			1, 0, 0, "Twitch:-1/0 Kick:-1/0 YouTube:-1/0 TikTok:-1/0", []string{inRecordings("stream-2027-01-01-201505.mkv"), "matroska"}},
 		{"softer, another track", `{"name": "a", "blocks": [{"type": "sound", "gain_db": -6, "track": 1}, ` + send + `]}`,
 			1, 0, 0, "Twitch:0/0 Kick:0/0 YouTube:0/0 TikTok:0/0", []string{"[0:a:1]volume=-6dB[a0_0]", "copy"}},
 		{"a delay: its own ffmpeg, the feed held by Link", `{"name": "now", "blocks": [{"type": "video", "height": 720}, {"type": "send", "places": ["Twitch"]}]}, {"name": "later", "blocks": [{"type": "video", "height": 720}, {"type": "delay", "seconds": 30}, {"type": "send", "places": ["Kick"]}]}`,
 			2, 2, 0, "Twitch:0/0 Kick:1/0", nil},
 		{"a picture on top, from the recordings folder", `{"name": "a", "blocks": [{"type": "picture", "picture": "logo.png", "corner": "top-right"}, ` + send + `]}`,
-			1, 1, 0, "Twitch:0/0 Kick:0/0 YouTube:0/0 TikTok:0/0", []string{"file:/home/me/OpenVibe recordings/logo.png", "overlay=W-w-10:10:eof_action=endall"}},
+			1, 1, 0, "Twitch:0/0 Kick:0/0 YouTube:0/0 TikTok:0/0", []string{inRecordings("logo.png"), "overlay=W-w-10:10:eof_action=endall"}},
 		{"the graphics encoder when there is one", `{"name": "a", "blocks": [{"type": "video", "codec": "hevc", "height": 720}, ` + send + `]}`,
 			1, 0, 0, "Twitch:0/0 Kick:0/0 YouTube:0/0 TikTok:0/0", []string{"hevc_nvenc"}},
 	} {
@@ -111,7 +123,7 @@ func TestPlannerTable(t *testing.T) {
 }
 
 func TestPlannerCostsAndNotes(t *testing.T) {
-	p := mustPlan(t, `{"name": "wide", "blocks": [{"type": "pass"}, {"type": "send", "places": ["*"]}]}, {"name": "up", "blocks": [{"type": "crop", "shape": "upright"}, {"type": "video", "width": 720, "height": 1280, "kbps": 3000}, {"type": "send", "platforms": ["tiktok"]}, {"type": "record", "name": "up", "floor_gb": 500}]}`, Device{Cores: 1, FreeBytes: 20e9, Recordings: "/r", UploadKbps: 10000})
+	p := mustPlan(t, `{"name": "wide", "blocks": [{"type": "pass"}, {"type": "send", "places": ["*"]}]}, {"name": "up", "blocks": [{"type": "crop", "shape": "upright"}, {"type": "video", "width": 720, "height": 1280, "kbps": 3000}, {"type": "send", "platforms": ["tiktok"]}, {"type": "record", "name": "up", "floor_gb": 500}]}`, Device{Cores: 1, FreeBytes: 20e9, Recordings: absDir("/r"), UploadKbps: 10000})
 	got := map[string]Cost{}
 	for _, c := range p.Costs {
 		got[c.Branch+"/"+c.Block] = c
@@ -135,7 +147,7 @@ func TestPlannerCostsAndNotes(t *testing.T) {
 	if len(p2.Notes) != 3 || p2.Notes[0] != "Twitch is in no branch of this recipe: it gets nothing" {
 		t.Fatalf("notes %q", p2.Notes)
 	}
-	if strings.Contains(strings.Join(p.Procs[0].Args, " "), "/r/up-") {
+	if strings.Contains(strings.Join(p.Procs[0].Args, " "), filepath.Join(absDir("/r"), "up-")) {
 		t.Fatal("a recording under the free-space floor is still planned")
 	}
 	// the same need in a second branch costs nothing more: it says whose encode it uses
