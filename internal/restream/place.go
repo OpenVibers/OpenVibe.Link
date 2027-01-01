@@ -99,7 +99,7 @@ func placeholder(n int) []byte {
 
 // relay takes exactly one connection from this place's ffmpeg on 127.0.0.1, dials the checked address (TLS with the
 // real name for rtmps) and swaps the key in on the way out. It reports why it ended, or nil.
-func (s *Sender) relay(ctx context.Context, t target, ph, key []byte) (int, <-chan error, error) {
+func (s *Sender) relay(ctx context.Context, i int, t target, ph, key []byte) (int, <-chan error, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return 0, nil, err
@@ -127,8 +127,11 @@ func (s *Sender) relay(ctx context.Context, t target, ph, key []byte) (int, <-ch
 		var closed atomic.Bool
 		go func() { _, _ = io.Copy(c, up); closed.Store(true); c.Close() }()
 		var bad *tls.CertificateVerificationError
-		if err := swapCopy(up, c, ph, key); errors.As(err, &bad) {
+		out := &metered{w: up, s: s, i: i}
+		if err := swapCopy(out, c, ph, key); errors.As(err, &bad) {
 			done <- errors.New("the place's certificate is not valid for its name")
+		} else if errors.Is(err, egress.ErrDayUsed) || errors.Is(err, egress.ErrMonthUsed) {
+			done <- err
 		} else if closed.Load() {
 			done <- errors.New("the place closed the connection")
 		} else {

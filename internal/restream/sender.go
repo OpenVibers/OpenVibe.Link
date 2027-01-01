@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/OpenVibers/OpenVibe.Link/internal/egress"
 )
 
 // Source is what this machine sends on: a feed from OpenRestream (way A) or the local intake (way B).
@@ -37,23 +39,33 @@ type Options struct {
 	Backoff      Backoff
 	Resolve      func(context.Context, string) ([]net.IPAddr, error)
 	Dial         func(context.Context, string, string) (net.Conn, error)
+	Budget       *egress.Budget // the Link's one Budget (egress.Serve's): what goes out is counted there, day and month
 	spawned      func([]string) // tests
+	tick         time.Duration  // tests; 1 s
 }
 
 // State is what the person sees for one place.
 type State struct {
 	Place     string    `json:"place"`
-	State     string    `json:"state"` // starting, live, retrying, failed, refused, stopped
+	State     string    `json:"state"` // starting, live, retrying, waiting (a limit), failed, refused, stopped
 	Attempts  int       `json:"attempts"`
 	LastError string    `json:"last_error,omitempty"`
 	NextTry   time.Time `json:"next_try,omitzero"`
+	Waits     string    `json:"waits,omitempty"` // why it waits, in plain words
+	OutKbps   int       `json:"out_kbps"`        // what it sent over the last 5 s
 }
 
 // Sender runs one source to many places; each place on its own, so one that fails never touches the others.
 type Sender struct {
-	opt    Options
-	mu     sync.Mutex
-	states []State
+	opt       Options
+	mu        sync.Mutex
+	states    []State
+	here, web Limits
+	in        meter
+	inKbps    int
+	out       []*meter
+	running   []context.CancelFunc // the attempt each place runs now
+	woke      time.Time
 }
 
 func New(opt Options) *Sender {
@@ -65,6 +77,9 @@ func New(opt Options) *Sender {
 	}
 	if opt.Resolve == nil {
 		opt.Resolve = net.DefaultResolver.LookupIPAddr
+	}
+	if opt.tick <= 0 {
+		opt.tick = time.Second
 	}
 	if opt.Dial == nil {
 		opt.Dial = (&net.Dialer{Timeout: 10 * time.Second}).DialContext
@@ -88,11 +103,15 @@ func (s *Sender) Run(ctx context.Context, src Source, places []Place) error {
 		states[i] = State{Place: p.ID, State: "starting"}
 	}
 	s.mu.Lock()
-	s.states = states
+	s.states, s.out, s.running = states, make([]*meter, len(places)), make([]context.CancelFunc, len(places))
+	for i := range s.out {
+		s.out[i] = &meter{}
+	}
 	s.mu.Unlock()
 	source := &hub{subs: map[chan []byte]bool{}}
 	args := append(append([]string{"-hide_banner", "-loglevel", "warning"}, src.Input...), "-i", src.URL, "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-f", "mpegts", "pipe:1")
 	go s.keep(ctx, args, source)
+	go s.watch(ctx)
 	var wg sync.WaitGroup
 	for i, p := range places {
 		wg.Add(1)
@@ -105,7 +124,7 @@ func (s *Sender) Run(ctx context.Context, src Source, places []Place) error {
 // keep runs the source for the whole run, again after a pause if it ends.
 func (s *Sender) keep(ctx context.Context, args []string, out *hub) {
 	for delay := s.opt.Backoff.Base; ctx.Err() == nil; delay = min(delay*3/2, s.opt.Backoff.Max) {
-		_ = s.ffmpeg(ctx, args, nil, func(r io.Reader) { out.pump(r) })
+		_ = s.ffmpeg(ctx, args, nil, func(r io.Reader) { out.pump(counted{r, &s.in}) })
 		sleep(ctx, delay)
 	}
 }
@@ -122,11 +141,22 @@ func (s *Sender) place(ctx context.Context, i int, p Place, feed *hub) {
 	b := s.opt.Backoff
 	delay, attempts, rapid, everLive := b.Base, 0, 0, false
 	for {
-		s.set(i, func(st *State) { st.State, st.NextTry = "starting", time.Time{} })
+		if !s.waitTurn(ctx, i) {
+			s.set(i, func(st *State) { st.State = "stopped" })
+			return
+		}
+		s.set(i, func(st *State) { st.State, st.NextTry, st.Waits = "starting", time.Time{}, "" })
 		ran, liveFor, err := s.once(ctx, i, t, p.Key, feed)
 		if ctx.Err() != nil {
 			s.set(i, func(st *State) { st.State = "stopped" })
 			return
+		}
+		day, month := s.usage()
+		s.mu.Lock()
+		held := s.whyLocked(i, day, month) != ""
+		s.mu.Unlock()
+		if held { // a limit stopped it: that is not a failure, and it waits for its turn
+			continue
 		}
 		everLive = everLive || liveFor > 0
 		if liveFor >= b.Stable {
@@ -158,8 +188,10 @@ func (s *Sender) place(ctx context.Context, i int, p Place, feed *hub) {
 func (s *Sender) once(ctx context.Context, i int, t target, key string, feed *hub) (ran, liveFor time.Duration, err error) {
 	pctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	s.set(i, func(*State) { s.running[i] = cancel })
+	defer s.set(i, func(*State) { s.running[i] = nil })
 	ph := placeholder(len(key))
-	port, relayErr, err := s.relay(pctx, t, ph, []byte(key))
+	port, relayErr, err := s.relay(pctx, i, t, ph, []byte(key))
 	if err != nil {
 		return 0, 0, err
 	}

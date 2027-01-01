@@ -3,6 +3,7 @@ package egress
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11,14 +12,23 @@ import (
 )
 
 // Reserve before forwarding bytes. A crash can overcount, never reopen spent bandwidth.
-// One Budget belongs to the running Link, shared by all its sessions and both directions.
+// One Budget belongs to the running Link, shared by all its sessions and both directions, and by restreaming
+// (internal/restream): the machine's traffic is counted once, never in a second place.
 type Budget struct {
-	mu    sync.Mutex
-	path  string
-	Month string           `json:"month"`
-	Used  int64            `json:"used"`
-	Now   func() time.Time `json:"-"`
+	mu      sync.Mutex
+	path    string
+	Month   string           `json:"month"`
+	Used    int64            `json:"used"`
+	Day     string           `json:"day,omitempty"` // UTC
+	DayUsed int64            `json:"day_used,omitempty"`
+	Now     func() time.Time `json:"-"`
 }
+
+// Errors of ReserveDay, in the owner's words.
+var (
+	ErrDayUsed   = errors.New("today's limit is used")
+	ErrMonthUsed = errors.New("the month's limit is used")
+)
 
 func NewBudget(path string) (*Budget, error) {
 	b := &Budget{path: path, Now: time.Now}
@@ -27,23 +37,56 @@ func NewBudget(path string) (*Budget, error) {
 		return nil, err
 	}
 	if err == nil {
-		if err = json.Unmarshal(raw, b); err != nil || b.Used < 0 {
+		if err = json.Unmarshal(raw, b); err != nil || b.Used < 0 || b.DayUsed < 0 {
 			return nil, errors.New("browsing usage could not be read")
 		}
 	}
 	return b, nil
 }
 func (b *Budget) Reserve(n, cap int64) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	month := b.Now().UTC().Format("2006-01")
-	if month > b.Month {
-		b.Month, b.Used = month, 0
-	} // a clock moving back cannot reset the cap
-	if n < 0 || cap < 0 || n > cap-b.Used || (n == 0 && b.Used >= cap) {
+	if cap < 0 || b.ReserveDay(n, math.MaxInt64, cap) != nil {
 		return errors.New("monthly browsing limit reached")
 	}
+	return nil
+}
+
+// ReserveDay is Reserve with a cap for today (UTC) as well. Both caps count all of this Link's traffic.
+func (b *Budget) ReserveDay(n, dayCap, monthCap int64) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.roll()
+	over := func(used, cap int64) bool { return cap < 0 || n > cap-used || (n == 0 && used >= cap) }
+	if n < 0 || over(b.Used, monthCap) {
+		return ErrMonthUsed
+	}
+	if over(b.DayUsed, dayCap) {
+		return ErrDayUsed
+	}
 	b.Used += n
+	b.DayUsed += n
+	return b.save()
+}
+
+// Usage is what today and this month used, in bytes.
+func (b *Budget) Usage() (day, month int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.roll()
+	return b.DayUsed, b.Used
+}
+
+// roll starts a new day or month. A clock moving back cannot reset a cap.
+func (b *Budget) roll() {
+	now := b.Now().UTC()
+	if month := now.Format("2006-01"); month > b.Month {
+		b.Month, b.Used = month, 0
+	}
+	if day := now.Format("2006-01-02"); day > b.Day {
+		b.Day, b.DayUsed = day, 0
+	}
+}
+
+func (b *Budget) save() error {
 	raw, err := json.Marshal(b)
 	if err != nil {
 		return err

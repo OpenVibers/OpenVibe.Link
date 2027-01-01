@@ -199,3 +199,35 @@ func TestCapAndPowerRefuseTunnel(t *testing.T) {
 		t.Fatal("battery or metered state did not pause")
 	}
 }
+
+func TestBudgetHoldsADayAndTheMonthForBothUses(t *testing.T) {
+	b, err := NewBudget(filepath.Join(t.TempDir(), "usage.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2027, 1, 31, 23, 0, 0, 0, time.UTC)
+	b.Now = func() time.Time { return now }
+	if b.Reserve(40, 1000) != nil || b.ReserveDay(50, 100, 1000) != nil {
+		t.Fatal("browsing and restreaming share one count")
+	}
+	if err := b.ReserveDay(11, 100, 1000); err != ErrDayUsed {
+		t.Fatalf("today's cap holds what browsing used too: %v", err)
+	}
+	if day, month := b.Usage(); day != 90 || month != 90 {
+		t.Fatalf("usage %d %d", day, month)
+	}
+	now = now.Add(2 * time.Hour) // a new day and a new month
+	if day, month := b.Usage(); day != 0 || month != 0 {
+		t.Fatalf("a new day: %d %d", day, month)
+	}
+	if b.ReserveDay(100, 100, 150) != nil || b.ReserveDay(60, 1000, 150) != ErrMonthUsed {
+		t.Fatal("the month's cap holds over the day's")
+	}
+	now = now.Add(-3 * time.Hour)
+	if b.ReserveDay(1, 100, 1000) != ErrDayUsed {
+		t.Fatal("a clock moving back reset the day")
+	}
+	if b.Reserve(1, -1) == nil {
+		t.Fatal("a negative browsing cap is still a refusal")
+	}
+}
