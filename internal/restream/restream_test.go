@@ -208,3 +208,47 @@ func TestOneSourceGoesToEveryPlaceAndAFailingPlaceFailsAlone(t *testing.T) {
 		}
 	}
 }
+
+func TestAFirstResolveThatGetsNoAnswerIsTriedAgain(t *testing.T) {
+	var mu sync.Mutex
+	asked := map[string]int{}
+	resolve := func(_ context.Context, host string) ([]net.IPAddr, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		asked[host]++
+		if host == "blip.example" && asked[host] == 1 {
+			return nil, &net.DNSError{Err: "server misbehaving", Name: host, IsTemporary: true}
+		}
+		if host == "never.example" {
+			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+		}
+		return []net.IPAddr{{IP: net.ParseIP("10.0.0.9")}}, nil // refused here: no ffmpeg is needed to see the retry
+	}
+	s := New(Options{FFmpeg: filepath.Join(t.TempDir(), "no-ffmpeg"), Resolve: resolve,
+		Backoff: Backoff{Base: time.Millisecond, Max: 4 * time.Millisecond, RapidCrash: 5 * time.Second, Stable: time.Minute, LiveAck: time.Second, MaxRestarts: 30, RapidGiveUp: 3}})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	// Run returns once every place has ended by itself.
+	if err := s.Run(ctx, Source{URL: "pipe:0"}, []Place{{ID: "blip", Server: "rtmp://blip.example/live", Key: "k"}, {ID: "never", Server: "rtmp://never.example/live", Key: "k"}}); err != nil {
+		t.Fatalf("the places did not end by themselves: %v %+v", err, s.States())
+	}
+	st := s.States()
+	if st[0].State != "refused" || st[0].Attempts != 1 || asked["blip.example"] != 2 {
+		t.Fatalf("a name server blip at the start is tried again (asked %d times): %+v", asked["blip.example"], st[0])
+	}
+	if st[1].State != "failed" || st[1].LastError != "the place's name does not resolve (gave up)" || asked["never.example"] != 3 {
+		t.Fatalf("a name that never resolves gives up by the quick-failure rule (asked %d times): %+v", asked["never.example"], st[1])
+	}
+}
+
+func TestAPartlySetBackoffTakesTheDefaultForEveryRuleLeftOut(t *testing.T) {
+	got := New(Options{Backoff: Backoff{Base: time.Second, Max: -time.Second, MaxRestarts: 3}}).opt.Backoff
+	want := DefaultBackoff
+	want.Base, want.MaxRestarts = time.Second, 3
+	if got != want {
+		t.Fatalf("a LiveAck of 0 would end every attempt at once: got %+v, want %+v", got, want)
+	}
+	if got := New(Options{Backoff: Backoff{Base: 5 * time.Minute}}).opt.Backoff; got.Max != 5*time.Minute {
+		t.Fatalf("the longest pause is never shorter than the first: %+v", got)
+	}
+}

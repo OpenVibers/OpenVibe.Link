@@ -35,6 +35,9 @@ type target struct {
 
 var errRefused = errors.New("this place is inside a network: allow that in Link's panel on this machine")
 
+// errUnresolved is the one check that can pass later (a name server that did not answer): the place tries again.
+var errUnresolved = errors.New("the place's name does not resolve")
+
 // check resolves a place once and refuses addresses inside a network unless this machine's panel allowed them.
 func (s *Sender) check(ctx context.Context, p Place) (target, error) {
 	u, err := url.Parse(strings.TrimRight(strings.TrimSpace(p.Server), "/"))
@@ -66,7 +69,7 @@ func (s *Sender) check(ctx context.Context, p Place) (target, error) {
 	} else {
 		found, err := s.opt.Resolve(ctx, host)
 		if err != nil || len(found) == 0 {
-			return target{}, errors.New("the place's name does not resolve")
+			return target{}, errUnresolved
 		}
 		for _, f := range found {
 			if a, ok := netip.AddrFromSlice(f.IP); ok {
@@ -80,7 +83,7 @@ func (s *Sender) check(ctx context.Context, p Place) (target, error) {
 		}
 	}
 	if len(ips) == 0 {
-		return target{}, errors.New("the place's name does not resolve")
+		return target{}, errUnresolved
 	}
 	return target{tls: scheme == "rtmps", host: host, addr: net.JoinHostPort(ips[0].String(), port), app: app,
 		tcURL: scheme + "://" + net.JoinHostPort(host, port) + "/" + app}, nil

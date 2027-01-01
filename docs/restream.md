@@ -31,11 +31,15 @@ as many places as it can carry. OpenVibe sets no number of places. The plan is i
 | Live this long: attempts and pause start again from zero | 30 s |
 | Give up after this many attempts | 30 |
 
+A rule left at zero in `Options.Backoff` takes the default above, and the longest pause is never shorter than the
+first.
+
 **Addresses.** A place is an `rtmp://` or `rtmps://` address (Twitch always goes over rtmps, and Kick gets its
 `/app`). Its name is resolved once for the run. Every address it resolves to must be public (the same test as
 [link-egress](link-egress.md): `egress.Public`), or the place is `refused` with "this place is inside a network:
 allow that in Link's panel on this machine". Only `Options.AllowPrivate` lifts that, and only Link's own panel on
-this machine may set it, never a request from the web. Link connects only to the checked address, so a name that
+this machine may set it, never a request from the web. A name that gets no answer the first time (a name server that
+did not reply) is not refused: the place is `retrying` and asks again by the rules above. Link connects only to the checked address, so a name that
 resolves to a different address later cannot move the stream.
 
 ## Where the keys go, and where they never go

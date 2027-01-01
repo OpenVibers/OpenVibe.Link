@@ -30,6 +30,25 @@ type Backoff struct {
 var DefaultBackoff = Backoff{Base: 5 * time.Second, Max: 2 * time.Minute, RapidCrash: 5 * time.Second,
 	Stable: 30 * time.Second, LiveAck: 20 * time.Second, MaxRestarts: 30, RapidGiveUp: 4}
 
+// filled takes OpenRestream's default for every rule left at zero (or below): a LiveAck of 0 would end every attempt
+// at once, a Base of 0 would retry without a pause, and a MaxRestarts or RapidGiveUp of 0 would give up at once.
+func (b Backoff) filled() Backoff {
+	d := DefaultBackoff
+	for _, f := range []struct{ v, def *time.Duration }{{&b.Base, &d.Base}, {&b.Max, &d.Max}, {&b.RapidCrash, &d.RapidCrash}, {&b.Stable, &d.Stable}, {&b.LiveAck, &d.LiveAck}} {
+		if *f.v <= 0 {
+			*f.v = *f.def
+		}
+	}
+	if b.MaxRestarts <= 0 {
+		b.MaxRestarts = d.MaxRestarts
+	}
+	if b.RapidGiveUp <= 0 {
+		b.RapidGiveUp = d.RapidGiveUp
+	}
+	b.Max = max(b.Max, b.Base)
+	return b
+}
+
 // Options are this machine's: nothing in here comes from the network.
 type Options struct {
 	FFmpeg       string
@@ -60,9 +79,7 @@ func New(opt Options) *Sender {
 	if opt.FFmpeg == "" {
 		opt.FFmpeg = "ffmpeg"
 	}
-	if opt.Backoff == (Backoff{}) {
-		opt.Backoff = DefaultBackoff
-	}
+	opt.Backoff = opt.Backoff.filled()
 	if opt.Resolve == nil {
 		opt.Resolve = net.DefaultResolver.LookupIPAddr
 	}
@@ -112,18 +129,29 @@ func (s *Sender) keep(ctx context.Context, args []string, out *hub) {
 
 // place keeps one place going with growing pauses, and gives up by OpenRestream's rules.
 func (s *Sender) place(ctx context.Context, i int, p Place, feed *hub) {
-	t, err := s.check(ctx, p)
-	if err != nil {
-		s.set(i, func(st *State) {
-			st.State, st.LastError = map[bool]string{true: "refused", false: "failed"}[err == errRefused], err.Error()
-		})
-		return
-	}
+	var t target
+	resolved := false
 	b := s.opt.Backoff
 	delay, attempts, rapid, everLive := b.Base, 0, 0, false
 	for {
 		s.set(i, func(st *State) { st.State, st.NextTry = "starting", time.Time{} })
-		ran, liveFor, err := s.once(ctx, i, t, p.Key, feed)
+		var ran, liveFor time.Duration
+		var err error
+		if !resolved {
+			// The name is resolved once for the run, but a first answer that did not come is tried again like any
+			// failed attempt; a place that is refused or malformed stays so.
+			if t, err = s.check(ctx, p); err == nil {
+				resolved = true
+			} else if ctx.Err() == nil && err != errUnresolved {
+				s.set(i, func(st *State) {
+					st.State, st.LastError = map[bool]string{true: "refused", false: "failed"}[err == errRefused], err.Error()
+				})
+				return
+			}
+		}
+		if resolved {
+			ran, liveFor, err = s.once(ctx, i, t, p.Key, feed)
+		}
 		if ctx.Err() != nil {
 			s.set(i, func(st *State) { st.State = "stopped" })
 			return
