@@ -103,6 +103,8 @@
         if (r.ffmpeg) ff.textContent = 'Uses ffmpeg at ' + r.ffmpeg;
         else if (r.install) ff.append('ffmpeg is not installed. To install it, run ', el('code', '', r.install));
         else ff.textContent = 'ffmpeg is not installed. Get it from ffmpeg.org.';
+        if (!r.ffmpeg && r.send) ff.append(' Sending waits for it: Link tries again every minute.');
+        $('[data-lk-rs-send]').checked = !!r.send;
         var places = Array.isArray(r.places) ? r.places : [];
         var sending = !!r.source;
         $('[data-lk-rs-source]').textContent = sending ? RS_SOURCE[r.source] || r.source : 'Not sending now';
@@ -136,6 +138,10 @@
         panelApi('restream/upload-test', 'POST').then(function () { rs.busy = false; load(); }, function (e) {
             rs.busy = false; rs.say = 'The test did not finish: ' + e.message; load();
         });
+    });
+    $('[data-lk-rs-send]').addEventListener('change', function () {
+        var box = this;
+        send('restream/send', 'POST', { on: box.checked }).catch(function () { box.checked = !box.checked; });
     });
     $('[data-lk-rs-private]').addEventListener('change', function () {
         var box = this;

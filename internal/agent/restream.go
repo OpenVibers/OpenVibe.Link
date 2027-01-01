@@ -11,11 +11,8 @@ import (
 	"github.com/OpenVibers/OpenVibe.Link/internal/restream"
 )
 
-// One upload test at a time on this machine, and one writer of restream.json.
-var (
-	restreamTesting  sync.Mutex
-	restreamSettings sync.Mutex
-)
+// One upload test at a time on this machine.
+var restreamTesting sync.Mutex
 
 // panelRestream is the panel's "Restream" section, from this machine's own files.
 func (n *Agent) panelRestream() *panel.Restream {
@@ -26,7 +23,7 @@ func (n *Agent) panelRestream() *panel.Restream {
 // (restream-now.json). The warning counts the places still meant to send: not the failed, refused or stopped ones.
 func restreamPanel(dir string, ff restream.FFmpeg, now time.Time) *panel.Restream {
 	set := restream.LoadSettings(dir)
-	out := &panel.Restream{FFmpeg: ff.Path, Install: ff.Install, AllowPrivate: set.AllowPrivate, QualityKbps: restream.DefaultQualityKbps}
+	out := &panel.Restream{FFmpeg: ff.Path, Install: ff.Install, AllowPrivate: set.AllowPrivate, Send: set.Send, QualityKbps: restream.DefaultQualityKbps}
 	on := 0
 	if snap, ok := restream.ReadSnapshot(dir, now); ok {
 		out.Source, out.Keys, out.Places, out.UploadInUseKbps = snap.Source, snap.Keys, snap.Places, snap.UploadKbps
@@ -83,10 +80,22 @@ func (n *Agent) setRestreamAllowPrivate(on bool) error {
 	return nil
 }
 
+// setRestreamSend is the panel's "Send my streams from this machine" switch: this Link's service sends while it is
+// on, and hands every place back when it goes off. Only this window (or `openvibe-link restream on|off`) sets it.
+func (n *Agent) setRestreamSend(on bool) error {
+	if err := changeRestream(n.opt.Paths.StateDir, func(s *restream.Settings) { s.Send = on }); err != nil {
+		return err
+	}
+	if on {
+		n.addActivity("Restream: sending from this machine turned on")
+	} else {
+		n.addActivity("Restream: sending from this machine turned off")
+	}
+	return nil
+}
+
+// changeRestream is the panel's change of restream.json: under the lock `openvibe-link restream on|off` holds too, so
+// neither loses the other's change.
 func changeRestream(dir string, f func(*restream.Settings)) error {
-	restreamSettings.Lock()
-	defer restreamSettings.Unlock()
-	s := restream.LoadSettings(dir)
-	f(&s)
-	return restream.SaveSettings(dir, s)
+	return restream.ChangeSettings(dir, f)
 }

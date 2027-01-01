@@ -3,14 +3,19 @@ package agent
 import (
 	"context"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/OpenVibers/OpenVibe.Link/internal/config"
+	"github.com/OpenVibers/OpenVibe.Link/internal/credentials"
 	"github.com/OpenVibers/OpenVibe.Link/internal/restream"
+	"github.com/OpenVibers/OpenVibe.Link/internal/safety"
 )
 
 // The window's restream section comes from this machine's files only: the switch is off until set here, "about N
@@ -70,5 +75,69 @@ func TestUploadTestKeepsItsResultAndWaitsForSendingToStop(t *testing.T) {
 	}
 	if s := restream.LoadSettings(dir); !s.AllowPrivate || s.Upload == nil || s.Upload.Kbps != u.Kbps {
 		t.Fatalf("kept: %+v", s)
+	}
+}
+
+// The panel's change of restream.json locked only this process (review of 9d4d7a50): `openvibe-link restream on|off`
+// in another process could write between its read and its write and be lost. It now waits for the machine's lock.
+func TestThePanelsRestreamChangeWaitsForAnotherProcesssChange(t *testing.T) {
+	dir := t.TempDir()
+	other, err := restream.Lock(filepath.Join(dir, restream.SettingsLock)) // `restream on`, mid-change
+	if err != nil {
+		t.Fatal(err)
+	}
+	waiting := make(chan struct{}, 1)
+	restream.LockWaits = func(string) { waiting <- struct{}{} }
+	t.Cleanup(func() { restream.LockWaits = nil })
+	done := make(chan error, 1)
+	go func() { done <- changeRestream(dir, func(s *restream.Settings) { s.AllowPrivate = true }) }()
+	select {
+	case <-waiting:
+	case err := <-done:
+		t.Fatalf("the panel wrote restream.json while another process was changing it (%v)", err)
+	}
+	if err := restream.SaveSettings(dir, restream.Settings{Send: true}); err != nil { // the other's change lands
+		t.Fatal(err)
+	}
+	other()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := restream.LoadSettings(dir); !got.Send || !got.AllowPrivate {
+		t.Fatalf("one change was lost: %+v", got)
+	}
+}
+
+// What the service's restream obeys: a stop latched on disk before the start holds from the first moment, and every
+// stop and resume (Pause everything here) is said to it at once.
+func TestStopHeldFollowsTheLatchFromTheStart(t *testing.T) {
+	paths := config.HomePaths(t.TempDir())
+	if err := safety.WriteLocalFile(paths.LatchFile(), true); err != nil { // `openvibe-link stop`, then a reboot
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Plugins = nil
+	cfg.Video.Source = "off"
+	n, err := New(Options{Config: cfg, Paths: paths, Creds: &credentials.Credentials{}, Version: "test", NoShares: true,
+		Log: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !n.StopHeld() {
+		t.Fatal("a node that starts with the stop latched is not held")
+	}
+	said := make(chan bool, 4)
+	n.OnStopChange(func(held bool) { said <- held })
+	if err := n.panelPause(false); err != nil {
+		t.Fatal(err)
+	}
+	if held := <-said; held || n.StopHeld() {
+		t.Fatal("the resume was not said as released")
+	}
+	if err := n.panelPause(true); err != nil {
+		t.Fatal(err)
+	}
+	if held := <-said; !held || !n.StopHeld() {
+		t.Fatal("Pause everything was not said as held")
 	}
 }

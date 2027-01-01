@@ -1473,6 +1473,18 @@ func (n *Agent) onLatch(st safety.LatchState) {
 	n.sendStatus()
 }
 
+// StopHeld is whether a stop is latched now (local, remote or the computer's): what sends from this machine outside
+// the Agent (the service's restream) sends nothing while it is. A latch read from disk at the start counts: a node
+// that starts stopped is stopped from its first moment.
+func (n *Agent) StopHeld() bool { return stopHeld(n.latch.State()) }
+
+// OnStopChange calls f after every change of the latch, with StopHeld then. f must not block.
+func (n *Agent) OnStopChange(f func(held bool)) {
+	n.latch.OnChange(func(st safety.LatchState) { f(stopHeld(st)) })
+}
+
+func stopHeld(st safety.LatchState) bool { return st.Stopped() || st.Computer }
+
 func (n *Agent) pollLatch(ctx context.Context) {
 	t := time.NewTicker(n.opt.LatchPoll)
 	defer t.Stop()
