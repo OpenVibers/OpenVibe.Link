@@ -45,7 +45,7 @@ func TestPlacesWithTheSameNeedShareOneEncode(t *testing.T) {
 	var mu sync.Mutex
 	var spawned [][]string
 	s := New(Options{FFmpeg: ff, AllowPrivate: true, Threads: 1, Backoff: quickBackoff,
-		spawned: func(a []string) { mu.Lock(); spawned = append(spawned, a); mu.Unlock() }})
+		spawned: func(_ context.Context, a []string) { mu.Lock(); spawned = append(spawned, a); mu.Unlock() }})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- s.Run(ctx, Source{URL: clip, Input: []string{"-re", "-stream_loop", "-1"}}, places) }()

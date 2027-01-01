@@ -33,20 +33,20 @@ const restreamUsage = `usage:
   openvibe-link restream list [--json]        the places kept here (never their keys)
   openvibe-link restream on|off <NAME>        send to that place, or not
   openvibe-link restream start [--server URL] [--threads N]
-                  send your stream from this machine to your places until Ctrl-C: it takes the one feed from
-                  OpenVibe (https://openre.stream) and the places you chose "My machine" for there, and these
+                  send your stream from this machine until Ctrl-C to the places you chose "My machine" for on
+                  OpenRestream (https://openre.stream); the places kept here are not sent to yet
   openvibe-link restream status [--json]      what "start" is doing now
 `
 
 // restreamFile keeps the places whose keys stay only on this machine: <config>/restream-places.json, 0600, like the
-// Link's other secrets. OpenVibe is told a place's name and platform, never its server or key.
+// Link's other secrets. OpenVibe is never told its server or key.
 const restreamFile = "restream-places.json"
 
 // restreamStatusFile is what `restream start` writes after every report, for `restream status`. It holds no key.
 const restreamStatusFile = "restream-status.json"
 
-// restreamAudience is the node-token audience of OpenRestream's coordinator.
-const restreamAudience = "openvibe.restream"
+// restreamAudience is the node-token audience OpenRestream takes from a machine (with openre.output.write).
+const restreamAudience = "openvibe.openre"
 
 var restreamName = regexp.MustCompile(`^[\pL\pN][\pL\pN _.-]{0,39}$`)
 
@@ -127,6 +127,43 @@ func saveRestreamPlaces(dir string, places []restreamPlace) error {
 	return os.Rename(tmp.Name(), filepath.Join(dir, restreamFile))
 }
 
+// changeRestreamPlaces reads the places, changes them and writes them back, one command at a time: two commands at
+// once (an add beside an off) never lose each other's change. The lock is a file beside the places, so it holds
+// between processes too; one left by a command that died is taken over after a minute.
+func changeRestreamPlaces(dir string, change func([]restreamPlace) ([]restreamPlace, error)) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	lock := filepath.Join(dir, restreamFile+".lock")
+	for end := time.Now().Add(10 * time.Second); ; {
+		f, err := os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			f.Close()
+			break
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		if st, err := os.Stat(lock); err == nil && time.Since(st.ModTime()) > time.Minute {
+			_ = os.Remove(lock)
+			continue
+		}
+		if time.Now().After(end) {
+			return errors.New("another restream command is changing the places here; try again")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	defer os.Remove(lock)
+	places, err := loadRestreamPlaces(dir)
+	if err != nil {
+		return err
+	}
+	if places, err = change(places); err != nil {
+		return err
+	}
+	return saveRestreamPlaces(dir, places)
+}
+
 func cmdRestream(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("restream", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -205,19 +242,16 @@ func restreamAdd(paths config.Paths, name, platform, server, need string, stdin 
 	if key == "" || strings.ContainsFunc(key, func(r rune) bool { return r <= ' ' || r == 0x7f }) {
 		return errors.New("no key on stdin (one line, no spaces)")
 	}
-	places, err := loadRestreamPlaces(paths.ConfigDir)
-	if err != nil {
-		return err
-	}
 	word := "Added"
-	places = slices.DeleteFunc(places, func(p restreamPlace) bool {
-		if p.Name == name {
-			word = "Replaced"
-		}
-		return p.Name == name
-	})
-	places = append(places, restreamPlace{Name: name, Platform: platform, Server: server, Need: need, Key: credentials.NewSecret(key), On: true})
-	if err := saveRestreamPlaces(paths.ConfigDir, places); err != nil {
+	if err := changeRestreamPlaces(paths.ConfigDir, func(places []restreamPlace) ([]restreamPlace, error) {
+		places = slices.DeleteFunc(places, func(p restreamPlace) bool {
+			if p.Name == name {
+				word = "Replaced"
+			}
+			return p.Name == name
+		})
+		return append(places, restreamPlace{Name: name, Platform: platform, Server: server, Need: need, Key: credentials.NewSecret(key), On: true}), nil
+	}); err != nil {
 		return err
 	}
 	fmt.Fprintf(stdout, "%s %s. Its key is kept only on this machine (%s); OpenVibe is told its name and platform.\n",
@@ -255,16 +289,14 @@ func restreamList(paths config.Paths, asJSON bool, stdout io.Writer) error {
 }
 
 func restreamSwitch(paths config.Paths, name string, on bool, stdout io.Writer) error {
-	places, err := loadRestreamPlaces(paths.ConfigDir)
-	if err != nil {
-		return err
-	}
-	i := slices.IndexFunc(places, func(p restreamPlace) bool { return p.Name == name })
-	if i < 0 {
-		return fmt.Errorf("no place called %q here (openvibe-link restream list)", name)
-	}
-	places[i].On = on
-	if err := saveRestreamPlaces(paths.ConfigDir, places); err != nil {
+	if err := changeRestreamPlaces(paths.ConfigDir, func(places []restreamPlace) ([]restreamPlace, error) {
+		i := slices.IndexFunc(places, func(p restreamPlace) bool { return p.Name == name })
+		if i < 0 {
+			return nil, fmt.Errorf("no place called %q here (openvibe-link restream list)", name)
+		}
+		places[i].On = on
+		return places, nil
+	}); err != nil {
 		return err
 	}
 	word := "off: it stops within a few seconds if it is sending"
@@ -292,7 +324,37 @@ func ffmpegHint() string {
 	return "your system's package manager"
 }
 
+// restreamStartLock is held by the one `restream start` of this machine for as long as it runs.
+const restreamStartLock = "restream-start.lock"
+
+// errRestreamRunning: OpenRestream takes one sign-in for each Link. A second start beside the first would end the first's
+// run, and the first would sign in again and end the second's, over and over: every output restarted at each
+// heartbeat, and two streams to a place for a moment each time.
+var errRestreamRunning = errors.New("restream start is already running on this machine (openvibe-link restream status)")
+
+// lockRestreamStart keeps one `restream start` at a time on this machine. The system lets go of the lock when the
+// process ends, however it ends, so none is ever left behind.
+func lockRestreamStart(stateDir string) (func(), error) {
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(stateDir, restreamStartLock), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if !lockFile(f) {
+		f.Close()
+		return nil, errRestreamRunning
+	}
+	return func() { f.Close() }, nil
+}
+
 func restreamStart(paths config.Paths, server string, threads int, stdout, stderr io.Writer) error {
+	unlock, err := lockRestreamStart(paths.StateDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	ff, err := exec.LookPath("ffmpeg")
 	if err != nil {
 		return fmt.Errorf("ffmpeg is not installed; install it with: %s", ffmpegHint())
@@ -309,40 +371,26 @@ func restreamStart(paths config.Paths, server string, threads int, stdout, stder
 		return errors.New("--threads is 1 to 64")
 	}
 	encoder := deskEncoder(cfg)
-	encoders := []string{"copy", "libx264"}
-	if encoder == "vaapi" {
-		encoders = append(encoders, "h264_vaapi")
-	}
 	ts := link.NewTokenSourceFor(creds, nil, "openvibe-link/"+version, restreamAudience)
-	here := func() []restream.Place {
-		places, err := loadRestreamPlaces(paths.ConfigDir)
-		if err != nil {
-			fmt.Fprintln(stderr, "restream:", err)
-			return nil
-		}
-		var out []restream.Place
-		for _, p := range places {
-			if p.On {
-				out = append(out, restream.Place{ID: p.Name, Platform: p.Platform, Server: p.Server, Need: p.Need, Key: p.Key.Reveal()})
-			}
-		}
-		return out
-	}
+	name, _ := os.Hostname()
 	if err := paths.Ensure(); err != nil {
 		return err
 	}
-	status := filepath.Join(paths.StateDir, restreamStatusFile)
-	defer os.Remove(status)
+	set := restream.LoadSettings(paths.StateDir)
+	report := restreamReporter(paths.StateDir, server, set, stdout)
+	defer os.Remove(filepath.Join(paths.StateDir, restreamStatusFile))
+	defer restream.ClearSnapshot(paths.StateDir)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	fmt.Fprintf(stdout, "Sending from this machine for %s, until Ctrl-C. Encoder: %s. See `openvibe-link restream status`.\n", server,
 		map[bool]string{true: "the GPU (VA-API)", false: fmt.Sprintf("libx264 on at most %d threads per encode", threads)}[encoder == "vaapi"])
-	return restream.RunOwn(ctx, restream.OwnOptions{Base: server, Machine: creds.Principal, Version: version, Encoders: encoders,
+	return restream.RunOwn(ctx, restream.OwnOptions{Base: server, Name: name, Version: version,
 		Token: func(ctx context.Context) (string, error) {
 			tok, err := ts.Token(ctx)
 			return tok.Reveal(), err
 		},
-		Here: here,
+		Sender: restream.Options{FFmpeg: ff, Encoder: encoder, Threads: threads,
+			AllowPrivateNow: func() bool { return restream.LoadSettings(paths.StateDir).AllowPrivate }},
 		Lends: func() []restream.Lend { // made only in Link's panel here; a file that cannot be read lends nothing
 			lends, err := restream.LoadLends(paths.ConfigDir)
 			if err != nil {
@@ -350,13 +398,49 @@ func restreamStart(paths config.Paths, server string, threads int, stdout, stder
 			}
 			return lends
 		},
-		Sender: restream.Options{FFmpeg: ff, Encoder: encoder, Threads: threads},
-		Status: func(outs []restream.OutputState) {
-			b, _ := json.Marshal(map[string]any{"updated_at": time.Now().UTC(), "server": server, "outputs": outs})
-			if os.WriteFile(status+".tmp", append(b, '\n'), 0o600) == nil {
-				_ = os.Rename(status+".tmp", status)
+		Status: report})
+}
+
+// restreamReporter says what this machine's own settings mean before anything is sent, and gives the report that
+// runs after every heartbeat: `restream status`'s file and the panel's snapshot (the outputs held now, no key).
+func restreamReporter(stateDir, server string, set restream.Settings, stdout io.Writer) func([]restream.OutputState, *restream.Sender) {
+	if set.AllowPrivate {
+		fmt.Fprintln(stdout, "Places inside your network are allowed (Link's panel on this machine).")
+	}
+	if u := set.Upload; u != nil {
+		n := restream.Fits(u.Kbps, restream.DefaultQualityKbps)
+		fmt.Fprintf(stdout, "Your upload test said %s: about %d %s at %s.\n", restream.Rate(u.Kbps), n,
+			map[bool]string{true: "place", false: "places"}[n == 1], restream.Rate(restream.DefaultQualityKbps))
+	} else {
+		fmt.Fprintln(stdout, "No upload test yet: run one in Link's panel to know how many places this machine carries.")
+	}
+	status := filepath.Join(stateDir, restreamStatusFile)
+	var meter restream.Meter
+	warned := 0
+	return func(outs []restream.OutputState, s *restream.Sender) {
+		slices.SortFunc(outs, func(a, b restream.OutputState) int { return strings.Compare(a.Name+a.OutputID, b.Name+b.OutputID) })
+		b, _ := json.Marshal(map[string]any{"updated_at": time.Now().UTC(), "server": server, "outputs": outs})
+		if os.WriteFile(status+".tmp", append(b, '\n'), 0o600) == nil {
+			_ = os.Rename(status+".tmp", status)
+		}
+		snap := s.Snapshot(restream.SourceOpenVibe, restream.KeysSealed, &meter, time.Now())
+		on := 0
+		snap.Places = []restream.State{}
+		for _, o := range outs {
+			snap.Places = append(snap.Places, restream.State{Place: o.Name, State: o.State, Attempts: o.Attempts, LastError: o.LastError, Waits: o.Waits, Kbps: o.Kbps})
+			if o.State != "failed" && o.State != "refused" && o.State != "stopped" {
+				on++
 			}
-		}})
+		}
+		_ = restream.WriteSnapshot(stateDir, snap)
+		// The warning comes when OpenRestream hands over more places than the upload carries, once for each count.
+		if u := set.Upload; u != nil && on != warned {
+			if w := restream.Warning(on, *u, restream.DefaultQualityKbps); w != "" {
+				fmt.Fprintln(stdout, w)
+			}
+			warned = on
+		}
+	}
 }
 
 func restreamStatus(paths config.Paths, asJSON bool, stdout io.Writer) error {
@@ -394,6 +478,9 @@ func restreamStatus(paths config.Paths, asJSON bool, stdout io.Writer) error {
 		}
 		if o.LastError != "" {
 			line += ": " + o.LastError
+		}
+		if o.State == "waiting" && o.Waits != "" {
+			line += ": " + o.Waits
 		}
 		fmt.Fprintln(stdout, line)
 	}

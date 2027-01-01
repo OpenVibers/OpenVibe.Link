@@ -1,11 +1,9 @@
 package restream
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -155,9 +153,13 @@ func writeLends(dir string, lends []Lend) error {
 	return os.Rename(tmp.Name(), filepath.Join(dir, LendsFile))
 }
 
-// lendsSaid is what OpenVibe is told of this machine's lends, so the coordinator gives it the places of those people
-// only, and only while a lend is open. Told is not trusted: lent() checks every output against the file here.
+// lendsSaid is what OpenRestream is told of this machine's lends, so it gives this machine the places of those people
+// only, and only while a lend is open. Told is not trusted: lent() checks every output against the file here. nil is
+// a run without lends (nothing is said).
 func (w *ownWorker) lendsSaid() []map[string]any {
+	if w.opt.Lends == nil {
+		return nil
+	}
 	out := []map[string]any{}
 	for _, l := range w.opt.Lends() {
 		open, why := l.Open(time.Now())
@@ -167,45 +169,65 @@ func (w *ownWorker) lendsSaid() []map[string]any {
 	return out
 }
 
-// lent decides, for one report, which of the borrowers' outputs may not run here now, and why. Their places go in
-// their order: the first that fit in the lend's places and upload run, the rest wait. The machine's own person's
-// outputs are never counted against a lend.
-func (w *ownWorker) lent(outs []output) map[string]OutputState {
-	lends, now, no := w.opt.Lends(), time.Now(), map[string]OutputState{}
-	measured := w.s.States()
+// lent decides, for one heartbeat, which of the borrowers' outputs may not run here now, and why. Their places go in
+// the heartbeat's order: the first that fit in the lend's places and upload run, the rest wait. The machine's own
+// person's outputs are never counted against a lend. A borrower's key is always sealed to this run (place): way A has
+// no place whose key is kept here, so a lent machine never keeps one.
+func (w *ownWorker) lent(outs []heartOut) map[string]OutputState {
+	var lends []Lend
+	if w.opt.Lends != nil {
+		lends = w.opt.Lends()
+	}
+	now, no := time.Now(), map[string]OutputState{}
 	w.mu.Lock()
-	for id, r := range w.outs {
-		if k := measured[r.idx].Kbps; k > 0 {
+	for id, h := range w.outs {
+		st := w.s.state(h.at)
+		if k := max(st.Kbps, float64(st.OutKbps)); k > 0 {
 			w.used[id] = k
 		}
 	}
 	w.mu.Unlock()
-	byWho := map[string][]output{}
+	listed := map[string]bool{}
 	for _, o := range outs {
-		if o.For != "" && o.Desired == "run" {
-			byWho[LendName(o.For)] = append(byWho[LendName(o.For)], o)
+		listed[o.ID] = true
+	}
+	for id := range w.used { // kept while OpenRestream still names it, so one given back never restarts into the limit
+		if !listed[id] {
+			delete(w.used, id)
 		}
 	}
-	for who, theirs := range byWho {
-		say := func(o output, state, why string) {
-			no[o.OutputID] = OutputState{OutputID: o.OutputID, Epoch: o.Epoch, Name: o.Name, For: who, State: state, LastError: why}
+	byWho, order := map[string][]heartOut{}, []string{}
+	for _, o := range outs {
+		if o.For == "" || !w.wanted(o) {
+			continue
+		}
+		who := LendName(o.For)
+		if _, ok := byWho[who]; !ok {
+			order = append(order, who)
+		}
+		byWho[who] = append(byWho[who], o)
+	}
+	for _, who := range order {
+		say := func(o heartOut, state, why string) {
+			name := o.Destination.Name
+			if name == "" {
+				name = o.ID
+			}
+			no[o.ID] = OutputState{OutputID: o.ID, Epoch: o.Epoch, Name: name, For: who, State: state, LastError: why, Waits: map[bool]string{true: why}[state == "waiting"]}
 		}
 		i := slices.IndexFunc(lends, func(l Lend) bool { return l.To == who })
 		open, why := false, "this machine is not lent to "+who
 		if i >= 0 {
 			open, why = lends[i].Open(now)
 		}
-		slices.SortStableFunc(theirs, func(a, b output) int { return a.Order - b.Order })
 		// unmeasured: a place that goes without a measure of its own is let go only one at a time under an upload
 		// limit, so places that have not sent yet never start together past what was lent.
 		n, sum, unmeasured := 0, 0.0, false
-		for _, o := range theirs {
-			used := w.used[o.OutputID]
+		for _, o := range byWho[who] {
+			used := w.used[o.ID]
 			switch {
 			case !open:
 				say(o, "refused", why)
-			case o.KeysHere:
-				say(o, "refused", "a lent machine never keeps somebody else's keys")
 			case n >= lends[i].Places:
 				say(o, "waiting", fmt.Sprintf("waits: this machine is lent for %d places at once", lends[i].Places))
 			case lends[i].UploadKbps > 0 && (sum+used > float64(lends[i].UploadKbps) ||
@@ -219,18 +241,18 @@ func (w *ownWorker) lent(outs []output) map[string]OutputState {
 	return no
 }
 
-// giveBack stops each running output that may not run here any more and tells OpenVibe why, so it can go through
-// OpenVibe's server instead; the borrower's stream is never left waiting on a lend that ended.
-func (w *ownWorker) giveBack(ctx context.Context, no map[string]OutputState) {
-	for id, n := range no {
+// holdLends stops each running output that may not run here any more, against the last outputs OpenRestream named,
+// and reports why (refused goes to OpenRestream as failed, waiting as error, with the reason), so the borrower's
+// stream can go out another way instead; it never waits on a lend that ended, even while OpenRestream does not answer.
+func (w *ownWorker) holdLends() {
+	for id, st := range w.lent(w.known) {
 		w.mu.Lock()
-		r := w.outs[id]
+		h := w.outs[id]
 		w.mu.Unlock()
-		if r == nil || r.epoch != n.Epoch {
+		if h == nil || h.epoch != st.Epoch {
 			continue
 		}
 		w.stop(id)
-		_, _ = w.call(ctx, http.MethodPost, "/api/v1/own-workers/"+w.id+"/stop", map[string]any{"generation": w.generation,
-			"output_id": id, "epoch": r.epoch, "reason": n.LastError}, nil)
+		w.setProblem(id, st)
 	}
 }

@@ -38,6 +38,7 @@ type feeds struct {
 	source *hub
 	mu     sync.Mutex
 	enc    map[string]*encode
+	procs  sync.WaitGroup // this run's source and encodes, for wait
 }
 
 type encode struct {
@@ -51,12 +52,25 @@ func newHub() *hub { return &hub{subs: map[chan []byte]bool{}} }
 // feeds starts the one ffmpeg that reads the source, for as long as ctx.
 func (s *Sender) feeds(ctx context.Context, src Source) *feeds {
 	f := &feeds{s: s, ctx: ctx, source: newHub(), enc: map[string]*encode{}}
-	args := append(append([]string{"-hide_banner", "-loglevel", "warning"}, src.Input...), "-i", src.URL,
+	input := append(append([]string(nil), src.Input...), "-i", src.URL)
+	if src.Open != nil {
+		input = []string{"-f", "flv", "-i", "pipe:0"}
+	}
+	args := append(append([]string{"-hide_banner", "-loglevel", "warning"}, input...),
 		"-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-f", "mpegts", "pipe:1")
-	s.procs.Add(1)
-	go func() { defer s.procs.Done(); s.keep(ctx, args, nil, f.source) }()
+	f.start(func() { s.keep(ctx, args, src.Open, nil, f.source) })
 	return f
 }
+
+// start runs one loop of these feeds, counted for wait and for the own worker's procs.
+func (f *feeds) start(loop func()) {
+	f.s.procs.Add(1)
+	f.procs.Add(1)
+	go func() { defer f.s.procs.Done(); defer f.procs.Done(); loop() }()
+}
+
+// wait is until the source and every encode have stopped, with their ffmpegs: after their ctx ends.
+func (f *feeds) wait() { f.procs.Wait() }
 
 // take gives a place the feed for its need, and a release for when the place is done with it. Every place with the
 // same need shares one encode, which reads the source once.
@@ -71,8 +85,7 @@ func (f *feeds) take(need string) (*hub, func()) {
 		ctx, cancel := context.WithCancel(f.ctx)
 		e = &encode{out: newHub(), stop: cancel}
 		f.enc[need] = e
-		f.s.procs.Add(1)
-		go func() { defer f.s.procs.Done(); f.s.keep(ctx, f.s.encodeArgs(need), f.source, e.out) }()
+		f.start(func() { f.s.keep(ctx, f.s.encodeArgs(need), nil, f.source, e.out) })
 	}
 	e.users++
 	var once sync.Once

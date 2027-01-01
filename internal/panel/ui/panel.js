@@ -86,6 +86,62 @@
         }));
         root.querySelector('[data-lk-sec="roles"]').hidden = roles.length === 0;
     }
+    // Restream: the source, each place in its state, the upload in use and where the keys are; the
+    // person's own upload test and "about N places"; the warning before too many are on; the switch for places
+    // inside a network, which asks first. The test runs only on its button.
+    var RS_STATE = { starting: 'Starting', live: 'Live', retrying: 'Trying again', waiting: 'Waiting', failed: 'Stopped trying', refused: 'Refused', stopped: 'Stopped' };
+    var RS_SOURCE = { openvibe: 'Your stream on OpenVibe', here: 'OBS on this computer' };
+    var RS_KEYS = { sealed: 'Sealed for this run', here: 'Kept only on this machine' };
+    var rs = { busy: false, say: '' };
+    function rate(kbps) { return kbps < 1000 ? kbps + ' kbit/s' : Math.floor(kbps / 100) / 10 + ' Mbit/s'; }
+    function drawRestream(r) {
+        var sec = root.querySelector('[data-lk-sec="restream"]');
+        sec.hidden = !r;
+        if (!r) return;
+        var ff = $('[data-lk-rs-ffmpeg]');
+        ff.replaceChildren();
+        if (r.ffmpeg) ff.textContent = 'Uses ffmpeg at ' + r.ffmpeg;
+        else if (r.install) ff.append('ffmpeg is not installed. To install it, run ', el('code', '', r.install));
+        else ff.textContent = 'ffmpeg is not installed. Get it from ffmpeg.org.';
+        var places = Array.isArray(r.places) ? r.places : [];
+        var sending = !!r.source;
+        $('[data-lk-rs-source]').textContent = sending ? RS_SOURCE[r.source] || r.source : 'Not sending now';
+        $('[data-lk-rs-inuse-row]').hidden = !sending;
+        $('[data-lk-rs-inuse]').textContent = rate(r.upload_in_use_kbps || 0) + (r.upload_kbps ? ' of ' + rate(r.upload_kbps) : '');
+        $('[data-lk-rs-keys-row]').hidden = !sending;
+        $('[data-lk-rs-keys]').textContent = RS_KEYS[r.keys] || '';
+        $('[data-lk-rs-places]').replaceChildren.apply($('[data-lk-rs-places]'), places.map(function (p) {
+            var li = el('li'); var st = el('span', '', RS_STATE[p.state] || p.state || ''); st.setAttribute('data-state', p.state || '');
+            li.append(el('b', '', p.place || 'A place'), st);
+            var why = [p.state === 'waiting' ? p.waits : p.last_error, p.state === 'retrying' && p.next_try ? 'next try ' + hhmm(p.next_try) : ''].filter(Boolean).join(' · ');
+            if (why) li.append(el('small', '', why));
+            return li;
+        }));
+        var warn = $('[data-lk-rs-warn]');
+        warn.hidden = !r.warning;
+        warn.textContent = r.warning || '';
+        var quality = rate(r.quality_kbps || 6000);
+        $('[data-lk-rs-fits]').textContent = rs.busy ? 'Testing\u2026 about 8 seconds' : rs.say ? rs.say
+            : r.upload_kbps ? 'Your upload: ' + rate(r.upload_kbps) + (r.tested_at ? ', tested ' + ago(r.tested_at) + (ago(r.tested_at) === 'just now' ? '' : ' ago') : '') + '. About ' + (r.fits || 0) + (r.fits === 1 ? ' place' : ' places') + ' at ' + quality + '.'
+                : 'No test yet.';
+        var test = $('[data-lk-rs-test]');
+        test.disabled = rs.busy || sending;
+        test.title = sending ? 'Stop sending first: the test would take the upload your places use' : '';
+        $('[data-lk-rs-private]').checked = !!r.allow_private;
+    }
+    $('[data-lk-rs-test]').addEventListener('click', function () {
+        if (rs.busy) return;
+        rs.busy = true; rs.say = ''; this.disabled = true;
+        $('[data-lk-rs-fits]').textContent = 'Testing\u2026 about 8 seconds';
+        panelApi('restream/upload-test', 'POST').then(function () { rs.busy = false; load(); }, function (e) {
+            rs.busy = false; rs.say = 'The test did not finish: ' + e.message; load();
+        });
+    });
+    $('[data-lk-rs-private]').addEventListener('change', function () {
+        var box = this;
+        if (box.checked && !window.confirm('Allow places inside your network? Only for a server you run yourself, at home or at work.')) { box.checked = false; return; }
+        send('restream/allow-private', 'POST', { on: box.checked }).catch(function () { box.checked = !box.checked; });
+    });
     // Once per first-run screen, never on every three-second refresh. A stale reply
     // must not paint a previous machine's settings links, or reopen a dismissed step.
     var pairingRequest = null;
@@ -165,6 +221,7 @@
         root.querySelector('[data-lk-sec="caps"]').hidden = caps.length === 0;
 
         drawRoles(Array.isArray(s.roles) ? s.roles : [], false);
+        drawRestream(s.restream);
 
         var shares = Array.isArray(s.shares) ? s.shares : [];
         $('[data-lk-shares]').replaceChildren.apply($('[data-lk-shares]'), shares.map(function (sh) {

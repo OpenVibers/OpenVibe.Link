@@ -165,6 +165,7 @@ func TestStateShapeMatchesTheDesign(t *testing.T) {
 		Activity:      []Activity{{At: now, Text: "x"}},
 		FirstRun:      true,
 		Codes:         &Codes{Agents: []CodesAgent{{ID: "claude-code", Name: "Claude Code", State: "ready"}}, Tasks: []CodesTask{{ID: "t", Title: "t", State: "running", StartedAt: now}}},
+		Restream:      &Restream{Source: restream.SourceOpenVibe, Places: []restream.State{{Place: "Twitch", State: "live"}}},
 	}
 	b, err := json.Marshal(full)
 	if err != nil {
@@ -776,5 +777,51 @@ func TestALendIsMadeAndEndedOnlyThroughThisWindow(t *testing.T) {
 	}
 	if w := do(t, srv, http.MethodDelete, "/panel/api/restream/lends/sam", testToken, "", ""); w.Code != http.StatusNotFound {
 		t.Fatalf("nothing left to end: %d", w.Code)
+	}
+}
+
+// The upload test runs only when the window asks for it with the token; reading the state never starts it. The
+// address switch takes a plain true or false.
+func TestRestreamUploadTestRunsOnlyWhenAskedAndTheSwitchStartsOff(t *testing.T) {
+	tests, allow := 0, []bool{}
+	srv := testServer(t, Options{
+		State: func() State { return State{Restream: &Restream{QualityKbps: 6000}} },
+		RestreamUploadTest: func(context.Context) (restream.Upload, error) {
+			tests++
+			if tests > 1 {
+				return restream.Upload{}, errors.New("an upload test is already running")
+			}
+			return restream.Upload{Kbps: 24000}, nil
+		},
+		SetRestreamAllowPrivate: func(on bool) error { allow = append(allow, on); return nil },
+	})
+	for range 3 {
+		w := do(t, srv, http.MethodGet, "/panel/api/state", testToken, "", "")
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"allow_private":false`) {
+			t.Fatalf("state: %d %s", w.Code, w.Body)
+		}
+	}
+	if w := do(t, srv, http.MethodGet, "/panel/api/restream/upload-test", testToken, "", ""); w.Code != http.StatusNotFound || tests != 0 {
+		t.Fatalf("a GET never tests: %d, %d tests", w.Code, tests)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/restream/upload-test", "", "", ""); w.Code != http.StatusForbidden || tests != 0 {
+		t.Fatalf("no token: %d, %d tests", w.Code, tests)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/restream/upload-test", testToken, "", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"kbps":24000`) {
+		t.Fatalf("test: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/restream/upload-test", testToken, "", ""); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "already running") {
+		t.Fatalf("a second test: %d %s", w.Code, w.Body)
+	}
+	for _, body := range []string{``, `{}`, `{"on":"yes"}`, `{"on":true,"host":"10.0.0.1"}`} {
+		if w := do(t, srv, http.MethodPost, "/panel/api/restream/allow-private", testToken, "", body); w.Code != http.StatusBadRequest {
+			t.Fatalf("%q: %d", body, w.Code)
+		}
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/restream/allow-private", testToken, "http://evil.example", `{"on":true}`); w.Code != http.StatusForbidden {
+		t.Fatalf("another origin: %d", w.Code)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/restream/allow-private", testToken, "", `{"on":true}`); w.Code != http.StatusOK || !reflect.DeepEqual(allow, []bool{true}) {
+		t.Fatalf("switch: %d %v", w.Code, allow)
 	}
 }
