@@ -26,6 +26,7 @@ import (
 	"github.com/OpenVibers/OpenVibe.Link/internal/firstrun"
 	"github.com/OpenVibers/OpenVibe.Link/internal/mesh"
 	"github.com/OpenVibers/OpenVibe.Link/internal/pairwords"
+	"github.com/OpenVibers/OpenVibe.Link/internal/restream"
 )
 
 //go:embed ui/index.html ui/panel.css ui/panel.js
@@ -168,6 +169,25 @@ type Codes struct {
 	Tasks  []CodesTask  `json:"tasks,omitempty"`
 }
 
+// Restream is the window's "Restream from this computer": what it sends, to which places, what the upload carries
+// and where the keys are kept. Source, Keys and Places are empty while nothing sends. UploadKbps and Fits come from
+// the person's own upload test, and only after one. AllowPrivate is this computer's switch for places at addresses
+// inside a network (off by default).
+type Restream struct {
+	FFmpeg          string           `json:"ffmpeg,omitempty"`  // the ffmpeg it uses
+	Install         string           `json:"install,omitempty"` // no ffmpeg: the one command that installs it here
+	Source          string           `json:"source,omitempty"`  // restream.SourceOpenVibe or restream.SourceHere
+	Keys            string           `json:"keys,omitempty"`    // restream.KeysSealed or restream.KeysHere
+	Places          []restream.State `json:"places,omitempty"`
+	UploadInUseKbps int              `json:"upload_in_use_kbps"`
+	UploadKbps      int              `json:"upload_kbps,omitempty"`
+	TestedAt        time.Time        `json:"tested_at,omitzero"`
+	QualityKbps     int              `json:"quality_kbps"`
+	Fits            int              `json:"fits"`
+	Warning         string           `json:"warning,omitempty"`
+	AllowPrivate    bool             `json:"allow_private"`
+}
+
 // State is GET /panel/api/state. Every key is optional: a section with nothing in it is left out.
 type State struct {
 	Machine       *Machine     `json:"machine,omitempty"`
@@ -187,6 +207,8 @@ type State struct {
 	Clipboard bool `json:"clipboard"`
 	// AutoAccept saves incoming items from the person's own machines without asking. Off by default.
 	AutoAccept bool `json:"auto_accept"`
+	// Restream is "Restream from this computer".
+	Restream *Restream `json:"restream,omitempty"`
 }
 
 // FirstRunAnswer is the body of POST /panel/api/first-run: the uses the person picked, or a skip that only stops the
@@ -281,6 +303,10 @@ type Options struct {
 	// Network reads the owner's machines and grants for "Your private network" (two reads on Network, no write). An
 	// error is shown as such, never as "no machines".
 	Network func() (mesh.Directory, error)
+	// RestreamUploadTest runs the upload test, only when the person presses its button. SetRestreamAllowPrivate keeps
+	// the switch for places inside a network; only this window sets it.
+	RestreamUploadTest      func(context.Context) (restream.Upload, error)
+	SetRestreamAllowPrivate func(on bool) error
 	// OnPageView, when set, is told after the panel page itself (GET /panel/) has been served. Static assets,
 	// HEAD requests and API calls do not count as a page view; a failure here never affects the response.
 	OnPageView func(method, path string, status int, bytes int64, duration time.Duration)
@@ -596,6 +622,34 @@ func (s *Server) api() http.Handler {
 				return
 			}
 			if err := s.opt.SetAutoAccept(*body.On); err != nil {
+				writeJSON(w, http.StatusConflict, errBody(err.Error()))
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]bool{"on": *body.On})
+		case path == "restream/upload-test" && r.Method == http.MethodPost:
+			if s.opt.RestreamUploadTest == nil {
+				writeJSON(w, http.StatusServiceUnavailable, errBody("this Link cannot test the upload"))
+				return
+			}
+			u, err := s.opt.RestreamUploadTest(r.Context())
+			if err != nil {
+				writeJSON(w, http.StatusConflict, errBody(err.Error()))
+				return
+			}
+			writeJSON(w, http.StatusOK, u)
+		case path == "restream/allow-private" && r.Method == http.MethodPost:
+			var body struct {
+				On *bool `json:"on"`
+			}
+			if !decode(w, r, &body) || body.On == nil {
+				writeJSON(w, http.StatusBadRequest, errBody("on is true or false"))
+				return
+			}
+			if s.opt.SetRestreamAllowPrivate == nil {
+				writeJSON(w, http.StatusServiceUnavailable, errBody("the panel cannot change this switch"))
+				return
+			}
+			if err := s.opt.SetRestreamAllowPrivate(*body.On); err != nil {
 				writeJSON(w, http.StatusConflict, errBody(err.Error()))
 				return
 			}

@@ -54,6 +54,7 @@ type Sender struct {
 	opt    Options
 	mu     sync.Mutex
 	states []State
+	sent   atomic.Int64 // bytes handed to the places' ffmpegs: the upload in use, before each platform's framing
 }
 
 func New(opt Options) *Sender {
@@ -227,7 +228,9 @@ func (s *Sender) ffmpeg(ctx context.Context, args []string, in *hub, read func(i
 		go func() {
 			defer stdin.Close()
 			for b := range ch {
-				if _, err := stdin.Write(b); err != nil {
+				n, err := stdin.Write(b)
+				s.sent.Add(int64(n))
+				if err != nil {
 					return
 				}
 			}
