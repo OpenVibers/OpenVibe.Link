@@ -52,8 +52,9 @@ func fakeFeed(t *testing.T, ff, clip string) string {
 }
 
 type progressBody struct {
-	Generation int64         `json:"generation"`
-	Outputs    []OutputState `json:"outputs"`
+	Generation int64               `json:"generation"`
+	Outputs    []OutputState       `json:"outputs"`
+	Here       []map[string]string `json:"here"`
 }
 
 // coordinator is a fake of docs/restream.md's way A, as OpenRestream is building it.
@@ -522,5 +523,116 @@ func TestWayAShortGrantKeepsTheGrantedLease(t *testing.T) {
 			}
 			l.stop()
 		})
+	}
+}
+
+func TestWayARefusesARegisterThatGrantsNoLease(t *testing.T) {
+	for _, answer := range []string{`{"worker_id":"row_1","generation":3,"report_ms":200}`,
+		`{"worker_id":"row_1","generation":3,"lease_ms":0,"report_ms":200}`,
+		`{"worker_id":"row_1","generation":3,"lease_ms":-1,"report_ms":200}`} {
+		var after atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v1/own-workers/register" {
+				_, _ = w.Write([]byte(answer))
+				return
+			}
+			after.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := RunOwn(ctx, OwnOptions{Base: srv.URL, Machine: "lnk_test", Version: "test",
+			Token: func(context.Context) (string, error) { return "node-token-test", nil }})
+		cancel()
+		srv.Close()
+		if err == nil || !strings.Contains(err.Error(), "no restream lease") || after.Load() != 0 {
+			t.Errorf("register answered %s: the run went on (%v, %d requests after it); no lease granted is no lease, not one made up",
+				answer, err, after.Load())
+		}
+	}
+}
+
+func TestWayATellsOpenVibeOfAPlaceTurnedOnHereWhileItRuns(t *testing.T) {
+	c := &coordinator{outputs: func(lockeropen.JWK) []map[string]any { return nil }, reported: make(chan progressBody, 64)}
+	srv := httptest.NewServer(c)
+	defer srv.Close()
+	var on atomic.Bool
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- RunOwn(ctx, OwnOptions{Base: srv.URL, Machine: "lnk_test", Version: "test",
+			Token: func(context.Context) (string, error) { return "node-token-test", nil },
+			Here: func() []Place {
+				if !on.Load() {
+					return nil
+				}
+				return []Place{{ID: "Late", Platform: "kick", Server: "rtmps://ingest.example/app", Key: "fake-late-key"}}
+			}})
+	}()
+	defer func() { cancel(); <-done }()
+	a := &wayA{c: c}
+	a.next(t, "a first report, with no place kept here", 5*time.Second, func(p progressBody) bool { return p.Here != nil && len(p.Here) == 0 })
+	on.Store(true) // restream on Late, or restream add Late, while start runs
+	a.next(t, "the next reports name the place turned on here (name and platform only)", 3*time.Second, func(p progressBody) bool {
+		return len(p.Here) == 1 && p.Here[0]["name"] == "Late" && p.Here[0]["platform"] == "kick" && len(p.Here[0]) == 2
+	})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, r := range c.reports {
+		if b, _ := json.Marshal(r); strings.Contains(string(b), "fake-late-key") || strings.Contains(string(b), "ingest.example") {
+			t.Fatalf("a report carried a place's key or server: %s", b)
+		}
+	}
+}
+
+func TestWayARestartsAPlaceWhoseKeyWasReplacedHere(t *testing.T) {
+	ff, clip := testClip(t)
+	oldServer, oldEnded := fakePlatform(t, ff, "fake-old-key-aaaa")
+	newServer, newEnded := fakePlatform(t, ff, "fake-new-key-bbbbbb")
+	c := &coordinator{feed: fakeFeed(t, ff, clip), reported: make(chan progressBody, 256)}
+	c.outputs = func(lockeropen.JWK) []map[string]any {
+		return []map[string]any{{"output_id": "out_here", "epoch": 2, "desired": "run", "platform": "custom", "name": "home", "keys_here": true}}
+	}
+	srv := httptest.NewServer(c)
+	defer srv.Close()
+	var replaced atomic.Bool
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- RunOwn(ctx, OwnOptions{Base: srv.URL, Machine: "lnk_test", Version: "test", Encoders: []string{"libx264"},
+			Token: func(context.Context) (string, error) { return "node-token-test", nil },
+			Here: func() []Place {
+				if replaced.Load() { // restream add home --server <new> with the new key on stdin, while start runs
+					return []Place{{ID: "home", Platform: "custom", Server: newServer, Key: "fake-new-key-bbbbbb"}}
+				}
+				return []Place{{ID: "home", Platform: "custom", Server: oldServer, Key: "fake-old-key-aaaa"}}
+			},
+			Sender: Options{FFmpeg: ff, AllowPrivate: true, Backoff: quickBackoff}})
+	}()
+	defer func() { cancel(); <-done }()
+	a := &wayA{c: c}
+	a.next(t, "the place live with its first key", 40*time.Second, func(p progressBody) bool {
+		o := byID(p)["out_here"]
+		return o.State == "live" && o.OutMS > 0
+	})
+	replaced.Store(true)
+	select {
+	case <-oldEnded:
+	case <-time.After(5 * time.Second):
+		t.Fatal("5 s after its key and server were replaced here, the place still sent with the old ones")
+	}
+	a.next(t, "a report without the old send", 5*time.Second, func(p progressBody) bool { return byID(p)["out_here"].State == "" })
+	a.next(t, "the place live again, with the new key at the new server", 40*time.Second, func(p progressBody) bool {
+		o := byID(p)["out_here"]
+		return o.State == "live" && o.OutMS > 0 && o.Epoch == 2
+	})
+	select {
+	case <-newEnded:
+		t.Fatal("the new server lost its stream")
+	default:
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.stops) != 0 {
+		t.Fatalf("a replaced key is not a place turned off: nothing is given back: %v", c.stops)
 	}
 }

@@ -3,12 +3,17 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/OpenVibers/OpenVibe.Link/internal/config"
 )
 
 func TestRestreamKeepsAPlacesKeyOnlyHereReadFromStdin(t *testing.T) {
@@ -63,5 +68,46 @@ func TestRestreamKeepsAPlacesKeyOnlyHereReadFromStdin(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, restreamStatusFile), b, 0o600)
 	if code, out, _ = run("", "status"); code != 0 || !strings.Contains(out, "Twitch") || !strings.Contains(out, "attempt 2: the place refused the key") {
 		t.Fatalf("status while start runs: %d %s", code, out)
+	}
+}
+
+func TestRestreamCommandsAtOnceNeverLoseAChange(t *testing.T) {
+	paths := config.DefaultPaths(t.TempDir())
+	const n = 16
+	if err := restreamAdd(paths, "Watched", "kick", "rtmps://ingest.example/app", "", strings.NewReader("fake-watched-key\n"), io.Discard, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, n+1)
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- restreamAdd(paths, fmt.Sprintf("Place %d", i), "kick", "rtmps://ingest.example/app", "", strings.NewReader("fake-key\n"), io.Discard, io.Discard)
+		}()
+	}
+	wg.Add(1)
+	go func() { defer wg.Done(); errs <- restreamSwitch(paths, "Watched", false, io.Discard) }() // off, beside the adds
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	places, err := loadRestreamPlaces(paths.ConfigDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(places) != n+1 {
+		t.Fatalf("%d adds at once beside an off kept %d places, want %d", n, len(places), n+1)
+	}
+	for _, p := range places {
+		if p.Name == "Watched" && p.On {
+			t.Fatal("an off made beside the adds was lost: the place would still be sent to")
+		}
+	}
+	if _, err := os.Stat(filepath.Join(paths.ConfigDir, restreamFile+".lock")); !os.IsNotExist(err) {
+		t.Fatalf("the lock is left behind: %v", err)
 	}
 }

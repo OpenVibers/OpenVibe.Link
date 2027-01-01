@@ -123,22 +123,38 @@ func (s *Sender) keep(ctx context.Context, args []string, in, out *hub) {
 	}
 }
 
-// place keeps one place going with growing pauses, and gives up by OpenRestream's rules.
+// place keeps one place going with growing pauses, and gives up by OpenRestream's rules. Its name is resolved once
+// for the run: a lookup that failed is one more failed attempt and is tried again (a passing DNS fault never fails
+// the place for the whole run); once it resolved, every attempt dials that same checked address.
 func (s *Sender) place(ctx context.Context, i int, p Place, f *feeds) {
-	t, err := s.check(ctx, p)
-	if err != nil {
-		s.set(i, func(st *State) {
-			st.State, st.LastError = map[bool]string{true: "refused", false: "failed"}[err == errRefused], err.Error()
-		})
-		return
-	}
-	feed, release := f.take(p.Need)
-	defer release()
+	var t target
+	var checked bool
+	var feed *hub
+	release := func() {}
+	defer func() { release() }()
 	b := s.opt.Backoff
 	delay, attempts, rapid, everLive := b.Base, 0, 0, false
 	for {
-		s.set(i, func(st *State) { st.State, st.NextTry, st.Frame, st.OutMS, st.Kbps = "starting", time.Time{}, 0, 0, 0 })
-		ran, liveFor, err := s.once(ctx, i, t, p.Key, feed)
+		var ran, liveFor time.Duration
+		var err error
+		if !checked {
+			t, err = s.check(ctx, p)
+			checked = err == nil
+		}
+		switch {
+		case ctx.Err() != nil:
+		case err == nil:
+			if feed == nil {
+				feed, release = f.take(p.Need)
+			}
+			s.set(i, func(st *State) { st.State, st.NextTry, st.Frame, st.OutMS, st.Kbps = "starting", time.Time{}, 0, 0, 0 })
+			ran, liveFor, err = s.once(ctx, i, t, p.Key, feed)
+		case err != errUnresolved:
+			s.set(i, func(st *State) {
+				st.State, st.LastError = map[bool]string{true: "refused", false: "failed"}[err == errRefused], err.Error()
+			})
+			return
+		}
 		if ctx.Err() != nil {
 			s.set(i, func(st *State) { st.State = "stopped" })
 			return

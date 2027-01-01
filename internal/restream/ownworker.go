@@ -68,6 +68,8 @@ type running struct {
 	name     string
 	idx      int
 	keysHere bool
+	here     Place  // a place kept here: what it was started with, key and all
+	need     string // the output's need, for a place kept here that names none
 	cancel   context.CancelFunc
 }
 
@@ -139,11 +141,16 @@ func loopback(host string) bool {
 	return host == "localhost" || (ip != nil && ip.IsLoopback())
 }
 
-func (w *ownWorker) register(ctx context.Context) error {
-	here := []map[string]string{}
-	for _, p := range w.opt.Here() {
-		here = append(here, map[string]string{"name": p.ID, "platform": p.Platform}) // never its server or key
+// here is the places kept on this machine that are on, as OpenVibe is told them: never a server or key.
+func here(places []Place) []map[string]string {
+	out := []map[string]string{}
+	for _, p := range places {
+		out = append(out, map[string]string{"name": p.ID, "platform": p.Platform})
 	}
+	return out
+}
+
+func (w *ownWorker) register(ctx context.Context) error {
 	pub := map[string]string{"kty": "EC", "crv": "P-256", "x": w.private.X, "y": w.private.Y}
 	var out struct {
 		WorkerID   string `json:"worker_id"`
@@ -152,7 +159,7 @@ func (w *ownWorker) register(ctx context.Context) error {
 		ReportMS   int64  `json:"report_ms"`
 	}
 	code, err := w.call(ctx, http.MethodPost, "/api/v1/own-workers/register", map[string]any{"machine": w.opt.Machine,
-		"version": w.opt.Version, "run_key": pub, "here": here,
+		"version": w.opt.Version, "run_key": pub, "here": here(w.opt.Here()),
 		"can": map[string]any{"upload_kbps": 0, "encoders": w.opt.Encoders}}, &out)
 	if err != nil {
 		return err
@@ -179,12 +186,11 @@ const minReport = 200 * time.Millisecond
 // two streams); it is only ever cut, to 10 minutes. The report interval is cut instead, to half the lease, so one
 // report may be lost and the next still renews in time. A lease too short for that is refused.
 func grant(leaseMS, reportMS int64) (lease, report time.Duration, err error) {
-	report = clamp(time.Duration(reportMS)*time.Millisecond, minReport, time.Minute, 5*time.Second)
-	if leaseMS <= 0 {
-		lease = 6 * report
-	} else {
-		lease = min(time.Duration(leaseMS)*time.Millisecond, 10*time.Minute)
+	if leaseMS <= 0 { // no lease granted is no lease: this machine never makes one up
+		return 0, 0, errors.New("OpenVibe granted no restream lease, so this machine cannot know how long it may send")
 	}
+	report = clamp(time.Duration(reportMS)*time.Millisecond, minReport, time.Minute, 5*time.Second)
+	lease = min(time.Duration(leaseMS)*time.Millisecond, 10*time.Minute)
 	report = min(report, lease/2)
 	if report < minReport {
 		return 0, 0, fmt.Errorf("OpenVibe granted a restream lease of %d ms, too short for this machine to renew (at least %d ms)",
@@ -221,12 +227,12 @@ func (w *ownWorker) once(ctx context.Context) error {
 	}
 	w.catchUp()
 	w.turnedOffHere(ctx)
-	states := w.states()
+	states, places := w.states(), here(w.opt.Here())
 	var stale struct {
 		Stale []string `json:"stale"`
 	}
 	sent := w.held.mark()
-	code, err = w.call(ctx, http.MethodPost, path+"/progress", map[string]any{"generation": w.generation, "outputs": states}, &stale)
+	code, err = w.call(ctx, http.MethodPost, path+"/progress", map[string]any{"generation": w.generation, "outputs": states, "here": places}, &stale)
 	switch {
 	case err != nil:
 	case code == http.StatusConflict:
@@ -462,13 +468,8 @@ func (w *ownWorker) place(o output) (Place, error) {
 		p.ID = o.OutputID
 	}
 	if o.KeysHere {
-		for _, h := range w.opt.Here() {
-			if h.ID == o.Name && h.Platform == o.Platform {
-				if h.Need == "" {
-					h.Need = o.Need
-				}
-				return h, nil
-			}
+		if h, ok := kept(w.opt.Here(), o.Name, o.Platform, o.Need); ok {
+			return h, nil
 		}
 		return Place{}, errors.New("this place's key is not on this machine, or it is turned off here")
 	}
@@ -492,12 +493,29 @@ func (w *ownWorker) place(o output) (Place, error) {
 	return p, nil
 }
 
+// kept is the place kept here under that name and platform, with the output's need when it names none itself.
+func kept(places []Place, name, platform, need string) (Place, bool) {
+	for _, h := range places {
+		if h.ID == name && h.Platform == platform {
+			if h.Need == "" {
+				h.Need = need
+			}
+			return h, true
+		}
+	}
+	return Place{}, false
+}
+
 func (w *ownWorker) start(ctx context.Context, o output, p Place) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	idx := w.s.add(p.ID) // a state of its own for each epoch: an old one still stopping never writes over it
 	octx, cancel := context.WithCancel(ctx)
-	w.outs[o.OutputID] = &running{epoch: o.Epoch, name: p.ID, idx: idx, keysHere: o.KeysHere, cancel: cancel}
+	r := &running{epoch: o.Epoch, name: p.ID, idx: idx, keysHere: o.KeysHere, need: o.Need, cancel: cancel}
+	if o.KeysHere {
+		r.here = p
+	}
+	w.outs[o.OutputID] = r
 	f := w.feeds
 	w.s.procs.Add(1)
 	go func() { defer w.s.procs.Done(); w.s.place(octx, idx, p, f) }()
@@ -530,21 +548,28 @@ func (w *ownWorker) stopAll() {
 	}
 }
 
-// turnedOffHere gives back an output whose key is kept here when the person turned it off (or removed it) here.
+// turnedOffHere gives back an output whose key is kept here when the person turned it off (or removed it) here. One
+// whose server, key or need was replaced here stops too, and starts again from the next outputs answer with the new
+// one: it never keeps sending with what the person replaced.
 func (w *ownWorker) turnedOffHere(ctx context.Context) {
-	on := map[string]bool{}
-	for _, h := range w.opt.Here() {
-		on[h.ID] = true
-	}
+	places := w.opt.Here()
 	w.mu.Lock()
-	var off []string
+	var off, changed []string
 	epochs := map[string]int64{}
 	for id, r := range w.outs {
-		if r.keysHere && !on[r.name] {
+		if !r.keysHere {
+			continue
+		}
+		if h, ok := kept(places, r.name, r.here.Platform, r.need); !ok {
 			off, epochs[id] = append(off, id), r.epoch
+		} else if h != r.here {
+			changed = append(changed, id)
 		}
 	}
 	w.mu.Unlock()
+	for _, id := range changed {
+		w.stop(id)
+	}
 	for _, id := range off {
 		w.stop(id)
 		_, _ = w.call(ctx, http.MethodPost, "/api/v1/own-workers/"+w.id+"/stop", map[string]any{"generation": w.generation,

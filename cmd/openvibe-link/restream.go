@@ -127,6 +127,43 @@ func saveRestreamPlaces(dir string, places []restreamPlace) error {
 	return os.Rename(tmp.Name(), filepath.Join(dir, restreamFile))
 }
 
+// changeRestreamPlaces reads the places, changes them and writes them back, one command at a time: two commands at
+// once (an add beside an off) never lose each other's change. The lock is a file beside the places, so it holds
+// between processes too; one left by a command that died is taken over after a minute.
+func changeRestreamPlaces(dir string, change func([]restreamPlace) ([]restreamPlace, error)) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	lock := filepath.Join(dir, restreamFile+".lock")
+	for end := time.Now().Add(10 * time.Second); ; {
+		f, err := os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			f.Close()
+			break
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		if st, err := os.Stat(lock); err == nil && time.Since(st.ModTime()) > time.Minute {
+			_ = os.Remove(lock)
+			continue
+		}
+		if time.Now().After(end) {
+			return errors.New("another restream command is changing the places here; try again")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	defer os.Remove(lock)
+	places, err := loadRestreamPlaces(dir)
+	if err != nil {
+		return err
+	}
+	if places, err = change(places); err != nil {
+		return err
+	}
+	return saveRestreamPlaces(dir, places)
+}
+
 func cmdRestream(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("restream", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -205,19 +242,16 @@ func restreamAdd(paths config.Paths, name, platform, server, need string, stdin 
 	if key == "" || strings.ContainsFunc(key, func(r rune) bool { return r <= ' ' || r == 0x7f }) {
 		return errors.New("no key on stdin (one line, no spaces)")
 	}
-	places, err := loadRestreamPlaces(paths.ConfigDir)
-	if err != nil {
-		return err
-	}
 	word := "Added"
-	places = slices.DeleteFunc(places, func(p restreamPlace) bool {
-		if p.Name == name {
-			word = "Replaced"
-		}
-		return p.Name == name
-	})
-	places = append(places, restreamPlace{Name: name, Platform: platform, Server: server, Need: need, Key: credentials.NewSecret(key), On: true})
-	if err := saveRestreamPlaces(paths.ConfigDir, places); err != nil {
+	if err := changeRestreamPlaces(paths.ConfigDir, func(places []restreamPlace) ([]restreamPlace, error) {
+		places = slices.DeleteFunc(places, func(p restreamPlace) bool {
+			if p.Name == name {
+				word = "Replaced"
+			}
+			return p.Name == name
+		})
+		return append(places, restreamPlace{Name: name, Platform: platform, Server: server, Need: need, Key: credentials.NewSecret(key), On: true}), nil
+	}); err != nil {
 		return err
 	}
 	fmt.Fprintf(stdout, "%s %s. Its key is kept only on this machine (%s); OpenVibe is told its name and platform.\n",
@@ -255,16 +289,14 @@ func restreamList(paths config.Paths, asJSON bool, stdout io.Writer) error {
 }
 
 func restreamSwitch(paths config.Paths, name string, on bool, stdout io.Writer) error {
-	places, err := loadRestreamPlaces(paths.ConfigDir)
-	if err != nil {
-		return err
-	}
-	i := slices.IndexFunc(places, func(p restreamPlace) bool { return p.Name == name })
-	if i < 0 {
-		return fmt.Errorf("no place called %q here (openvibe-link restream list)", name)
-	}
-	places[i].On = on
-	if err := saveRestreamPlaces(paths.ConfigDir, places); err != nil {
+	if err := changeRestreamPlaces(paths.ConfigDir, func(places []restreamPlace) ([]restreamPlace, error) {
+		i := slices.IndexFunc(places, func(p restreamPlace) bool { return p.Name == name })
+		if i < 0 {
+			return nil, fmt.Errorf("no place called %q here (openvibe-link restream list)", name)
+		}
+		places[i].On = on
+		return places, nil
+	}); err != nil {
 		return err
 	}
 	word := "off: it stops within a few seconds if it is sending"

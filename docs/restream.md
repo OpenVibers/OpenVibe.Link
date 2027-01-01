@@ -38,11 +38,12 @@ as many places as it can carry. OpenVibe sets no number of places. The plan is i
 | Give up after this many attempts | 30 |
 
 **Addresses.** A place is an `rtmp://` or `rtmps://` address (Twitch always goes over rtmps, and Kick gets its
-`/app`). Its name is resolved once for the run. Every address it resolves to must be public (the same test as
-[link-egress](link-egress.md): `egress.Public`), or the place is `refused` with "this place is inside a network:
-allow that in Link's panel on this machine". Only `Options.AllowPrivate` lifts that, and only Link's own panel on
-this machine may set it, never a request from the web. Link connects only to the checked address, so a name that
-resolves to a different address later cannot move the stream.
+`/app`). Its name is resolved once for the run. A lookup that fails counts as one failed attempt and is tried
+again after the pause, so a passing DNS fault never fails the place for the whole run. Every address it resolves
+to must be public (the same test as [link-egress](link-egress.md): `egress.Public`), or the place is `refused`
+with "this place is inside a network: allow that in Link's panel on this machine". Only `Options.AllowPrivate`
+lifts that, and only Link's own panel on this machine may set it, never a request from the web. Link connects only
+to the checked address, so a name that resolves to a different address later cannot move the stream.
 
 ## Where the keys go, and where they never go
 
@@ -85,7 +86,8 @@ never names a person, and it is given only that person's outputs.
     generation. The old generation's outputs are dead from then on.
   - Link never holds outputs longer than the `lease_ms` it was granted (it only ever cuts it, to 10 minutes). When
     `report_ms` is more than half of `lease_ms`, Link reports every `lease_ms / 2` instead, so one lost report can
-    be made up in time. A `lease_ms` under 400 ms is refused: this machine reports at most every 200 ms.
+    be made up in time. A `lease_ms` under 400 ms is refused: this machine reports at most every 200 ms. An answer
+    without a `lease_ms` (or with 0) is refused too: Link never makes a lease up.
 - `GET /api/v1/own-workers/{worker_id}/outputs?generation=G`
   - Answers `{feed, outputs: [...]}`. `feed` is the one feed to read (way A) or `null` (way B: the local intake).
   - `feed` is RTMP (`rtmp://`, `rtmps://`) or SRT (`srt://`) on the coordinator's own host or a name under it.
@@ -100,7 +102,10 @@ never names a person, and it is given only that person's outputs.
   - `keys_here: true` means the key lives only in Link's own store on this machine, matched by `name` and
     `platform`. OpenVibe knows only the platform's name and its state.
 - `POST /api/v1/own-workers/{worker_id}/progress` every `report_ms` (about 5 s). This is also the heartbeat.
-  - Sends `{generation, outputs: [{output_id, epoch, state, attempts, last_error, frame, out_ms, bitrate_kbps}]}`.
+  - Sends `{generation, outputs: [{output_id, epoch, state, attempts, last_error, frame, out_ms, bitrate_kbps}],
+    here}`.
+    `here` is the same list as at register, read again for every report, so a place added or turned on here
+    while the run goes on is known within one report (and one turned off is no longer listed).
   - `409 {stale: [output_id]}`: that output's epoch is no longer this machine's. Link stops it at once and never
     starts that epoch again, even if a slower outputs answer still names it.
   - `401`, `403`, `404` or `410` on outputs or progress: the run is over. Link stops everything and
@@ -130,5 +135,8 @@ openvibe-link restream status        # each output's state, attempts, last error
 `add` reads the key from stdin, never from the command line: there is no `--key`. The places live in
 `<config>/restream-places.json`, mode 0600, like the Link's other secrets. `on` and `off` take effect within one
 report while `start` runs. A place turned off here is given back with `POST …/stop` and the reason
-"turned off on this machine". `start` needs ffmpeg. When it is missing, Link names the one command that installs
-it here (`sudo apt-get install ffmpeg`, `brew install ffmpeg`, …).
+"turned off on this machine". A place replaced here (`add` again with a new key, server or need) stops within one
+report and starts again with the new one; it is not given back. Commands that change the places take turns (a lock
+file beside them), so an `add` and an `off` at once never lose each other's change. `start` needs ffmpeg. When it
+is missing, Link names the one command that installs it here (`sudo apt-get install ffmpeg`, `brew install ffmpeg`,
+…).
