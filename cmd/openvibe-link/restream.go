@@ -135,23 +135,8 @@ func changeRestreamPlaces(dir string, change func([]restreamPlace) ([]restreamPl
 		return err
 	}
 	lock := filepath.Join(dir, restreamFile+".lock")
-	for end := time.Now().Add(10 * time.Second); ; {
-		f, err := os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
-			f.Close()
-			break
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return err
-		}
-		if st, err := os.Stat(lock); err == nil && time.Since(st.ModTime()) > time.Minute {
-			_ = os.Remove(lock)
-			continue
-		}
-		if time.Now().After(end) {
-			return errors.New("another restream command is changing the places here; try again")
-		}
-		time.Sleep(20 * time.Millisecond)
+	if err := takeRestreamLock(lock, runtime.GOOS, openRestreamLock, 10*time.Second); err != nil {
+		return err
 	}
 	defer os.Remove(lock)
 	places, err := loadRestreamPlaces(dir)
@@ -162,6 +147,44 @@ func changeRestreamPlaces(dir string, change func([]restreamPlace) ([]restreamPl
 		return err
 	}
 	return saveRestreamPlaces(dir, places)
+}
+
+func openRestreamLock(lock string) (*os.File, error) {
+	return os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+}
+
+// restreamLockHeld: the lock is another command's for now. On Windows a lock that command has just removed stays
+// "delete pending" while anything still has it open (the Stat of a command waiting beside it, a virus scanner), and
+// creating it again is then refused as access denied, not as existing: that is a lock being let go, not a folder this
+// user may not write.
+func restreamLockHeld(goos string, err error) bool {
+	return errors.Is(err, os.ErrExist) || goos == "windows" && errors.Is(err, os.ErrPermission)
+}
+
+// takeRestreamLock waits up to wait for the lock. One left by a command that died is taken over after a minute. A
+// refusal that lasts the whole wait is returned as it is, so a folder that truly cannot be written says so.
+func takeRestreamLock(lock, goos string, open func(string) (*os.File, error), wait time.Duration) error {
+	for end := time.Now().Add(wait); ; {
+		f, err := open(lock)
+		if err == nil {
+			f.Close()
+			return nil
+		}
+		if !restreamLockHeld(goos, err) {
+			return err
+		}
+		if st, serr := os.Stat(lock); serr == nil && time.Since(st.ModTime()) > time.Minute {
+			_ = os.Remove(lock)
+			continue
+		}
+		if time.Now().After(end) {
+			if errors.Is(err, os.ErrExist) {
+				return errors.New("another restream command is changing the places here; try again")
+			}
+			return err
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 func cmdRestream(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
