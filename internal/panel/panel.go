@@ -172,7 +172,8 @@ type Codes struct {
 // Restream is the window's "Restream" section: what it sends, to which places, what the upload carries
 // and where the keys are kept. Source, Keys and Places are empty while nothing sends. UploadKbps and Fits come from
 // the person's own upload test, and only after one. AllowPrivate is this computer's switch for places at addresses
-// inside a network (off by default).
+// inside a network (off by default). Send is "Send my streams from this machine": Link's service sends while it is on
+// (off by default, set only here or on this machine's command line).
 type Restream struct {
 	FFmpeg          string           `json:"ffmpeg,omitempty"`  // the ffmpeg it uses
 	Install         string           `json:"install,omitempty"` // no ffmpeg: the one command that installs it here
@@ -186,6 +187,8 @@ type Restream struct {
 	Fits            int              `json:"fits"`
 	Warning         string           `json:"warning,omitempty"`
 	AllowPrivate    bool             `json:"allow_private"`
+	Send            bool             `json:"send"`
+	Now             string           `json:"now,omitempty"` // on and not sending: what the service waits for (restream.Wait.Say)
 }
 
 // State is GET /panel/api/state. Every key is optional: a section with nothing in it is left out.
@@ -307,6 +310,8 @@ type Options struct {
 	// the switch for places inside a network; only this window sets it.
 	RestreamUploadTest      func(context.Context) (restream.Upload, error)
 	SetRestreamAllowPrivate func(on bool) error
+	// SetRestreamSend is "Send my streams from this machine"; only this window (or this machine's command line) sets it.
+	SetRestreamSend func(on bool) error
 	// OnPageView, when set, is told after the panel page itself (GET /panel/) has been served. Static assets,
 	// HEAD requests and API calls do not count as a page view; a failure here never affects the response.
 	OnPageView func(method, path string, status int, bytes int64, duration time.Duration)
@@ -637,7 +642,7 @@ func (s *Server) api() http.Handler {
 				return
 			}
 			writeJSON(w, http.StatusOK, u)
-		case path == "restream/allow-private" && r.Method == http.MethodPost:
+		case (path == "restream/allow-private" || path == "restream/send") && r.Method == http.MethodPost:
 			var body struct {
 				On *bool `json:"on"`
 			}
@@ -645,11 +650,15 @@ func (s *Server) api() http.Handler {
 				writeJSON(w, http.StatusBadRequest, errBody("on is true or false"))
 				return
 			}
-			if s.opt.SetRestreamAllowPrivate == nil {
+			set := s.opt.SetRestreamAllowPrivate
+			if path == "restream/send" {
+				set = s.opt.SetRestreamSend
+			}
+			if set == nil {
 				writeJSON(w, http.StatusServiceUnavailable, errBody("the panel cannot change this switch"))
 				return
 			}
-			if err := s.opt.SetRestreamAllowPrivate(*body.On); err != nil {
+			if err := set(*body.On); err != nil {
 				writeJSON(w, http.StatusConflict, errBody(err.Error()))
 				return
 			}

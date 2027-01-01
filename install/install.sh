@@ -70,6 +70,10 @@
 #                    it, with no port opened. The installer says which one answers. Works with any of the above; on
 #                    openvibe.link/machines turn on "Let my AI use this computer's models" for it.
 #   --ai-endpoint URL  the model server's http(s) base when it is not on one of the usual ports (implies --ai).
+#   --restream       send your streams from this machine (docs/restream.md): installs ffmpeg with this system's package
+#                    manager (apt, dnf, pacman, zypper, apk or brew) when it is missing and turns on "Send my streams
+#                    from this machine". Without --worker the installer then says only what it did, in a few lines.
+#   --no-ffmpeg      with --restream: leave ffmpeg out (Link waits for it and tries again every minute).
 #   --no-service     install and pair, but do not install the service.
 #   --no-claim       with no robot and no code: install without pairing (no code is asked for on openvibe.bot).
 #   --setup KEY      the osk_… setup key from card files made on openvibe.bot/setup/sd-card (or OPENVIBE_SETUP_KEY):
@@ -120,6 +124,10 @@ DESKTOPS=0
 AI=0
 AI_ENDPOINT=""
 RESTREAM=0
+NO_FFMPEG=0
+# QUIET=1 (--restream on its own): say prints only warnings, and tell says what a person who only restreams reads.
+QUIET=0
+KEEP_LOG=0
 CLAIM_OK=1
 DRIVER_GIVEN=0
 SETUP="${OPENVIBE_SETUP_KEY:-}"
@@ -147,7 +155,7 @@ ACT_SHA256=67b4976a56f33ea7870b798912e738ec44eef38e7578ae7b532f2def1c73a5ad
 usage() {
 	echo "usage: install.sh [--robot rob_… | --network URL --pairing pair_…] [--code CODE | CODE] [--name NAME]"
 	echo "                  [--driver adeept|adeept-mecanum|cozmo|looi|ros2|ros2-holonomic|none] [--worker [--plan-logins] [--serve-others]]"
-	echo "                  [--computer observe|ask|trusted|full] [--desk-host [--shared [--desktops]]] [--ai] [--ai-endpoint URL] [--restream]"
+	echo "                  [--computer observe|ask|trusted|full] [--desk-host [--shared [--desktops]]] [--ai] [--ai-endpoint URL] [--restream [--no-ffmpeg]]"
 	echo "                  [--no-service] [--no-claim] [--setup osk_…]"
 	echo "                  [--local DIR] [--version TAG] [--no-auto-update]"
 	echo "  curl -fsSL https://openvibe.link/install | sh      (finds the kit, then shows a code to approve on openvibe.bot/link)"
@@ -155,7 +163,18 @@ usage() {
 	echo "  curl -fsSL https://openvibe.link/install | sh -s -- --network https://openvibe.network --pairing pair_… --code ABCD-1234"
 	echo "  curl -fsSL https://openvibe.link/install | sh -s -- --network https://openvibe.network --pairing pair_… --code ABCD-1234 --plan-logins"
 }
-say() { printf '%s\n' "openvibe-link: $*"; }
+say() {
+	if [ "$QUIET" = 1 ]; then case "$*" in warning:*) ;; *) return 0 ;; esac; fi
+	printf '%s\n' "openvibe-link: $*"
+}
+tell() { printf '%s\n' "openvibe-link: $*"; }
+# logged CMD…: runs CMD with what it prints (pip's and setuptools' own warnings, a package manager's) in the
+# installer's log, which is kept and named only when something failed.
+logged() {
+	"$@" >> "$INSTALL_LOG" 2>&1 && return 0
+	KEEP_LOG=1
+	return 1
+}
 
 # installed_service_user: the account the installed Link service runs as ("root" when it names none), or nothing when no
 # Link service is installed here. An update with no role flags keeps it (2026-11-17: the shared node, set up before
@@ -205,6 +224,36 @@ ffmpeg_hint() {
 		esac
 	done
 }
+# ffmpeg_get: with --restream, the ffmpeg that is there, or ffmpeg from this system's package manager (it is the
+# person's own command, and restreaming needs it), said in one line. A failed install goes on without it: Link waits
+# for ffmpeg and tries again every minute. --no-ffmpeg leaves it out.
+ffmpeg_get() {
+	if _ff="$(command -v ffmpeg 2>/dev/null)"; then tell "ffmpeg: uses the one at $_ff"; return 0; fi
+	_hint="$(ffmpeg_hint /etc/os-release)"
+	[ -n "$_hint" ] || _hint="get it from https://ffmpeg.org/download.html"
+	if [ "$NO_FFMPEG" = 1 ]; then tell "ffmpeg: left out (--no-ffmpeg); restreaming waits for it: $_hint"; return 0; fi
+	_pm=""
+	for _c in apt-get dnf pacman zypper apk brew; do
+		if command -v "$_c" >/dev/null 2>&1; then _pm="$_c"; break; fi
+	done
+	case "$_pm" in
+	apt-get) set -- $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -q ffmpeg ;;
+	dnf) set -- $SUDO dnf install -y -q ffmpeg-free ;;
+	pacman) set -- $SUDO pacman -S --noconfirm --needed ffmpeg ;;
+	zypper) set -- $SUDO zypper --non-interactive install ffmpeg ;;
+	apk) set -- $SUDO apk add -q ffmpeg ;;
+	brew)
+		# Homebrew never runs as root: as the person who ran sudo.
+		if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then set -- sudo -H -u "$SUDO_USER" brew install ffmpeg
+		else set -- brew install ffmpeg; fi ;;
+	*) tell "ffmpeg: no package manager here that Link knows; restreaming waits for it: $_hint"; return 0 ;;
+	esac
+	if logged "$@" || { [ "$_pm" = apt-get ] && logged $SUDO apt-get update -q && logged "$@"; }; then
+		if command -v ffmpeg >/dev/null 2>&1; then tell "ffmpeg: installed with ${_pm%-get}"; return 0; fi
+	fi
+	KEEP_LOG=1
+	tell "ffmpeg: ${_pm%-get} could not install it, so Link goes on without it and restreams once it is there ($_hint)"
+}
 # --robot is the rob_… pairing target; it used to name the driver kind, which still works but is deprecated.
 robot_arg() {
 	case "$1" in
@@ -250,6 +299,7 @@ while [ $# -gt 0 ]; do
 	--desktops) DESKTOPS=1; shift ;;
 	--ai) AI=1; shift ;;
 	--restream) RESTREAM=1; shift ;;
+	--no-ffmpeg) NO_FFMPEG=1; shift ;;
 	--ai-endpoint) AI=1; AI_ENDPOINT="${2:-}"; shift 2 ;;
 	--ai-endpoint=*) AI=1; AI_ENDPOINT="${1#*=}"; shift ;;
 	--computer) COMPUTER="${2:-}"; shift 2 ;;
@@ -303,6 +353,11 @@ fi
 # see the top).
 CLAIM=0
 if [ "$CLAIM_OK" = 1 ] && [ -z "$CODE$ROBOT_ID$NETWORK$PAIRING" ] && [ "$WORKER" = 0 ] && [ -z "$COMPUTER" ] && [ "$AI" = 0 ]; then CLAIM=1; fi
+# --restream on its own (no worker, robot, computer, desk host or models): a person who only restreams reads what is
+# installed, paired as what, restreaming on or what it waits for, how to stop and how to remove, and nothing else.
+if [ "$RESTREAM" = 1 ] && [ "$WORKER" = 0 ] && [ "$CLAIM" = 0 ] && [ -z "$COMPUTER" ] && [ "$DESK_HOST" = 0 ] && [ "$AI" = 0 ] && [ "$DRIVER" = none ]; then
+	QUIET=1
+fi
 
 # Run "$@" pair … with the pairing the flags gave: through Network with --network, else Bot's legacy code.
 pair_with() {
@@ -1755,7 +1810,17 @@ if [ "${OPENVIBE_INSTALL_DETECT_ONLY:-0}" = 1 ]; then
 	exit 0
 fi
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+# The installer's log, outside $TMP: kept, and its path said, only when the install fails or a step in it did.
+INSTALL_LOG="$(mktemp "${TMPDIR:-/tmp}/openvibe-link-install.XXXXXX")"
+install_exit() {
+	rm -rf "$TMP"
+	if { [ "$1" != 0 ] || [ "$KEEP_LOG" = 1 ]; } && [ -s "$INSTALL_LOG" ]; then
+		printf '%s\n' "openvibe-link: what pip and the package manager said is in $INSTALL_LOG" >&2
+	else
+		rm -f "$INSTALL_LOG"
+	fi
+}
+trap 'install_exit $?' EXIT
 build_update_driver() { [ -s "$TMP/link-updater.py" ] || write_update_driver > "$TMP/link-updater.py"; }
 if [ "$OS" = linux ] && command -v systemctl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
 	build_update_driver
@@ -1786,6 +1851,8 @@ if [ "$MANAGED" != 1 ]; then
 	[ "$CLAIM" = 0 ] || detect_kit
 fi
 
+# Most of the time goes into the steps that say nothing (a download, a Python environment, ffmpeg): said once.
+[ "$QUIET" = 0 ] || tell "setting up this machine; it takes a minute or two"
 # ---- download ----
 # Downloaded or from --local DIR (offline: an unpacked tarball, or the release files copied over), every file is checked
 # against the release's SHA256SUMS before anything here changes. A file with no line there counts as unchecked, not good
@@ -1828,7 +1895,7 @@ fi
 
 # ---- binary ----
 $SUDO install -m 0755 "$TMP/$BIN_NAME" "$BIN_DIR/openvibe-link"
-say "installed $BIN_DIR/openvibe-link ($("$BIN_DIR/openvibe-link" version))"
+tell "installed $BIN_DIR/openvibe-link ($("$BIN_DIR/openvibe-link" version))"
 
 # ---- ov-desk (Linux): the lent desktop's Rust helper, the computer plugin's first choice ----
 # Optional: a release without it (before v0.74) or a failed check leaves the Go helper (`openvibe-link desk-display`).
@@ -1968,16 +2035,16 @@ PIP="$STATE/venv/bin/pip"
 if [ "$MANAGED" != 1 ]; then
 	plugin_as_user "$PIP" install --quiet --upgrade pip >/dev/null 2>&1 || true
 fi
-plugin_as_user "$PIP" install --quiet "$STATE/plugins/sdk" "$STATE/plugins/dryrun" "$STATE/plugins/relay"
+logged plugin_as_user "$PIP" install --quiet "$STATE/plugins/sdk" "$STATE/plugins/dryrun" "$STATE/plugins/relay"
 # An update keeps the plugins this machine already runs current, flags or not (the options below install them too).
 for p in $(configured_plugins "$CONF/config.json"); do
 	case "$p" in
-	computer) [ -n "$COMPUTER" ] || [ "$DESK_HOST" != 0 ] || { plugin_as_user "$PIP" install --quiet "$STATE/plugins/computer[screen]" 2>/dev/null || plugin_as_user "$PIP" install --quiet "$STATE/plugins/computer"; } ;;
-	ai) [ "$AI" = 1 ] || plugin_as_user "$PIP" install --quiet "$STATE/plugins/ai" ||
+	computer) [ -n "$COMPUTER" ] || [ "$DESK_HOST" != 0 ] || { logged plugin_as_user "$PIP" install --quiet "$STATE/plugins/computer[screen]" 2>/dev/null || logged plugin_as_user "$PIP" install --quiet "$STATE/plugins/computer"; } ;;
+	ai) [ "$AI" = 1 ] || logged plugin_as_user "$PIP" install --quiet "$STATE/plugins/ai" ||
 			{ [ "$MANAGED" != 1 ] || die "the configured ai plugin did not update"; say "warning: the ai plugin did not update"; } ;;
-	adeept_adr036) [ "$MANAGED" != 1 ] || plugin_as_user "$PIP" install --quiet "$STATE/plugins/adeept_adr036[pi]" ;;
-	cozmo) [ "$MANAGED" != 1 ] || plugin_as_user "$PIP" install --quiet "$STATE/plugins/cozmo[robot]" ;;
-	ros2) [ "$MANAGED" != 1 ] || plugin_as_user "$PIP" install --quiet "$STATE/plugins/ros2" ;;
+	adeept_adr036) [ "$MANAGED" != 1 ] || logged plugin_as_user "$PIP" install --quiet "$STATE/plugins/adeept_adr036[pi]" ;;
+	cozmo) [ "$MANAGED" != 1 ] || logged plugin_as_user "$PIP" install --quiet "$STATE/plugins/cozmo[robot]" ;;
+	ros2) [ "$MANAGED" != 1 ] || logged plugin_as_user "$PIP" install --quiet "$STATE/plugins/ros2" ;;
 	esac
 done
 # driver_setup: the plugin of $DRIVER into the venv, and its PLUGINS, KIND and VIDEO for the config. Run again when the
@@ -2093,12 +2160,12 @@ VIDEO='"source": "auto"'
 case "$DRIVER" in
 adeept|adeept-mecanum)
 	[ $IS_PI = 1 ] || say "warning: this is not a Raspberry Pi; the Adeept plugin will report a hardware fault"
-	plugin_as_user "$PIP" install --quiet "$STATE/plugins/adeept_adr036[pi]"
+	logged plugin_as_user "$PIP" install --quiet "$STATE/plugins/adeept_adr036[pi]"
 	WHEELS=ordinary; [ "$DRIVER" = adeept-mecanum ] && WHEELS=mecanum
 	PLUGINS="[{\"name\": \"adeept_adr036\", \"config\": {\"backend\": \"real\", \"wheels\": \"$WHEELS\"}}]"
 	;;
 cozmo)
-	plugin_as_user "$PIP" install --quiet "$STATE/plugins/cozmo[robot]"
+	logged plugin_as_user "$PIP" install --quiet "$STATE/plugins/cozmo[robot]"
 	PLUGINS='[{"name": "cozmo"}]'
 	KIND=bridge
 	command -v espeak-ng >/dev/null 2>&1 || say "tip: install espeak-ng so Cozmo can speak (sudo apt install espeak-ng)"
@@ -2106,7 +2173,7 @@ cozmo)
 ros2|ros2-holonomic)
 	# A ROS 2 robot through rosbridge (plugins/ros2/README.md): no ROS 2 libraries are needed here, and the service
 	# needs no sourced ROS environment. Topics, speeds and the rosbridge address are plugin config in config.json.
-	plugin_as_user "$PIP" install --quiet "$STATE/plugins/ros2"
+	logged plugin_as_user "$PIP" install --quiet "$STATE/plugins/ros2"
 	HOLO=false; [ "$DRIVER" = ros2-holonomic ] && HOLO=true
 	PLUGINS="[{\"name\": \"ros2\", \"config\": {\"transport\": \"rosbridge\", \"rosbridge_url\": \"ws://127.0.0.1:9090\", \"holonomic\": $HOLO}}]"
 	say "tip: on the robot, run a rosbridge server (ros2 launch rosbridge_server rosbridge_websocket_launch.xml) and set"
@@ -2134,7 +2201,7 @@ fi
 driver_setup
 if [ -n "$COMPUTER" ]; then
 	# The computer plugin, and Pillow for compact screen captures when pip can get it.
-	plugin_as_user "$PIP" install --quiet "$STATE/plugins/computer[screen]" 2>/dev/null || plugin_as_user "$PIP" install --quiet "$STATE/plugins/computer"
+	logged plugin_as_user "$PIP" install --quiet "$STATE/plugins/computer[screen]" 2>/dev/null || logged plugin_as_user "$PIP" install --quiet "$STATE/plugins/computer"
 	[ "$DRIVER" = none ] && VIDEO='"source": "off"'
 fi
 if [ "$DESK_HOST" = shared ]; then
@@ -2261,7 +2328,7 @@ fi
 # ---- your own models (--ai): the ai plugin, and which model server answers now ----
 if [ "$AI" = 1 ]; then
 	# The plugin's own package (it was configured but never installed: "No module named openvibe_ai", 2026-11-12).
-	plugin_as_user "$PIP" install --quiet "$STATE/plugins/ai" || die "the ai plugin did not install into $STATE/venv"
+	logged plugin_as_user "$PIP" install --quiet "$STATE/plugins/ai" || die "the ai plugin did not install into $STATE/venv"
 	write_ai_config "$CONF/config.json" ${AI_ENDPOINT:+"$AI_ENDPOINT"}
 	found="$(ai_found ${AI_ENDPOINT:+"$AI_ENDPOINT"})"
 	if [ -n "$found" ]; then
@@ -2395,16 +2462,20 @@ fi
 # ---- pair ----
 if [ -n "$CODE" ]; then
 	if $SUDO "$BIN_DIR/openvibe-link" status --json 2>/dev/null | grep -q '"paired":true'; then
-		say "already paired; keeping the credential (to pair again: sudo openvibe-link pair --force <CODE>, adding --network <URL> --pairing <pair_…> for a Network pairing)"
+		tell "already paired; keeping the credential (to pair again: sudo openvibe-link pair --force <CODE>, adding --network <URL> --pairing <pair_…> for a Network pairing)"
+	elif [ "$QUIET" = 1 ]; then
+		# pair's own lines (the credential's file, the binding) go to the log; a failure shows them.
+		pair_with logged $SUDO "$BIN_DIR/openvibe-link" || { cat "$INSTALL_LOG" >&2; die "not paired"; }
+		tell "paired with OpenVibe as ${NAME:-$(uname -n)}"
 	else
 		pair_with $SUDO "$BIN_DIR/openvibe-link"
 	fi
 elif $SUDO "$BIN_DIR/openvibe-link" status --json 2>/dev/null | grep -q '"paired":true'; then
 	# An update of a paired machine (no code given): it keeps its pairing, and says so (11-12: an update said "not
 	# paired yet" on a machine that was).
-	say "paired already; the update keeps it"
+	tell "paired already; the update keeps it"
 else
-	say "not paired yet: get a code on openvibe.link/pair (a computer) or openvibe.bot (a robot) and run: sudo openvibe-link pair <CODE>"
+	tell "not paired yet: get a code on openvibe.link/pair (a computer) or openvibe.bot (a robot) and run: sudo openvibe-link pair <CODE>"
 fi
 
 # ---- keeping itself current (Link v0.78) ----
@@ -2485,16 +2556,26 @@ print("  camera   %s%s" % (v.get("state") or "off", (" (" + v["last_error"] + ")
 	[ "${LIVE:-0}" = 0 ] || say "its camera is on your OpenVibe.Live channel while it streams"
 fi
 
-# ---- restream: use the ffmpeg that is there, else say the one command for this system (it installs nothing) ----
+# ---- restream: ffmpeg (from this system's package manager when it is missing), then "Send my streams from this machine" ----
+# --restream is the person's own yes in their own command: it turns on "Send my streams from this machine".
 if [ "$RESTREAM" = 1 ]; then
-	if _ff="$(command -v ffmpeg 2>/dev/null)"; then
-		say "restream: uses ffmpeg at $_ff"
-	elif _hint="$(ffmpeg_hint /etc/os-release)" && [ -n "$_hint" ]; then
-		say "restream needs ffmpeg. Install it with: $_hint"
+	ffmpeg_get
+	if $SUDO "$BIN_DIR/openvibe-link" restream on >/dev/null; then
+		if command -v ffmpeg >/dev/null 2>&1; then
+			tell "restream is on: Link's service sends your streams to the places you chose \"My machine\" for on OpenVibe"
+		else
+			tell "restream is on. It waits for ffmpeg: $_hint. Link tries again every minute."
+		fi
+		tell "how many places this machine carries: the upload test in Link's panel, or: sudo openvibe-link restream test"
+		tell "stop restreaming: sudo openvibe-link restream off"
 	else
-		say "restream needs ffmpeg. Get it from https://ffmpeg.org/download.html"
+		tell "restream could not be turned on here; turn it on with: sudo openvibe-link restream on"
 	fi
 fi
 
-say "done. Check it with: sudo openvibe-link status   Stop everything with: sudo openvibe-link stop"
-say "first run: sudo openvibe-link   (checks the link and reports this machine's first job on openvibe.link/machines)"
+if [ "$QUIET" = 1 ]; then
+	tell "remove Link: sudo openvibe-link uninstall, then the rest as $REPO_URL/blob/main/docs/install.md#uninstall says"
+else
+	say "done. Check it with: sudo openvibe-link status   Stop everything with: sudo openvibe-link stop"
+	say "first run: sudo openvibe-link   (checks the link and reports this machine's first job on openvibe.link/machines)"
+fi

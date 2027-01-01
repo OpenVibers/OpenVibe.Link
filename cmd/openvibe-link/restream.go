@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/url"
 	"os"
 	"os/exec"
@@ -24,6 +25,8 @@ import (
 	"github.com/OpenVibers/OpenVibe.Link/internal/credentials"
 	"github.com/OpenVibers/OpenVibe.Link/internal/link"
 	"github.com/OpenVibers/OpenVibe.Link/internal/restream"
+	"github.com/OpenVibers/OpenVibe.Link/internal/safety"
+	"github.com/OpenVibers/OpenVibe.Link/internal/service"
 )
 
 const restreamUsage = `usage:
@@ -32,10 +35,15 @@ const restreamUsage = `usage:
                   command line (echo "$KEY" | … or paste it when asked)
   openvibe-link restream list [--json]        the places kept here (never their keys)
   openvibe-link restream on|off <NAME>        send to that place, or not
+  openvibe-link restream on|off               "Send my streams from this machine": Link's service sends to the
+                  places you chose "My machine" for on OpenRestream (https://openre.stream), and starts again by
+                  itself after a crash or a restart; off hands every place back first
   openvibe-link restream start [--server URL] [--threads N]
-                  send your stream from this machine until Ctrl-C to the places you chose "My machine" for on
-                  OpenRestream (https://openre.stream); the places kept here are not sent to yet
-  openvibe-link restream status [--json]      what "start" is doing now
+                  the same by hand, until Ctrl-C, for a try (not while the service sends); the places kept here
+                  are not sent to yet
+  openvibe-link restream status [--json]      on or off, what it waits for, or what it sends now
+  openvibe-link restream test                 the upload test: about how many places this machine carries (runs
+                  only when you type it; OpenRestream is told with the next heartbeat)
   openvibe-link restream recipe list|show <name>|check <file.json> [--places …] [--json]
                   what this machine would do with your stream: the blocks of a recipe and what each costs here;
                   it changes nothing
@@ -47,6 +55,9 @@ const restreamFile = "restream-places.json"
 
 // restreamStatusFile is what `restream start` writes after every report, for `restream status`. It holds no key.
 const restreamStatusFile = "restream-status.json"
+
+// restreamServer is OpenRestream, the coordinator of way A.
+const restreamServer = "https://openre.stream"
 
 // restreamAudience is the node-token audience OpenRestream takes from a machine (with openre.output.write).
 const restreamAudience = "openvibe.openre"
@@ -199,15 +210,19 @@ func cmdRestream(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = restreamAdd(paths, pos[1], *platform, *server, *need, stdin, stdout, stderr)
 	case pos[0] == "list" && len(pos) == 1:
 		err = restreamList(paths, *asJSON, stdout)
+	case (pos[0] == "on" || pos[0] == "off") && len(pos) == 1:
+		err = restreamSendHere(paths, pos[0] == "on", *home == "" && os.Getenv(config.EnvHome) == "", stdout)
 	case (pos[0] == "on" || pos[0] == "off") && len(pos) == 2:
 		err = restreamSwitch(paths, pos[1], pos[0] == "on", stdout)
 	case pos[0] == "start" && len(pos) == 1:
 		if *server == "" {
-			*server = "https://openre.stream"
+			*server = restreamServer
 		}
 		err = restreamStart(paths, *server, *threads, stdout, stderr)
+	case pos[0] == "test" && len(pos) == 1:
+		err = restreamTest(paths, stdout)
 	case pos[0] == "status" && len(pos) == 1:
-		err = restreamStatus(paths, *asJSON, stdout)
+		err = restreamStatus(paths, *asJSON, *home == "" && os.Getenv(config.EnvHome) == "", stdout)
 	default:
 		fs.Usage()
 		return 2
@@ -327,44 +342,102 @@ func ffmpegHint() string {
 	return "your system's package manager"
 }
 
-// restreamStartLock is held by the one `restream start` of this machine for as long as it runs.
-const restreamStartLock = "restream-start.lock"
+// restreamStartLock is held by the one sender of this machine for as long as it runs: `restream start`, or Link's
+// service while "Send my streams from this machine" is on. Who holds it is written after the first byte (the one
+// Windows locks), so the other can say who sends. restreamWhoLock is held, for a moment only, around taking it and
+// writing who, and around finding it taken and reading who: the other never reads who before it is written.
+const (
+	restreamStartLock = "restream-start.lock"
+	restreamWhoLock   = "restream-start-who.lock"
+)
+
+// restreamLockTaken, when set (a test only), is called once the sender's lock is taken, before who is written.
+var restreamLockTaken func()
+
+// Who holds the lock.
+const (
+	restreamByHand    = "start"
+	restreamByService = "service"
+)
 
 // errRestreamRunning: OpenRestream takes one sign-in for each Link. A second start beside the first would end the first's
 // run, and the first would sign in again and end the second's, over and over: every output restarted at each
 // heartbeat, and two streams to a place for a moment each time.
-var errRestreamRunning = errors.New("restream start is already running on this machine (openvibe-link restream status)")
+var (
+	errRestreamRunning = errors.New("restream start is already running on this machine (openvibe-link restream status)")
+	errRestreamService = errors.New("Link's service already sends your streams from this machine (openvibe-link restream status); " +
+		"to try by hand, turn it off first: openvibe-link restream off")
+)
 
-// lockRestreamStart keeps one `restream start` at a time on this machine. The system lets go of the lock when the
-// process ends, however it ends, so none is ever left behind.
-func lockRestreamStart(stateDir string) (func(), error) {
+// lockRestreamStart keeps one sender at a time on this machine. The system lets go of the lock when the process
+// ends, however it ends, so none is ever left behind.
+func lockRestreamStart(stateDir, who string) (func(), error) {
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return nil, err
 	}
+	whoLock := filepath.Join(stateDir, restreamWhoLock)
+	endWho, err := restream.Lock(whoLock)
+	if err != nil {
+		return nil, err
+	}
+	defer endWho()
+	chownLikeDir(whoLock, stateDir) // a start by hand with sudo leaves it to the service's account
 	f, err := os.OpenFile(filepath.Join(stateDir, restreamStartLock), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
 	if !lockFile(f) {
+		b := make([]byte, 8)
+		n, _ := f.ReadAt(b, 1)
 		f.Close()
+		if strings.TrimSpace(string(b[:n])) == restreamByService {
+			return nil, errRestreamService
+		}
 		return nil, errRestreamRunning
 	}
+	if restreamLockTaken != nil {
+		restreamLockTaken()
+	}
+	_, _ = f.WriteAt([]byte(fmt.Sprintf("%-8s", who)), 1) // a fixed width: nothing of an earlier holder is left
 	return func() { f.Close() }, nil
 }
 
+var errNotAdded = errors.New("this machine is not added to OpenVibe yet: add it on openvibe.bot/machines first")
+
+// errNoFFmpeg: nothing is sent without it. The service waits for it and says the one command that installs it.
+var errNoFFmpeg = errors.New("ffmpeg is not installed")
+
+func ffmpegInstall() string {
+	if c := restream.FindFFmpeg().Install; c != "" {
+		return "install it with: " + c
+	}
+	return "get it from https://ffmpeg.org/download.html"
+}
+
 func restreamStart(paths config.Paths, server string, threads int, stdout, stderr io.Writer) error {
-	unlock, err := lockRestreamStart(paths.StateDir)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	err := restreamHere(ctx, paths, restreamByHand, server, threads, stdout)
+	if errors.Is(err, errNoFFmpeg) {
+		return fmt.Errorf("ffmpeg is not installed; install it with: %s", ffmpegHint())
+	}
+	return err
+}
+
+// restreamHere is the own worker of this machine until ctx ends, for `restream start` and for Link's service.
+func restreamHere(ctx context.Context, paths config.Paths, who, server string, threads int, stdout io.Writer) error {
+	unlock, err := lockRestreamStart(paths.StateDir, who)
 	if err != nil {
 		return err
 	}
 	defer unlock()
 	ff, err := exec.LookPath("ffmpeg")
 	if err != nil {
-		return fmt.Errorf("ffmpeg is not installed; install it with: %s", ffmpegHint())
+		return errNoFFmpeg
 	}
 	creds, err := credentials.Load(paths.CredentialFile(), nil)
 	if err != nil || !creds.NetworkPaired() {
-		return errors.New("this machine is not added to OpenVibe yet: add it on openvibe.bot/machines first")
+		return errNotAdded
 	}
 	cfg, err := config.Load(paths.ConfigFile())
 	if err != nil {
@@ -383,8 +456,6 @@ func restreamStart(paths config.Paths, server string, threads int, stdout, stder
 	report := restreamReporter(paths.StateDir, server, set, stdout)
 	defer os.Remove(filepath.Join(paths.StateDir, restreamStatusFile))
 	defer restream.ClearSnapshot(paths.StateDir)
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	fmt.Fprintf(stdout, "Sending from this machine for %s, until Ctrl-C. Encoder: %s. See `openvibe-link restream status`.\n", server,
 		map[bool]string{true: "the GPU (VA-API)", false: fmt.Sprintf("libx264 on at most %d threads per encode", threads)}[encoder == "vaapi"])
 	return restream.RunOwn(ctx, restream.OwnOptions{Base: server, Name: name, Version: version,
@@ -394,7 +465,213 @@ func restreamStart(paths config.Paths, server string, threads int, stdout, stder
 		},
 		Sender: restream.Options{FFmpeg: ff, Encoder: encoder, Threads: threads,
 			AllowPrivateNow: func() bool { return restream.LoadSettings(paths.StateDir).AllowPrivate }},
-		Status: report})
+		Status: report, Fits: func() (int, bool) { return restreamFits(paths.StateDir) }})
+}
+
+// How Link's service keeps the switch: it reads it every restreamPoll; a wait (no ffmpeg, not paired, a start by
+// hand) is tried again every restreamRetry; after a run that failed the pause grows from restreamFirstPause,
+// doubling up to restreamMaxPause, and starts from the first again after a run that held restreamSteady.
+var (
+	restreamPoll       = 2 * time.Second
+	restreamRetry      = time.Minute
+	restreamFirstPause = 5 * time.Second
+	restreamMaxPause   = 5 * time.Minute
+	restreamSteady     = time.Minute
+)
+
+// restreamStop is the kill switch as the service's restream obeys it: held says whether a stop is latched now
+// (`openvibe-link stop`, Pause everything, the owner's stop from the network, or one left on disk from before a
+// restart), and changed has a signal after each change of the latch.
+type restreamStop struct {
+	held    func() bool
+	changed <-chan struct{}
+}
+
+// restreamService is "Send my streams from this machine" in Link's service: while the switch is on and no stop is
+// latched it runs the own worker (run), starts it again after a crash with a growing pause, and after a restart of
+// the service by itself. Off, or a stop, ends run's context: RunOwn hands every output back (its stop call) before
+// it returns, and nothing runs again until the switch is on and the stop is released. It returns once ctx ends and
+// run has returned. Each reason to wait is logged once, not at every try.
+const restreamHolds = "restream holds: everything is stopped on this machine; it sends again after `openvibe-link resume`"
+
+func restreamService(ctx context.Context, stateDir string, log *slog.Logger, stop restreamStop, run func(context.Context) error) {
+	pause, said := restreamFirstPause, ""
+	say := func(msg string, args ...any) {
+		if s := fmt.Sprint(append([]any{msg}, args...)...); s != said {
+			said = s
+			log.Warn(msg, args...)
+		}
+	}
+	// What it waits for, for `restream status` and the panel: written when it changes, gone while off.
+	noted := ""
+	note := func(w restream.Wait) {
+		if w.For != noted || w.For == restream.WaitRestart {
+			w.At = time.Now().UTC()
+			if restream.WriteWait(stateDir, w) == nil {
+				noted = w.For
+			}
+		}
+	}
+	restream.ClearWait(stateDir) // one left by a service that was killed
+	defer restream.ClearWait(stateDir)
+	for ctx.Err() == nil {
+		send := restream.LoadSettings(stateDir).Send
+		if held := stop.held(); held || !send {
+			switch {
+			case send:
+				say(restreamHolds)
+				note(restream.Wait{For: restream.WaitStop})
+			case said != "":
+				log.Info("restream: sending from this machine is off")
+				said = ""
+			}
+			if !send && noted != "" {
+				restream.ClearWait(stateDir)
+				noted = ""
+			}
+			pause = restreamFirstPause
+			restreamWait(ctx, stateDir, restreamPoll, stop, false)
+			continue
+		}
+		rctx, cancel := context.WithCancel(ctx)
+		watched := make(chan struct{})
+		go func() { defer close(watched); restreamWait(rctx, stateDir, 0, stop, true); cancel() }() // off or a stop ends the run
+		began := time.Now()
+		if said == "" || said == restreamHolds {
+			log.Info("restream: sending from this machine is on")
+			said = "on"
+		}
+		note(restream.Wait{For: restream.WaitStarting})
+		err := run(rctx)
+		off := rctx.Err() != nil
+		cancel()
+		<-watched
+		wait := restreamRetry
+		switch {
+		case off || ctx.Err() != nil:
+			continue
+		case errors.Is(err, errNoFFmpeg):
+			say("restream waits for ffmpeg; tried again every minute", "do", ffmpegInstall())
+			note(restream.Wait{For: restream.WaitFFmpeg, Do: restream.FindFFmpeg().Install})
+		case errors.Is(err, errRestreamRunning):
+			say("restream waits: `openvibe-link restream start` runs by hand here; the service sends once it ends")
+			note(restream.Wait{For: restream.WaitByHand})
+		case errors.Is(err, errNotAdded):
+			say("restream waits: this machine is not added to OpenVibe yet (openvibe.bot/machines); tried again every minute")
+			note(restream.Wait{For: restream.WaitPairing})
+		default:
+			if time.Since(began) >= restreamSteady {
+				pause = restreamFirstPause
+			}
+			wait, pause = pause, min(pause*2, restreamMaxPause)
+			say("restream ended; it starts again by itself", "err", err, "pause", wait.String())
+			why := ""
+			if err != nil {
+				if r := []rune(err.Error()); len(r) > 200 {
+					why = string(r[:200]) + "…"
+				} else {
+					why = string(r)
+				}
+			}
+			note(restream.Wait{For: restream.WaitRestart, Do: why, Again: time.Now().Add(wait).UTC()})
+		}
+		restreamWait(ctx, stateDir, wait, stop, true)
+	}
+}
+
+// restreamWait waits d (without end when d is 0) or until ctx ends. With untilOff it also ends once the switch is
+// off or a stop is latched, at once on the latch's signal; without, any change of the latch ends it.
+func restreamWait(ctx context.Context, stateDir string, d time.Duration, stop restreamStop, untilOff bool) {
+	var end <-chan time.Time
+	if d > 0 {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		end = t.C
+	}
+	tick := time.NewTicker(restreamPoll)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-end:
+			return
+		case <-stop.changed:
+			if !untilOff || stop.held() {
+				return
+			}
+		case <-tick.C:
+			if untilOff && (stop.held() || !restream.LoadSettings(stateDir).Send) {
+				return
+			}
+		}
+	}
+}
+
+// restreamSendHere is `openvibe-link restream on|off`: the machine's switch, set only on this machine.
+func restreamSendHere(paths config.Paths, on, defaultHome bool, stdout io.Writer) error {
+	// Under the lock the panel's changes hold too: its upload test or address switch saved at the same moment is kept.
+	if err := restream.ChangeSettings(paths.StateDir, func(s *restream.Settings) { s.Send = on }); err != nil {
+		return fmt.Errorf("could not keep the switch in %s (run with sudo): %w", paths.StateDir, err)
+	}
+	for _, f := range []string{"restream.json", restream.SettingsLock} { // the service's account reads and locks them
+		chownLikeDir(filepath.Join(paths.StateDir, f), paths.StateDir)
+	}
+	if !on {
+		fmt.Fprintln(stdout, "Sending from this machine is off. Link's service hands every place back to OpenRestream within a few seconds, then stops.")
+		return nil
+	}
+	fmt.Fprintln(stdout, "Sending from this machine is on. Link's service sends your streams to the places you chose \"My machine\" for, "+
+		"without a terminal, and starts again by itself after a crash or a restart. Turn it off with: openvibe-link restream off")
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		fmt.Fprintf(stdout, "It waits for ffmpeg: %s. Link tries again every minute.\n", ffmpegInstall())
+	}
+	fmt.Fprintln(stdout, "How many places this machine carries: run the upload test in Link's panel, or: openvibe-link restream test")
+	if defaultHome && serviceStatus(service.Options{Arguments: []string{"run"}}) != "running" {
+		fmt.Fprintln(stdout, "Link's service is not running here: start it with `sudo openvibe-link install`.")
+	}
+	return nil
+}
+
+// restreamFits is how many places the person's last upload test carries at the usual quality, for the heartbeat's
+// `fits`; false before a test.
+func restreamFits(stateDir string) (int, bool) {
+	u := restream.LoadSettings(stateDir).Upload
+	if u == nil {
+		return 0, false
+	}
+	return restream.Fits(u.Kbps, restream.DefaultQualityKbps), true
+}
+
+// restreamUploadTestURL is where `restream test` sends its bytes; a test points it at its own server.
+var restreamUploadTestURL = restream.DefaultUploadTest
+
+// restreamTest is `openvibe-link restream test`: the panel's upload test from the terminal, run only when typed. The
+// result is kept beside the panel's, and OpenRestream is told with the next heartbeat.
+func restreamTest(paths config.Paths, stdout io.Writer) error {
+	if l, _ := safety.OpenLatch(paths.LatchFile()); l != nil && l.State().Stopped() {
+		return errors.New("Link is paused: resume it first (openvibe-link resume)")
+	}
+	if restream.Busy(paths.StateDir, time.Now()) {
+		return errors.New("stop sending first: the test would take the upload your places use (openvibe-link restream off)")
+	}
+	fmt.Fprintf(stdout, "Testing your upload for %s…\n", restream.UploadTestFor)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	u, err := restream.MeasureUpload(ctx, nil, restreamUploadTestURL, restream.UploadTestFor)
+	if err != nil {
+		return err
+	}
+	if err := restream.ChangeSettings(paths.StateDir, func(s *restream.Settings) { s.Upload = &u }); err != nil {
+		return fmt.Errorf("could not keep the result in %s (run with sudo): %w", paths.StateDir, err)
+	}
+	for _, f := range []string{"restream.json", restream.SettingsLock} {
+		chownLikeDir(filepath.Join(paths.StateDir, f), paths.StateDir)
+	}
+	n := restream.Fits(u.Kbps, restream.DefaultQualityKbps)
+	fmt.Fprintf(stdout, "Your upload: %s. It carries about %d %s at %s. OpenRestream is told with the next heartbeat.\n",
+		restream.Rate(u.Kbps), n, map[bool]string{true: "place", false: "places"}[n == 1], restream.Rate(restream.DefaultQualityKbps))
+	return nil
 }
 
 // restreamReporter says what this machine's own settings mean before anything is sent, and gives the report that
@@ -408,7 +685,7 @@ func restreamReporter(stateDir, server string, set restream.Settings, stdout io.
 		fmt.Fprintf(stdout, "Your upload test said %s: about %d %s at %s.\n", restream.Rate(u.Kbps), n,
 			map[bool]string{true: "place", false: "places"}[n == 1], restream.Rate(restream.DefaultQualityKbps))
 	} else {
-		fmt.Fprintln(stdout, "No upload test yet: run one in Link's panel to know how many places this machine carries.")
+		fmt.Fprintln(stdout, "No upload test yet: run one in Link's panel, or `openvibe-link restream test`, to know how many places this machine carries.")
 	}
 	status := filepath.Join(stateDir, restreamStatusFile)
 	var meter restream.Meter
@@ -439,11 +716,37 @@ func restreamReporter(stateDir, server string, set restream.Settings, stdout io.
 	}
 }
 
-func restreamStatus(paths config.Paths, asJSON bool, stdout io.Writer) error {
+// restreamNow is, while nothing sends, what Link's service waits for: in one or two sentences, and as status --json's
+// waits and do (empty while off). A service that is not running says nothing any more, whatever file it left behind
+// (killed, or stopped while systemd waited to start it again): its last wait is not what happens now.
+func restreamNow(paths config.Paths, defaultHome bool) (say, waits, do string) {
+	if !restream.LoadSettings(paths.StateDir).Send {
+		return "Off. Turn it on with: openvibe-link restream on", "", ""
+	}
+	if defaultHome && serviceStatus(service.Options{Arguments: []string{"run"}}) != "running" {
+		return "On. It waits for Link's service, which is not running here: sudo openvibe-link install", restreamWaitService, "sudo openvibe-link install"
+	}
+	if w, ok := restream.ReadWait(paths.StateDir); ok {
+		return w.Say(time.Now()), w.For, w.Do
+	}
+	return "On. It is starting.", "", ""
+}
+
+// restreamWaitService is status --json's waits while the switch is on and Link's service is not running.
+const restreamWaitService = "service"
+
+func restreamStatus(paths config.Paths, asJSON, defaultHome bool, stdout io.Writer) error {
 	var st struct {
 		UpdatedAt time.Time              `json:"updated_at"`
 		Server    string                 `json:"server"`
 		Outputs   []restream.OutputState `json:"outputs"`
+	}
+	// The switch read as off when it could not be read (the service's state folder is 0700 for its account) would
+	// tell a person whose restream is on to turn it on.
+	if f, err := os.Open(filepath.Join(paths.StateDir, "restream.json")); err == nil {
+		f.Close()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("could not read the switch in %s (run with sudo): %w", paths.StateDir, err)
 	}
 	b, err := os.ReadFile(filepath.Join(paths.StateDir, restreamStatusFile))
 	running := err == nil && json.Unmarshal(b, &st) == nil && time.Since(st.UpdatedAt) < time.Minute
@@ -451,10 +754,15 @@ func restreamStatus(paths config.Paths, asJSON bool, stdout io.Writer) error {
 		if !running {
 			st.Outputs = nil
 		}
-		return json.NewEncoder(stdout).Encode(map[string]any{"running": running, "server": st.Server, "outputs": st.Outputs})
+		out := map[string]any{"running": running, "server": st.Server, "outputs": st.Outputs, "on": restream.LoadSettings(paths.StateDir).Send}
+		if _, waits, do := restreamNow(paths, defaultHome); waits != "" && !running {
+			out["waits"], out["do"] = waits, do
+		}
+		return json.NewEncoder(stdout).Encode(out)
 	}
 	if !running {
-		fmt.Fprintln(stdout, "Restream is not running on this machine. Start it with: openvibe-link restream start")
+		say, _, _ := restreamNow(paths, defaultHome)
+		fmt.Fprintln(stdout, say)
 		return nil
 	}
 	fmt.Fprintf(stdout, "Sending for %s (updated %s ago).\n", st.Server, time.Since(st.UpdatedAt).Round(time.Second))

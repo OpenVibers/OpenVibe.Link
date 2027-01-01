@@ -258,3 +258,38 @@ test('restream: the places in words, the warning before start, and a test that r
     assert.equal(box.checked, false);
     assert.deepEqual(w.posts, ['/panel/api/restream/upload-test']);
 });
+
+test('restream: "Send my streams from this machine" shows the switch, says it waits for ffmpeg, and posts only on change', async () => {
+    const w = windowUnderTest();
+    w.loads[0].answer({ restream: { install: 'sudo apt install ffmpeg', quality_kbps: 6000, send: true } });
+    await settle();
+    const box = w.q('[data-lk-rs-send]');
+    assert.equal(box.checked, true);
+    assert.equal(w.q('[data-lk-rs-ffmpeg]').textContent, 'ffmpeg is not installed. To install it, run sudo apt install ffmpeg');
+    assert.equal(w.q('[data-lk-rs-now]').textContent, 'On. It is starting.');
+    assert.deepEqual(w.posts, [], 'drawing never sets the switch');
+    box.checked = false;
+    box.listeners.change[0].call(box);
+    assert.deepEqual(w.posts, ['/panel/api/restream/send']);
+
+    w.refresh();
+    w.loads[1].answer({ restream: { ffmpeg: '/usr/bin/ffmpeg', quality_kbps: 6000, send: false } });
+    await settle();
+    assert.equal(w.q('[data-lk-rs-send]').checked, false);
+    assert.equal(w.q('[data-lk-rs-ffmpeg]').textContent, 'Uses ffmpeg at /usr/bin/ffmpeg');
+    assert.equal(w.q('[data-lk-rs-now]').textContent, 'Off. Turn it on with the switch above.');
+    assert.equal(w.q('[data-lk-rs-now]').hidden, false);
+});
+
+test('restream: on and not sending, the window says what Link waits for; sending, it says nothing of waiting', async () => {
+    const w = windowUnderTest();
+    const waits = 'On. It waits for ffmpeg: sudo apt install ffmpeg. Link tries again every minute.';
+    w.loads[0].answer({ restream: { install: 'sudo apt install ffmpeg', quality_kbps: 6000, send: true, now: waits } });
+    await settle();
+    assert.equal(w.q('[data-lk-rs-now]').textContent, waits);
+    assert.equal(w.q('[data-lk-rs-now]').hidden, false);
+    w.refresh();
+    w.loads[1].answer({ restream: { ffmpeg: '/usr/bin/ffmpeg', source: 'openvibe', keys: 'sealed', quality_kbps: 6000, send: true, places: [] } });
+    await settle();
+    assert.equal(w.q('[data-lk-rs-now]').hidden, true);
+});

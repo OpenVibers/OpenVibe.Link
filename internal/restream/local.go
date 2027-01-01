@@ -18,9 +18,12 @@ const snapshotFile = "restream-now.json"
 // snapshotFresh: an older snapshot means nothing is sending any more.
 const snapshotFresh = 15 * time.Second
 
-// Settings are this machine's own. AllowPrivate is off until the person turns it on in the panel.
+// Settings are this machine's own. AllowPrivate is off until the person turns it on in the panel. Send is "Send my
+// streams from this machine": while it is on, Link's service runs the own worker (docs/restream.md). It is off until
+// the person turns it on here: the panel, `openvibe-link restream on` or install.sh --restream.
 type Settings struct {
 	AllowPrivate bool    `json:"allow_private"`
+	Send         bool    `json:"send"`
 	Upload       *Upload `json:"upload,omitempty"`
 }
 
@@ -33,8 +36,25 @@ func LoadSettings(dir string) Settings {
 	return s
 }
 
-// SaveSettings writes them for this machine's user only.
+// SaveSettings writes them for this machine's user only. A change of what is there goes through ChangeSettings.
 func SaveSettings(dir string, s Settings) error { return writeJSON(dir, settingsFile, s) }
+
+// SettingsLock is the lock file beside restream.json that every change of it holds.
+const SettingsLock = settingsFile + ".lock"
+
+// ChangeSettings reads the settings, changes them with f and writes them back, one change at a time across every
+// process of this machine: `openvibe-link restream on|off` beside the panel's upload test or address switch never
+// loses either change.
+func ChangeSettings(dir string, f func(*Settings)) error {
+	unlock, err := Lock(filepath.Join(dir, SettingsLock))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	s := LoadSettings(dir)
+	f(&s)
+	return SaveSettings(dir, s)
+}
 
 // The two sources, and the two ways keys are kept, as Snapshot says them.
 const (
@@ -83,6 +103,18 @@ func ReadSnapshot(dir string, now time.Time) (Snapshot, bool) {
 		return Snapshot{}, false
 	}
 	return snap, true
+}
+
+// Busy says whether a running restream sends to a place now (one not failed, refused or stopped): the upload test
+// would take the upload it uses. One that runs with no place to send to leaves the upload free for the test.
+func Busy(dir string, now time.Time) bool {
+	snap, ok := ReadSnapshot(dir, now)
+	for _, p := range snap.Places {
+		if ok && p.State != "failed" && p.State != "refused" && p.State != "stopped" {
+			return true
+		}
+	}
+	return false
 }
 
 // Meter turns a growing byte count into kbit/s, over at least a second between readings.

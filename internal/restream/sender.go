@@ -1,7 +1,6 @@
 package restream
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -81,7 +80,8 @@ type State struct {
 	NextTry   time.Time `json:"next_try,omitzero"`
 	Waits     string    `json:"waits,omitempty"` // why it waits, in plain words
 	OutKbps   int       `json:"out_kbps"`        // what it sent over the last 5 s
-	// What ffmpeg's -progress says about this attempt: frames, time sent and bitrate.
+	// What ffmpeg's -progress says about this attempt: frames, time sent and bitrate. No frames and no fps are absent,
+	// never 0 (ffmpeg 6 with -c copy counts none).
 	Frame int64   `json:"frame,omitempty"`
 	FPS   float64 `json:"fps,omitempty"`
 	OutMS int64   `json:"out_ms,omitempty"`
@@ -353,16 +353,11 @@ func (s *Sender) once(ctx context.Context, at slot, t target, p Place, feed *hub
 	ack := time.AfterFunc(s.opt.Backoff.LiveAck, func() { unanswered.Store(true); cancel() })
 	defer ack.Stop()
 	err = s.ffmpeg(pctx, args, feed, nil, ff.started, func(r io.Reader) {
-		sc := bufio.NewScanner(r)
-		for sc.Scan() {
-			k, v, _ := strings.Cut(sc.Text(), "=")
-			progress(s, at, k, v)
-			if liveAt.IsZero() && (k == "frame" || k == "out_time_us") && v != "0" && v != "N/A" {
-				liveAt = time.Now()
-				ack.Stop()
-				s.set(at, func(st *State) { st.State, st.LastError = "live", "" })
-			}
-		}
+		readProgress(s, at, r, func() {
+			liveAt = time.Now()
+			ack.Stop()
+			s.set(at, func(st *State) { st.State, st.LastError = "live", "" })
+		})
 	})
 	if !liveAt.IsZero() {
 		liveFor = time.Since(liveAt)
