@@ -1,0 +1,181 @@
+// Package restream sends one stream from this machine to as many places as it can carry (docs/restream.md).
+package restream
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync/atomic"
+
+	"github.com/OpenVibers/OpenVibe.Link/internal/egress"
+)
+
+// Place is one platform this machine sends to. Key is never logged, never put in an error and never given to ffmpeg.
+type Place struct {
+	ID       string // a name for the person, unique in a run
+	Platform string // twitch, kick, youtube or custom
+	Server   string // rtmp:// or rtmps://host[:port]/app
+	Key      string
+}
+
+// target is a checked place: the one address that is dialled, and what ffmpeg is told (never the key).
+type target struct {
+	tls        bool
+	host, addr string // the name (TLS, tcUrl) and the resolved address the relay connects to
+	app, tcURL string
+}
+
+var errRefused = errors.New("this place is inside a network: allow that in Link's panel on this machine")
+
+// check resolves a place once and refuses addresses inside a network unless this machine's panel allowed them.
+func (s *Sender) check(ctx context.Context, p Place) (target, error) {
+	u, err := url.Parse(strings.TrimRight(strings.TrimSpace(p.Server), "/"))
+	scheme := ""
+	if err == nil {
+		scheme = strings.ToLower(u.Scheme)
+	}
+	if p.Platform == "twitch" && scheme == "rtmp" {
+		scheme = "rtmps"
+	}
+	if err != nil || (scheme != "rtmp" && scheme != "rtmps") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return target{}, errors.New("a place needs an rtmp:// or rtmps:// address")
+	}
+	if p.Key == "" {
+		return target{}, errors.New("this place has no key")
+	}
+	app := strings.Trim(u.Path, "/")
+	if p.Platform == "kick" && !strings.HasSuffix("/"+app, "/app") {
+		app = strings.TrimPrefix(app+"/app", "/")
+	}
+	port := u.Port()
+	if port == "" {
+		port = map[string]string{"rtmp": "1935", "rtmps": "443"}[scheme]
+	}
+	host := u.Hostname()
+	var ips []netip.Addr
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ips = []netip.Addr{ip}
+	} else {
+		found, err := s.opt.Resolve(ctx, host)
+		if err != nil || len(found) == 0 {
+			return target{}, errors.New("the place's name does not resolve")
+		}
+		for _, f := range found {
+			if a, ok := netip.AddrFromSlice(f.IP); ok {
+				ips = append(ips, a.Unmap())
+			}
+		}
+	}
+	for _, ip := range ips {
+		if !s.opt.AllowPrivate && !egress.Public(ip) {
+			return target{}, errRefused
+		}
+	}
+	if len(ips) == 0 {
+		return target{}, errors.New("the place's name does not resolve")
+	}
+	return target{tls: scheme == "rtmps", host: host, addr: net.JoinHostPort(ips[0].String(), port), app: app,
+		tcURL: scheme + "://" + net.JoinHostPort(host, port) + "/" + app}, nil
+}
+
+// placeholder is a random stand-in of the key's length: ffmpeg publishes with it, the relay writes the key instead.
+func placeholder(n int) []byte {
+	const abc = "abcdefghijklmnopqrstuvwxyz0123456789"
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	for i := range b {
+		b[i] = abc[int(b[i])%len(abc)]
+	}
+	return b
+}
+
+// relay takes exactly one connection from this place's ffmpeg on 127.0.0.1, dials the checked address (TLS with the
+// real name for rtmps) and swaps the key in on the way out. It reports why it ended, or nil.
+func (s *Sender) relay(ctx context.Context, t target, ph, key []byte) (int, <-chan error, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, nil, err
+	}
+	done := make(chan error, 1)
+	go func() {
+		stop := context.AfterFunc(ctx, func() { ln.Close() })
+		defer stop()
+		c, err := ln.Accept()
+		ln.Close()
+		if err != nil {
+			done <- nil
+			return
+		}
+		defer c.Close()
+		up, err := s.opt.Dial(ctx, "tcp", t.addr)
+		if err != nil {
+			done <- errors.New("could not reach the place")
+			return
+		}
+		if t.tls {
+			up = tls.Client(up, &tls.Config{ServerName: t.host, MinVersion: tls.VersionTLS12})
+		}
+		defer up.Close()
+		var closed atomic.Bool
+		go func() { _, _ = io.Copy(c, up); closed.Store(true); c.Close() }()
+		var bad *tls.CertificateVerificationError
+		if err := swapCopy(up, c, ph, key); errors.As(err, &bad) {
+			done <- errors.New("the place's certificate is not valid for its name")
+		} else if closed.Load() {
+			done <- errors.New("the place closed the connection")
+		} else {
+			done <- nil
+		}
+	}()
+	return ln.Addr().(*net.TCPAddr).Port, done, nil
+}
+
+// swapCopy copies ffmpeg's bytes to the place, writing key over every placeholder in the RTMP commands after the
+// handshake (C0, C1, C2: 3073 bytes). It holds back only a tail that could be the start of a placeholder, so a
+// command is never kept waiting for more bytes.
+func swapCopy(dst io.Writer, src io.Reader, ph, key []byte) error {
+	skip, window := 1+1536+1536, 64<<10
+	buf := make([]byte, 32<<10)
+	var held []byte
+	for window > 0 {
+		n, err := src.Read(buf)
+		data := buf[:n]
+		if k := min(skip, len(data)); k > 0 {
+			if _, werr := dst.Write(data[:k]); werr != nil {
+				return werr
+			}
+			skip, data = skip-k, data[k:]
+		}
+		if len(data) > 0 {
+			window -= len(data)
+			held = bytes.ReplaceAll(append(held, data...), ph, key)
+			keep := 0
+			for k := min(len(ph)-1, len(held)); k > 0 && window > 0; k-- {
+				if bytes.HasSuffix(held, ph[:k]) {
+					keep = k
+					break
+				}
+			}
+			if _, werr := dst.Write(held[:len(held)-keep]); werr != nil {
+				return werr
+			}
+			held = append([]byte(nil), held[len(held)-keep:]...)
+		}
+		if err != nil {
+			_, _ = dst.Write(held)
+			return err
+		}
+	}
+	_, err := io.Copy(dst, src)
+	return err
+}
+
+func itoa(n int) string { return strconv.Itoa(n) }

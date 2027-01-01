@@ -145,7 +145,7 @@ egress change; a skipped test is not a pass.
   bundled drivers, community plugins; [docs/install.md](docs/install.md); [docs/computer.md](docs/computer.md);
   [docs/panel.md](docs/panel.md); [docs/worker.md](docs/worker.md); [docs/access-and-agents.md](docs/access-and-agents.md);
   [docs/connect.md](docs/connect.md); [docs/party-desktop.md](docs/party-desktop.md); [docs/ai.md](docs/ai.md);
-  [docs/link-egress.md](docs/link-egress.md); [docs/stream.md](docs/stream.md); [docs/voice.md](docs/voice.md);
+  [docs/link-egress.md](docs/link-egress.md); [docs/stream.md](docs/stream.md); [docs/restream.md](docs/restream.md); [docs/voice.md](docs/voice.md);
   [docs/memory.md](docs/memory.md); [docs/skills.md](docs/skills.md); [docs/android.md](docs/android.md);
   [docs/private-network.md](docs/private-network.md) (an exploration: `mesh preview` only reads);
   [docs/hardware-adeept.md](docs/hardware-adeept.md), [docs/hardware-cozmo.md](docs/hardware-cozmo.md),
