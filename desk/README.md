@@ -143,7 +143,8 @@ own capture (`desk/src/quartz.rs`):
   shrunk and encoded as on X11;
 - Screen Recording must already be allowed. Without it macOS would send the wallpaper alone, so ov-desk refuses to
   start. A stream macOS stops (a display unplugged, the permission taken back) or one whose frames cannot be read ends
-  with an error, not a frozen picture;
+  with an error, not a frozen picture. A display that goes blank (asleep) is streamed black, never as its last picture,
+  and its first frame after that is read whole;
 - when it ends it prints, for example, `ov-desk quartz: 150 frames, 3.2% of the screen's rows read`: X11 reads 100%;
 - `-skip-still` and the `done {…}` line work as on Linux; macOS gives peak memory in bytes, so ov-desk turns it into
   KB and `max_rss_kb` (and `bench-h264`'s `ffmpeg_max_rss_kb`) compares like for like. `-encoder vaapi` finds no

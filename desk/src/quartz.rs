@@ -50,6 +50,7 @@ pub struct Kept {
     pub bad: u64,
     bad_run: u64,
     missed: bool, // a frame was lost since the last one read: its rectangles were never copied
+    blank: bool,  // macOS said the display is blank: the kept picture is black until the next frame
     rows_read: u64,
     rows_seen: u64,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -75,7 +76,7 @@ impl Kept {
         } else {
             match rects { None => Some((0, h)), Some(r) => dirty_band(r, scale, h) }
         };
-        self.missed = false;
+        (self.missed, self.blank) = (false, false);
         self.frames += 1;
         self.rows_seen += h as u64;
         if let Some((t, b)) = band {
@@ -100,6 +101,17 @@ impl Kept {
     /// A complete frame that could not be read.
     /// The rectangles of the next good frame say only what changed since this one, so that frame is read whole.
     pub fn unreadable(&mut self) { self.bad += 1; self.bad_run += 1; self.missed = true; }
+
+    /// The display went blank (asleep, or its picture withheld). The picture kept from before is no longer the screen, so
+    /// it turns black, and the stream loop is given it at its next look instead of the old pixels. The next complete
+    /// frame is read whole: what the display shows after a blank is not listed as a change from the picture before it.
+    pub fn blanked(&mut self) {
+        self.missed = true;
+        if self.blank || self.pix.is_empty() { return; }
+        self.blank = true;
+        self.pix.fill(0);
+        self.pending = Some((0, self.h));
+    }
 
     /// So many unreadable frames in a row that the stream is failing, not still (an error, not the old picture).
     pub fn failing(&self) -> bool { self.bad_run >= BAD_RUN }
@@ -181,6 +193,7 @@ mod mac {
     }
     const BGRA: i32 = 0x42475241; // 'BGRA'
     const FRAME_COMPLETE: i32 = 0;
+    const FRAME_BLANK: i32 = 2;
     const STOPPED: i32 = 3;
     const DIRTY_RECTS: i32 = 2; // refreshed and moved, together
     const LOCK_READ_ONLY: u32 = 1;
@@ -205,6 +218,7 @@ mod mac {
         let s = shared();
         let mut k = s.kept.lock().unwrap_or_else(|e| e.into_inner());
         if status == STOPPED { k.stopped = true; }
+        if status == FRAME_BLANK { k.blanked(); }
         // A complete frame that cannot be read is counted, so a stream of them is not taken for a still screen.
         if status == FRAME_COMPLETE && (surface.is_null() || IOSurfaceLock(surface, LOCK_READ_ONLY, std::ptr::null_mut()) != 0) {
             k.unreadable();
@@ -428,5 +442,35 @@ mod tests {
         assert!(k.frame(&screen(w, h, 0, 0x20), w * 4, w, h, Some(&[r(0.0, 5.0, 1.0, 1.0)]), 1.0));
         assert!(k.take(&mut out));
         assert_eq!((out[0], out[5 * w * 4]), (0x40, 5 ^ 0x20));
+    }
+
+    #[test]
+    fn a_blank_display_is_never_streamed_as_its_old_picture() {
+        // macOS says the display went blank (FrameBlank) after a good frame: the old pixels are no longer the screen.
+        let (w, h) = (4, 6);
+        let mut k = Kept::default();
+        let mut out = Vec::new();
+        assert!(k.frame(&screen(w, h, 0, 0x80), w * 4, w, h, Some(&[]), 1.0));
+        assert!(k.take(&mut out));
+        k.blanked();
+        assert!(k.take(&mut out), "the blank is a change the stream loop must pick up");
+        assert_eq!(out, vec![0u8; w * h * 4], "a blank display is streamed as its old picture");
+        // Tick after tick of a blank display: still black, and nothing more to copy; a second blank copies nothing.
+        assert!(!k.take(&mut out));
+        k.blanked();
+        assert!(!k.take(&mut out));
+        assert_eq!(out, vec![0u8; w * h * 4]);
+        // The display comes back: its first frame is read whole, whatever its rectangles say; then they count again.
+        assert!(k.frame(&screen(w, h, 0, 0x40), w * 4, w, h, Some(&[r(0.0, 4.0, 1.0, 1.0)]), 1.0));
+        assert!(k.take(&mut out));
+        assert_eq!(out, screen(w, h, 0, 0x40));
+        assert!(k.frame(&screen(w, h, 0, 0x20), w * 4, w, h, Some(&[r(0.0, 5.0, 1.0, 1.0)]), 1.0));
+        assert!(k.take(&mut out));
+        assert_eq!((out[0], out[5 * w * 4]), (0x40, 5 ^ 0x20));
+        // A blank before any frame keeps nothing to show; the first frame is still what ends the wait.
+        let mut k = Kept::default();
+        k.blanked();
+        assert!(!k.take(&mut Vec::new()));
+        assert_eq!((k.frames, k.bad), (0, 0));
     }
 }
