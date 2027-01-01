@@ -2,6 +2,7 @@ package restream
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"io"
 	"net"
@@ -69,6 +70,7 @@ type Options struct {
 	Budget          *egress.Budget                  // egress.NewBudget of the Link's usage file, the one egress.Serve counts in: day and month
 	spawned         func(context.Context, []string) // tests: every ffmpeg about to start, with the context it runs under
 	tick            time.Duration                   // tests; 1 s
+	roots           *x509.CertPool                  // tests: the fake platform's TLS
 }
 
 // State is what the person sees for one place.
@@ -240,7 +242,7 @@ func (s *Sender) place(ctx context.Context, at slot, p Place, f *feeds) {
 				defer release()
 			} else if ctx.Err() == nil && err != errUnresolved {
 				s.set(at, func(st *State) {
-					st.State, st.LastError = map[bool]string{true: "refused", false: "failed"}[err == errRefused], err.Error()
+					st.State, st.LastError = map[bool]string{true: "refused", false: "failed"}[refusal(err)], err.Error()
 				})
 				return
 			}

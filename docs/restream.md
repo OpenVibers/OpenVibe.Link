@@ -214,8 +214,9 @@ only that person's outputs. `internal/restream/openre_test.go` runs this against
     with a plain reason. A `5xx` or `429` when signing in again during a run is tried again at the next heartbeat, as
     when OpenRestream cannot be reached.
 - `POST /api/v1/own-machine/{id}/heartbeat` every `heartbeat_ms`, with `{fits}` once the person has run an upload test
-  (how many places it carries, `restream.Fits` at 6 Mbit/s, 0 to 1000; OpenRestream keeps the last one), else with
-  no body. **The heartbeat is the lease.**
+  (how many places it carries, `restream.Fits` at 6 Mbit/s, 0 to 1000; OpenRestream keeps the last one) and `{lends}`
+  ("Lend this machine", below; `restream start` and Link's service always say it), both in one body when both
+  apply; a run with neither sends no body. **The heartbeat is the lease.**
   - Answers `{machine, outputs: [{id, epoch, session_id, state, desired: "run"|"stop", destination: {id, platform,
     name, server_url, srt_latency_ms, quality_preset, custom_…}, sealed: {stream_key, srt_passphrase}}]}`.
   - Link runs every output with `desired: "run"` and stops any it holds that is gone, is `stop`, or has another epoch.
@@ -272,6 +273,65 @@ yet", and nothing is sent. Link is ready for this proposal:
 - Link pulls it itself, so the token never reaches ffmpeg's command line, and pipes it into the one source ffmpeg
   (`-f flv -i pipe:0`). Every output of one session shares that one pull. It is opened again after a pause if it
   ends, and stops with the session's last output.
+
+## Lend this machine
+
+A person may lend their machine to somebody they name, so that somebody's places go out from it for free. The yes is
+given only in Link's own panel on that machine (**Lend this machine**). It says:
+
+- **For whom:** their OpenVibe name (`@sam` and `sam` are the same).
+- **Places at most:** how many of their places may go out from here at once.
+- **Upload at most:** what their places may send together, in Mbit/s. Empty means no limit of its own.
+- **Hours:** from and to, on this machine's clock (it may pass midnight). Empty means any hour.
+- **Ends:** when it ends by itself. **End now** ends it at any time.
+
+The lends live in `<config>/restream-lends.json`, mode 0600. Nothing from the network writes them. `restream start`
+reads them again at every heartbeat and tells OpenRestream in `register` and in every heartbeat as
+`lends: [{to, places, upload_kbps, hours, until, open, why}]`. Proposed for OpenRestream, like `feed`: an output of
+somebody else carries `for: <their name>` in the heartbeat answer (no `for` is the machine's own person). Link checks
+each one against the file here, not against what OpenRestream says:
+
+- Nobody it is not lent to, and nothing outside the hours or after the end: reported `failed`, with the reason
+  ("this machine is not lent to sam").
+- Their places go in the heartbeat's order. The first that fit in the places and the upload run; the rest are
+  reported `error` and wait ("waits: this machine is lent for 2 places at once"). The upload is what each place sent
+  the last time it ran here. Under an upload limit, places that have not sent here yet start one at a time, each
+  after the one before it is measured. A place that goes over it is stopped and waits until it fits again. The
+  lender's own places are never counted against a lend, and a borrower's place never makes them wait. The limits
+  set on this machine for all its places (above) hold for a borrower's places too.
+- When a lend ends, is ended, or its hours are over, every one of that person's places stops at the next heartbeat,
+  answered or not. It is reported `failed` with the reason, so OpenRestream can carry it another way. Link never
+  sends `…/stop` for it: that ends the whole machine's run.
+- A borrower's place goes only over `rtmps://` (Twitch always does) and only to a public address, even when the
+  lender allowed home addresses for their own places. So the key is never readable on the lender's line, and a
+  borrower can never send into the lender's home network. An `srt://` place is refused too, because its stream ID
+  crosses the line in the clear.
+- A borrower's key always comes sealed to the run. A borrower never has a key kept here (`restream add`), and never
+  an own command.
+
+### What the lender can still find out
+
+Link never shows, logs or stores a borrower's keys: they come sealed to that run, are opened in memory, and are written
+only into the TLS connection to the platform. The panel and `restream status` show their places' names, states and
+bitrates ("for sam"), never a server's key. But whoever controls a machine controls what runs on it. Somebody who
+wants to, with a debugger, a changed build of Link or a look at the memory, could read a key while it is in use. They
+can always see the video itself, which platforms it goes to and at what addresses, when and for how long, and how
+much it sends. So a lend is for somebody you trust with your stream, not with your account. The borrower should reset
+their stream keys after a lend they no longer trust.
+
+The one sentence the borrower is told before they choose a friend's machine (OpenRestream's part, see below):
+
+> Alex's machine sends your stream, and Link never shows Alex your keys, but whoever controls a machine can read what
+> passes through it, so reset your stream keys when the lend ends.
+
+(Alex is the lender here, and Sam the one who borrows.)
+
+### What OpenRestream does (next)
+
+The coordinator resolves each `lends[].to` to an account. It shows that person "Alex's machine" as a place to run in
+"Where it runs", with the sentence above. It gives them outputs on this machine only while the last heartbeat says
+the lend is `open`, with `for` set to the name as the lender wrote it, and seals each key to this run. When a
+borrower's output is reported `failed` with a lend's reason, it moves that output to OpenVibe's machines.
 
 ## In Link's service
 

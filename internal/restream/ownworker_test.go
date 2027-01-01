@@ -59,6 +59,8 @@ type fakeOpenRestream struct {
 	hold func(path string) bool
 	// beats is when each heartbeat came in that was answered without being held: at or after it was sent.
 	beats []time.Time
+	// lends is the last "lends" this machine told (register or heartbeat; lend.go).
+	lends any
 	// fits is each heartbeat's `fits`, nil for a heartbeat without one.
 	fits []any
 }
@@ -76,6 +78,9 @@ func (f *fakeOpenRestream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	var body map[string]any
 	_ = json.NewDecoder(r.Body).Decode(&body)
+	if l, ok := body["lends"]; ok {
+		f.lends = l
+	}
 	switch p := r.URL.Path; {
 	case p == "/api/v1/own-machine/register":
 		k, _ := body["seal_key"].(string)
@@ -727,5 +732,38 @@ func TestTheHeartbeatSaysHowManyPlacesTheUploadTestCarries(t *testing.T) {
 	defer f.mu.Unlock()
 	if want := []any{nil, 3.0, 0.0, 1000.0}; fmt.Sprint(f.fits) != fmt.Sprint(want) {
 		t.Fatalf("each heartbeat's fits: %v, want %v", f.fits, want)
+	}
+}
+
+// A lent machine that has run an upload test says both in one heartbeat: main's `fits` and the lend's `lends`. Neither
+// pushes the other out, and a run with neither still sends no body.
+func TestTheHeartbeatSaysTheUploadTestAndTheLendsTogether(t *testing.T) {
+	f := &fakeOpenRestream{outputs: func(string) []map[string]any { return nil }}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	base, _ := url.Parse(srv.URL)
+	var lends []Lend
+	w := &ownWorker{opt: OwnOptions{Version: "test", HTTP: srv.Client(), Token: func(context.Context) (string, error) { return "node-token-test", nil },
+		Fits:  func() (int, bool) { return 4, true },
+		Lends: func() []Lend { return lends }}, base: base, s: New(Options{}), outs: map[string]*held{}, sessions: map[string]*session{},
+		stale: map[string]int64{}, problems: map[string]OutputState{}, sent: map[string]mark{}}
+	if err := w.register(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer w.hold.stop()
+	lends = []Lend{{To: "sam", Places: 2}}
+	f.mu.Lock()
+	f.lends = nil // what register said; only the heartbeat's counts here
+	f.mu.Unlock()
+	if err := w.beat(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if want := []any{4.0}; fmt.Sprint(f.fits) != fmt.Sprint(want) {
+		t.Fatalf("the heartbeat's fits: %v, want %v", f.fits, want)
+	}
+	if said := fmt.Sprint(f.lends); !strings.Contains(said, "to:sam") || !strings.Contains(said, "places:2") {
+		t.Fatalf("the heartbeat's lends: %v, want sam's lend of 2 places", said)
 	}
 }

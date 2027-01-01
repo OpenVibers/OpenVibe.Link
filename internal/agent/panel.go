@@ -27,6 +27,7 @@ import (
 	"github.com/OpenVibers/OpenVibe.Link/internal/panel"
 	"github.com/OpenVibers/OpenVibe.Link/internal/plugins"
 	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
+	"github.com/OpenVibers/OpenVibe.Link/internal/restream"
 	"github.com/OpenVibers/OpenVibe.Link/internal/send"
 	"github.com/OpenVibers/OpenVibe.Link/internal/worker"
 )
@@ -351,6 +352,9 @@ func (n *Agent) startPanel(ctx context.Context) {
 		SendDecline:   transfer.decline,
 		SendComplete:  transfer.complete,
 		Network:       n.panelNetwork,
+		Lends:         func() ([]restream.Lend, error) { return restream.LoadLends(n.opt.Paths.ConfigDir) },
+		Lend:          func(l restream.Lend) error { return restream.SaveLend(n.opt.Paths.ConfigDir, l, time.Now()) },
+		EndLend:       func(to string) error { return restream.EndLend(n.opt.Paths.ConfigDir, to) },
 		OnPageView:    n.notePanelView,
 		// Restream: the upload test runs only on its button.
 		RestreamUploadTest:      n.restreamUploadTest,

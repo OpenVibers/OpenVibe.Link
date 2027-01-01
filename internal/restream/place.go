@@ -31,6 +31,10 @@ type Place struct {
 	Passphrase string // SRT only; "" sends without encryption
 	LatencyMS  int    // SRT only; 0 is SRTLatencyMS
 	Need       string // "" passes the picture on as it is; else a preset of encode.go, one encode shared by all with it
+	// Lent is a place of somebody this machine is lent to (lend.go): rtmps:// and public addresses only, whatever the
+	// panel allows for the machine's own person, so the key is never readable on the lender's line or sent into their
+	// home. SRT is refused too: its stream ID crosses the line in the clear.
+	Lent bool
 }
 
 // target is a checked place: the one address that is dialled, and what ffmpeg is told (never the key).
@@ -41,6 +45,15 @@ type target struct {
 }
 
 var errRefused = errors.New("this place is inside a network: allow that in Link's panel on this machine")
+
+// A lent machine's two refusals (Place.Lent).
+var (
+	errLentTLS    = errors.New("a lent machine sends only over rtmps://, so the key cannot be read on its line")
+	errLentPublic = errors.New("a lent machine sends only to public addresses")
+)
+
+// refusal: a place that stays refused for the run (not a failure that is tried again).
+func refusal(err error) bool { return err == errRefused || err == errLentTLS || err == errLentPublic }
 
 // errUnresolved is a name that did not resolve this time: the place tries again later, as after any other failure.
 var errUnresolved = errors.New("the place's name does not resolve")
@@ -53,11 +66,14 @@ func (s *Sender) check(ctx context.Context, p Place) (target, error) {
 	if err == nil {
 		scheme = strings.ToLower(u.Scheme)
 	}
-	if scheme == "srt" {
-		return s.checkSRT(ctx, p, u)
-	}
 	if p.Platform == "twitch" && scheme == "rtmp" {
 		scheme = "rtmps"
+	}
+	if p.Lent && err == nil && scheme != "rtmps" {
+		return target{}, errLentTLS
+	}
+	if scheme == "srt" {
+		return s.checkSRT(ctx, p, u)
 	}
 	if err != nil || (scheme != "rtmp" && scheme != "rtmps") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return target{}, errors.New("a place needs an rtmp://, rtmps:// or srt:// address")
@@ -77,7 +93,7 @@ func (s *Sender) check(ctx context.Context, p Place) (target, error) {
 		port = map[string]string{"rtmp": "1935", "rtmps": "443"}[scheme]
 	}
 	host := u.Hostname()
-	ip, err := s.resolve(ctx, host)
+	ip, err := s.resolve(ctx, host, p.Lent)
 	if err != nil {
 		return target{}, err
 	}
@@ -90,9 +106,9 @@ func (s *Sender) private() bool {
 	return s.opt.AllowPrivate || (s.opt.AllowPrivateNow != nil && s.opt.AllowPrivateNow())
 }
 
-// resolve looks a host up once; every address it has must be public unless this machine's panel allowed the others.
-// The place is then dialled at the first, never looked up again.
-func (s *Sender) resolve(ctx context.Context, host string) (netip.Addr, error) {
+// resolve looks a host up once; every address it has must be public unless this machine's panel allowed the others
+// (never for a lent place). The place is then dialled at the first, never looked up again.
+func (s *Sender) resolve(ctx context.Context, host string, lent bool) (netip.Addr, error) {
 	var ips []netip.Addr
 	if ip, err := netip.ParseAddr(host); err == nil {
 		ips = []netip.Addr{ip}
@@ -108,6 +124,9 @@ func (s *Sender) resolve(ctx context.Context, host string) (netip.Addr, error) {
 		}
 	}
 	for _, ip := range ips {
+		if lent && !egress.Public(ip) {
+			return netip.Addr{}, errLentPublic
+		}
 		if !egress.Public(ip) && !s.private() {
 			return netip.Addr{}, errRefused
 		}
@@ -163,7 +182,7 @@ func (s *Sender) relay(ctx context.Context, at slot, t target, ph, key []byte, o
 		}
 		up := raw
 		if t.tls {
-			up = tls.Client(raw, &tls.Config{ServerName: t.host, MinVersion: tls.VersionTLS12})
+			up = tls.Client(raw, &tls.Config{ServerName: t.host, MinVersion: tls.VersionTLS12, RootCAs: s.opt.roots})
 		}
 		defer up.Close()
 		// The end of the attempt (no answer in time, or Stop) ends the relay too, even while it waits on a place that

@@ -146,23 +146,8 @@ func changeRestreamPlaces(dir string, change func([]restreamPlace) ([]restreamPl
 		return err
 	}
 	lock := filepath.Join(dir, restreamFile+".lock")
-	for end := time.Now().Add(10 * time.Second); ; {
-		f, err := os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
-			f.Close()
-			break
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return err
-		}
-		if st, err := os.Stat(lock); err == nil && time.Since(st.ModTime()) > time.Minute {
-			_ = os.Remove(lock)
-			continue
-		}
-		if time.Now().After(end) {
-			return errors.New("another restream command is changing the places here; try again")
-		}
-		time.Sleep(20 * time.Millisecond)
+	if err := takeRestreamLock(lock, runtime.GOOS, openRestreamLock, 10*time.Second); err != nil {
+		return err
 	}
 	defer os.Remove(lock)
 	places, err := loadRestreamPlaces(dir)
@@ -173,6 +158,44 @@ func changeRestreamPlaces(dir string, change func([]restreamPlace) ([]restreamPl
 		return err
 	}
 	return saveRestreamPlaces(dir, places)
+}
+
+func openRestreamLock(lock string) (*os.File, error) {
+	return os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+}
+
+// restreamLockHeld: the lock is another command's for now. On Windows a lock that command has just removed stays
+// "delete pending" while anything still has it open (the Stat of a command waiting beside it, a virus scanner), and
+// creating it again is then refused as access denied, not as existing: that is a lock being let go, not a folder this
+// user may not write.
+func restreamLockHeld(goos string, err error) bool {
+	return errors.Is(err, os.ErrExist) || goos == "windows" && errors.Is(err, os.ErrPermission)
+}
+
+// takeRestreamLock waits up to wait for the lock. One left by a command that died is taken over after a minute. A
+// refusal that lasts the whole wait is returned as it is, so a folder that truly cannot be written says so.
+func takeRestreamLock(lock, goos string, open func(string) (*os.File, error), wait time.Duration) error {
+	for end := time.Now().Add(wait); ; {
+		f, err := open(lock)
+		if err == nil {
+			f.Close()
+			return nil
+		}
+		if !restreamLockHeld(goos, err) {
+			return err
+		}
+		if st, serr := os.Stat(lock); serr == nil && time.Since(st.ModTime()) > time.Minute {
+			_ = os.Remove(lock)
+			continue
+		}
+		if time.Now().After(end) {
+			if errors.Is(err, os.ErrExist) {
+				return errors.New("another restream command is changing the places here; try again")
+			}
+			return err
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 func cmdRestream(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -414,15 +437,16 @@ func ffmpegInstall() string {
 func restreamStart(paths config.Paths, server string, threads int, stdout, stderr io.Writer) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	err := restreamHere(ctx, paths, restreamByHand, server, threads, stdout)
+	err := restreamHere(ctx, paths, restreamByHand, server, threads, stdout, stderr)
 	if errors.Is(err, errNoFFmpeg) {
 		return fmt.Errorf("ffmpeg is not installed; install it with: %s", ffmpegHint())
 	}
 	return err
 }
 
-// restreamHere is the own worker of this machine until ctx ends, for `restream start` and for Link's service.
-func restreamHere(ctx context.Context, paths config.Paths, who, server string, threads int, stdout io.Writer) error {
+// restreamHere is the own worker of this machine until ctx ends, for `restream start` and for Link's service. It carries
+// this machine's lends in both: stderr is told when the lends file cannot be read (and then nothing is lent).
+func restreamHere(ctx context.Context, paths config.Paths, who, server string, threads int, stdout, stderr io.Writer) error {
 	unlock, err := lockRestreamStart(paths.StateDir, who)
 	if err != nil {
 		return err
@@ -462,6 +486,13 @@ func restreamHere(ctx context.Context, paths config.Paths, who, server string, t
 		},
 		Sender: restream.Options{FFmpeg: ff, Encoder: encoder, Threads: threads,
 			AllowPrivateNow: func() bool { return restream.LoadSettings(paths.StateDir).AllowPrivate }},
+		Lends: func() []restream.Lend { // made only in Link's panel here; a file that cannot be read lends nothing
+			lends, err := restream.LoadLends(paths.ConfigDir)
+			if err != nil {
+				fmt.Fprintln(stderr, "restream:", err)
+			}
+			return lends
+		},
 		Status: report, Fits: func() (int, bool) { return restreamFits(paths.StateDir) }})
 }
 
@@ -768,6 +799,9 @@ func restreamStatus(paths config.Paths, asJSON, defaultHome bool, stdout io.Writ
 	}
 	for _, o := range st.Outputs {
 		line := fmt.Sprintf("%-20s %-9s", o.Name, o.State)
+		if o.For != "" {
+			line += " for " + o.For
+		}
 		if o.Kbps > 0 {
 			line += fmt.Sprintf(" %.0f kbit/s", o.Kbps)
 		}

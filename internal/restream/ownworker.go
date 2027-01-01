@@ -32,6 +32,9 @@ type OwnOptions struct {
 	// Status gets every output's state after each heartbeat and every five seconds, for `restream status`, and the sender for the panel's
 	// snapshot. It never holds a key.
 	Status func([]OutputState, *Sender)
+	// Lends is this machine's yes to carry others' places (lend.go), read again at every heartbeat: a lend ended in the
+	// panel stops that person's places within one heartbeat. nil lends nothing.
+	Lends func() []Lend
 	// Fits, if set, is how many places this machine carries by the person's own upload test, or false before one. Each
 	// heartbeat says it (`fits`, 0 to 1000), so OpenRestream can show it; the test itself runs only when the person asks.
 	Fits func() (int, bool)
@@ -44,6 +47,7 @@ type OutputState struct {
 	OutputID  string  `json:"output_id"`
 	Epoch     int64   `json:"epoch"`
 	Name      string  `json:"name,omitempty"`
+	For       string  `json:"for,omitempty"` // the one who borrows this machine, for a place of theirs
 	State     string  `json:"state"`
 	Attempts  int     `json:"attempts"`
 	LastError string  `json:"last_error,omitempty"`
@@ -56,11 +60,14 @@ type OutputState struct {
 
 // heartOut is one output of OpenRestream's heartbeat answer (server/api/own-machines.js).
 type heartOut struct {
-	ID          string `json:"id"`
-	Epoch       int64  `json:"epoch"`
-	SessionID   string `json:"session_id"`
-	Desired     string `json:"desired"`
-	Feed        string `json:"feed"` // not sent yet: the route this machine pulls the session from (docs/restream.md)
+	ID        string `json:"id"`
+	Epoch     int64  `json:"epoch"`
+	SessionID string `json:"session_id"`
+	Desired   string `json:"desired"`
+	Feed      string `json:"feed"` // not sent yet: the route this machine pulls the session from (docs/restream.md)
+	// For is not sent yet either (docs/restream.md, "Lend this machine"): the OpenVibe name of the one who borrows this
+	// machine for this output; "" is the machine's own person. It is checked against the lends kept here (lend.go).
+	For         string `json:"for"`
 	Destination struct {
 		Platform  string `json:"platform"`
 		Name      string `json:"name"`
@@ -77,6 +84,7 @@ type heartOut struct {
 type held struct {
 	epoch         int64
 	name, session string
+	who           string // LendName of the one it is lent to; "" for the machine's own person
 	at            slot
 	cancel        context.CancelFunc
 }
@@ -106,10 +114,12 @@ type ownWorker struct {
 	stale                 map[string]int64       // output → an epoch OpenRestream did not apply: never started again
 	problems              map[string]OutputState // under mu: the panel's snapshot reads it while a request waits
 	sent                  map[string]mark
-	hold                  *leaseTimer // cut after the last answered heartbeat was sent, on a timer of its own
-	cleared               int64       // the lease's ends this loop has already stopped everything for
-	signedIn              atomic.Bool // w.id is set
-	shown                 sync.Mutex  // one Status at a time
+	hold                  *leaseTimer        // cut after the last answered heartbeat was sent, on a timer of its own
+	cleared               int64              // the lease's ends this loop has already stopped everything for
+	signedIn              atomic.Bool        // w.id is set
+	used                  map[string]float64 // output → the kbit/s it sent when it last ran here (a lend's upload)
+	known                 []heartOut         // the last heartbeat's outputs, so a lend still ends while none is answered
+	shown                 sync.Mutex         // one Status at a time
 }
 
 var (
@@ -131,7 +141,8 @@ func RunOwn(ctx context.Context, opt OwnOptions) error {
 		opt.HTTP = &http.Client{Timeout: 15 * time.Second}
 	}
 	w := &ownWorker{opt: opt, base: base, s: New(opt.Sender), outs: map[string]*held{}, sessions: map[string]*session{},
-		stale: map[string]int64{}, problems: map[string]OutputState{}, sent: map[string]mark{}}
+		stale: map[string]int64{}, problems: map[string]OutputState{}, sent: map[string]mark{},
+		used: map[string]float64{}}
 	if err := w.register(ctx); err != nil {
 		return err
 	}
@@ -246,8 +257,11 @@ func (w *ownWorker) register(ctx context.Context) error {
 		LeaseMS     int64               `json:"lease_ms"`
 	}
 	sent := time.Now() // the first lease counts from here
-	code, problem, err := w.call(ctx, http.MethodPost, "/api/v1/own-machine/register", map[string]any{
-		"seal_key": base64.RawURLEncoding.EncodeToString(run.PublicKey().Bytes()), "name": w.opt.Name, "release": w.opt.Version}, &out)
+	body := map[string]any{"seal_key": base64.RawURLEncoding.EncodeToString(run.PublicKey().Bytes()), "name": w.opt.Name, "release": w.opt.Version}
+	if said := w.lendsSaid(); said != nil {
+		body["lends"] = said
+	}
+	code, problem, err := w.call(ctx, http.MethodPost, "/api/v1/own-machine/register", body, &out)
 	switch {
 	case errors.Is(err, errUnreachable):
 		return err
@@ -314,10 +328,17 @@ func (w *ownWorker) beat(ctx context.Context) error {
 		Outputs *[]heartOut `json:"outputs"`
 	}
 	var body any
+	said := map[string]any{}
 	if w.opt.Fits != nil {
 		if n, ok := w.opt.Fits(); ok {
-			body = map[string]int{"fits": min(max(n, 0), 1000)}
+			said["fits"] = min(max(n, 0), 1000)
 		}
+	}
+	if lends := w.lendsSaid(); lends != nil {
+		said["lends"] = lends
+	}
+	if len(said) > 0 {
+		body = said
 	}
 	code, _, err := w.call(ctx, http.MethodPost, "/api/v1/own-machine/"+w.id+"/heartbeat", body, &hb)
 	switch {
@@ -328,6 +349,7 @@ func (w *ownWorker) beat(ctx context.Context) error {
 		// until now: an answer to a heartbeat sent before the lease ran out is thrown away.
 		w.hold.renew(sent)
 		w.catchUp()
+		w.known = *hb.Outputs
 		if lctx := w.hold.live(sent); lctx != nil {
 			w.reconcile(lctx, *hb.Outputs)
 		}
@@ -336,6 +358,7 @@ func (w *ownWorker) beat(ctx context.Context) error {
 	case code == http.StatusUnauthorized || code == http.StatusForbidden:
 		return fmt.Errorf("OpenRestream refused this machine (HTTP %d)", code)
 	}
+	w.holdLends() // a lend that ended stops its places now, even when OpenRestream did not answer
 	w.catchUp()
 	if err := w.reportAll(ctx); err != nil {
 		return err
@@ -464,9 +487,10 @@ func (l *leaseTimer) stop() {
 // reconcile starts what OpenRestream wants running here and stops what it no longer wants.
 func (w *ownWorker) reconcile(ctx context.Context, outs []heartOut) {
 	want, listed := map[string]heartOut{}, map[string]heartOut{}
+	no := w.lent(outs) // a borrower's output that may not run here now is not wanted here: it stops, and says why
 	for _, o := range outs {
 		listed[o.ID] = o
-		if o.Desired == "run" && o.ID != "" && o.Epoch > 0 && w.stale[o.ID] != o.Epoch {
+		if _, refused := no[o.ID]; !refused && w.wanted(o) {
 			want[o.ID] = o
 		}
 	}
@@ -481,6 +505,9 @@ func (w *ownWorker) reconcile(ctx context.Context, outs []heartOut) {
 			delete(w.problems, id)
 		}
 	}
+	for id, st := range no {
+		w.problems[id] = st
+	}
 	var drop []*held
 	ids := []string{}
 	for id, h := range w.outs {
@@ -494,7 +521,7 @@ func (w *ownWorker) reconcile(ctx context.Context, outs []heartOut) {
 		// Stopped as asked, said once, at the epoch OpenRestream lists: it raises the epoch when a stream ends, so a
 		// 'stop' at a higher epoch than the one held is this output's end too, and a report at the old epoch is not applied.
 		if o, ok := listed[id]; ok && o.Epoch >= drop[i].epoch && o.Desired != "run" {
-			w.setProblem(id, OutputState{OutputID: id, Epoch: o.Epoch, Name: drop[i].name, State: "stopped"})
+			w.setProblem(id, OutputState{OutputID: id, Epoch: o.Epoch, Name: drop[i].name, For: drop[i].who, State: "stopped"})
 		}
 	}
 	for id, o := range want {
@@ -510,17 +537,22 @@ func (w *ownWorker) reconcile(ctx context.Context, outs []heartOut) {
 		}
 		src, err := w.feedOf(o)
 		if err != nil {
-			w.setProblem(id, OutputState{OutputID: id, Epoch: o.Epoch, Name: name, State: "retrying", LastError: err.Error()})
+			w.setProblem(id, OutputState{OutputID: id, Epoch: o.Epoch, Name: name, For: LendName(o.For), State: "retrying", LastError: err.Error()})
 			continue
 		}
 		p, err := w.place(o, name)
 		if err != nil {
-			w.setProblem(id, OutputState{OutputID: id, Epoch: o.Epoch, Name: name, State: "failed", LastError: err.Error()})
+			w.setProblem(id, OutputState{OutputID: id, Epoch: o.Epoch, Name: name, For: LendName(o.For), State: "failed", LastError: err.Error()})
 			continue
 		}
 		w.dropProblem(id)
 		w.start(ctx, o, p, src)
 	}
+}
+
+// wanted: OpenRestream wants this output to run, at an epoch this machine may still run.
+func (w *ownWorker) wanted(o heartOut) bool {
+	return o.Desired == "run" && o.ID != "" && o.Epoch > 0 && w.stale[o.ID] != o.Epoch
 }
 
 // feedOf is where an output's session comes from. OpenRestream names none yet (docs/restream.md, "The feed").
@@ -579,7 +611,8 @@ func (w *ownWorker) place(o heartOut, name string) (Place, error) {
 	if err != nil {
 		return Place{}, err
 	}
-	p := Place{ID: name, Platform: o.Destination.Platform, Server: o.Destination.ServerURL, Key: string(key), LatencyMS: max(o.Destination.LatencyMS, 0)}
+	p := Place{ID: name, Platform: o.Destination.Platform, Server: o.Destination.ServerURL, Key: string(key), LatencyMS: max(o.Destination.LatencyMS, 0),
+		Lent: o.For != ""}
 	clear(key)
 	if o.Sealed.SRTPassphrase != nil {
 		pass, err := openSealed(o.Sealed.SRTPassphrase, w.run, at+"srt_passphrase")
@@ -604,7 +637,7 @@ func (w *ownWorker) start(ctx context.Context, o heartOut, p Place, src Source) 
 	ss.users++
 	at := w.s.add(p.ID) // a state of its own for each epoch: an old one still stopping never writes over it
 	octx, cancel := context.WithCancel(ctx)
-	w.outs[o.ID] = &held{epoch: o.Epoch, name: p.ID, session: o.SessionID, at: at, cancel: cancel}
+	w.outs[o.ID] = &held{epoch: o.Epoch, name: p.ID, session: o.SessionID, who: LendName(o.For), at: at, cancel: cancel}
 	f := ss.feeds
 	w.s.procs.Add(1)
 	go func() { defer w.s.procs.Done(); w.s.place(octx, at, p, f) }()
@@ -700,7 +733,7 @@ func (w *ownWorker) states() []OutputState {
 	w.mu.Lock()
 	for id, h := range w.outs {
 		st := w.s.state(h.at)
-		out = append(out, OutputState{OutputID: id, Epoch: h.epoch, Name: h.name, State: st.State, Attempts: st.Attempts,
+		out = append(out, OutputState{OutputID: id, Epoch: h.epoch, Name: h.name, For: h.who, State: st.State, Attempts: st.Attempts,
 			LastError: st.LastError, Waits: st.Waits, Frame: st.Frame, FPS: st.FPS, OutMS: st.OutMS, Kbps: st.Kbps})
 	}
 	for _, p := range w.problems {

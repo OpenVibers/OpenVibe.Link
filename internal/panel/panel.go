@@ -306,6 +306,11 @@ type Options struct {
 	// Network reads the owner's machines and grants for "Your private network" (two reads on Network, no write). An
 	// error is shown as such, never as "no machines".
 	Network func() (mesh.Directory, error)
+	// Lends, Lend and EndLend are "Lend this machine" (docs/restream.md): this window is the only place a lend is
+	// made or ended. Nothing from the network reaches them.
+	Lends   func() ([]restream.Lend, error)
+	Lend    func(restream.Lend) error
+	EndLend func(to string) error
 	// RestreamUploadTest runs the upload test, only when the person presses its button. SetRestreamAllowPrivate keeps
 	// the switch for places inside a network; only this window sets it.
 	RestreamUploadTest      func(context.Context) (restream.Upload, error)
@@ -467,6 +472,49 @@ func (s *Server) api() http.Handler {
 				out.Machines = append(out.Machines, NetworkMachine{ID: p.ID, Name: p.Name, Online: p.Online, NotListed: p.NotListed, Grants: p.Grants, GrantsIncomplete: p.GrantsIncomplete})
 			}
 			writeJSON(w, http.StatusOK, out)
+		case path == "restream/lends" && r.Method == http.MethodGet:
+			if s.opt.Lends == nil {
+				writeJSON(w, http.StatusServiceUnavailable, errBody("this Link cannot lend its machine"))
+				return
+			}
+			lends, err := s.opt.Lends()
+			if err != nil {
+				writeJSON(w, http.StatusServiceUnavailable, errBody(err.Error()))
+				return
+			}
+			out := []map[string]any{}
+			for _, l := range lends {
+				open, why := l.Open(time.Now())
+				out = append(out, map[string]any{"to": l.To, "places": l.Places, "upload_kbps": l.UploadKbps, "hours": l.Hours,
+					"until": l.Until, "since": l.Since, "open": open, "why": why})
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"lends": out})
+		case path == "restream/lends" && r.Method == http.MethodPost:
+			var body restream.Lend
+			if !decode(w, r, &body) {
+				writeJSON(w, http.StatusBadRequest, errBody("a lend is to, places, upload_kbps, hours and until"))
+				return
+			}
+			if s.opt.Lend == nil {
+				writeJSON(w, http.StatusServiceUnavailable, errBody("this Link cannot lend its machine"))
+				return
+			}
+			if err := s.opt.Lend(body); err != nil {
+				writeJSON(w, http.StatusBadRequest, errBody(err.Error()))
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]string{"lent_to": restream.LendName(body.To)})
+		case strings.HasPrefix(path, "restream/lends/") && r.Method == http.MethodDelete:
+			to := strings.TrimPrefix(path, "restream/lends/")
+			if to == "" || strings.Contains(to, "/") || s.opt.EndLend == nil {
+				http.NotFound(w, r)
+				return
+			}
+			if err := s.opt.EndLend(to); err != nil {
+				writeJSON(w, http.StatusNotFound, errBody(err.Error()))
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
 		case path == "send/key" && r.Method == http.MethodGet:
 			if s.opt.SendKey == nil {
 				writeJSON(w, http.StatusServiceUnavailable, errBody("receiving is not available on this machine"))

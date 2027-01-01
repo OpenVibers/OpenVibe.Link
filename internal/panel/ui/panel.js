@@ -502,6 +502,43 @@
                 .catch(function (e) { say(e.message || 'Link could not send the clipboard.'); });
         }, function () { say('Link could not read the clipboard. Click the page and try again.'); });
     });
+    // Lend this machine: the lends kept here, each with what it allows, whether it carries anything now, and End now.
+    function lendLine(l) {
+        var bits = [l.places + (l.places === 1 ? ' place' : ' places'), l.upload_kbps ? (l.upload_kbps / 1000) + ' Mbit/s' : 'no upload limit of its own'];
+        if (l.hours) bits.push(l.hours.replace('-', ' to '));
+        if (l.until && Date.parse(l.until) > 0) bits.push('ends ' + new Date(l.until).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }));
+        return bits.join(' · ');
+    }
+    function lendSay(t) { $('[data-lk-lend-say]').textContent = t; }
+    function loadLends() {
+        return panelApi('restream/lends').then(function (body) {
+            var lends = (body && body.lends) || [];
+            $('[data-lk-lends]').replaceChildren.apply($('[data-lk-lends]'), lends.map(function (l) {
+                var li = el('li'), text = el('span');
+                text.append(el('b', null, 'Lent to ' + l.to), el('small', null, lendLine(l)), el('small', null, l.open ? 'Their places may go out from here now.' : 'Nothing goes out for them now: ' + l.why + '.'));
+                var end = el('button', 'lk-btn is-stop', 'End now');
+                end.type = 'button';
+                end.addEventListener('click', function () {
+                    end.disabled = true;
+                    panelApi('restream/lends/' + encodeURIComponent(l.to), 'DELETE').then(function () { lendSay('Ended. ' + l.to + '\'s places stop within a few seconds.'); return loadLends(); })
+                        .catch(function (e) { end.disabled = false; lendSay(e.message); });
+                });
+                li.append(text, end);
+                return li;
+            }));
+        }, function (e) { lendSay('Could not read the lends here: ' + (e.message || 'Link did not answer')); });
+    }
+    $('[data-lk-lend-form]').addEventListener('submit', function (e) {
+        e.preventDefault();
+        var f = this, from = f.from.value, to = f.until_hour.value;
+        if (!from !== !to) { lendSay('Give both hours, or neither for any hour.'); return; }
+        var lend = { to: f.to.value.trim().replace(/^@/, '').toLowerCase(), places: Number(f.places.value), upload_kbps: Math.round(Number(f.upload.value || 0) * 1000),
+            hours: from ? from + '-' + to : '' };
+        if (f.ends.value) lend.until = new Date(f.ends.value).toISOString();
+        panelApi('restream/lends', 'POST', lend).then(function () { lendSay('Lent to ' + lend.to + '. End it here at any time.'); f.reset(); return loadLends(); })
+            .catch(function (e) { lendSay(e.message); });
+    });
+    loadLends(); setInterval(function () { if (document.visibilityState === 'visible') loadLends(); }, 30000);
     loadNetwork(); setInterval(function () { if (document.visibilityState === 'visible') loadNetwork(); }, 30000);
     loadTargets(); loadInbox(); setInterval(function () { if (document.visibilityState === 'visible') { loadTargets(); loadInbox(); } }, 3000);
     function tick() { if (document.visibilityState === 'visible') load(); }

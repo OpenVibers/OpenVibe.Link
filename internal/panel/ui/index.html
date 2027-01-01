@@ -59,6 +59,23 @@
         <p class="lk-fine">A link behind your OpenVibe sign-in; only you, unless you add people.</p>
       </section>
 
+      <!-- Lend this machine (docs/restream.md): only this window makes or ends a lend; nothing from the web does. -->
+      <section class="lk-sec" data-lk-sec="lend" aria-labelledby="lk-lend-h">
+        <h2 id="lk-lend-h">Lend this machine</h2>
+        <p class="lk-fine">Let somebody you name restream from here, free. You never see their keys, but you can see their video and where it goes.</p>
+        <form class="lk-lend" data-lk-lend-form>
+          <label>For whom<input name="to" required maxlength="33" placeholder="OpenVibe name" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+          <label>Places at most<input name="places" type="number" min="1" max="100" value="3" required></label>
+          <label>Upload at most, Mbit/s<input name="upload" type="number" min="0" max="10000" step="0.5" placeholder="No limit"></label>
+          <label>From<input name="from" type="time"></label>
+          <label>To<input name="until_hour" type="time"></label>
+          <label>Ends<input name="ends" type="datetime-local"></label>
+          <button type="submit" class="lk-btn is-primary">Lend</button>
+        </form>
+        <p class="lk-fine" data-lk-lend-say role="status" aria-live="polite"></p>
+        <ul class="lk-lends" data-lk-lends></ul>
+      </section>
+
       <section class="lk-sec" data-lk-sec="drop" aria-labelledby="lk-drop-h">
         <h2 id="lk-drop-h" class="lk-sr">Send files</h2>
         <label class="lk-fine" for="lk-send-target">Send to</label>

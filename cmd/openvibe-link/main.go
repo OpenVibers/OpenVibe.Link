@@ -812,7 +812,7 @@ func cmdRun(g *globals, dryRun bool) error {
 			defer close(restreamDone)
 			if !dryRun {
 				restreamService(rctx, g.paths.StateDir, g.log, restreamStop{held: n.StopHeld, changed: latched}, func(ctx context.Context) error {
-					return restreamHere(ctx, g.paths, restreamByService, restreamServer, 2, io.Discard)
+					return restreamHere(ctx, g.paths, restreamByService, restreamServer, 2, io.Discard, io.Discard)
 				})
 			}
 		}()

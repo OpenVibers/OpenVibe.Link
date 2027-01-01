@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -69,9 +71,11 @@ func TestRestreamKeepsAPlacesKeyOnlyHereReadFromStdin(t *testing.T) {
 		t.Fatalf("status without start: %d %s", code, out)
 	}
 	b, _ := json.Marshal(map[string]any{"updated_at": time.Now().UTC(), "server": "https://openre.stream",
-		"outputs": []map[string]any{{"output_id": "out_1", "name": "Twitch", "state": "retrying", "attempts": 2, "last_error": "the place refused the key"}}})
+		"outputs": []map[string]any{{"output_id": "out_1", "name": "Twitch", "state": "retrying", "attempts": 2, "last_error": "the place refused the key"},
+			{"output_id": "out_2", "name": "Sam's Kick", "for": "sam", "state": "live"}}})
 	_ = os.WriteFile(filepath.Join(dir, restreamStatusFile), b, 0o600)
-	if code, out, _ = run("", "status"); code != 0 || !strings.Contains(out, "Twitch") || !strings.Contains(out, "attempt 2: the place refused the key") {
+	if code, out, _ = run("", "status"); code != 0 || !strings.Contains(out, "Twitch") || !strings.Contains(out, "attempt 2: the place refused the key") ||
+		!strings.Contains(out, "live      for sam") {
 		t.Fatalf("status while start runs: %d %s", code, out)
 	}
 }
@@ -150,6 +154,47 @@ func TestRestreamCommandsAtOnceNeverLoseAChange(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(paths.ConfigDir, restreamFile+".lock")); !os.IsNotExist(err) {
 		t.Fatalf("the lock is left behind: %v", err)
+	}
+}
+
+// Windows CI went red on TestRestreamCommandsAtOnceNeverLoseAChange with "restream-places.json.lock: Access is
+// denied": a lock just removed while a waiting command's Stat still had it open stays delete pending, and creating it
+// again is refused as access denied. That is the lock being let go, so the command waits for it, as for one that exists.
+func TestARestreamLockBeingLetGoOnWindowsIsWaitedFor(t *testing.T) {
+	lock := filepath.Join(t.TempDir(), restreamFile+".lock")
+	pending := &fs.PathError{Op: "open", Path: lock, Err: fs.ErrPermission} // what CreateFile gives a delete-pending file
+	refusals := 3
+	open := func(name string) (*os.File, error) {
+		if refusals > 0 {
+			refusals--
+			return nil, pending
+		}
+		return openRestreamLock(name)
+	}
+	if err := takeRestreamLock(lock, "windows", open, 10*time.Second); err != nil {
+		t.Fatalf("a lock being let go on Windows ended the command: %v", err)
+	}
+	if refusals != 0 {
+		t.Fatalf("the lock was taken with %d refusals left", refusals)
+	}
+	if _, err := os.Stat(lock); err != nil {
+		t.Fatalf("the lock was not made once it was let go: %v", err)
+	}
+
+	// A refusal that never ends is a folder this user may not write: it is said as it is, not as a busy lock.
+	always := func(string) (*os.File, error) { return nil, pending }
+	if err := takeRestreamLock(lock+"2", "windows", always, 0); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("a folder that cannot be written on Windows: %v", err)
+	}
+	// Elsewhere access denied never means a lock being let go, so it is returned at once.
+	calls := 0
+	counted := func(string) (*os.File, error) { calls++; return nil, pending }
+	if err := takeRestreamLock(lock+"3", "linux", counted, 10*time.Second); !errors.Is(err, fs.ErrPermission) || calls != 1 {
+		t.Fatalf("access denied off Windows: %v after %d tries", err, calls)
+	}
+	// A lock another command holds is still waited for and then named as such.
+	if err := takeRestreamLock(lock, runtime.GOOS, openRestreamLock, 0); err == nil || !strings.Contains(err.Error(), "another restream command") {
+		t.Fatalf("a held lock: %v", err)
 	}
 }
 

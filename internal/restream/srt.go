@@ -52,7 +52,7 @@ func (s *Sender) checkSRT(ctx context.Context, p Place, u *url.URL) (target, err
 	if _, ok := presets[p.Need]; p.Need != "" && !ok {
 		return target{}, errors.New("this place asks for a quality Link does not know")
 	}
-	ip, err := s.resolve(ctx, u.Hostname())
+	ip, err := s.resolve(ctx, u.Hostname(), p.Lent)
 	if err != nil {
 		return target{}, err
 	}
