@@ -42,10 +42,11 @@ type target struct {
 
 var errRefused = errors.New("this place is inside a network: allow that in Link's panel on this machine")
 
-// errUnresolved is the one check that can pass later (a name server that did not answer): the place tries again.
+// errUnresolved is a name that did not resolve this time: the place tries again later, as after any other failure.
 var errUnresolved = errors.New("the place's name does not resolve")
 
-// check resolves a place once and refuses addresses inside a network unless this machine's panel allowed them.
+// check resolves a place (once for the run, again only while that failed) and refuses addresses inside a network
+// unless this machine's panel allowed them.
 func (s *Sender) check(ctx context.Context, p Place) (target, error) {
 	u, err := url.Parse(strings.TrimRight(strings.TrimSpace(p.Server), "/"))
 	scheme := ""

@@ -231,15 +231,15 @@ const minHeartbeat = 200 * time.Millisecond
 
 // grant is the heartbeat and lease this machine keeps to. The lease is never longer than OpenRestream granted (it may
 // give the outputs to another machine once it is over, so holding on longer could send one platform two streams); it
-// is only ever cut, to 10 minutes, and 0 or less is the documented 15 s. The heartbeat is cut instead, to a fifth of
-// the lease, so at least three heartbeats fit before this machine stops its outputs (at lease − 2 × heartbeat): two
-// may be lost. A lease too short for that is refused.
+// is only ever cut, to 10 minutes. An answer without a lease (or with 0) is refused: this machine never makes one up.
+// The heartbeat is cut instead, to a fifth of the lease, so at least three heartbeats fit before this machine stops
+// its outputs (at lease − 2 × heartbeat): two may be lost. A lease too short for that is refused.
 func grant(heartbeatMS, leaseMS int64) (heartbeat, lease time.Duration, err error) {
-	heartbeat = clamp(time.Duration(heartbeatMS)*time.Millisecond, minHeartbeat, time.Minute, 2*time.Second)
-	lease = 15 * time.Second
-	if leaseMS > 0 {
-		lease = min(time.Duration(leaseMS)*time.Millisecond, 10*time.Minute)
+	if leaseMS <= 0 { // no lease granted is no lease
+		return 0, 0, errors.New("OpenRestream granted no restream lease, so this machine cannot know how long it may send")
 	}
+	heartbeat = clamp(time.Duration(heartbeatMS)*time.Millisecond, minHeartbeat, time.Minute, 2*time.Second)
+	lease = min(time.Duration(leaseMS)*time.Millisecond, 10*time.Minute)
 	if heartbeat = min(heartbeat, lease/5); heartbeat < minHeartbeat {
 		return 0, 0, fmt.Errorf("OpenRestream granted a restream lease of %d ms, too short for this machine to keep (at least %d ms)",
 			leaseMS, 5*minHeartbeat.Milliseconds())

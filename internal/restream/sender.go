@@ -215,7 +215,9 @@ func (s *Sender) keep(ctx context.Context, args []string, open func(context.Cont
 	}
 }
 
-// place keeps one place going with growing pauses, and gives up by OpenRestream's rules.
+// place keeps one place going with growing pauses, and gives up by OpenRestream's rules. Its name is resolved once
+// for the run: a lookup that failed is one more failed attempt and is tried again (a passing DNS fault never fails
+// the place for the whole run); once it resolved, every attempt dials that same checked address.
 func (s *Sender) place(ctx context.Context, at slot, p Place, f *feeds) {
 	var t target
 	var feed *hub

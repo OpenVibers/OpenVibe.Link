@@ -448,14 +448,13 @@ func TestWayAStopsEveryOutputWhenTheLeaseRunsOutDuringARequest(t *testing.T) {
 	}
 }
 
-// A grant is kept: the lease is never longer than OpenRestream granted (only cut, to 10 minutes), 0 or less is the
-// documented 15 s, and the heartbeat is cut to a fifth of the lease instead. A lease too short for that is refused.
+// A grant is kept: the lease is never longer than OpenRestream granted (only cut, to 10 minutes), and the heartbeat
+// is cut to a fifth of the lease instead. A lease too short for that is refused, and so is none at all.
 func TestWayAKeepsTheGrantedLeaseAndCutsTheHeartbeatToFit(t *testing.T) {
 	ms := time.Millisecond
 	for _, tc := range []struct{ heartbeat, lease, wantHeartbeat, wantLease int64 }{
 		{2000, 15000, 2000, 15000}, {300, 2500, 300, 2500}, {200, 1500, 200, 1500}, {2000, 3000, 600, 3000},
-		{5000, 1000, 200, 1000}, {2000, 0, 2000, 15000}, {2000, -1, 2000, 15000}, {0, -3000, 2000, 15000},
-		{0, 3_600_000, 2000, 600_000},
+		{5000, 1000, 200, 1000}, {0, 15000, 2000, 15000}, {0, 3_600_000, 2000, 600_000},
 	} {
 		heartbeat, lease, err := grant(tc.heartbeat, tc.lease)
 		if err != nil || heartbeat != time.Duration(tc.wantHeartbeat)*ms || lease != time.Duration(tc.wantLease)*ms {
@@ -466,23 +465,53 @@ func TestWayAKeepsTheGrantedLeaseAndCutsTheHeartbeatToFit(t *testing.T) {
 	if _, _, err := grant(200, 999); err == nil {
 		t.Error("a lease under 1000 ms cannot fit three heartbeats of 200 ms: refused")
 	}
+	for _, lease := range []int64{0, -1, -3000} {
+		if _, _, err := grant(2000, lease); err == nil || !strings.Contains(err.Error(), "no restream lease") {
+			t.Errorf("a lease of %d ms is no lease: refused, never made up (%v)", lease, err)
+		}
+	}
 
-	for _, g := range [][]int64{{2000, 3000}, {2000, 0}} {
-		f := &fakeOpenRestream{grant: g}
-		srv := httptest.NewServer(f)
-		base, _ := url.Parse(srv.URL)
-		w := &ownWorker{opt: OwnOptions{Version: "test", HTTP: srv.Client(), Token: func(context.Context) (string, error) { return "node-token-test", nil }},
-			base: base, s: New(Options{})}
-		err := w.register(context.Background())
+	f := &fakeOpenRestream{grant: []int64{2000, 3000}}
+	srv := httptest.NewServer(f)
+	base, _ := url.Parse(srv.URL)
+	w := &ownWorker{opt: OwnOptions{Version: "test", HTTP: srv.Client(), Token: func(context.Context) (string, error) { return "node-token-test", nil }},
+		base: base, s: New(Options{})}
+	err := w.register(context.Background())
+	srv.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.lease != 3000*ms || w.heartbeat > w.lease/5 || w.cut > w.lease {
+		t.Fatalf("granted 2000/3000: this machine keeps lease %s, beats every %s and stops at %s", w.lease, w.heartbeat, w.cut)
+	}
+	w.hold.stop()
+}
+
+// A sign-in answered without lease_ms (or with 0 or less) ends the run before any output can start: no heartbeat, no
+// output, nothing sent on a lease this machine would have made up.
+func TestWayARefusesASignInThatGrantsNoLease(t *testing.T) {
+	for _, answer := range []string{`{"machine":{"id":"wkr_1"},"heartbeat_ms":200}`,
+		`{"machine":{"id":"wkr_1"},"heartbeat_ms":200,"lease_ms":0}`,
+		`{"machine":{"id":"wkr_1"},"heartbeat_ms":200,"lease_ms":-1}`} {
+		var after atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v1/own-machine/register" {
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(answer))
+				return
+			}
+			after.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := RunOwn(ctx, OwnOptions{Base: srv.URL, Name: "Home PC", Version: "test", HTTP: srv.Client(),
+			Token: func(context.Context) (string, error) { return "node-token-test", nil }})
+		cancel()
 		srv.Close()
-		if err != nil {
-			t.Fatal(err)
+		if err == nil || !strings.Contains(err.Error(), "no restream lease") || after.Load() != 0 {
+			t.Errorf("sign-in answered %s: the run went on (%v, %d requests after it); no lease granted is no lease, not one made up",
+				answer, err, after.Load())
 		}
-		want := map[int64]time.Duration{3000: 3000 * ms, 0: 15 * time.Second}[g[1]]
-		if w.lease != want || w.heartbeat > w.lease/5 || w.cut > w.lease {
-			t.Fatalf("granted %d/%d: this machine keeps lease %s, beats every %s and stops at %s", g[0], g[1], w.lease, w.heartbeat, w.cut)
-		}
-		w.hold.stop()
 	}
 }
 

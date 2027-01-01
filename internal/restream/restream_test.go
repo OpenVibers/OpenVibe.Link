@@ -3,6 +3,7 @@ package restream
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -685,5 +686,67 @@ func TestARunThatEndsLateNeverTouchesANewerRun(t *testing.T) {
 	<-done
 	if st := s.States(); len(st) != 1 || st[0].Place != "newer" || st[0].State != "refused" {
 		t.Fatalf("the older run wrote into the newer one: %+v", st)
+	}
+}
+
+// seen is a writer that closes its channel the first time what it waits for has been written to it.
+type seen struct {
+	mu   sync.Mutex
+	b    bytes.Buffer
+	want string
+	ch   chan struct{}
+}
+
+func (s *seen) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.b.Write(p)
+	if s.ch != nil && strings.Contains(s.b.String(), s.want) {
+		close(s.ch)
+		s.ch = nil
+	}
+	return len(p), nil
+}
+
+func TestAPlaceWhoseNameDidNotResolveOnceTriesAgain(t *testing.T) {
+	ff, clip := testClip(t)
+	const key = "fake-dns-key-1234"
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := itoa(ln.Addr().(*net.TCPAddr).Port)
+	ln.Close()
+	got := &seen{want: "Video: h264", ch: make(chan struct{})}
+	gotIt := got.ch
+	cmd := exec.Command(ff, "-hide_banner", "-loglevel", "info", "-listen", "1", "-i", "rtmp://127.0.0.1:"+port+"/live/"+key, "-c", "copy", "-f", "null", "-")
+	cmd.Stderr = got
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+
+	var lookups atomic.Int32
+	resolve := func(_ context.Context, host string) ([]net.IPAddr, error) {
+		if host != "ingest.example" || lookups.Add(1) == 1 {
+			return nil, errors.New("temporary failure in name resolution") // a passing DNS fault
+		}
+		return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil
+	}
+	s := New(Options{FFmpeg: ff, AllowPrivate: true, Backoff: quickBackoff, Resolve: resolve})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- s.Run(ctx, Source{URL: clip, Input: []string{"-re", "-stream_loop", "-1"}},
+			[]Place{{ID: "dns", Server: "rtmp://ingest.example:" + port + "/live", Key: key}})
+	}()
+	defer func() { cancel(); <-done }()
+	select {
+	case <-gotIt:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("one failed lookup failed the place for the whole run: %d lookups, %+v", lookups.Load(), s.States())
+	}
+	if n := lookups.Load(); n < 2 {
+		t.Fatalf("the place was sent to without looking its name up again: %d lookups", n)
 	}
 }

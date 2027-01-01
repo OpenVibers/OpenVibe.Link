@@ -46,12 +46,13 @@ A rule left at zero (or below) in `Options.Backoff` takes the default above, and
 than the first.
 
 **Addresses.** A place is an `rtmp://`, `rtmps://` or `srt://host:port` address (Twitch always goes over rtmps,
-and Kick gets its `/app`). Its name is resolved once for the run. Every address it resolves to must be public (the same test as
-[link-egress](link-egress.md): `egress.Public`), or the place is `refused` with "this place is inside a network:
-allow that in Link's panel on this machine". Only `Options.AllowPrivate` lifts that, and only Link's own panel on
-this machine may set it, never a request from the web. A name that gets no answer the first time (a name server that
-did not reply) is not refused: the place is `retrying` and asks again by the rules above. Link connects only to the checked address, so a name that
-resolves to a different address later cannot move the stream.
+and Kick gets its `/app`). Its name is resolved once for the run. A lookup that fails (a name server that did not
+reply, or no such name) counts as one failed attempt: the place is `retrying` and looks the name up again after the
+pause, by the rules above, so a passing DNS fault never fails the place for the whole run. Every address it resolves
+to must be public (the same test as [link-egress](link-egress.md): `egress.Public`), or the place is `refused` with
+"this place is inside a network: allow that in Link's panel on this machine". Only `Options.AllowPrivate` lifts
+that, and only Link's own panel on this machine may set it, never a request from the web. Link connects only to the
+checked address, so a name that resolves to a different address later cannot move the stream.
 
 ## Limits
 
@@ -187,8 +188,9 @@ only that person's outputs. `internal/restream/openre_test.go` runs this against
     base64url), kept only in memory. `name` is the machine's host name, `release` Link's version.
   - Answers `201 {machine: {id, …}, heartbeat_ms, lease_ms}` (2000 and 15000 by default). Signing in again ends the
     Link's earlier run, and its outputs come back with a new epoch.
-  - Link never holds outputs longer than the `lease_ms` it was granted: it only ever cuts it, to 10 minutes, and a
-    `lease_ms` of 0 or less is taken as the default 15000. It cuts `heartbeat_ms` instead, to at most a fifth of
+  - Link never holds outputs longer than the `lease_ms` it was granted: it only ever cuts it, to 10 minutes. An
+    answer without a `lease_ms` (or with 0 or less) is refused and the run ends before any output starts: Link never
+    makes a lease up. It cuts `heartbeat_ms` instead, to at most a fifth of
     `lease_ms`, so at least three heartbeats fit before it stops its outputs (below) and two may be lost. A
     `lease_ms` under 1000 ms is refused, because this machine sends a heartbeat at most every 200 ms.
   - `404 openre.own_machines_off`: not switched on there. `401`/`403`: the token is refused. Both end `restream start`
@@ -258,5 +260,7 @@ openvibe-link restream status        # each output's state, attempts, last error
 
 `add` reads the key from stdin, never from the command line: there is no `--key`. The places live in
 `<config>/restream-places.json`, mode 0600, like the Link's other secrets. `start` does not send to them yet:
-OpenRestream has no way to hand this machine a place whose key it does not hold. `start` needs ffmpeg. When it is missing, Link names the one command that installs
-it here (`sudo apt-get install ffmpeg`, `brew install ffmpeg`, …).
+OpenRestream has no way to hand this machine a place whose key it does not hold. Commands that change the places
+take turns (a lock file beside them), so an `add` and an `off` at once never lose each other's change. `start` needs
+ffmpeg. When it is missing, Link names the one command that installs it here (`sudo apt-get install ffmpeg`, `brew
+install ffmpeg`, …).
