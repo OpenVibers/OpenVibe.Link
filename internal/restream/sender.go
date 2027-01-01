@@ -36,6 +36,25 @@ type Backoff struct {
 var DefaultBackoff = Backoff{Base: 5 * time.Second, Max: 2 * time.Minute, RapidCrash: 5 * time.Second,
 	Stable: 30 * time.Second, LiveAck: 20 * time.Second, MaxRestarts: 30, RapidGiveUp: 4}
 
+// filled takes OpenRestream's default for every rule left at zero (or below): a LiveAck of 0 would end every attempt
+// at once, a Base of 0 would retry without a pause, and a MaxRestarts or RapidGiveUp of 0 would give up at once.
+func (b Backoff) filled() Backoff {
+	d := DefaultBackoff
+	for _, f := range []struct{ v, def *time.Duration }{{&b.Base, &d.Base}, {&b.Max, &d.Max}, {&b.RapidCrash, &d.RapidCrash}, {&b.Stable, &d.Stable}, {&b.LiveAck, &d.LiveAck}} {
+		if *f.v <= 0 {
+			*f.v = *f.def
+		}
+	}
+	if b.MaxRestarts <= 0 {
+		b.MaxRestarts = d.MaxRestarts
+	}
+	if b.RapidGiveUp <= 0 {
+		b.RapidGiveUp = d.RapidGiveUp
+	}
+	b.Max = max(b.Max, b.Base)
+	return b
+}
+
 // Options are this machine's: nothing in here comes from the network.
 type Options struct {
 	FFmpeg       string
@@ -46,11 +65,11 @@ type Options struct {
 	Backoff         Backoff
 	Resolve         func(context.Context, string) ([]net.IPAddr, error)
 	Dial            func(context.Context, string, string) (net.Conn, error)
-	Encoder         string         // "vaapi" when `desk check` reports it, else libx264 (encode.go)
-	Threads         int            // libx264's threads for each extra encode; 0 is 2, as OpenRestream's
-	Budget          *egress.Budget // egress.NewBudget of the Link's usage file, the one egress.Serve counts in: day and month
-	spawned         func([]string) // tests
-	tick            time.Duration  // tests; 1 s
+	Encoder         string                          // "vaapi" when `desk check` reports it, else libx264 (encode.go)
+	Threads         int                             // libx264's threads for each extra encode; 0 is 2, as OpenRestream's
+	Budget          *egress.Budget                  // egress.NewBudget of the Link's usage file, the one egress.Serve counts in: day and month
+	spawned         func(context.Context, []string) // tests: every ffmpeg about to start, with the context it runs under
+	tick            time.Duration                   // tests; 1 s
 }
 
 // State is what the person sees for one place.
@@ -88,9 +107,7 @@ func New(opt Options) *Sender {
 	if opt.FFmpeg == "" {
 		opt.FFmpeg = "ffmpeg"
 	}
-	if opt.Backoff == (Backoff{}) {
-		opt.Backoff = DefaultBackoff
-	}
+	opt.Backoff = opt.Backoff.filled()
 	if opt.Resolve == nil {
 		opt.Resolve = net.DefaultResolver.LookupIPAddr
 	}
@@ -124,14 +141,21 @@ func (s *Sender) Run(ctx context.Context, src Source, places []Place) error {
 		s.out[i] = &meter{}
 	}
 	s.mu.Unlock()
-	source := s.feeds(ctx, src)
-	go s.watch(ctx)
+	// The source (and every encode of it) lives only as long as a place does: once every place has ended (by itself
+	// or with ctx), it is stopped and waited for, so nothing of this run is left working after Run returns.
+	sctx, stopSource := context.WithCancel(ctx)
+	source := s.feeds(sctx, src)
+	watched := make(chan struct{})
+	go func() { defer close(watched); s.watch(sctx) }()
 	var wg sync.WaitGroup
 	for i, p := range places {
 		wg.Add(1)
 		go func() { defer wg.Done(); s.place(ctx, i, p, source) }()
 	}
 	wg.Wait()
+	stopSource()
+	source.wait()
+	<-watched
 	return ctx.Err()
 }
 
@@ -171,52 +195,49 @@ func (s *Sender) keep(ctx context.Context, args []string, open func(context.Cont
 
 // place keeps one place going with growing pauses, and gives up by OpenRestream's rules.
 func (s *Sender) place(ctx context.Context, i int, p Place, f *feeds) {
-	t, err := s.check(ctx, p)
-	if err != nil {
-		s.set(i, func(st *State) {
-			st.State, st.LastError = map[bool]string{true: "refused", false: "failed"}[err == errRefused], err.Error()
-		})
-		return
-	}
-	if a, err := netip.ParseAddrPort(t.addr); err == nil && !egress.Public(a.Addr()) {
-		var end context.CancelFunc
-		var off atomic.Bool
-		ctx, end = context.WithCancel(ctx)
-		defer func() {
-			end()
-			if off.Load() {
-				s.set(i, func(st *State) { st.State, st.LastError = "refused", errRefused.Error() })
-			}
-		}()
-		go func() {
-			for sleep(ctx, time.Second) {
-				if !s.private() {
-					off.Store(true)
-					end()
-				}
-			}
-		}()
-	}
-	feed, release := f.take(p.Need)
-	defer release()
+	var t target
+	var feed *hub
+	resolved := false
 	b := s.opt.Backoff
 	delay, attempts, rapid, everLive := b.Base, 0, 0, false
 	for {
-		if !s.waitTurn(ctx, i) {
-			s.set(i, func(st *State) { st.State = "stopped" })
-			return
+		var ran, liveFor time.Duration
+		var err error
+		if !resolved {
+			// The name is resolved once for the run, but a first answer that did not come is tried again like any
+			// failed attempt; a place that is refused or malformed stays so.
+			if t, err = s.check(ctx, p); err == nil {
+				resolved = true
+				var end func()
+				ctx, end = s.guardPrivate(ctx, i, t)
+				defer end()
+				var release func()
+				feed, release = f.take(p.Need) // its encode starts only once the place can be sent to
+				defer release()
+			} else if ctx.Err() == nil && err != errUnresolved {
+				s.set(i, func(st *State) {
+					st.State, st.LastError = map[bool]string{true: "refused", false: "failed"}[err == errRefused], err.Error()
+				})
+				return
+			}
 		}
-		s.set(i, func(st *State) {
-			st.State, st.NextTry, st.Waits, st.Frame, st.FPS, st.OutMS, st.Kbps = "starting", time.Time{}, "", 0, 0, 0, 0
-		})
-		ran, liveFor, err := s.once(ctx, i, t, p, feed)
+		if resolved {
+			if !s.waitTurn(ctx, i) {
+				s.set(i, func(st *State) { st.State = "stopped" })
+				return
+			}
+			s.set(i, func(st *State) {
+				st.State, st.NextTry, st.Waits, st.Frame, st.FPS, st.OutMS, st.Kbps = "starting", time.Time{}, "", 0, 0, 0, 0
+			})
+			ran, liveFor, err = s.once(ctx, i, t, p, feed)
+		}
 		if ctx.Err() != nil {
 			s.set(i, func(st *State) { st.State = "stopped" })
 			return
 		}
 		day, month := s.usage()
 		s.mu.Lock()
-		held := s.whyLocked(i, day, month) != ""
+		held := resolved && s.whyLocked(i, day, month) != ""
 		s.mu.Unlock()
 		if held { // a limit stopped it: that is not a failure, and it waits for its turn
 			continue
@@ -243,6 +264,31 @@ func (s *Sender) place(ctx context.Context, i int, p Place, f *feeds) {
 		if !sleep(ctx, wait) {
 			s.set(i, func(st *State) { st.State = "stopped" })
 			return
+		}
+	}
+}
+
+// guardPrivate watches a place inside a network: the panel's switch is asked every second while it is sent to, and
+// turning it off ends the place at once, as refused. end stops the watch and says so.
+func (s *Sender) guardPrivate(ctx context.Context, i int, t target) (context.Context, func()) {
+	a, err := netip.ParseAddrPort(t.addr)
+	if err != nil || egress.Public(a.Addr()) {
+		return ctx, func() {}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	var off atomic.Bool
+	go func() {
+		for sleep(ctx, time.Second) {
+			if !s.private() {
+				off.Store(true)
+				cancel()
+			}
+		}
+	}()
+	return ctx, func() {
+		cancel()
+		if off.Load() {
+			s.set(i, func(st *State) { st.State, st.LastError = "refused", errRefused.Error() })
 		}
 	}
 }
@@ -311,7 +357,7 @@ func (s *Sender) once(ctx context.Context, i int, t target, p Place, feed *hub) 
 // ffmpeg runs one process: in or body (if any) feeds its stdin, read gets its stdout. The error is short and plain.
 func (s *Sender) ffmpeg(ctx context.Context, args []string, in *hub, body io.Reader, read func(io.Reader)) error {
 	if s.opt.spawned != nil {
-		s.opt.spawned(args)
+		s.opt.spawned(ctx, args)
 	}
 	cmd := exec.CommandContext(ctx, s.opt.FFmpeg, args...)
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }

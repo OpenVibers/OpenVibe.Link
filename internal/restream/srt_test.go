@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -166,7 +167,11 @@ func TestAnSRTPlaceGetsItsStreamIDAndPassphraseThroughTheRelayOnly(t *testing.T)
 	var spawned []string
 	s := New(Options{FFmpeg: ff, AllowPrivate: true,
 		Backoff: Backoff{Base: 50 * time.Millisecond, Max: 500 * time.Millisecond, RapidCrash: 5 * time.Second, Stable: time.Minute, LiveAck: 10 * time.Second, MaxRestarts: 30, RapidGiveUp: 30},
-		spawned: func(a []string) { mu.Lock(); spawned = append(spawned, strings.Join(a, " ")); mu.Unlock() }})
+		spawned: func(_ context.Context, a []string) {
+			mu.Lock()
+			spawned = append(spawned, strings.Join(a, " "))
+			mu.Unlock()
+		}})
 	go func() { _ = s.Run(ctx, Source{URL: clip, Input: []string{"-re", "-stream_loop", "-1"}}, places) }()
 	deadline := time.Now().Add(30 * time.Second)
 	for {
@@ -247,5 +252,61 @@ func TestWayAOpensAnSRTPlacesPassphraseInMemory(t *testing.T) {
 	o.Sealed.SRTPassphrase = sealTo(t, mk, "a passphrase with spaces", "wkr_1/out_s/3/srt_passphrase")
 	if _, err := w.place(o, "SRT place"); err != errNotSealedHere {
 		t.Fatalf("a passphrase sealed for another epoch: %v", err)
+	}
+}
+
+// An SRT place that sends nothing back (it stopped taking the stream: SRT answers every datagram burst with
+// acknowledgements and sends a keep-alive each second) ends its relay within LiveAck, so the place is tried again; and
+// the end of the attempt ends the relay, as for RTMP. Before, the relay read from a silent place for ever.
+func TestAnSRTRelayEndsWhenThePlaceGoesSilentAndWithItsAttempt(t *testing.T) {
+	place, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer place.Close()
+	go func() { // takes every datagram and never answers
+		buf := make([]byte, 1<<16)
+		for {
+			if _, _, err := place.ReadFrom(buf); err != nil {
+				return
+			}
+		}
+	}()
+	for _, silent := range []bool{true, false} {
+		liveAck := 100 * time.Millisecond
+		if !silent {
+			liveAck = time.Minute // only the end of the attempt can end it
+		}
+		s := New(Options{Backoff: Backoff{LiveAck: liveAck},
+			Dial: func(context.Context, string, string) (net.Conn, error) {
+				return net.Dial("udp", place.LocalAddr().String())
+			}})
+		ctx, cancel := context.WithCancel(context.Background())
+		port, done, err := s.srtRelay(ctx, s.add("srt"), target{srt: true, addr: place.LocalAddr().String()}, &srtSwap{sid: []byte("id")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ff, err := net.Dial("udp", "127.0.0.1:"+itoa(port))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ff.Write(make([]byte, 188*7)); err != nil { // one datagram of the stream
+			t.Fatal(err)
+		}
+		if !silent {
+			time.Sleep(50 * time.Millisecond)
+			cancel() // the attempt's LiveAck ran out, or Stop
+		}
+		select {
+		case err := <-done:
+			want := map[bool]string{true: "the place stopped taking the stream", false: "<nil>"}[silent]
+			if got := fmt.Sprint(err); got != want {
+				t.Fatalf("silent=%v: the relay ended with %s, want %s", silent, got, want)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("silent=%v: the SRT relay kept waiting on a place that sends nothing back", silent)
+		}
+		cancel()
+		ff.Close()
 	}
 }

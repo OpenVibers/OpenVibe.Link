@@ -141,7 +141,7 @@ func TestAgainstTheRealOpenRestream(t *testing.T) {
 		done <- RunOwn(ctx, OwnOptions{Base: proxy.URL, Name: "Link test", Version: "test",
 			Token: func(context.Context) (string, error) { return ready.Token, nil },
 			Sender: Options{FFmpeg: ff, AllowPrivate: true, Backoff: quickBackoff,
-				spawned: func(a []string) {
+				spawned: func(_ context.Context, a []string) {
 					spawnedMu.Lock()
 					spawned = append(spawned, strings.Join(a, " "))
 					spawnedMu.Unlock()

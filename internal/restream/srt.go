@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -101,6 +102,13 @@ func (s *Sender) srtRelay(ctx context.Context, i int, t target, sw *srtSwap) (in
 	go func() { // the place → ffmpeg
 		buf := make([]byte, 1<<16)
 		for {
+			// SRT answers all the time (acknowledgements, keep-alives each second): a place silent for LiveAck has
+			// stopped taking the stream, and its relay ends so the place is tried again.
+			if err := up.SetReadDeadline(time.Now().Add(s.opt.Backoff.LiveAck)); err != nil {
+				back <- err
+				ln.Close()
+				return
+			}
 			n, err := up.Read(buf)
 			if err != nil {
 				back <- err
@@ -153,6 +161,8 @@ func (s *Sender) srtRelay(ctx context.Context, i int, t target, sw *srtSwap) (in
 			done <- errors.New(refused)
 		case werr != nil && !isRefused(werr):
 			done <- werr
+		case errors.Is(berr, os.ErrDeadlineExceeded) && ctx.Err() == nil:
+			done <- errors.New("the place stopped taking the stream")
 		case isRefused(berr) || isRefused(werr):
 			done <- errors.New("could not reach the place")
 		default:

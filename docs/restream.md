@@ -13,7 +13,12 @@ as many places as it can carry. OpenVibe sets no number of places. The plan is i
 - Link hands each chunk to every place. Each place has its own small ffmpeg that wraps the same bytes as FLV and
   publishes them. Copying costs almost no processor time, and it keeps each place on its own: one that fails is
   started again, and the others never notice. A place that falls behind is dropped and starts again. It never
-  slows the source or the other places.
+  slows the source or the other places. A place that stops taking the stream, or never answers at all (over rtmps
+  too; an SRT place that sends nothing back), has its attempt ended by the rule below and is tried again. The end
+  of an attempt ends its relay too, and Stop ends it at once.
+- The source runs only while some place is still going: once every place has ended (`failed`, `refused` or
+  `stopped`), the source and every encode are stopped and waited for, and only then does `Run` return, with nothing
+  of the run left working.
 - There is no number of places anywhere in the code.
 - **One extra encode for each need.** A place may ask for `low`, `medium`, `high` or `ultra`: OpenRestream's quality
   presets from `workers/restream/ffmpeg-args.js`, with the same bitrates, sizes and x264 presets. Every place with
@@ -31,17 +36,21 @@ as many places as it can carry. OpenVibe sets no number of places. The plan is i
 |---|---|
 | First pause, then ×1.5 after each attempt | 5 s, at most 2 min |
 | A place is live when ffmpeg reports a frame or output time | the live check |
-| No answer within this time: stop that attempt | 20 s |
+| No answer within this time, or a place that takes nothing more for this long: stop that attempt | 20 s |
 | A quick failure (shorter than this, never live) doubles the pause | 5 s |
 | This many quick failures without ever going live: give up | 4 |
 | Live this long: attempts and pause start again from zero | 30 s |
 | Give up after this many attempts | 30 |
 
+A rule left at zero (or below) in `Options.Backoff` takes the default above, and the longest pause is never shorter
+than the first.
+
 **Addresses.** A place is an `rtmp://`, `rtmps://` or `srt://host:port` address (Twitch always goes over rtmps,
 and Kick gets its `/app`). Its name is resolved once for the run. Every address it resolves to must be public (the same test as
 [link-egress](link-egress.md): `egress.Public`), or the place is `refused` with "this place is inside a network:
 allow that in Link's panel on this machine". Only `Options.AllowPrivate` lifts that, and only Link's own panel on
-this machine may set it, never a request from the web. Link connects only to the checked address, so a name that
+this machine may set it, never a request from the web. A name that gets no answer the first time (a name server that
+did not reply) is not refused: the place is `retrying` and asks again by the rules above. Link connects only to the checked address, so a name that
 resolves to a different address later cannot move the stream.
 
 ## Limits

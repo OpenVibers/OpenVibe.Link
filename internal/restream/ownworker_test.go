@@ -173,7 +173,11 @@ func TestWayASpeaksOpenRestreamsOwnMachines(t *testing.T) {
 		done <- RunOwn(ctx, OwnOptions{Base: srv.URL, Name: "Home PC", Version: "test",
 			Token: func(context.Context) (string, error) { return "node-token-test", nil },
 			Sender: Options{FFmpeg: ff, AllowPrivate: true, Backoff: quickBackoff,
-				spawned: func(a []string) { mu.Lock(); spawned = append(spawned, strings.Join(a, " ")); mu.Unlock() }}})
+				spawned: func(_ context.Context, a []string) {
+					mu.Lock()
+					spawned = append(spawned, strings.Join(a, " "))
+					mu.Unlock()
+				}}})
 	}()
 	stopped := false
 	defer func() {
