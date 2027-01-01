@@ -46,6 +46,32 @@ func TestRestreamPanelReadsThisMachinesFiles(t *testing.T) {
 	}
 }
 
+// On and not sending, the window says what the service waits for, in the words `restream status` uses; off or
+// sending, it says nothing of waiting.
+func TestRestreamPanelSaysWhatTheServiceWaitsFor(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	ff := restream.FFmpeg{Install: "sudo apt install ffmpeg"}
+	if err := restream.WriteWait(dir, restream.Wait{For: restream.WaitFFmpeg, Do: ff.Install, At: now}); err != nil {
+		t.Fatal(err)
+	}
+	if r := restreamPanel(dir, ff, now); r.Now != "" {
+		t.Fatalf("off: %q", r.Now)
+	}
+	if err := restream.SaveSettings(dir, restream.Settings{Send: true}); err != nil {
+		t.Fatal(err)
+	}
+	if r := restreamPanel(dir, ff, now); r.Now != "On. It waits for ffmpeg: sudo apt install ffmpeg. Link tries again every minute." {
+		t.Fatalf("on, waiting: %q", r.Now)
+	}
+	if err := restream.WriteSnapshot(dir, restream.Snapshot{Source: restream.SourceOpenVibe, Keys: restream.KeysSealed, At: now}); err != nil {
+		t.Fatal(err)
+	}
+	if r := restreamPanel(dir, ff, now); r.Now != "" {
+		t.Fatalf("sending: %q", r.Now)
+	}
+}
+
 // The test is refused while a restream sends, and its result is kept next to the switch without touching it.
 func TestUploadTestKeepsItsResultAndWaitsForSendingToStop(t *testing.T) {
 	var hits atomic.Int32

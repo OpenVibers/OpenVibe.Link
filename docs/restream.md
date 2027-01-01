@@ -281,6 +281,14 @@ set only on this machine: the panel's Restream section, `openvibe-link restream 
 - **Waiting:** without ffmpeg, the switch waits. The panel and `restream on` say the one command that installs it, the
   log says it once, and Link tries again every minute. A machine not yet added to OpenVibe, or a `restream start`
   by hand, waits the same way.
+- **What it waits for:** the service writes it to `restream-waits.json` in the state folder each time it changes (no
+  key, no token, no address), and removes it when the switch goes off or the service ends. `restream status` and the
+  panel read it while nothing sends: "On. It waits for ffmpeg: sudo apt install ffmpeg. Link tries again every
+  minute.", "On. It waits for this machine to be added to OpenVibe: …", "On. It waits: everything is stopped on this
+  machine. It sends again after: openvibe-link resume", "On. It waits: `openvibe-link restream start` runs by hand
+  here. …", or "On. The last try ended (…). Link starts it again in 20s.". Off, they say "Off. Turn it on with:
+  openvibe-link restream on" (the panel: "with the switch above"). `restream status --json` adds `on`, and while it
+  waits `waits` (`ffmpeg`, `pairing`, `stop`, `by-hand`, `restart` or `starting`) and `do`.
 - **One lock for both:** `restream-start.lock` in the state folder of the home this Link uses. It says who holds it
   (written under `restream-start-who.lock` before anyone can find it taken), so `restream start` says "Link's
   service already sends your streams from this machine" and ends while the service sends.
@@ -293,7 +301,7 @@ openvibe-link restream list          # never the key
 openvibe-link restream off "Home Kick"
 openvibe-link restream on            # Link's service sends from now on, and after every restart (off: hands it all back)
 openvibe-link restream start         # by hand, for a try, until Ctrl-C; --threads N, --server for another coordinator
-openvibe-link restream status        # each output's state, attempts, last error and bitrate
+openvibe-link restream status        # on or off and what it waits for; sending: each output's state, attempts, last error and bitrate
 ```
 
 `add` reads the key from stdin, never from the command line: there is no `--key`. The places live in

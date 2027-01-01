@@ -61,7 +61,7 @@ func TestRestreamKeepsAPlacesKeyOnlyHereReadFromStdin(t *testing.T) {
 	if code, _, _ = run("", "on", "Nowhere"); code != 1 {
 		t.Fatalf("on for a place that is not here: %d", code)
 	}
-	if code, out, _ = run("", "status"); code != 0 || !strings.Contains(out, "not running") {
+	if code, out, _ = run("", "status"); code != 0 || out != "Off. Turn it on with: openvibe-link restream on\n" {
 		t.Fatalf("status without start: %d %s", code, out)
 	}
 	b, _ := json.Marshal(map[string]any{"updated_at": time.Now().UTC(), "server": "https://openre.stream",

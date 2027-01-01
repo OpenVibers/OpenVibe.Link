@@ -188,6 +188,7 @@ type Restream struct {
 	Warning         string           `json:"warning,omitempty"`
 	AllowPrivate    bool             `json:"allow_private"`
 	Send            bool             `json:"send"`
+	Now             string           `json:"now,omitempty"` // on and not sending: what the service waits for (restream.Wait.Say)
 }
 
 // State is GET /panel/api/state. Every key is optional: a section with nothing in it is left out.

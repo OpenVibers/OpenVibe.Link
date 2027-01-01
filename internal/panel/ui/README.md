@@ -83,8 +83,9 @@ Every key is optional. A section with nothing in it is left out; the window neve
   `attempts`, `last_error`, `next_try`) and
   `upload_in_use_kbps` are there only while a restream sends. `upload_kbps`, `tested_at` and `fits` ("about N places
   at `quality_kbps`") come only from the person's own test; `warning` is set when more places are on than fit.
-  `send` is the "Send my streams from this machine" switch; while it is on without ffmpeg, the ffmpeg line says
-  sending waits for it.
+  `send` is the "Send my streams from this machine" switch. `now` is set while it is on and nothing sends: what Link's
+  service waits for and the one thing to do, in the words `openvibe-link restream status` uses. The line under the
+  switch shows it (or "On. It is starting."), or "Off. Turn it on with the switch above.", and hides while sending.
 - `machine.needs_you` counts what waits for the person: it puts a dot on the ring.
 - `first_run: true` shows the "What's this computer for?" question at the top, until it is answered or skipped.
 - The ring shows:

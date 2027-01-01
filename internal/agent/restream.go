@@ -25,7 +25,13 @@ func restreamPanel(dir string, ff restream.FFmpeg, now time.Time) *panel.Restrea
 	set := restream.LoadSettings(dir)
 	out := &panel.Restream{FFmpeg: ff.Path, Install: ff.Install, AllowPrivate: set.AllowPrivate, Send: set.Send, QualityKbps: restream.DefaultQualityKbps}
 	on := 0
-	if snap, ok := restream.ReadSnapshot(dir, now); ok {
+	snap, sending := restream.ReadSnapshot(dir, now)
+	if w, ok := restream.ReadWait(dir); set.Send && !sending && ok {
+		out.Now = w.Say(now)
+	} else if set.Send && !sending {
+		out.Now = restream.Wait{}.Say(now)
+	}
+	if sending {
 		out.Source, out.Keys, out.Places, out.UploadInUseKbps = snap.Source, snap.Keys, snap.Places, snap.UploadKbps
 		if snap.QualityKbps > 0 {
 			out.QualityKbps = snap.QualityKbps
