@@ -39,7 +39,7 @@ type Options struct {
 	Backoff      Backoff
 	Resolve      func(context.Context, string) ([]net.IPAddr, error)
 	Dial         func(context.Context, string, string) (net.Conn, error)
-	Budget       *egress.Budget // the Link's one Budget (egress.Serve's): what goes out is counted there, day and month
+	Budget       *egress.Budget // egress.NewBudget of the Link's usage file, the one egress.Serve counts in: day and month
 	spawned      func([]string) // tests
 	tick         time.Duration  // tests; 1 s
 }
