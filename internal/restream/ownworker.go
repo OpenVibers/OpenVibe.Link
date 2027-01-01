@@ -86,12 +86,14 @@ type ownWorker struct {
 	outs          map[string]*running
 	stale         map[string]int64 // output → the epoch a 409 took from this machine: never started again
 	problems      map[string]OutputState
-	lastOK        time.Time
+	held          *lease
+	cleared       int64 // the lease's ends this loop has already stopped everything for
 }
 
 // RunOwn is way A: this machine registers as its person's restream-own worker, runs the outputs OpenVibe gives it
-// from the one feed, and reports every report_ms until ctx ends. Without a good report for lease_ms it stops every
-// output by itself, so a platform never gets two streams.
+// from the one feed, and reports every report_ms until ctx ends. lease_ms after the last good report was sent, its
+// own timer stops every output, even while a request is still waiting for its answer, so a platform never gets two
+// streams.
 func RunOwn(ctx context.Context, opt OwnOptions) error {
 	base, err := url.Parse(strings.TrimRight(opt.Base, "/"))
 	if err != nil || base.Host == "" || (base.Scheme != "https" && !(base.Scheme == "http" && loopback(base.Hostname()))) {
@@ -112,11 +114,12 @@ func RunOwn(ctx context.Context, opt OwnOptions) error {
 	pub := key.PublicKey().Bytes() // 0x04 || X || Y
 	b64 := base64.RawURLEncoding.EncodeToString
 	w.private = lockeropen.JWK{Kty: "EC", Crv: "P-256", X: b64(pub[1:33]), Y: b64(pub[33:]), D: b64(key.Bytes())}
+	sent := time.Now()
 	if err := w.register(ctx); err != nil {
 		return err
 	}
-	defer func() { w.stopAll(); w.s.procs.Wait() }() // no ffmpeg outlives the run: each stops within its WaitDelay
-	w.lastOK = time.Now()
+	w.held = newLease(ctx, w.lease, sent)
+	defer func() { w.held.stop(); w.stopAll(); w.s.procs.Wait() }() // no ffmpeg outlives the run: each stops within its WaitDelay
 	tick := time.NewTicker(w.report)
 	defer tick.Stop()
 	for {
@@ -180,22 +183,30 @@ func (w *ownWorker) once(ctx context.Context) error {
 		Outputs []output `json:"outputs"`
 	}
 	path := "/api/v1/own-workers/" + w.id
+	w.catchUp()
+	asked := w.held.mark()
 	code, err := w.call(ctx, http.MethodGet, path+"/outputs?generation="+strconv.FormatInt(w.generation, 10), nil, &list)
 	if err == nil && code == http.StatusOK {
-		w.reconcile(ctx, list.Feed, list.Outputs)
+		// An answer that arrives after the lease ran out (or that was asked for before it ran out) is thrown away:
+		// the outputs start again only from an answer asked for and received under a lease renewed since.
+		if lctx := w.held.live(asked); lctx != nil {
+			w.reconcile(lctx, list.Feed, list.Outputs)
+		}
 	} else if err == nil && gone(code) {
 		return fmt.Errorf("OpenVibe ended this machine's restream run (HTTP %d)", code)
 	}
+	w.catchUp()
 	w.turnedOffHere(ctx)
 	states := w.states()
 	var stale struct {
 		Stale []string `json:"stale"`
 	}
+	sent := w.held.mark()
 	code, err = w.call(ctx, http.MethodPost, path+"/progress", map[string]any{"generation": w.generation, "outputs": states}, &stale)
 	switch {
 	case err != nil:
 	case code == http.StatusConflict:
-		w.lastOK = time.Now()
+		w.held.renew(sent)
 		for _, id := range stale.Stale {
 			w.mu.Lock()
 			if r := w.outs[id]; r != nil {
@@ -205,17 +216,127 @@ func (w *ownWorker) once(ctx context.Context) error {
 			w.stop(id) // at once: that epoch is somebody else's now
 		}
 	case code >= 200 && code < 300:
-		w.lastOK = time.Now()
+		w.held.renew(sent)
 	case gone(code):
 		return fmt.Errorf("OpenVibe ended this machine's restream run (HTTP %d)", code)
 	}
-	if time.Since(w.lastOK) > w.lease {
-		w.stopAll() // OpenVibe may give these outputs to another worker now
-	}
+	w.catchUp()
 	if w.opt.Status != nil {
 		w.opt.Status(w.states())
 	}
 	return nil
+}
+
+// catchUp forgets every output and the feed once for each time the lease ran out. The lease's timer already
+// cancelled them (OpenVibe may give these outputs to another worker now); this only clears what this loop holds, so
+// they start again, fresh, from the next good outputs answer.
+func (w *ownWorker) catchUp() {
+	if n := w.held.ends(); n != w.cleared {
+		w.stopAll()
+		w.cleared = n
+	}
+}
+
+// lease is this machine's hold on its outputs. It holds until lease_ms after the last good report was sent (not
+// answered: a late answer never stretches it) and runs out on a timer of its own, whatever the loop is waiting for.
+// Every output and the feed run on its context, so running out cancels them all at once.
+type lease struct {
+	mu     sync.Mutex
+	parent context.Context
+	d      time.Duration
+	ctx    context.Context // nil while the lease is out
+	cancel context.CancelFunc
+	until  time.Time
+	ended  int64 // how many times it ran out
+	timer  *time.Timer
+}
+
+// mark is when a request was sent, and under which lease.
+type mark struct {
+	ended int64
+	at    time.Time
+}
+
+func newLease(parent context.Context, d time.Duration, sent time.Time) *lease {
+	l := &lease{parent: parent, d: d, until: sent.Add(d)}
+	l.ctx, l.cancel = context.WithCancel(parent)
+	l.mu.Lock() // the timer may fire at once: it waits here until l.timer is set
+	l.timer = time.AfterFunc(time.Until(l.until), l.expire)
+	l.mu.Unlock()
+	return l
+}
+
+func (l *lease) expire() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.ctx != nil && time.Now().Before(l.until) { // renewed while this timer was firing
+		l.timer.Reset(time.Until(l.until))
+		return
+	}
+	l.endLocked(time.Now())
+}
+
+// endLocked ends the lease if its time is up, at once, even before its timer fires.
+func (l *lease) endLocked(now time.Time) {
+	if l.ctx != nil && !now.Before(l.until) {
+		l.cancel()
+		l.ctx, l.cancel = nil, nil
+		l.ended++
+	}
+}
+
+func (l *lease) mark() mark {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return mark{ended: l.ended, at: time.Now()}
+}
+
+// live is the context to start outputs on, for an answer to a request sent at m: nil if the lease is out now or ran
+// out at any time since m.
+func (l *lease) live(m mark) context.Context {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.endLocked(time.Now())
+	if l.ctx == nil || l.ended != m.ended {
+		return nil
+	}
+	return l.ctx
+}
+
+// renew is a good report sent at m: the lease holds until lease_ms after it was sent. A report sent before the lease
+// last ran out, or answered only after its own lease_ms went by, renews nothing.
+func (l *lease) renew(m mark) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	l.endLocked(now)
+	until := m.at.Add(l.d)
+	if m.ended != l.ended || !now.Before(until) || l.parent.Err() != nil {
+		return
+	}
+	if l.ctx == nil {
+		l.ctx, l.cancel = context.WithCancel(l.parent)
+	}
+	if until.After(l.until) {
+		l.until = until
+	}
+	l.timer.Reset(time.Until(l.until))
+}
+
+func (l *lease) ends() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.ended
+}
+
+func (l *lease) stop() {
+	l.timer.Stop()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.cancel != nil {
+		l.cancel()
+	}
+	l.ctx, l.cancel = nil, nil
 }
 
 func gone(code int) bool {

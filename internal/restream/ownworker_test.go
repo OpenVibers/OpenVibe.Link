@@ -65,12 +65,22 @@ type coordinator struct {
 	reports  []progressBody
 	stale    []string
 	stops    []map[string]any
+	// hold, if set, is called before a request is read: it keeps the answer back as a slow network would.
+	hold func(path string)
+	// reported, if set, gets every progress report as it arrives.
+	reported chan progressBody
 }
 
 func (c *coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("Authorization") != "Bearer node-token-test" {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
+	}
+	c.mu.Lock()
+	hold := c.hold
+	c.mu.Unlock()
+	if hold != nil {
+		hold(r.URL.Path)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -92,6 +102,12 @@ func (c *coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		raw, _ := json.Marshal(body)
 		_ = json.Unmarshal(raw, &p)
 		c.reports = append(c.reports, p)
+		if c.reported != nil {
+			select {
+			case c.reported <- p:
+			default:
+			}
+		}
 		if len(c.stale) > 0 {
 			w.WriteHeader(http.StatusConflict)
 			_ = json.NewEncoder(w).Encode(map[string]any{"stale": c.stale})
@@ -242,5 +258,167 @@ func TestTheFeedMustBeOpenVibesAndCannotOpenAFile(t *testing.T) {
 	}
 	if err := RunOwn(context.Background(), OwnOptions{Base: "http://openre.stream"}); err == nil {
 		t.Fatal("the coordinator is https (plain http only on this machine, for tests)")
+	}
+}
+
+// wayA is a run of way A with two live outputs, one sealed and one kept here, each sending to a platform that says
+// when its stream ended.
+type wayA struct {
+	c            *coordinator
+	sealed, here <-chan struct{}
+	holding      chan time.Time // the moment a held request came in
+	release      chan struct{}
+	armed        atomic.Bool
+}
+
+// startWayA runs way A until both outputs are live. The next request whose path ends in hold, once armed, is kept
+// back until release is closed or at most holdFor has gone by.
+func startWayA(t *testing.T, hold string, holdFor time.Duration) *wayA {
+	t.Helper()
+	ff, clip := testClip(t)
+	sealedKey, hereKey := "fake-sealed-key-3", "fake-here-key-44"
+	sealedServer, sealedEnded := fakePlatform(t, ff, sealedKey)
+	hereServer, hereEnded := fakePlatform(t, ff, hereKey)
+	a := &wayA{sealed: sealedEnded, here: hereEnded, holding: make(chan time.Time, 1), release: make(chan struct{})}
+	a.c = &coordinator{feed: fakeFeed(t, ff, clip), reported: make(chan progressBody, 64)}
+	a.c.outputs = func(k lockeropen.JWK) []map[string]any {
+		return []map[string]any{
+			{"output_id": "out_sealed", "epoch": 7, "desired": "run", "order": 0, "platform": "custom", "name": "Sealed",
+				"sealed": seal(t, k, "row_1", sealedServer, sealedKey)},
+			{"output_id": "out_here", "epoch": 2, "desired": "run", "order": 1, "platform": "custom", "name": "home", "keys_here": true},
+		}
+	}
+	a.c.hold = func(path string) {
+		if strings.HasSuffix(path, "/"+hold) && a.armed.CompareAndSwap(true, false) {
+			a.holding <- time.Now()
+			select {
+			case <-a.release:
+			case <-time.After(holdFor):
+			}
+		}
+	}
+	srv := httptest.NewServer(a.c)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- RunOwn(ctx, OwnOptions{Base: srv.URL, Machine: "lnk_test", Version: "test", Encoders: []string{"libx264"},
+			Token:  func(context.Context) (string, error) { return "node-token-test", nil },
+			Here:   func() []Place { return []Place{{ID: "home", Platform: "custom", Server: hereServer, Key: hereKey}} },
+			Sender: Options{FFmpeg: ff, AllowPrivate: true, Backoff: quickBackoff}})
+	}()
+	t.Cleanup(func() {
+		a.releaseOnce()
+		cancel()
+		<-done
+		srv.Close()
+	})
+	a.next(t, "both outputs live", 40*time.Second, func(p progressBody) bool {
+		l := byID(p)
+		return l["out_sealed"].State == "live" && l["out_sealed"].OutMS > 0 && l["out_here"].State == "live" && l["out_here"].OutMS > 0
+	})
+	return a
+}
+
+func (a *wayA) releaseOnce() {
+	select {
+	case <-a.release:
+	default:
+		close(a.release)
+	}
+}
+
+// next reads progress reports as they come until one is ok.
+func (a *wayA) next(t *testing.T, what string, d time.Duration, ok func(progressBody) bool) {
+	t.Helper()
+	end := time.After(d)
+	for {
+		select {
+		case p := <-a.c.reported:
+			if ok(p) {
+				return
+			}
+		case <-end:
+			t.Fatalf("waited %s for: %s", d, what)
+		}
+	}
+}
+
+func byID(p progressBody) map[string]OutputState {
+	m := map[string]OutputState{}
+	for _, o := range p.Outputs {
+		m[o.OutputID] = o
+	}
+	return m
+}
+
+// The lease (3000 ms here) runs out on its own timer while a request is still waiting for its answer: both outputs
+// stop before the answer comes, the late answer neither restarts them nor stretches the lease, and they start again
+// only from an outputs answer after a fresh good report (docs/restream.md, "The epoch rule").
+func TestWayAStopsEveryOutputWhenTheLeaseRunsOutDuringARequest(t *testing.T) {
+	for _, hold := range []string{"outputs", "progress"} {
+		t.Run(hold, func(t *testing.T) {
+			a := startWayA(t, hold, 4*time.Second)
+			for len(a.c.reported) > 0 {
+				<-a.c.reported
+			}
+			a.armed.Store(true)
+			var at time.Time
+			select {
+			case at = <-a.holding:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the held request never came")
+			}
+			before := time.After(4*time.Second - time.Since(at))
+			for name, ended := range map[string]<-chan struct{}{"the sealed output": a.sealed, "the output kept here": a.here} {
+				select {
+				case <-ended:
+				case <-before:
+					t.Fatalf("%s still streamed when the %s answer came back 4000 ms late, past the 3000 ms lease", name, hold)
+				}
+			}
+			a.releaseOnce()
+			held := hold == "progress" // the held report itself arrives now, with what ran before the lease ran out
+			a.next(t, "a report after the late answer", 5*time.Second, func(p progressBody) bool {
+				if held {
+					held = false
+					return false
+				}
+				if len(p.Outputs) != 0 {
+					t.Fatalf("the late %s answer started outputs again or kept them: %+v", hold, p.Outputs)
+				}
+				return true
+			})
+			a.next(t, "the outputs start again from a fresh answer", 10*time.Second, func(p progressBody) bool {
+				l := byID(p)
+				return l["out_sealed"].Epoch == 7 && l["out_here"].Epoch == 2
+			})
+		})
+	}
+}
+
+// The control: an answer 200 ms late, well inside the lease, stops nothing.
+func TestWayAKeepsItsOutputsThroughASlowAnswerInsideTheLease(t *testing.T) {
+	a := startWayA(t, "outputs", 200*time.Millisecond)
+	a.armed.Store(true)
+	select {
+	case <-a.holding:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the held request never came")
+	}
+	n := 0
+	a.next(t, "three reports after the slow answer", 10*time.Second, func(p progressBody) bool {
+		l := byID(p)
+		if l["out_sealed"].State != "live" || l["out_here"].State != "live" {
+			t.Fatalf("a 200 ms late answer stopped an output: %+v", p.Outputs)
+		}
+		n++
+		return n == 3
+	})
+	for name, ended := range map[string]<-chan struct{}{"the sealed output": a.sealed, "the output kept here": a.here} {
+		select {
+		case <-ended:
+			t.Fatalf("%s stopped over a 200 ms late answer", name)
+		default:
+		}
 	}
 }

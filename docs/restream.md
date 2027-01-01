@@ -109,8 +109,10 @@ never names a person, and it is given only that person's outputs.
 **The epoch rule.** One output runs in one place at a time. The coordinator gives an output a new epoch only after
 the old holder's lease has ended (no progress for `lease_ms`) or the old holder said stop. So a platform never gets
 two streams. A machine that loses its connection stops its outputs when its own lease runs out, without waiting to
-be told. Link does this: with no answered progress for `lease_ms` it stops every output. It starts them again from
-the next outputs answer.
+be told. Link does this: `lease_ms` after it *sent* its last answered progress, a timer of its own stops every
+output and the feed, even while an outputs or progress request is still waiting for its answer. A late answer never
+stretches the lease, and an answer to a request sent before the lease ran out is thrown away. Outputs start again
+only from an outputs answer received after a fresh answered progress.
 
 ## On a server without a screen
 
