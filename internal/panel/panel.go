@@ -169,7 +169,7 @@ type Codes struct {
 	Tasks  []CodesTask  `json:"tasks,omitempty"`
 }
 
-// Restream is the window's "Restream from this computer": what it sends, to which places, what the upload carries
+// Restream is the window's "Restream" section: what it sends, to which places, what the upload carries
 // and where the keys are kept. Source, Keys and Places are empty while nothing sends. UploadKbps and Fits come from
 // the person's own upload test, and only after one. AllowPrivate is this computer's switch for places at addresses
 // inside a network (off by default).
@@ -207,7 +207,7 @@ type State struct {
 	Clipboard bool `json:"clipboard"`
 	// AutoAccept saves incoming items from the person's own machines without asking. Off by default.
 	AutoAccept bool `json:"auto_accept"`
-	// Restream is "Restream from this computer".
+	// Restream is the "Restream" section.
 	Restream *Restream `json:"restream,omitempty"`
 }
 

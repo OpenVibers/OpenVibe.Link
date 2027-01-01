@@ -86,12 +86,12 @@
         }));
         root.querySelector('[data-lk-sec="roles"]').hidden = roles.length === 0;
     }
-    // Restream from this computer: the source, each place in its state, the upload in use and where the keys are; the
-    // person's own upload test and "about N places"; the warning before too many are on; the switch for addresses
+    // Restream: the source, each place in its state, the upload in use and where the keys are; the
+    // person's own upload test and "about N places"; the warning before too many are on; the switch for places
     // inside a network, which asks first. The test runs only on its button.
-    var RS_STATE = { starting: 'Starting', live: 'Live', retrying: 'Trying again', failed: 'Stopped trying', refused: 'Refused', stopped: 'Stopped' };
+    var RS_STATE = { starting: 'Starting', live: 'Live', retrying: 'Trying again', waiting: 'Waiting', failed: 'Stopped trying', refused: 'Refused', stopped: 'Stopped' };
     var RS_SOURCE = { openvibe: 'Your stream on OpenVibe', here: 'OBS on this computer' };
-    var RS_KEYS = { sealed: 'Sealed to this computer for this run, only in memory', here: 'Only on this computer, in Link\u2019s store' };
+    var RS_KEYS = { sealed: 'Sealed for this run', here: 'Kept only on this machine' };
     var rs = { busy: false, say: '' };
     function rate(kbps) { return kbps < 1000 ? kbps + ' kbit/s' : Math.floor(kbps / 100) / 10 + ' Mbit/s'; }
     function drawRestream(r) {
@@ -113,7 +113,7 @@
         $('[data-lk-rs-places]').replaceChildren.apply($('[data-lk-rs-places]'), places.map(function (p) {
             var li = el('li'); var st = el('span', '', RS_STATE[p.state] || p.state || ''); st.setAttribute('data-state', p.state || '');
             li.append(el('b', '', p.place || 'A place'), st);
-            var why = [p.last_error, p.state === 'retrying' && p.next_try ? 'next try ' + hhmm(p.next_try) : ''].filter(Boolean).join(' · ');
+            var why = [p.state === 'waiting' ? p.waits : p.last_error, p.state === 'retrying' && p.next_try ? 'next try ' + hhmm(p.next_try) : ''].filter(Boolean).join(' · ');
             if (why) li.append(el('small', '', why));
             return li;
         }));
@@ -139,7 +139,7 @@
     });
     $('[data-lk-rs-private]').addEventListener('change', function () {
         var box = this;
-        if (box.checked && !window.confirm('Allow places at addresses inside your network? Only for a server you run yourself, at home or at work.')) { box.checked = false; return; }
+        if (box.checked && !window.confirm('Allow places inside your network? Only for a server you run yourself, at home or at work.')) { box.checked = false; return; }
         send('restream/allow-private', 'POST', { on: box.checked }).catch(function () { box.checked = !box.checked; });
     });
     // Once per first-run screen, never on every three-second refresh. A stale reply

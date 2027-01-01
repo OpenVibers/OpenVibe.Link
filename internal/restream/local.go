@@ -72,6 +72,9 @@ func (s *Sender) Snapshot(source, keys string, m *Meter, now time.Time) Snapshot
 // WriteSnapshot is for the running restream: call it every few seconds.
 func WriteSnapshot(dir string, snap Snapshot) error { return writeJSON(dir, snapshotFile, snap) }
 
+// ClearSnapshot is for a restream that ends: the panel stops showing it at once.
+func ClearSnapshot(dir string) { _ = os.Remove(filepath.Join(dir, snapshotFile)) }
+
 // ReadSnapshot is the running restream's last snapshot; false when there is none or it is old (nothing sends).
 func ReadSnapshot(dir string, now time.Time) (Snapshot, bool) {
 	var snap Snapshot

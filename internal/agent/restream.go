@@ -18,7 +18,7 @@ var (
 	restreamSettings sync.Mutex
 )
 
-// panelRestream is "Restream from this computer", from this machine's own files.
+// panelRestream is the panel's "Restream" section, from this machine's own files.
 func (n *Agent) panelRestream() *panel.Restream {
 	return restreamPanel(n.opt.Paths.StateDir, restream.FindFFmpeg(), time.Now())
 }
@@ -113,7 +113,7 @@ func uploadTest(ctx context.Context, dir, url string, client *http.Client) (rest
 	return u, changeRestream(dir, func(s *restream.Settings) { s.Upload = &u })
 }
 
-// setRestreamAllowPrivate is the panel's "Allow addresses inside my network" switch. Only this window sets it.
+// setRestreamAllowPrivate is the panel's "Allow places inside my network" switch. Only this window sets it.
 func (n *Agent) setRestreamAllowPrivate(on bool) error {
 	if err := changeRestream(n.opt.Paths.StateDir, func(s *restream.Settings) { s.AllowPrivate = on }); err != nil {
 		return err

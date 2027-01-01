@@ -352,7 +352,7 @@ func (n *Agent) startPanel(ctx context.Context) {
 		SendComplete:  transfer.complete,
 		Network:       n.panelNetwork,
 		OnPageView:    n.notePanelView,
-		// Restream from this computer: the upload test runs only on its button.
+		// Restream: the upload test runs only on its button.
 		RestreamUploadTest:      n.restreamUploadTest,
 		SetRestreamAllowPrivate: n.setRestreamAllowPrivate,
 		Log:                     n.log,

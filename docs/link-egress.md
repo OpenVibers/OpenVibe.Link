@@ -35,6 +35,10 @@ that names "home" exits at the owner's machine that Network approved for the str
 The device persists bandwidth reservations before forwarding bytes, shared across its sessions and directions.
 Reservations may overcount after a failed write or crash; restarting Link does not reopen the monthly allowance.
 The allowance is per Link device. A damaged usage file refuses service until repaired by the owner.
+The same usage file also counts today (UTC) and what restreaming sends ([restream.md](restream.md), "Limits"):
+a machine's traffic is counted once, so what a stream sends counts toward the month's browsing allowance too.
+Every part of a running Link that opens the usage file gets the same count. A usage file written before the day
+was counted takes this month's use as today's, on that day only: it can overcount, never undercount.
 
 ## Did a page really come through this computer?
 
