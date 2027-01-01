@@ -4,15 +4,18 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/config"
+	"github.com/OpenVibers/OpenVibe.Link/internal/deskdisplay"
 	"github.com/OpenVibers/OpenVibe.Link/internal/egress"
 	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
 )
@@ -22,10 +25,14 @@ import (
 // namespaces, as worker.run_as, inside its own cgroup with its own memory, CPU and process limits, seeing only the
 // system paths, its own /tmp (its profile) and the read-only Binds it names, and reaching only the public internet.
 type DeskSpec struct {
-	// Proxy starts the authenticated bridge on this desk's isolated gateway.
+	// Proxy starts the authenticated bridge on this desk's isolated gateway. A desk with one reaches that bridge and
+	// nothing else (link_proxy_linux.go), with or without Egress.
 	Proxy func(string) (string, func(), error)
-	Argv  []string
-	Env   []string
+	// ProxyApp names the app of a lent desktop (in desk-display's apps, the program's last argument) that gets the
+	// bridge's browser flags; "" gives them to the program itself, as a browser desk's browser.
+	ProxyApp string
+	Argv     []string
+	Env      []string
 	// Binds are host paths the program needs beyond the system paths: the browser's install directory, /etc/fonts.
 	// Read-only, and only under deskBindRoots (CheckDeskBinds).
 	Binds     []string
@@ -77,6 +84,31 @@ func CheckDeskBinds(nodeDirs, binds []string) ([]string, error) {
 	return out, nil
 }
 
+// withAppArgs gives a lent desktop's app named app the extra flags, last in its argv: the apps are desk-display's last
+// argument, as JSON (deskdisplay.ParseApps). A desktop without that app keeps its apps as they are; its other programs
+// reach the bridge only, which they are not told of. Apps that cannot be read refuse the desk.
+func withAppArgs(argv []string, app string, extra []string) ([]string, error) {
+	if len(argv) < 2 {
+		return nil, errors.New("desk: a lent desktop's last argument is its apps")
+	}
+	apps, err := deskdisplay.ParseApps(argv[len(argv)-1])
+	if err != nil {
+		return nil, fmt.Errorf("desk: %w", err)
+	}
+	list := make([][2]any, 0, len(apps))
+	for _, a := range apps {
+		if a.Name == app {
+			a.Argv = append(slices.Clone(a.Argv), extra...)
+		}
+		list = append(list, [2]any{a.Name, a.Argv})
+	}
+	raw, err := json.Marshal(list)
+	if err != nil {
+		return nil, err
+	}
+	return append(slices.Clone(argv[:len(argv)-1]), string(raw)), nil
+}
+
 // RunDesk runs d's program confined and waits for it: its exit code, or an error when the sandbox could not be set up
 // or checked (the program then never ran). Cancelling ctx ends the desk: everything in its cgroup is killed.
 func RunDesk(ctx context.Context, cfg config.WorkerConfig, d DeskSpec) (int, error) {
@@ -88,6 +120,9 @@ func RunDesk(ctx context.Context, cfg config.WorkerConfig, d DeskSpec) (int, err
 	}
 	if d.Egress != "" && (d.Egress != config.EgressPublic || cfg.Egress != config.EgressPublic) {
 		return 0, fmt.Errorf("desk: egress %q needs egress public here (worker.egress is %q)", d.Egress, cfg.Egress)
+	}
+	if d.Proxy != nil && cfg.Egress != config.EgressPublic {
+		return 0, fmt.Errorf("desk: a Link desk needs egress public here (worker.egress is %q)", cfg.Egress)
 	}
 	if err := policy(cfg); err != nil {
 		return 0, err
@@ -128,7 +163,7 @@ func RunDesk(ctx context.Context, cfg config.WorkerConfig, d DeskSpec) (int, err
 	sb.goW, sb.child = gw, append(sb.child, gr)
 	// A browser keeps hundreds of files open and maps tens of GB of address space it never uses: no RLIMIT_AS (the
 	// cgroup's memory.max is the limit) and no RLIMIT_CPU (cpu.max is: a desk lives for hours).
-	if d.Egress != "" {
+	if d.Egress != "" || d.Proxy != nil {
 		if sb.egress, err = newEgress(cfg); err != nil {
 			return 0, fmt.Errorf("desk egress: %w", err)
 		}
@@ -148,7 +183,11 @@ func RunDesk(ctx context.Context, cfg config.WorkerConfig, d DeskSpec) (int, err
 		}
 		defer closeRules()
 		// These mandatory flags are last: no caller-supplied flag can override the proxy or leak protection.
-		d.Argv = append(d.Argv, egress.BrowserArgs(address)...)
+		if d.ProxyApp == "" {
+			d.Argv = append(d.Argv, egress.BrowserArgs(address)...)
+		} else if d.Argv, err = withAppArgs(d.Argv, d.ProxyApp, egress.BrowserArgs(address)); err != nil {
+			return 0, err
+		}
 	}
 	spec := sandboxSpec{Root: root, Work: "/tmp/desk", Disk: d.DiskBytes, Links: links, Argv: d.Argv, Env: d.Env, Pipe: true, Ptys: d.Ptys,
 		Limits: []rlimit{{rlimitCORE, 0, 0}, {rlimitNOFILE, 8192, 8192}, {rlimitNPROC, uint64(d.Pids), uint64(d.Pids)},
