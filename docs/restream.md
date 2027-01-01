@@ -37,8 +37,8 @@ as many places as it can carry. OpenVibe sets no number of places. The plan is i
 | Live this long: attempts and pause start again from zero | 30 s |
 | Give up after this many attempts | 30 |
 
-**Addresses.** A place is an `rtmp://` or `rtmps://` address (Twitch always goes over rtmps, and Kick gets its
-`/app`). Its name is resolved once for the run. Every address it resolves to must be public (the same test as
+**Addresses.** A place is an `rtmp://`, `rtmps://` or `srt://host:port` address (Twitch always goes over rtmps,
+and Kick gets its `/app`). Its name is resolved once for the run. Every address it resolves to must be public (the same test as
 [link-egress](link-egress.md): `egress.Public`), or the place is `refused` with "this place is inside a network:
 allow that in Link's panel on this machine". Only `Options.AllowPrivate` lifts that, and only Link's own panel on
 this machine may set it, never a request from the web. Link connects only to the checked address, so a name that
@@ -91,6 +91,27 @@ A stream key never appears on a command line, in a log, in an error or in a cras
    so a command never waits. After the first 64 KB it is a plain copy.
 4. `-rtmp_tcurl` carries the platform's real address without the key, as platforms that route by it expect.
 
+**SRT places** (`srt://host:port`, `srt.go`) keep their stream ID and passphrase off the command line the same way.
+ffmpeg's SRT takes both only as URL options, so it gets a random stand-in for each (16 and 32 characters, new for
+every attempt) and calls a UDP relay on `127.0.0.1`. The relay takes the datagrams of the first ffmpeg that sends,
+and sends them to the checked address:
+
+1. In the handshake it writes the real stream ID into the stream ID extension (SRT sends each 4-byte word of it
+   backwards).
+2. The stream's keys travel wrapped (RFC 3394) with a key made from the passphrase (PBKDF2-HMAC-SHA1, 2048 rounds,
+   the salt's last 8 bytes). The relay opens them with the stand-in and wraps the same keys with the real passphrase,
+   in the handshake and in the key messages of a running stream. The place's answer gets the stand-in's copy back,
+   so ffmpeg takes it as agreed.
+3. The picture passes through as it is. ffmpeg encrypted it with keys the place can now open; the relay never sees
+   it in the clear.
+
+A place without a passphrase is sent without encryption, as OpenRestream does. The latency is the place's
+`srt_latency_ms`, else 120 ms; packets are 1316 bytes. A refusal is said in plain words: "the place refused the
+passphrase", "the place refused the stream ID" or "the place refused the connection". An SRT address with a query
+(such as `?streamid=`) is refused, because that would put the stream ID on the command line. Addresses inside a
+network are refused as for RTMP, unless the panel allows them. A real ffmpeg listening for SRT is the fake platform in
+`srt_test.go`.
+
 What this does not cover: another program on the same machine that reads ffmpeg's command line could try to
 connect to the relay before ffmpeg does. It could then publish its own picture to that place for that one attempt.
 It would still never learn the key. Someone who can do that on your machine can already do more.
@@ -109,19 +130,23 @@ one live place carries now, or 6 Mbit/s (1080p at 30 frames) before a stream say
 the warning to show **before** starting on more places than that ("5 places are on, and your upload carries about 2
 at 6 Mbit/s. Turn some off before you start, or the last ones will stutter."). It says nothing without a test.
 
-**Link's panel** has "Restream from this computer": the ffmpeg it uses (or the one command that installs it), the
-source, each place in its state with its last error, the upload in use, where the keys are kept, the last test and
-"about N places", the warning, and the **Allow addresses inside my network** switch. The switch is off by default,
+**Link's panel** has a "Restream" section: the ffmpeg it uses (or the one command that installs it), the source,
+each place in its state with its last error (or, while it waits for a limit, why), the upload in use, where the keys
+are kept ("Kept only on this machine" or "Sealed for this run"), the last test and "about N places", the warning, and
+the **Allow places inside my network** switch. The switch is off by default,
 asks before it turns on, and only the panel on this machine sets it.
 
 **Two files in Link's state folder** join the panel and a running restream (`openvibe-link restream start`):
 
 - `restream.json` (0600): `{allow_private, upload: {kbps, at}}`. Only the panel writes it; a missing or broken file
-  is "everything off". A running restream reads `allow_private` into `Options.AllowPrivate`.
+  is "everything off". `restream start` reads it once: `allow_private` into `Options.AllowPrivate`, and the last
+  test, which it says before anything is sent ("Your upload test said 20 Mbit/s: about 2 places at 6 Mbit/s."). When
+  OpenRestream hands over more places than that, it prints `restream.Warning` once for each new count.
 - `restream-now.json` (0600): what a running restream writes every few seconds, from `Sender.Snapshot`: `{source:
   "openvibe"|"here", keys: "sealed"|"here", places: [State], upload_kbps, quality_kbps, at}`. It holds no key and no
-  address. Older than 15 s, it means nothing sends. The upload in use is the bytes handed to the places' ffmpegs,
-  before each platform's framing.
+  address. Older than 15 s, it means nothing sends, and `restream start` removes it when it ends. It writes it after
+  every heartbeat, with the outputs it holds now (not the earlier epochs). The upload in use is the bytes the relays
+  send to the places, counted with the Link's one budget.
 
 ## Installing ffmpeg
 
@@ -135,8 +160,6 @@ points to ffmpeg.org. A test holds Link's list and install.sh's `ffmpeg_hint` to
 For a server, [`deploy/restream/Dockerfile`](../deploy/restream/Dockerfile) is the Link binary and Debian's ffmpeg,
 run as an unprivileged user with its pairing in a `/data` volume. It only connects out, so it is for way A.
 
-SRT places come later. ffmpeg's SRT takes its passphrase and stream ID only as options, so they need a way of their
-own.
 
 ## Way A: OpenVibe first (OpenRestream's own machines)
 
@@ -182,9 +205,10 @@ So a key opens only on this run, for that output and that epoch. It is opened in
 and an output whose key does not open fails alone. `testdata/own-seal.json` holds values made by the real
 `own-seal.js` (`node internal/restream/testdata/own-seal-fixture.js <OpenRestream checkout>` makes it again).
 
-SRT places and `srt_passphrase` are not sent from this machine yet. An empty `server_url` is refused ("a place needs
-an rtmp:// or rtmps:// address"). Places added with `restream add` (keys kept only here) are not carried by
-OpenRestream yet. Each place gets the picture as it is, because the heartbeat does not name a place's shape.
+An SRT output's stream key is its stream ID; its `srt_passphrase` is sealed like the key (context
+`…/<epoch>/srt_passphrase`) and opened in memory, and its `srt_latency_ms` is used. An empty `server_url` is
+refused ("a place needs an rtmp://, rtmps:// or srt:// address"). Places added with `restream add` (keys kept only
+here) are not carried by OpenRestream yet. Each place gets the picture as it is, because the heartbeat does not name a place's shape.
 
 ### The feed
 

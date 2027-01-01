@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/OpenVibers/OpenVibe.Link/internal/restream"
 )
 
 func TestRestreamKeepsAPlacesKeyOnlyHereReadFromStdin(t *testing.T) {
@@ -63,5 +65,41 @@ func TestRestreamKeepsAPlacesKeyOnlyHereReadFromStdin(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, restreamStatusFile), b, 0o600)
 	if code, out, _ = run("", "status"); code != 0 || !strings.Contains(out, "Twitch") || !strings.Contains(out, "attempt 2: the place refused the key") {
 		t.Fatalf("status while start runs: %d %s", code, out)
+	}
+}
+
+func TestRestreamStartSaysTheUploadFirstAndWritesThePanelsSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	if err := restream.SaveSettings(dir, restream.Settings{AllowPrivate: true, Upload: &restream.Upload{Kbps: 10000, At: time.Now()}}); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	set := restream.LoadSettings(dir)
+	report := restreamReporter(dir, "https://openre.stream", set, &out)
+	if !set.AllowPrivate || !strings.Contains(out.String(), "Places inside your network are allowed") ||
+		!strings.Contains(out.String(), "Your upload test said 10 Mbit/s: about 1 place at 6 Mbit/s.") {
+		t.Fatalf("before anything is sent: %q", out.String())
+	}
+	out.Reset()
+	outs := []restream.OutputState{{OutputID: "o3", Name: "YouTube", State: "starting"}, {OutputID: "o1", Name: "Kick", State: "live", Kbps: 5900},
+		{OutputID: "o2", Name: "Twitch", State: "retrying", Attempts: 2, LastError: "the place refused the key"}, {OutputID: "o4", Name: "Old", State: "failed"}}
+	s := restream.New(restream.Options{})
+	report(outs, s)
+	report(outs, s)
+	if got := out.String(); strings.Count(got, "3 places are on, and your upload carries about 1 at 6 Mbit/s") != 1 {
+		t.Fatalf("the warning, once for three places meant to send: %q", got)
+	}
+	snap, ok := restream.ReadSnapshot(dir, time.Now())
+	if !ok || snap.Source != restream.SourceOpenVibe || snap.Keys != restream.KeysSealed || len(snap.Places) != 4 ||
+		snap.Places[0].Place != "Kick" || snap.Places[2].LastError != "the place refused the key" {
+		t.Fatalf("the panel's snapshot: %+v %v", snap, ok)
+	}
+	var st struct{ Server string }
+	if b, err := os.ReadFile(filepath.Join(dir, restreamStatusFile)); err != nil || json.Unmarshal(b, &st) != nil || st.Server != "https://openre.stream" {
+		t.Fatalf("restream status's file: %v %s", err, b)
+	}
+	restream.ClearSnapshot(dir)
+	if _, ok := restream.ReadSnapshot(dir, time.Now()); ok {
+		t.Fatal("a restream that ended still shows in the panel")
 	}
 }

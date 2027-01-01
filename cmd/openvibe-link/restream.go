@@ -314,8 +314,10 @@ func restreamStart(paths config.Paths, server string, threads int, stdout, stder
 	if err := paths.Ensure(); err != nil {
 		return err
 	}
-	status := filepath.Join(paths.StateDir, restreamStatusFile)
-	defer os.Remove(status)
+	set := restream.LoadSettings(paths.StateDir)
+	report := restreamReporter(paths.StateDir, server, set, stdout)
+	defer os.Remove(filepath.Join(paths.StateDir, restreamStatusFile))
+	defer restream.ClearSnapshot(paths.StateDir)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	fmt.Fprintf(stdout, "Sending from this machine for %s, until Ctrl-C. Encoder: %s. See `openvibe-link restream status`.\n", server,
@@ -325,13 +327,50 @@ func restreamStart(paths config.Paths, server string, threads int, stdout, stder
 			tok, err := ts.Token(ctx)
 			return tok.Reveal(), err
 		},
-		Sender: restream.Options{FFmpeg: ff, Encoder: encoder, Threads: threads},
-		Status: func(outs []restream.OutputState) {
-			b, _ := json.Marshal(map[string]any{"updated_at": time.Now().UTC(), "server": server, "outputs": outs})
-			if os.WriteFile(status+".tmp", append(b, '\n'), 0o600) == nil {
-				_ = os.Rename(status+".tmp", status)
+		Sender: restream.Options{FFmpeg: ff, Encoder: encoder, Threads: threads, AllowPrivate: set.AllowPrivate},
+		Status: report})
+}
+
+// restreamReporter says what this machine's own settings mean before anything is sent, and gives the report that
+// runs after every heartbeat: `restream status`'s file and the panel's snapshot (the outputs held now, no key).
+func restreamReporter(stateDir, server string, set restream.Settings, stdout io.Writer) func([]restream.OutputState, *restream.Sender) {
+	if set.AllowPrivate {
+		fmt.Fprintln(stdout, "Places inside your network are allowed (Link's panel on this machine).")
+	}
+	if u := set.Upload; u != nil {
+		n := restream.Fits(u.Kbps, restream.DefaultQualityKbps)
+		fmt.Fprintf(stdout, "Your upload test said %s: about %d %s at %s.\n", restream.Rate(u.Kbps), n,
+			map[bool]string{true: "place", false: "places"}[n == 1], restream.Rate(restream.DefaultQualityKbps))
+	} else {
+		fmt.Fprintln(stdout, "No upload test yet: run one in Link's panel to know how many places this machine carries.")
+	}
+	status := filepath.Join(stateDir, restreamStatusFile)
+	var meter restream.Meter
+	warned := 0
+	return func(outs []restream.OutputState, s *restream.Sender) {
+		slices.SortFunc(outs, func(a, b restream.OutputState) int { return strings.Compare(a.Name+a.OutputID, b.Name+b.OutputID) })
+		b, _ := json.Marshal(map[string]any{"updated_at": time.Now().UTC(), "server": server, "outputs": outs})
+		if os.WriteFile(status+".tmp", append(b, '\n'), 0o600) == nil {
+			_ = os.Rename(status+".tmp", status)
+		}
+		snap := s.Snapshot(restream.SourceOpenVibe, restream.KeysSealed, &meter, time.Now())
+		on := 0
+		snap.Places = []restream.State{}
+		for _, o := range outs {
+			snap.Places = append(snap.Places, restream.State{Place: o.Name, State: o.State, Attempts: o.Attempts, LastError: o.LastError, Kbps: o.Kbps})
+			if o.State != "failed" && o.State != "refused" && o.State != "stopped" {
+				on++
 			}
-		}})
+		}
+		_ = restream.WriteSnapshot(stateDir, snap)
+		// The warning comes when OpenRestream hands over more places than the upload carries, once for each count.
+		if u := set.Upload; u != nil && on != warned {
+			if w := restream.Warning(on, *u, restream.DefaultQualityKbps); w != "" {
+				fmt.Fprintln(stdout, w)
+			}
+			warned = on
+		}
+	}
 }
 
 func restreamStatus(paths config.Paths, asJSON bool, stdout io.Writer) error {

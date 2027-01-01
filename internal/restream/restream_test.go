@@ -36,7 +36,7 @@ func TestPlacesInsideANetworkAreRefusedUnlessAllowedHere(t *testing.T) {
 	if tg, err := allowed.check(context.Background(), Place{Server: "rtmp://home.example:1936/live", Key: "k"}); err != nil || tg.addr != "192.168.1.20:1936" {
 		t.Fatalf("allowed in the panel: %+v %v", tg, err)
 	}
-	for _, p := range []Place{{Server: "srt://ingest.example:9000", Key: "k"}, {Server: "rtmp://u:p@ingest.example/live", Key: "k"}, {Server: "rtmp://ingest.example/live"}} {
+	for _, p := range []Place{{Server: "http://ingest.example:9000", Key: "k"}, {Server: "rtmp://u:p@ingest.example/live", Key: "k"}, {Server: "rtmp://ingest.example/live"}} {
 		if _, err := s.check(context.Background(), p); err == nil || err == errRefused {
 			t.Errorf("%+v: %v, want a plain refusal", p, err)
 		}

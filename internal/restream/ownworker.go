@@ -27,8 +27,9 @@ type OwnOptions struct {
 	Version string
 	Sender  Options
 	HTTP    *http.Client
-	// Status gets every output's state after each heartbeat, for `restream status`. It never holds a key.
-	Status func([]OutputState)
+	// Status gets every output's state after each heartbeat, for `restream status`, and the sender for the panel's
+	// snapshot. It never holds a key.
+	Status func([]OutputState, *Sender)
 	// feedFor is for tests only: a feed of their own for a session while OpenRestream's heartbeat names none.
 	feedFor func(session string) (Source, bool)
 }
@@ -58,9 +59,11 @@ type heartOut struct {
 		Platform  string `json:"platform"`
 		Name      string `json:"name"`
 		ServerURL string `json:"server_url"`
+		LatencyMS int    `json:"srt_latency_ms"`
 	} `json:"destination"`
 	Sealed struct {
-		StreamKey *sealedValue `json:"stream_key"`
+		StreamKey     *sealedValue `json:"stream_key"`
+		SRTPassphrase *sealedValue `json:"srt_passphrase"`
 	} `json:"sealed"`
 }
 
@@ -227,7 +230,7 @@ func (w *ownWorker) beat(ctx context.Context) error {
 		return err
 	}
 	if w.opt.Status != nil {
-		w.opt.Status(w.states())
+		w.opt.Status(w.states(), w.s)
 	}
 	return nil
 }
@@ -343,12 +346,21 @@ func (w *ownWorker) place(o heartOut, name string) (Place, error) {
 	if o.Sealed.StreamKey == nil {
 		return Place{}, errors.New("this place has no key at OpenRestream")
 	}
-	key, err := openSealed(o.Sealed.StreamKey, w.run, w.id+"/"+o.ID+"/"+strconv.FormatInt(o.Epoch, 10)+"/stream_key")
+	at := w.id + "/" + o.ID + "/" + strconv.FormatInt(o.Epoch, 10) + "/"
+	key, err := openSealed(o.Sealed.StreamKey, w.run, at+"stream_key")
 	if err != nil {
 		return Place{}, err
 	}
-	p := Place{ID: name, Platform: o.Destination.Platform, Server: o.Destination.ServerURL, Key: string(key)}
+	p := Place{ID: name, Platform: o.Destination.Platform, Server: o.Destination.ServerURL, Key: string(key), LatencyMS: max(o.Destination.LatencyMS, 0)}
 	clear(key)
+	if o.Sealed.SRTPassphrase != nil {
+		pass, err := openSealed(o.Sealed.SRTPassphrase, w.run, at+"srt_passphrase")
+		if err != nil {
+			return Place{}, err
+		}
+		p.Passphrase = string(pass)
+		clear(pass)
+	}
 	return p, nil
 }
 

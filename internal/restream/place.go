@@ -18,18 +18,21 @@ import (
 	"github.com/OpenVibers/OpenVibe.Link/internal/egress"
 )
 
-// Place is one platform this machine sends to. Key is never logged, never put in an error and never given to ffmpeg.
+// Place is one platform this machine sends to. Key and Passphrase are never logged, never put in an error and never
+// given to ffmpeg.
 type Place struct {
-	ID       string // a name for the person, unique in a run
-	Platform string // twitch, kick, youtube or custom
-	Server   string // rtmp:// or rtmps://host[:port]/app
-	Key      string
-	Need     string // "" passes the picture on as it is; else a preset of encode.go, one encode shared by all with it
+	ID         string // a name for the person, unique in a run
+	Platform   string // twitch, kick, youtube or custom
+	Server     string // rtmp:// or rtmps://host[:port]/app, or srt://host:port
+	Key        string // the stream key; for SRT, the stream ID
+	Passphrase string // SRT only; "" sends without encryption
+	LatencyMS  int    // SRT only; 0 is SRTLatencyMS
+	Need       string // "" passes the picture on as it is; else a preset of encode.go, one encode shared by all with it
 }
 
 // target is a checked place: the one address that is dialled, and what ffmpeg is told (never the key).
 type target struct {
-	tls        bool
+	tls, srt   bool
 	host, addr string // the name (TLS, tcUrl) and the resolved address the relay connects to
 	app, tcURL string
 }
@@ -43,11 +46,14 @@ func (s *Sender) check(ctx context.Context, p Place) (target, error) {
 	if err == nil {
 		scheme = strings.ToLower(u.Scheme)
 	}
+	if scheme == "srt" {
+		return s.checkSRT(ctx, p, u)
+	}
 	if p.Platform == "twitch" && scheme == "rtmp" {
 		scheme = "rtmps"
 	}
 	if err != nil || (scheme != "rtmp" && scheme != "rtmps") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return target{}, errors.New("a place needs an rtmp:// or rtmps:// address")
+		return target{}, errors.New("a place needs an rtmp://, rtmps:// or srt:// address")
 	}
 	if p.Key == "" {
 		return target{}, errors.New("this place has no key")
@@ -64,13 +70,24 @@ func (s *Sender) check(ctx context.Context, p Place) (target, error) {
 		port = map[string]string{"rtmp": "1935", "rtmps": "443"}[scheme]
 	}
 	host := u.Hostname()
+	ip, err := s.resolve(ctx, host)
+	if err != nil {
+		return target{}, err
+	}
+	return target{tls: scheme == "rtmps", host: host, addr: net.JoinHostPort(ip.String(), port), app: app,
+		tcURL: scheme + "://" + net.JoinHostPort(host, port) + "/" + app}, nil
+}
+
+// resolve looks a host up once; every address it has must be public unless this machine's panel allowed the others.
+// The place is then dialled at the first, never looked up again.
+func (s *Sender) resolve(ctx context.Context, host string) (netip.Addr, error) {
 	var ips []netip.Addr
 	if ip, err := netip.ParseAddr(host); err == nil {
 		ips = []netip.Addr{ip}
 	} else {
 		found, err := s.opt.Resolve(ctx, host)
 		if err != nil || len(found) == 0 {
-			return target{}, errors.New("the place's name does not resolve")
+			return netip.Addr{}, errors.New("the place's name does not resolve")
 		}
 		for _, f := range found {
 			if a, ok := netip.AddrFromSlice(f.IP); ok {
@@ -80,14 +97,13 @@ func (s *Sender) check(ctx context.Context, p Place) (target, error) {
 	}
 	for _, ip := range ips {
 		if !s.opt.AllowPrivate && !egress.Public(ip) {
-			return target{}, errRefused
+			return netip.Addr{}, errRefused
 		}
 	}
 	if len(ips) == 0 {
-		return target{}, errors.New("the place's name does not resolve")
+		return netip.Addr{}, errors.New("the place's name does not resolve")
 	}
-	return target{tls: scheme == "rtmps", host: host, addr: net.JoinHostPort(ips[0].String(), port), app: app,
-		tcURL: scheme + "://" + net.JoinHostPort(host, port) + "/" + app}, nil
+	return ips[0], nil
 }
 
 // placeholder is a random stand-in of the key's length: ffmpeg publishes with it, the relay writes the key instead.

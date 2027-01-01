@@ -186,7 +186,7 @@ func (s *Sender) place(ctx context.Context, i int, p Place, f *feeds) {
 		s.set(i, func(st *State) {
 			st.State, st.NextTry, st.Waits, st.Frame, st.FPS, st.OutMS, st.Kbps = "starting", time.Time{}, "", 0, 0, 0, 0
 		})
-		ran, liveFor, err := s.once(ctx, i, t, p.Key, feed)
+		ran, liveFor, err := s.once(ctx, i, t, p, feed)
 		if ctx.Err() != nil {
 			s.set(i, func(st *State) { st.State = "stopped" })
 			return
@@ -225,20 +225,34 @@ func (s *Sender) place(ctx context.Context, i int, p Place, f *feeds) {
 }
 
 // once is one ffmpeg for one place: it reads the feed from its stdin and publishes to the relay, never with the key.
-func (s *Sender) once(ctx context.Context, i int, t target, key string, feed *hub) (ran, liveFor time.Duration, err error) {
+func (s *Sender) once(ctx context.Context, i int, t target, p Place, feed *hub) (ran, liveFor time.Duration, err error) {
 	pctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	s.set(i, func(*State) { s.running[i] = cancel })
 	defer s.set(i, func(*State) { s.running[i] = nil })
-	ph := placeholder(len(key))
-	port, relayErr, err := s.relay(pctx, i, t, ph, []byte(key))
-	if err != nil {
-		return 0, 0, err
-	}
 	args := []string{"-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-stats_period", "1",
 		"-analyzeduration", "1000000", "-f", "mpegts", "-i", "pipe:0", "-map", "0", "-c", "copy", "-muxdelay", "0", "-muxpreload", "0", "-flush_packets", "1",
-		"-max_muxing_queue_size", "4096", "-rtmp_live", "live", "-rtmp_app", t.app, "-rtmp_playpath", string(ph),
-		"-rtmp_tcurl", t.tcURL, "-f", "flv", "-flvflags", "no_duration_filesize", "rtmp://127.0.0.1:" + itoa(port) + "/" + t.app}
+		"-max_muxing_queue_size", "4096"}
+	var port int
+	var relayErr <-chan error
+	if t.srt {
+		sw := &srtSwap{sid: []byte(p.Key), pass: p.Passphrase}
+		if p.Passphrase != "" {
+			sw.phPass = string(placeholder(32))
+		}
+		sid := string(placeholder(16))
+		if port, relayErr, err = s.srtRelay(pctx, i, t, sw); err != nil {
+			return 0, 0, err
+		}
+		args = append(args, srtArgs(port, p, sid, sw.phPass)...)
+	} else {
+		ph := placeholder(len(p.Key))
+		if port, relayErr, err = s.relay(pctx, i, t, ph, []byte(p.Key)); err != nil {
+			return 0, 0, err
+		}
+		args = append(args, "-rtmp_live", "live", "-rtmp_app", t.app, "-rtmp_playpath", string(ph),
+			"-rtmp_tcurl", t.tcURL, "-f", "flv", "-flvflags", "no_duration_filesize", "rtmp://127.0.0.1:"+itoa(port)+"/"+t.app)
+	}
 	start := time.Now()
 	var liveAt time.Time
 	var unanswered atomic.Bool

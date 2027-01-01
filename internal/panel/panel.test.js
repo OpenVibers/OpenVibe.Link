@@ -223,20 +223,28 @@ test('restream: the places in words, the warning before start, and a test that r
     w.loads[1].answer({ restream: {
         ffmpeg: '/usr/bin/ffmpeg', source: 'openvibe', keys: 'sealed', upload_in_use_kbps: 12000, upload_kbps: 20000, quality_kbps: 6000, fits: 2,
         warning: '3 places are on, and your upload carries about 2 at 6 Mbit/s. Turn some off before you start, or the last ones will stutter.',
-        places: [{ place: 'Twitch', state: 'live' }, { place: 'Kick', state: 'retrying', last_error: 'the place refused the key' }, { place: 'Home', state: 'refused' }],
+        places: [{ place: 'Twitch', state: 'live' }, { place: 'Kick', state: 'retrying', last_error: 'the place refused the key' }, { place: 'Home', state: 'refused' },
+            { place: 'YouTube', state: 'waiting', waits: 'waits: at most 3 places (set on this machine)', last_error: 'the place closed the stream' }],
     } });
     await settle();
     assert.equal(w.q('[data-lk-rs-source]').textContent, 'Your stream on OpenVibe');
     assert.equal(w.q('[data-lk-rs-inuse]').textContent, '12 Mbit/s of 20 Mbit/s');
-    assert.equal(w.q('[data-lk-rs-keys]').textContent, 'Sealed to this computer for this run, only in memory');
-    assert.deepEqual(w.q('[data-lk-rs-places]').children.map((li) => li.textContent), ['TwitchLive', 'KickTrying againthe place refused the key', 'HomeRefused']);
+    assert.equal(w.q('[data-lk-rs-keys]').textContent, 'Sealed for this run');
+    assert.deepEqual(w.q('[data-lk-rs-places]').children.map((li) => li.textContent), ['TwitchLive', 'KickTrying againthe place refused the key', 'HomeRefused',
+        'YouTubeWaitingwaits: at most 3 places (set on this machine)']);
     assert.equal(w.q('[data-lk-rs-warn]').hidden, false);
     assert.match(w.q('[data-lk-rs-warn]').textContent, /before you start/);
     assert.match(w.q('[data-lk-rs-fits]').textContent, /^Your upload: 20 Mbit\/s\. About 2 places at 6 Mbit\/s\.$/);
     assert.equal(w.q('[data-lk-rs-test]').disabled, true, 'no test while sending');
 
     w.refresh();
-    w.loads[2].answer({ restream: { ffmpeg: '/usr/bin/ffmpeg', quality_kbps: 6000 } });
+    w.loads[2].answer({ restream: { ffmpeg: '/usr/bin/ffmpeg', source: 'here', keys: 'here', quality_kbps: 6000, places: [] } });
+    await settle();
+    assert.equal(w.q('[data-lk-rs-source]').textContent, 'OBS on this computer');
+    assert.equal(w.q('[data-lk-rs-keys]').textContent, 'Kept only on this machine');
+
+    w.refresh();
+    w.loads[3].answer({ restream: { ffmpeg: '/usr/bin/ffmpeg', quality_kbps: 6000 } });
     await settle();
     assert.equal(w.q('[data-lk-rs-test]').disabled, false);
     w.q('[data-lk-rs-test]').listeners.click[0].call(w.q('[data-lk-rs-test]'));
