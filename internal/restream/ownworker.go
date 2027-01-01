@@ -101,7 +101,8 @@ type ownWorker struct {
 	stale                 map[string]int64 // output → an epoch OpenRestream did not apply: never started again
 	problems              map[string]OutputState
 	sent                  map[string]mark
-	lastOK                time.Time // when the last answered heartbeat was sent
+	hold                  *leaseTimer // cut after the last answered heartbeat was sent, on a timer of its own
+	cleared               int64       // the lease's ends this loop has already stopped everything for
 }
 
 var (
@@ -110,8 +111,9 @@ var (
 )
 
 // RunOwn is way A: this machine signs in as one of its person's own machines, runs the outputs OpenRestream gives it
-// and sends a heartbeat every heartbeat_ms until ctx ends. The heartbeat is also the lease: without an answered one
-// for most of lease_ms it stops every output by itself, so a platform never gets two streams.
+// and sends a heartbeat every heartbeat_ms until ctx ends. The heartbeat is also the lease: most of lease_ms after the
+// last answered one was sent, a timer of its own stops every output, even while a heartbeat or a report is still
+// waiting for its answer, so a platform never gets two streams.
 func RunOwn(ctx context.Context, opt OwnOptions) error {
 	base, err := url.Parse(strings.TrimRight(opt.Base, "/"))
 	if err != nil || base.Host == "" || (base.Scheme != "https" && !(base.Scheme == "http" && loopback(base.Hostname()))) {
@@ -126,6 +128,7 @@ func RunOwn(ctx context.Context, opt OwnOptions) error {
 		return err
 	}
 	defer func() {
+		w.hold.stop()
 		w.stopAll()
 		w.s.procs.Wait() // no ffmpeg of this run is left: only then are the outputs given back
 		sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -134,7 +137,8 @@ func RunOwn(ctx context.Context, opt OwnOptions) error {
 			_, _, _ = w.call(sctx, http.MethodPost, "/api/v1/own-machine/"+w.id+"/stop", nil, nil)
 		}
 	}()
-	tick := time.NewTicker(w.heartbeat)
+	every := w.heartbeat
+	tick := time.NewTicker(every)
 	defer tick.Stop()
 	show := time.NewTicker(showEvery) // the panel takes a snapshot older than 15 s for a restream that ended
 	defer show.Stop()
@@ -153,6 +157,10 @@ func RunOwn(ctx context.Context, opt OwnOptions) error {
 		}
 		if err != nil && ctx.Err() == nil {
 			return err
+		}
+		if w.heartbeat != every { // signed in again with another heartbeat_ms
+			every = w.heartbeat
+			tick.Reset(every)
 		}
 		for waiting := true; waiting; {
 			select {
@@ -188,6 +196,7 @@ func (w *ownWorker) register(ctx context.Context) error {
 		HeartbeatMS int64               `json:"heartbeat_ms"`
 		LeaseMS     int64               `json:"lease_ms"`
 	}
+	sent := time.Now() // the first lease counts from here
 	code, problem, err := w.call(ctx, http.MethodPost, "/api/v1/own-machine/register", map[string]any{
 		"seal_key": base64.RawURLEncoding.EncodeToString(run.PublicKey().Bytes()), "name": w.opt.Name, "release": w.opt.Version}, &out)
 	switch {
@@ -204,12 +213,38 @@ func (w *ownWorker) register(ctx context.Context) error {
 	case out.Machine.ID == "" || strings.ContainsAny(out.Machine.ID, "/?#% ") || len(out.Machine.ID) > 100:
 		return errors.New("OpenRestream answered without a machine id")
 	}
-	w.id, w.run = out.Machine.ID, run
-	w.heartbeat = clamp(time.Duration(out.HeartbeatMS)*time.Millisecond, 200*time.Millisecond, time.Minute, 2*time.Second)
-	w.lease = clamp(time.Duration(out.LeaseMS)*time.Millisecond, 3*w.heartbeat, 10*time.Minute, 15*time.Second)
+	heartbeat, lease, err := grant(out.HeartbeatMS, out.LeaseMS)
+	if err != nil {
+		return err
+	}
+	w.id, w.run, w.heartbeat, w.lease = out.Machine.ID, run, heartbeat, lease
 	w.cut = max(w.lease-2*w.heartbeat, w.lease/2) // stopped before OpenRestream may give the outputs to another machine
-	w.lastOK = time.Now()
+	if w.hold != nil {
+		w.hold.stop()
+	}
+	w.hold, w.cleared = newLeaseTimer(ctx, w.cut, sent), 0
 	return nil
+}
+
+// minHeartbeat is the shortest heartbeat this machine keeps to.
+const minHeartbeat = 200 * time.Millisecond
+
+// grant is the heartbeat and lease this machine keeps to. The lease is never longer than OpenRestream granted (it may
+// give the outputs to another machine once it is over, so holding on longer could send one platform two streams); it
+// is only ever cut, to 10 minutes, and 0 or less is the documented 15 s. The heartbeat is cut instead, to a fifth of
+// the lease, so at least three heartbeats fit before this machine stops its outputs (at lease − 2 × heartbeat): two
+// may be lost. A lease too short for that is refused.
+func grant(heartbeatMS, leaseMS int64) (heartbeat, lease time.Duration, err error) {
+	heartbeat = clamp(time.Duration(heartbeatMS)*time.Millisecond, minHeartbeat, time.Minute, 2*time.Second)
+	lease = 15 * time.Second
+	if leaseMS > 0 {
+		lease = min(time.Duration(leaseMS)*time.Millisecond, 10*time.Minute)
+	}
+	if heartbeat = min(heartbeat, lease/5); heartbeat < minHeartbeat {
+		return 0, 0, fmt.Errorf("OpenRestream granted a restream lease of %d ms, too short for this machine to keep (at least %d ms)",
+			leaseMS, 5*minHeartbeat.Milliseconds())
+	}
+	return heartbeat, lease, nil
 }
 
 func clamp(d, lo, hi, zero time.Duration) time.Duration {
@@ -221,7 +256,8 @@ func clamp(d, lo, hi, zero time.Duration) time.Duration {
 
 // beat is one heartbeat: it keeps the lease, says what this machine should run, and then each output is reported.
 func (w *ownWorker) beat(ctx context.Context) error {
-	sent := time.Now()
+	w.catchUp()
+	sent := w.hold.mark()
 	var hb struct {
 		Outputs []heartOut `json:"outputs"`
 	}
@@ -229,23 +265,143 @@ func (w *ownWorker) beat(ctx context.Context) error {
 	switch {
 	case err != nil:
 	case code == http.StatusOK:
-		w.lastOK = sent
-		w.reconcile(ctx, hb.Outputs)
+		// A late answer renews nothing, and the outputs it names start only under a lease that held from its send
+		// until now: an answer to a heartbeat sent before the lease ran out is thrown away.
+		w.hold.renew(sent)
+		w.catchUp()
+		if lctx := w.hold.live(sent); lctx != nil {
+			w.reconcile(lctx, hb.Outputs)
+		}
 	case code == http.StatusNotFound:
 		return errSignInAgain
 	case code == http.StatusUnauthorized || code == http.StatusForbidden:
 		return fmt.Errorf("OpenRestream refused this machine (HTTP %d)", code)
 	}
-	if time.Since(w.lastOK) > w.cut {
-		w.stopAll() // the lease is running out: OpenRestream may give these outputs to another machine
-	}
+	w.catchUp()
 	if err := w.reportAll(ctx); err != nil {
 		return err
 	}
+	w.catchUp()
 	if w.opt.Status != nil {
 		w.opt.Status(w.states(), w.s)
 	}
 	return nil
+}
+
+// catchUp forgets every output and the feeds once for each time the lease ran out. The lease's timer already
+// cancelled them (OpenRestream may give these outputs to another machine now); this only clears what this loop holds,
+// so they start again, fresh, from the next answered heartbeat.
+func (w *ownWorker) catchUp() {
+	if n := w.hold.ends(); n != w.cleared {
+		w.stopAll()
+		w.cleared = n
+	}
+}
+
+// leaseTimer is this machine's hold on its outputs. It holds until d after the last answered heartbeat was sent (not
+// answered: a late answer never stretches it) and runs out on a timer of its own, whatever the loop is waiting for.
+// Every output and its feed run on its context, so running out cancels them all at once.
+type leaseTimer struct {
+	mu     sync.Mutex
+	parent context.Context
+	d      time.Duration
+	ctx    context.Context // nil while the lease is out
+	cancel context.CancelFunc
+	until  time.Time
+	ended  int64 // how many times it ran out
+	timer  *time.Timer
+}
+
+// sendMark is when a request was sent, and under which lease.
+type sendMark struct {
+	ended int64
+	at    time.Time
+}
+
+func newLeaseTimer(parent context.Context, d time.Duration, sent time.Time) *leaseTimer {
+	l := &leaseTimer{parent: parent, d: d, until: sent.Add(d)}
+	l.ctx, l.cancel = context.WithCancel(parent)
+	l.mu.Lock() // the timer may fire at once: it waits here until l.timer is set
+	l.timer = time.AfterFunc(time.Until(l.until), l.expire)
+	l.mu.Unlock()
+	return l
+}
+
+func (l *leaseTimer) expire() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.ctx != nil && time.Now().Before(l.until) { // renewed while this timer was firing
+		l.timer.Reset(time.Until(l.until))
+		return
+	}
+	l.endLocked(time.Now())
+}
+
+// endLocked ends the lease if its time is up, at once, even before its timer fires.
+func (l *leaseTimer) endLocked(now time.Time) {
+	if l.ctx != nil && !now.Before(l.until) {
+		l.cancel()
+		l.ctx, l.cancel = nil, nil
+		l.ended++
+	}
+}
+
+func (l *leaseTimer) mark() sendMark {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return sendMark{ended: l.ended, at: time.Now()}
+}
+
+// live is the context to start outputs on, for an answer to a request sent at m: nil if the lease is out now or ran
+// out at any time since m.
+func (l *leaseTimer) live(m sendMark) context.Context {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.endLocked(time.Now())
+	if l.ctx == nil || l.ended != m.ended {
+		return nil
+	}
+	return l.ctx
+}
+
+// renew is an answered heartbeat sent at m: the lease holds until d after it was sent. One sent before the lease last
+// ran out, or answered only after its own d went by, renews nothing.
+func (l *leaseTimer) renew(m sendMark) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	l.endLocked(now)
+	until := m.at.Add(l.d)
+	if m.ended != l.ended || !now.Before(until) || l.parent.Err() != nil {
+		return
+	}
+	if l.ctx == nil {
+		l.ctx, l.cancel = context.WithCancel(l.parent)
+	}
+	if until.After(l.until) {
+		l.until = until
+	}
+	l.timer.Reset(time.Until(l.until))
+}
+
+func (l *leaseTimer) ends() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.ended
+}
+
+// stop ends the lease for good (the run ends, or this machine signs in again); nil is a lease never held.
+func (l *leaseTimer) stop() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.timer.Stop()
+	if l.cancel != nil {
+		l.cancel()
+	}
+	l.ctx, l.cancel = nil, nil
 }
 
 // reconcile starts what OpenRestream wants running here and stops what it no longer wants.

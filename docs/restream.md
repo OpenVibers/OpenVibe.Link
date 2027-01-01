@@ -183,6 +183,10 @@ only that person's outputs. `internal/restream/openre_test.go` runs this against
     base64url), kept only in memory. `name` is the machine's host name, `release` Link's version.
   - Answers `201 {machine: {id, …}, heartbeat_ms, lease_ms}` (2000 and 15000 by default). Signing in again ends the
     Link's earlier run, and its outputs come back with a new epoch.
+  - Link never holds outputs longer than the `lease_ms` it was granted: it only ever cuts it, to 10 minutes, and a
+    `lease_ms` of 0 or less is taken as the default 15000. It cuts `heartbeat_ms` instead, to at most a fifth of
+    `lease_ms`, so at least three heartbeats fit before it stops its outputs (below) and two may be lost. A
+    `lease_ms` under 1000 ms is refused, because this machine sends a heartbeat at most every 200 ms.
   - `404 openre.own_machines_off`: not switched on there. `401`/`403`: the token is refused. Both end `restream start`
     with a plain reason.
 - `POST /api/v1/own-machine/{id}/heartbeat` every `heartbeat_ms`, with no body. **The heartbeat is the lease.**
@@ -191,8 +195,12 @@ only that person's outputs. `internal/restream/openre_test.go` runs this against
   - Link runs every output with `desired: "run"` and stops any it holds that is gone, is `stop`, or has another epoch.
     An output stopped because it is `stop` is reported `stopped` once.
   - With no answered heartbeat for `lease_ms − 2 × heartbeat_ms` (at least half the lease), counted from when the
-    last answered one was sent, Link stops every output by itself. So it has stopped before OpenRestream may give
+    last answered one was *sent*, Link stops every output and its feed by itself. A timer of its own does this, even
+    while a heartbeat or a report is still waiting for its answer. So it has stopped before OpenRestream may give
     them to another machine, and a platform never gets two streams.
+  - A late answer never stretches the lease: a heartbeat answered after that time renews nothing, and the outputs
+    in an answer to a heartbeat sent before the lease ran out are not started. Outputs start again only from the
+    answer to a heartbeat sent after that.
   - `404`: this run was let go (its lease ran out, or it said stop). Link stops everything, waits for its ffmpegs,
     and signs in again with a new key.
 - `POST /api/v1/own-machine/{id}/outputs/{output}/report`

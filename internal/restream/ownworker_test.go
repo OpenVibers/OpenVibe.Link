@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -51,6 +52,12 @@ type fakeOpenRestream struct {
 	notApplied map[string]bool
 	stops      int
 	feedAuth   []string
+	// grant is {heartbeat_ms, lease_ms} for register: {200, 1500} when nil.
+	grant []int64
+	// hold, if set, is called before a request is read: it keeps the answer back as a slow network would.
+	hold func(path string) bool
+	// beats is when each heartbeat came in that was answered without being held: at or after it was sent.
+	beats []time.Time
 }
 
 func (f *fakeOpenRestream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -58,6 +65,11 @@ func (f *fakeOpenRestream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
+	arrived := time.Now()
+	f.mu.Lock()
+	hold := f.hold
+	f.mu.Unlock()
+	held := hold != nil && hold(r.URL.Path)
 	f.mu.Lock()
 	var body map[string]any
 	_ = json.NewDecoder(r.Body).Decode(&body)
@@ -66,7 +78,11 @@ func (f *fakeOpenRestream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		k, _ := body["seal_key"].(string)
 		f.sealKeys, f.gone = append(f.sealKeys, k), false
 		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(map[string]any{"machine": map[string]any{"id": "wkr_1", "state": "ready"}, "heartbeat_ms": 200, "lease_ms": 1500})
+		grant := f.grant
+		if grant == nil {
+			grant = []int64{200, 1500}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"machine": map[string]any{"id": "wkr_1", "state": "ready"}, "heartbeat_ms": grant[0], "lease_ms": grant[1]})
 	case p == "/api/v1/own-machine/wkr_1/heartbeat":
 		if f.down {
 			f.mu.Unlock()
@@ -77,6 +93,9 @@ func (f *fakeOpenRestream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": "openre.machine_not_found"})
 			break
+		}
+		if !held {
+			f.beats = append(f.beats, arrived)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"machine": map[string]any{"id": "wkr_1"}, "outputs": f.outputs(f.sealKeys[len(f.sealKeys)-1])})
 	case strings.HasPrefix(p, "/api/v1/own-machine/wkr_1/outputs/") && strings.HasSuffix(p, "/report"):
@@ -266,4 +285,251 @@ func TestTheFeedIsOnlyThisMachinesOwnRoute(t *testing.T) {
 	if wireState("retrying") != "error" || wireState("waiting") != "error" || wireState("refused") != "failed" || wireState("live") != "live" {
 		t.Fatal("the sender's states in OpenRestream's words")
 	}
+}
+
+// placeStart is one place's ffmpeg as it started: for which output, when, and the context it runs under.
+type placeStart struct {
+	out string
+	at  time.Time
+	ctx context.Context
+}
+
+// wayA is a run of way A with two live outputs, each sending to its own platform that says when its stream ended.
+type wayA struct {
+	f              *fakeOpenRestream
+	endedA, endedB <-chan struct{}
+	mu             sync.Mutex
+	starts         []placeStart
+	armed          atomic.Bool
+	holding        chan time.Time // the moment a held request came in
+	release        chan struct{}
+}
+
+// startWayA runs way A until both outputs are live. The next request whose path ends in "/"+hold, once armed, is
+// kept back until release is closed or at most holdFor has gone by.
+func startWayA(t *testing.T, hold string, holdFor time.Duration) *wayA {
+	t.Helper()
+	ff, clip := testClip(t)
+	const keyA, keyB = "fake-lease-key-a", "fake-lease-key-bb"
+	serverA, endedA := fakePlatform(t, ff, keyA)
+	serverB, endedB := fakePlatform(t, ff, keyB)
+	a := &wayA{endedA: endedA, endedB: endedB, holding: make(chan time.Time, 1), release: make(chan struct{})}
+	a.f = &fakeOpenRestream{ff: ff, clip: clip, notApplied: map[string]bool{}}
+	a.f.outputs = func(mk string) []map[string]any {
+		out := func(id string, epoch int64, server, key string) map[string]any {
+			return map[string]any{"id": id, "epoch": epoch, "session_id": "ses_1", "desired": "run",
+				"feed":        "/api/v1/own-machine/wkr_1/sessions/ses_1/feed",
+				"destination": map[string]any{"platform": "custom", "name": id, "server_url": server},
+				"sealed":      map[string]any{"stream_key": sealTo(t, mk, key, "wkr_1/"+id+"/"+itoa(int(epoch))+"/stream_key")}}
+		}
+		return []map[string]any{out("out_a", 7, serverA, keyA), out("out_b", 2, serverB, keyB)}
+	}
+	a.f.hold = func(path string) bool {
+		if strings.HasSuffix(path, "/"+hold) && a.armed.CompareAndSwap(true, false) {
+			a.holding <- time.Now()
+			select {
+			case <-a.release:
+			case <-time.After(holdFor):
+			}
+			return true
+		}
+		return false
+	}
+	srv := httptest.NewServer(a.f)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- RunOwn(ctx, OwnOptions{Base: srv.URL, Name: "Home PC", Version: "test",
+			Token: func(context.Context) (string, error) { return "node-token-test", nil },
+			Sender: Options{FFmpeg: ff, AllowPrivate: true, Backoff: quickBackoff,
+				spawned: func(ctx context.Context, args []string) {
+					line := strings.Join(args, " ")
+					for id, server := range map[string]string{"out_a": serverA, "out_b": serverB} {
+						if strings.Contains(line, "-rtmp_tcurl "+server+" ") {
+							a.mu.Lock()
+							a.starts = append(a.starts, placeStart{id, time.Now(), ctx})
+							a.mu.Unlock()
+						}
+					}
+				}}})
+	}()
+	t.Cleanup(func() {
+		a.releaseOnce()
+		cancel()
+		<-done
+		srv.Close()
+	})
+	waitFor(t, "both outputs live", 60*time.Second, func() bool {
+		return a.f.last("out_a").State == "live" && a.f.last("out_b").State == "live"
+	})
+	return a
+}
+
+func (a *wayA) releaseOnce() {
+	select {
+	case <-a.release:
+	default:
+		close(a.release)
+	}
+}
+
+// latest is the context each output's place ffmpeg runs under now, and how many place ffmpegs started after since.
+func (a *wayA) latest(since time.Time) (map[string]context.Context, []placeStart) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now, after := map[string]context.Context{}, []placeStart(nil)
+	for _, st := range a.starts {
+		now[st.out] = st.ctx
+		if st.at.After(since) {
+			after = append(after, st)
+		}
+	}
+	return now, after
+}
+
+// The lease (1500 ms here, so Link stops at 1100 ms) runs out on its own timer while a heartbeat or a report is held
+// longer than the lease: both outputs are stopped before the lease ends, counted from the last answered heartbeat,
+// and a late answer never renews it. The outputs start again only from the answer to a heartbeat sent after that
+// (docs/restream.md, "The heartbeat is the lease").
+func TestWayAStopsEveryOutputWhenTheLeaseRunsOutDuringARequest(t *testing.T) {
+	for _, hold := range []string{"heartbeat", "report"} {
+		t.Run(hold, func(t *testing.T) {
+			a := startWayA(t, hold, 4*time.Second)
+			running, _ := a.latest(time.Time{})
+			a.armed.Store(true)
+			var heldAt time.Time
+			select {
+			case heldAt = <-a.holding:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the held request never came")
+			}
+			a.f.mu.Lock()
+			last := a.f.beats[len(a.f.beats)-1] // the last answered heartbeat was sent no later than this
+			a.f.mu.Unlock()
+			leaseEnds := time.After(time.Until(last.Add(1500 * time.Millisecond)))
+			for _, id := range []string{"out_a", "out_b"} {
+				select {
+				case <-running[id].Done():
+				case <-leaseEnds:
+					t.Fatalf("%s still ran when the lease ended, 1500 ms after the last answered heartbeat (%s held)", id, hold)
+				}
+			}
+			ended(t, a.endedA, 10*time.Second, "out_a's platform still got the stream")
+			ended(t, a.endedB, 10*time.Second, "out_b's platform still got the stream")
+			a.releaseOnce() // the late answer comes now
+			released := time.Now()
+			var fresh time.Time
+			waitFor(t, "a heartbeat sent after the late answer", 10*time.Second, func() bool {
+				a.f.mu.Lock()
+				defer a.f.mu.Unlock()
+				for _, b := range a.f.beats {
+					if b.After(released) {
+						fresh = b
+						return true
+					}
+				}
+				return false
+			})
+			var again []placeStart
+			waitFor(t, "both outputs started again", 20*time.Second, func() bool {
+				_, again = a.latest(heldAt)
+				seen := map[string]bool{}
+				for _, st := range again {
+					seen[st.out] = true
+				}
+				return seen["out_a"] && seen["out_b"]
+			})
+			for _, st := range again {
+				if st.at.Before(fresh) {
+					t.Fatalf("%s started again from the late %s answer, before a fresh heartbeat was answered", st.out, hold)
+				}
+			}
+		})
+	}
+}
+
+// A grant is kept: the lease is never longer than OpenRestream granted (only cut, to 10 minutes), 0 or less is the
+// documented 15 s, and the heartbeat is cut to a fifth of the lease instead. A lease too short for that is refused.
+func TestWayAKeepsTheGrantedLeaseAndCutsTheHeartbeatToFit(t *testing.T) {
+	ms := time.Millisecond
+	for _, tc := range []struct{ heartbeat, lease, wantHeartbeat, wantLease int64 }{
+		{2000, 15000, 2000, 15000}, {300, 2500, 300, 2500}, {200, 1500, 200, 1500}, {2000, 3000, 600, 3000},
+		{5000, 1000, 200, 1000}, {2000, 0, 2000, 15000}, {2000, -1, 2000, 15000}, {0, -3000, 2000, 15000},
+		{0, 3_600_000, 2000, 600_000},
+	} {
+		heartbeat, lease, err := grant(tc.heartbeat, tc.lease)
+		if err != nil || heartbeat != time.Duration(tc.wantHeartbeat)*ms || lease != time.Duration(tc.wantLease)*ms {
+			t.Errorf("grant %d/%d: this machine beats every %s and keeps a lease of %s (%v); want %d/%d ms",
+				tc.heartbeat, tc.lease, heartbeat, lease, err, tc.wantHeartbeat, tc.wantLease)
+		}
+	}
+	if _, _, err := grant(200, 999); err == nil {
+		t.Error("a lease under 1000 ms cannot fit three heartbeats of 200 ms: refused")
+	}
+
+	for _, g := range [][]int64{{2000, 3000}, {2000, 0}} {
+		f := &fakeOpenRestream{grant: g}
+		srv := httptest.NewServer(f)
+		base, _ := url.Parse(srv.URL)
+		w := &ownWorker{opt: OwnOptions{Version: "test", HTTP: srv.Client(), Token: func(context.Context) (string, error) { return "node-token-test", nil }},
+			base: base, s: New(Options{})}
+		err := w.register(context.Background())
+		srv.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := map[int64]time.Duration{3000: 3000 * ms, 0: 15 * time.Second}[g[1]]
+		if w.lease != want || w.heartbeat > w.lease/5 || w.cut > w.lease {
+			t.Fatalf("granted %d/%d: this machine keeps lease %s, beats every %s and stops at %s", g[0], g[1], w.lease, w.heartbeat, w.cut)
+		}
+		w.hold.stop()
+	}
+}
+
+// The lease's own timer: over d after the last answered send, whatever the loop waits for; a timely renewal carries
+// it to d after the renewal's send; an answer that comes after its own d renews nothing.
+func TestTheLeaseRunsOutOnItsOwnTimer(t *testing.T) {
+	ms, d := time.Millisecond, 300*time.Millisecond
+	l := newLeaseTimer(context.Background(), d, time.Now().Add(-d-ms))
+	if l.live(l.mark()) != nil {
+		t.Fatal("past its time the lease still gave a live context")
+	}
+	l.stop()
+
+	sent := time.Now().Add(-d + 100*ms)
+	l = newLeaseTimer(context.Background(), d, sent)
+	ctx := l.live(l.mark())
+	if ctx == nil {
+		t.Fatal("inside its time the lease is held")
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Until(sent.Add(d + 200*ms))):
+		t.Fatal("the lease's own timer never cancelled the outputs' context")
+	}
+	if since := time.Since(sent); since < d-5*ms {
+		t.Fatalf("the lease ran out early, at %s", since)
+	}
+	l.stop()
+
+	sent = time.Now().Add(-d + 100*ms)
+	l = newLeaseTimer(context.Background(), d, sent)
+	ctx = l.live(l.mark())
+	m := l.mark()
+	l.renew(m)
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Until(m.at.Add(d + 200*ms))):
+		t.Fatal("a renewed lease never ran out")
+	}
+	if since := time.Since(m.at); since < d-5*ms {
+		t.Fatalf("a timely renewal still let the lease run out %s after it", since)
+	}
+
+	late := sendMark{ended: l.ends(), at: time.Now().Add(-d - ms)} // sent longer ago than the lease, answered now
+	l.renew(late)
+	if l.live(late) != nil {
+		t.Fatal("a late answer renewed the lease")
+	}
+	l.stop()
 }
