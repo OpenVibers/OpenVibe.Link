@@ -286,7 +286,9 @@ resolves only to the latest full release, so a host whose release is still a pre
 Requirements: `python3` with `venv` (`sudo apt install python3 python3-venv`), `curl` or `wget`. For the Adeept camera,
 `rpicam-apps` (preinstalled on Raspberry Pi OS). For Cozmo's voice, `espeak-ng`. `ffmpeg` is optional (better video
 from plugins that send JPEG frames). Restreaming needs it: `--restream` uses the one that is there, or prints the one
-command that installs it on this system ([restream.md](restream.md#installing-ffmpeg)).
+command that installs it on this system ([restream.md](restream.md#installing-ffmpeg)). `--restream` also turns on
+"Send my streams from this machine" (`openvibe-link restream on`): Link's service then sends your streams with no window
+open ([restream.md](restream.md#in-links-service)).
 
 ## First run (guided and measured)
 

@@ -258,3 +258,23 @@ test('restream: the places in words, the warning before start, and a test that r
     assert.equal(box.checked, false);
     assert.deepEqual(w.posts, ['/panel/api/restream/upload-test']);
 });
+
+test('restream: "Send my streams from this machine" shows the switch, says it waits for ffmpeg, and posts only on change', async () => {
+    const w = windowUnderTest();
+    w.loads[0].answer({ restream: { install: 'sudo apt install ffmpeg', quality_kbps: 6000, send: true } });
+    await settle();
+    const box = w.q('[data-lk-rs-send]');
+    assert.equal(box.checked, true);
+    assert.equal(w.q('[data-lk-rs-ffmpeg]').textContent,
+        'ffmpeg is not installed. To install it, run sudo apt install ffmpeg Sending waits for it: Link tries again every minute.');
+    assert.deepEqual(w.posts, [], 'drawing never sets the switch');
+    box.checked = false;
+    box.listeners.change[0].call(box);
+    assert.deepEqual(w.posts, ['/panel/api/restream/send']);
+
+    w.refresh();
+    w.loads[1].answer({ restream: { ffmpeg: '/usr/bin/ffmpeg', quality_kbps: 6000, send: false } });
+    await settle();
+    assert.equal(w.q('[data-lk-rs-send]').checked, false);
+    assert.equal(w.q('[data-lk-rs-ffmpeg]').textContent, 'Uses ffmpeg at /usr/bin/ffmpeg');
+});

@@ -26,7 +26,7 @@ func (n *Agent) panelRestream() *panel.Restream {
 // (restream-now.json). The warning counts the places still meant to send: not the failed, refused or stopped ones.
 func restreamPanel(dir string, ff restream.FFmpeg, now time.Time) *panel.Restream {
 	set := restream.LoadSettings(dir)
-	out := &panel.Restream{FFmpeg: ff.Path, Install: ff.Install, AllowPrivate: set.AllowPrivate, QualityKbps: restream.DefaultQualityKbps}
+	out := &panel.Restream{FFmpeg: ff.Path, Install: ff.Install, AllowPrivate: set.AllowPrivate, Send: set.Send, QualityKbps: restream.DefaultQualityKbps}
 	on := 0
 	if snap, ok := restream.ReadSnapshot(dir, now); ok {
 		out.Source, out.Keys, out.Places, out.UploadInUseKbps = snap.Source, snap.Keys, snap.Places, snap.UploadKbps
@@ -79,6 +79,20 @@ func (n *Agent) setRestreamAllowPrivate(on bool) error {
 		n.addActivity("Restream: places inside your network allowed")
 	} else {
 		n.addActivity("Restream: places inside your network refused")
+	}
+	return nil
+}
+
+// setRestreamSend is the panel's "Send my streams from this machine" switch: this Link's service sends while it is
+// on, and hands every place back when it goes off. Only this window (or `openvibe-link restream on|off`) sets it.
+func (n *Agent) setRestreamSend(on bool) error {
+	if err := changeRestream(n.opt.Paths.StateDir, func(s *restream.Settings) { s.Send = on }); err != nil {
+		return err
+	}
+	if on {
+		n.addActivity("Restream: sending from this machine turned on")
+	} else {
+		n.addActivity("Restream: sending from this machine turned off")
 	}
 	return nil
 }

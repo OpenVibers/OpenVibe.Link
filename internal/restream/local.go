@@ -18,9 +18,12 @@ const snapshotFile = "restream-now.json"
 // snapshotFresh: an older snapshot means nothing is sending any more.
 const snapshotFresh = 15 * time.Second
 
-// Settings are this machine's own. AllowPrivate is off until the person turns it on in the panel.
+// Settings are this machine's own. AllowPrivate is off until the person turns it on in the panel. Send is "Send my
+// streams from this machine": while it is on, Link's service runs the own worker (docs/restream.md). It is off until
+// the person turns it on here: the panel, `openvibe-link restream on` or install.sh --restream.
 type Settings struct {
 	AllowPrivate bool    `json:"allow_private"`
+	Send         bool    `json:"send"`
 	Upload       *Upload `json:"upload,omitempty"`
 }
 

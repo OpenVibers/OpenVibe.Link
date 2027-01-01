@@ -355,6 +355,7 @@ func (n *Agent) startPanel(ctx context.Context) {
 		// Restream: the upload test runs only on its button.
 		RestreamUploadTest:      n.restreamUploadTest,
 		SetRestreamAllowPrivate: n.setRestreamAllowPrivate,
+		SetRestreamSend:         n.setRestreamSend,
 		Log:                     n.log,
 		// A Link that is not paired for Send has no service: the window then says sync is not available.
 		SendClipboardHold:    transfer.hold,
