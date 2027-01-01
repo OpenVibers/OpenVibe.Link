@@ -180,6 +180,7 @@ class SandboxDesktop:
     """
     kind = "desktop"
     sandboxed = True
+    desk = None   # its name, set by Desks before it starts (a cloud desk's goes out through its plan's bridge)
 
     def __init__(self, sandbox_argv, apps, which, popen=subprocess.Popen, clock=time.time, python=SYSTEM_PYTHON,
                  exists=os.path.exists, native=None):
