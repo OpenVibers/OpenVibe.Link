@@ -40,3 +40,13 @@ func TestRestreamRecipeCommand(t *testing.T) {
 		t.Fatalf("show nothing: %d %q", code, errs)
 	}
 }
+
+// TestRestreamUsageNamesRecipes: `openvibe-link restream` alone prints restream's usage, and it names recipe beside
+// add and start, so a person who asks restream what it does also finds the command that only looks.
+func TestRestreamUsageNamesRecipes(t *testing.T) {
+	var out, errb bytes.Buffer
+	if code := run([]string{"restream"}, &out, &errb); code != 2 || !strings.Contains(errb.String(), "openvibe-link restream add <NAME>") ||
+		!strings.Contains(errb.String(), "openvibe-link restream recipe list|show <name>|check <file.json>") {
+		t.Fatalf("restream usage: %d %q", code, errb.String())
+	}
+}

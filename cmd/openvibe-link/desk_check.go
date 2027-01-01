@@ -191,10 +191,7 @@ func cmdDesk(args []string, stdout, stderr io.Writer) int {
 		e.Policy.Stopped = st.Stopped() || st.Computer
 	}
 	r := deskready.Check(e)
-	encoder := "openh264"
-	if cfg.Screen.Encoder == "vaapi" {
-		encoder = "vaapi"
-	}
+	encoder := deskEncoder(cfg)
 	if *asJSON {
 		if err := json.NewEncoder(stdout).Encode(deskCheckReport{Report: r, VAAPI: vaapi, Encoder: encoder}); err != nil {
 			return 1
@@ -210,6 +207,15 @@ func cmdDesk(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "Encoder:      openh264 (the default); to use the GPU, set \"screen\": {\"encoder\": \"vaapi\"} in %s and restart the Link\n", paths.ConfigFile())
 	}
 	return 0
+}
+
+// deskEncoder is the encoder `desk check` reports: vaapi when screen.encoder asks for it, else openh264. The restream
+// sender encodes on the GPU exactly when this is vaapi.
+func deskEncoder(cfg *config.Config) string {
+	if cfg.Screen.Encoder == "vaapi" {
+		return "vaapi"
+	}
+	return "openh264"
 }
 
 func printDeskVAAPI(w io.Writer, v deskVAAPIReport) {

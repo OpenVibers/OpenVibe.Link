@@ -1,0 +1,92 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/OpenVibers/OpenVibe.Link/internal/panel"
+	"github.com/OpenVibers/OpenVibe.Link/internal/restream"
+)
+
+// One upload test at a time on this machine, and one writer of restream.json.
+var (
+	restreamTesting  sync.Mutex
+	restreamSettings sync.Mutex
+)
+
+// panelRestream is the panel's "Restream" section, from this machine's own files.
+func (n *Agent) panelRestream() *panel.Restream {
+	return restreamPanel(n.opt.Paths.StateDir, restream.FindFFmpeg(), time.Now())
+}
+
+// restreamPanel reads the switch and the last upload test (restream.json) and what a running restream last wrote
+// (restream-now.json). The warning counts the places still meant to send: not the failed, refused or stopped ones.
+func restreamPanel(dir string, ff restream.FFmpeg, now time.Time) *panel.Restream {
+	set := restream.LoadSettings(dir)
+	out := &panel.Restream{FFmpeg: ff.Path, Install: ff.Install, AllowPrivate: set.AllowPrivate, QualityKbps: restream.DefaultQualityKbps}
+	on := 0
+	if snap, ok := restream.ReadSnapshot(dir, now); ok {
+		out.Source, out.Keys, out.Places, out.UploadInUseKbps = snap.Source, snap.Keys, snap.Places, snap.UploadKbps
+		if snap.QualityKbps > 0 {
+			out.QualityKbps = snap.QualityKbps
+		}
+		for _, p := range snap.Places {
+			if p.State != "failed" && p.State != "refused" && p.State != "stopped" {
+				on++
+			}
+		}
+	}
+	if u := set.Upload; u != nil {
+		out.UploadKbps, out.TestedAt = u.Kbps, u.At
+		out.Fits = restream.Fits(u.Kbps, out.QualityKbps)
+		out.Warning = restream.Warning(on, *u, out.QualityKbps)
+	}
+	return out
+}
+
+// restreamUploadTest is the panel's "Test my upload" button. Nothing else calls it.
+func (n *Agent) restreamUploadTest(ctx context.Context) (restream.Upload, error) {
+	if n.Status().Latch.Stopped() {
+		return restream.Upload{}, errors.New("Link is paused: resume it first")
+	}
+	return uploadTest(ctx, n.opt.Paths.StateDir, restream.DefaultUploadTest, nil)
+}
+
+func uploadTest(ctx context.Context, dir, url string, client *http.Client) (restream.Upload, error) {
+	if !restreamTesting.TryLock() {
+		return restream.Upload{}, errors.New("an upload test is already running")
+	}
+	defer restreamTesting.Unlock()
+	if _, sending := restream.ReadSnapshot(dir, time.Now()); sending {
+		return restream.Upload{}, errors.New("stop sending first: the test would take the upload your places use")
+	}
+	u, err := restream.MeasureUpload(ctx, client, url, restream.UploadTestFor)
+	if err != nil {
+		return restream.Upload{}, err
+	}
+	return u, changeRestream(dir, func(s *restream.Settings) { s.Upload = &u })
+}
+
+// setRestreamAllowPrivate is the panel's "Allow places inside my network" switch. Only this window sets it.
+func (n *Agent) setRestreamAllowPrivate(on bool) error {
+	if err := changeRestream(n.opt.Paths.StateDir, func(s *restream.Settings) { s.AllowPrivate = on }); err != nil {
+		return err
+	}
+	if on {
+		n.addActivity("Restream: places inside your network allowed")
+	} else {
+		n.addActivity("Restream: places inside your network refused")
+	}
+	return nil
+}
+
+func changeRestream(dir string, f func(*restream.Settings)) error {
+	restreamSettings.Lock()
+	defer restreamSettings.Unlock()
+	s := restream.LoadSettings(dir)
+	f(&s)
+	return restream.SaveSettings(dir, s)
+}

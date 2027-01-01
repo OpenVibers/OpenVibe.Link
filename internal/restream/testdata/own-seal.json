@@ -1,0 +1,42 @@
+{
+  "alg": "X25519-HKDF-SHA256-A256GCM",
+  "test_machine": {
+    "d": "uOJXr-bfEs3uhfTheKOrhJs-Fxcb20dTUVJLkjvKBE8",
+    "x": "CCLHHRIiOnnLwnyzCPNCTcIIrjBshLsbUOwXdOLsPHQ"
+  },
+  "cases": [
+    {
+      "context": "wkr_fixture/out_fixture/7/stream_key",
+      "plain": "live_fixture_key_0123456789",
+      "sealed": {
+        "alg": "X25519-HKDF-SHA256-A256GCM",
+        "epk": "HLlN8RYO-iMoSRbx7BsHebEWjPrIQga3MjUvFkTyknI",
+        "iv": "FdRcm81AZTv-0o0j",
+        "ct": "n4kSjUYeJtKd8GTk_IGxyjdb3zEcRt07A1D1",
+        "tag": "b4lsLsCZIoCdfba9rHWIPg"
+      }
+    },
+    {
+      "context": "wkr_fixture/out_fixture/8/stream_key",
+      "plain": "sk-ünïcode-key-€",
+      "sealed": {
+        "alg": "X25519-HKDF-SHA256-A256GCM",
+        "epk": "t8ANZhWbfnaSf41qqmst5PxoIKJRjavG-T-OylfWWSo",
+        "iv": "Af09vyhw2ejLMY6o",
+        "ct": "hPWbOTj__HTudAoegblxoOxPupw",
+        "tag": "k7xb1bHG8zeoiXgXNCzgVA"
+      }
+    },
+    {
+      "context": "wkr_fixture/out_other/1/srt_passphrase",
+      "plain": "a passphrase with spaces",
+      "sealed": {
+        "alg": "X25519-HKDF-SHA256-A256GCM",
+        "epk": "1MsJHK00Gk7p7TZGOyRPnEzf7gGP5EQJ3YcaNsl86Fk",
+        "iv": "MXyjGfV1eE707ozN",
+        "ct": "a8XbAxKP8yDLirh19wScfEVzX92ioCwa",
+        "tag": "elj8t20xsoXA_Lg9TfrXTw"
+      }
+    }
+  ]
+}

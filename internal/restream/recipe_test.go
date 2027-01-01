@@ -26,7 +26,7 @@ func TestParseRefusesInPlainWords(t *testing.T) {
 		{string(recipeOf(`{"name": "a", "blocks": [{"type": "record", "name": "/tmp/x"}]}`)), "a name of 1 to 40 letters"},
 		{string(recipeOf(`{"name": "a", "blocks": [{"type": "picture", "picture": "../../secret.png"}, {"type": "send", "places": ["*"]}]}`)), "in Link's recordings folder (no folders)"},
 		{string(recipeOf(`{"name": "a", "blocks": [{"type": "text", "text": "hi:x=1,movie=/etc/passwd"}, {"type": "send", "places": ["*"]}]}`)), "1 to 80 letters"},
-		{string(recipeOf(`{"name": "a", "blocks": [{"type": "record", "name": "x", "format": "srt"}]}`)), "SRT comes later"},
+		{string(recipeOf(`{"name": "a", "blocks": [{"type": "record", "name": "x", "format": "srt"}]}`)), "SRT is a way to send to a place, not a file"},
 		{string(recipeOf(`{"name": "a", "blocks": [{"type": "captions"}, {"type": "send", "places": ["*"]}]}`)), "captions made here come later"},
 		{string(recipeOf(`{"name": "a", "blocks": [{"type": "chat"}, {"type": "send", "places": ["*"]}]}`)), "the one chat on top comes later"},
 		{string(recipeOf(`{"name": "a", "blocks": [{"type": "send", "places": ["rtmp://evil.example/live"]}]}`)), "places by their names"},

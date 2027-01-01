@@ -228,7 +228,7 @@ func checkBlock(b Block) error {
 		}
 	case "record":
 		if b.Format == "srt" {
-			return errors.New("SRT comes later: it needs a way of its own for its passphrase")
+			return errors.New("SRT is a way to send to a place, not a file: send to an SRT place instead")
 		}
 		if !fileRe.MatchString(b.Name) || b.Format != "" && !inSet(b.Format, "mkv", "mp4", "ts", "flv", "hls") {
 			return bad("a name of 1 to 40 letters, digits or dashes and format mkv, mp4, ts, flv or hls")

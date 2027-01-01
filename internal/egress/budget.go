@@ -30,7 +30,24 @@ var (
 	ErrMonthUsed = errors.New("the month's limit is used")
 )
 
+// budgets holds the one Budget of each usage file in this process. Two Budgets on one file would each save their own
+// count over the other's, so browsing and restreaming would undercount what the machine sent.
+var budgets = struct {
+	sync.Mutex
+	m map[string]*Budget
+}{m: map[string]*Budget{}}
+
+// NewBudget gives the Budget of the usage file at path: the same one to every caller in this process.
 func NewBudget(path string) (*Budget, error) {
+	key, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	budgets.Lock()
+	defer budgets.Unlock()
+	if b := budgets.m[key]; b != nil {
+		return b, nil
+	}
 	b := &Budget{path: path, Now: time.Now}
 	raw, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
@@ -41,6 +58,7 @@ func NewBudget(path string) (*Budget, error) {
 			return nil, errors.New("browsing usage could not be read")
 		}
 	}
+	budgets.m[key] = b
 	return b, nil
 }
 func (b *Budget) Reserve(n, cap int64) error {
@@ -82,7 +100,8 @@ func (b *Budget) roll() {
 		b.Month, b.Used = month, 0
 	}
 	if day := now.Format("2006-01-02"); day > b.Day {
-		b.Day, b.DayUsed = day, 0
+		// A file without a day comes from the previous release: all this month used may have been today.
+		b.Day, b.DayUsed = day, map[bool]int64{true: b.Used, false: 0}[b.Day == ""]
 	}
 }
 

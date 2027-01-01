@@ -91,9 +91,9 @@ func why(here, web Limits, rank, inKbps int, day, month int64, counted bool) str
 }
 
 // whyLocked is why for place i now. Places that failed or were refused send nothing and take no room.
-func (s *Sender) whyLocked(i int, day, month int64) string {
+func (s *Sender) whyLocked(at slot, day, month int64) string {
 	rank := 0
-	for _, st := range s.states[:i] {
+	for _, st := range at.r.states[:at.i] {
 		if st.State != "failed" && st.State != "refused" {
 			rank++
 		}
@@ -109,12 +109,12 @@ func (s *Sender) usage() (day, month int64) {
 }
 
 // waitTurn holds place i while a limit says so. A place that waited starts again one at a time, one a tick.
-func (s *Sender) waitTurn(ctx context.Context, i int) bool {
+func (s *Sender) waitTurn(ctx context.Context, at slot) bool {
 	waited := false
 	for {
 		day, month := s.usage()
 		s.mu.Lock()
-		w := s.whyLocked(i, day, month)
+		w := s.whyLocked(at, day, month)
 		if w == "" && (!waited || time.Since(s.woke) >= s.opt.tick) {
 			if waited {
 				s.woke = time.Now()
@@ -123,7 +123,8 @@ func (s *Sender) waitTurn(ctx context.Context, i int) bool {
 			return true
 		}
 		if w != "" {
-			s.states[i].State, s.states[i].Waits, s.states[i].NextTry, waited = "waiting", w, time.Time{}, true
+			st := &at.r.states[at.i]
+			st.State, st.Waits, st.NextTry, waited = "waiting", w, time.Time{}, true
 		}
 		s.mu.Unlock()
 		if !sleep(ctx, s.opt.tick) {
@@ -133,7 +134,7 @@ func (s *Sender) waitTurn(ctx context.Context, i int) bool {
 }
 
 // watch measures once a tick and stops a running place that no longer fits, so a lower limit holds within 2 s.
-func (s *Sender) watch(ctx context.Context) {
+func (s *Sender) watch(ctx context.Context, r *run) {
 	last := time.Now()
 	for sleep(ctx, s.opt.tick) {
 		now := time.Now()
@@ -142,10 +143,10 @@ func (s *Sender) watch(ctx context.Context) {
 		if k := s.in.tick(now.Sub(last)); k > 0 {
 			s.inKbps = k // a source that stalls keeps its last rate: its places are not all stopped for it
 		}
-		for i := range s.states {
-			s.states[i].OutKbps = s.out[i].tick(now.Sub(last))
-			if s.running[i] != nil && s.whyLocked(i, day, month) != "" {
-				s.running[i]()
+		for i := range r.states {
+			r.states[i].OutKbps = r.out[i].tick(now.Sub(last))
+			if r.running[i] != nil && s.whyLocked(slot{r, i}, day, month) != "" {
+				r.running[i]()
 			}
 		}
 		s.mu.Unlock()
@@ -186,8 +187,14 @@ func (c counted) Read(p []byte) (int, error) {
 type metered struct {
 	w      io.Writer
 	s      *Sender
-	i      int
+	out    *meter // place i's, taken under the sender's lock: the own worker appends places while others send
 	credit int64
+}
+
+func (s *Sender) metered(w io.Writer, at slot) *metered {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return &metered{w: w, s: s, out: at.r.out[at.i]}
 }
 
 func (m *metered) Write(p []byte) (int, error) {
@@ -203,7 +210,8 @@ func (m *metered) Write(p []byte) (int, error) {
 	}
 	n, err := m.w.Write(p)
 	m.credit -= int64(n)
-	m.s.out[m.i].n.Add(int64(n))
+	m.out.n.Add(int64(n))
+	m.s.sent.Add(int64(n))
 	return n, err
 }
 
@@ -232,7 +240,7 @@ func (s *Sender) Flow() Flow {
 	day, month := s.usage()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	f := Flow{InKbps: s.inKbps, Limits: Stricter(s.here, s.web), DayBytes: day, MonthBytes: month, Places: append([]State(nil), s.states...)}
+	f := Flow{InKbps: s.inKbps, Limits: Stricter(s.here, s.web), DayBytes: day, MonthBytes: month, Places: append([]State(nil), s.r.states...)}
 	for _, st := range f.Places {
 		f.OutKbps += st.OutKbps
 	}

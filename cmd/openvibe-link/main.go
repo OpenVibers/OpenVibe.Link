@@ -118,6 +118,9 @@ Usage:
   openvibe-link stream --probe --whip-url URL [--seconds N] [--size WxH] [--json]
                     publish a QR of the millisecond clock for the headless latency viewer (the ticket comes from
                     OPENVIBE_STREAM_TICKET, never argv)
+  openvibe-link restream add|list|on|off|start|status
+                    send your stream from this machine to your places (OpenVibe's Restream tab, "My machine"); add
+                    keeps a place whose key stays only here, read from stdin (openvibe-link restream)
   openvibe-link restream recipe list|show <name>|check <file.json> [--places …] [--json]
                     what this machine would do with your stream: the blocks of a recipe and what each costs here
   openvibe-link share --key ovc_… --port N           put this machine's port N on the web (OpenVibe Connect),
@@ -219,6 +222,9 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 	}
 	if cmd == "restream" && len(rest) > 0 && rest[0] == "recipe" { // read-only: the recipes and what they cost here
 		return cmdRestreamRecipe(rest[1:], stdout, stderr)
+	}
+	if cmd == "restream" { // its own flags: add reads the key from stdin
+		return cmdRestream(rest, stdin, stdout, stderr)
 	}
 	if cmd == "stream" { // its own flags: --probe and the latency probe's
 		return cmdStream(rest, stdin, stdout, stderr)
