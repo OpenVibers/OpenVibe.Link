@@ -32,7 +32,7 @@ fragment: `/panel/#t=<token>`. The page sends that token as `X-Link-Panel` on ev
 | `POST /panel/api/files/:id/complete` | — | Removes the accepted item after download starts. |
 | `POST /panel/api/first-run` | `{ "uses": ["codes", "browser"], "skip": false }` | The first-run answer. Uses are `codes`, `browser`, `models`, `earn` and `vibe`. The daemon turns on what each says (`earn` stays off until it is confirmed on Exchange) and stops asking; `skip: true` only stops asking. |
 | `POST /panel/api/clipboard` | `{ "on": true }` | The per-machine clipboard-sharing switch, off by default; text only. The daemon seals each new clipboard change for the person's other machines while the window is closed. |
-| `POST /panel/api/restream/upload-test` | — | The person's upload test, only on the button: random bytes to OpenVibe for about 8 s, then `{ "kbps", "at" }`, kept for "about N places". Refused (`409`) while Link is paused, while a restream sends, or while a test runs. |
+| `POST /panel/api/restream/upload-test` | — | The person's upload test, only on the button: random bytes to OpenVibe for about 8 s, then `{ "kbps", "at" }`, kept for "about N places". Refused (`409`) while Link is paused, while a restream sends to a place, or while a test runs (`openvibe-link restream test` is the same test from the terminal). |
 | `POST /panel/api/restream/send` | `{ "on": true }` | "Send my streams from this machine": Link's service runs the own worker while it is on (docs/restream.md), and hands every place back before it stops. Off by default; only this window or `openvibe-link restream on\|off` on this machine sets it. |
 | `POST /panel/api/restream/allow-private` | `{ "on": true }` | "Allow places inside my network" for restream places (private, loopback, link-local). Off by default; only this window sets it, and the window asks first. |
 | `POST /panel/api/send/auto-accept` | `{ "on": true }` | Save incoming items from the person's own machines without asking, per machine. Off by default; the daemon saves files to Downloads and clipboard text to the clipboard while the window is closed. |
@@ -83,8 +83,9 @@ Every key is optional. A section with nothing in it is left out; the window neve
   `attempts`, `last_error`, `next_try`) and
   `upload_in_use_kbps` are there only while a restream sends. `upload_kbps`, `tested_at` and `fits` ("about N places
   at `quality_kbps`") come only from the person's own test; `warning` is set when more places are on than fit.
-  `send` is the "Send my streams from this machine" switch; while it is on without ffmpeg, the ffmpeg line says
-  sending waits for it.
+  `send` is the "Send my streams from this machine" switch. `now` is set while it is on and nothing sends: what Link's
+  service waits for and the one thing to do, in the words `openvibe-link restream status` uses. The line under the
+  switch shows it (or "On. It is starting."), or "Off. Turn it on with the switch above.", and hides while sending.
 - `machine.needs_you` counts what waits for the person: it puts a dot on the ring.
 - `first_run: true` shows the "What's this computer for?" question at the top, until it is answered or skipped.
 - The ring shows:

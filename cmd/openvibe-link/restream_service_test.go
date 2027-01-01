@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/config"
 	"github.com/OpenVibers/OpenVibe.Link/internal/restream"
+	"github.com/OpenVibers/OpenVibe.Link/internal/service"
 )
 
 // shortRestreamTimes makes the service's waits short for a test (the loop itself is unchanged).
@@ -283,5 +285,143 @@ func TestAStartAsTheServiceTakesTheLockSaysTheServiceSends(t *testing.T) {
 	defer held()
 	if err := <-answer; !errors.Is(err, errRestreamService) {
 		t.Fatalf("a start by hand beside the service: %v, want %v", err, errRestreamService)
+	}
+}
+
+// `restream status` while the switch is on and the service does not send said "not running, start it" (tried on a
+// fresh Ubuntu 24.04): it now says on, what the service waits for and the one thing to do, and off once it is off.
+func TestRestreamStatusSaysWhatTheServiceWaitsFor(t *testing.T) {
+	shortRestreamTimes(t)
+	home := t.TempDir()
+	dir := config.DefaultPaths(home).StateDir
+	status := func() string {
+		t.Helper()
+		var out bytes.Buffer
+		if code := cmdRestream([]string{"status", "--home", home}, strings.NewReader(""), &out, io.Discard); code != 0 {
+			t.Fatalf("status: %d %q", code, out.String())
+		}
+		return strings.TrimSpace(out.String())
+	}
+	if got := status(); got != "Off. Turn it on with: openvibe-link restream on" {
+		t.Fatalf("off: %q", got)
+	}
+	setSend(t, dir, true)
+	if got := status(); got != "On. It is starting." {
+		t.Fatalf("on, before the service said anything: %q", got)
+	}
+	var why atomic.Value
+	why.Store(errNoFFmpeg)
+	var stopped atomic.Bool
+	run := func(ctx context.Context) error { return why.Load().(error) }
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		restreamService(ctx, dir, slog.New(slog.DiscardHandler), restreamStop{held: stopped.Load}, run)
+	}()
+	defer func() { cancel(); <-done }()
+	says := func(want string) {
+		t.Helper()
+		for end := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			got := status()
+			if got == want {
+				return
+			}
+			if time.Now().After(end) {
+				t.Fatalf("status says %q, want %q", got, want)
+			}
+		}
+	}
+	ff := "get it from https://ffmpeg.org/download.html"
+	if c := restream.FindFFmpeg().Install; c != "" {
+		ff = c
+	}
+	says("On. It waits for ffmpeg: " + ff + ". Link tries again every minute.")
+	why.Store(errNotAdded)
+	says("On. It waits for this machine to be added to OpenVibe: add it on openvibe.bot/machines. Link tries again every minute.")
+	why.Store(errRestreamRunning)
+	says("On. It waits: `openvibe-link restream start` runs by hand here. Link's service sends once that ends.")
+	var out bytes.Buffer
+	if code := cmdRestream([]string{"status", "--json", "--home", home}, strings.NewReader(""), &out, io.Discard); code != 0 ||
+		!strings.Contains(out.String(), `"on":true`) || !strings.Contains(out.String(), `"waits":"by-hand"`) || !strings.Contains(out.String(), `"running":false`) {
+		t.Fatalf("status --json: %d %s", code, out.String())
+	}
+	stopped.Store(true)
+	says("On. It waits: everything is stopped on this machine. It sends again after: openvibe-link resume")
+	setSend(t, dir, false)
+	says("Off. Turn it on with: openvibe-link restream on")
+	for end := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if _, ok := restream.ReadWait(dir); !ok {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("off, the service still says it waits")
+		}
+	}
+}
+
+// Without sudo the service's state folder (0700, its own account) cannot be read: status said "Off. Turn it on" to a
+// person whose switch was on (and --json "on":false). It now says it could not read the switch, and how to.
+func TestRestreamStatusThatCannotReadTheSwitchDoesNotSayOff(t *testing.T) {
+	home := t.TempDir()
+	dir := config.HomePaths(home).StateDir
+	setSend(t, dir, true)
+	if os.Geteuid() == 0 { // root reads any folder: a switch file that cannot be opened stands in for it
+		name := filepath.Join(dir, "restream.json")
+		if err := os.Remove(name); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(name, name); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		if err := os.Chmod(dir, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	}
+	for _, args := range [][]string{{"status", "--home", home}, {"status", "--json", "--home", home}} {
+		var out, errb bytes.Buffer
+		code := cmdRestream(args, strings.NewReader(""), &out, &errb)
+		if code != 1 || out.Len() != 0 || !strings.Contains(errb.String(), "could not read the switch") || !strings.Contains(errb.String(), "run with sudo") {
+			t.Fatalf("%v: %d out %q err %q", args, code, out.String(), errb.String())
+		}
+	}
+}
+
+// A service that was killed, or stopped while systemd waited to start it again, leaves its last wait behind:
+// status said "It waits for ffmpeg … Link tries again every minute" with nothing trying. The service not running
+// comes first.
+func TestRestreamStatusSaysTheServiceIsNotRunningOverTheWaitItLeft(t *testing.T) {
+	dir := t.TempDir()
+	paths := config.HomePaths(dir)
+	setSend(t, dir, true)
+	if err := restream.WriteWait(dir, restream.Wait{For: restream.WaitFFmpeg, Do: "sudo apt install ffmpeg", At: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	old := serviceStatus
+	state := "stopped"
+	serviceStatus = func(service.Options) string { return state }
+	t.Cleanup(func() { serviceStatus = old })
+	status := func(asJSON bool) string {
+		t.Helper()
+		var out bytes.Buffer
+		if err := restreamStatus(paths, asJSON, true, &out); err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(out.String())
+	}
+	if got := status(false); got != "On. It waits for Link's service, which is not running here: sudo openvibe-link install" {
+		t.Fatalf("service stopped, a wait left behind: %q", got)
+	}
+	if got := status(true); !strings.Contains(got, `"waits":"service"`) || !strings.Contains(got, `"do":"sudo openvibe-link install"`) {
+		t.Fatalf("service stopped, --json: %s", got)
+	}
+	state = "running"
+	if got := status(false); got != "On. It waits for ffmpeg: sudo apt install ffmpeg. Link tries again every minute." {
+		t.Fatalf("service running: %q", got)
+	}
+	if got := status(true); !strings.Contains(got, `"waits":"ffmpeg"`) {
+		t.Fatalf("service running, --json: %s", got)
 	}
 }

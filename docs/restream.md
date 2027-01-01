@@ -139,18 +139,21 @@ It would still never learn the key. Someone who can do that on your machine can 
 
 ## Measuring, and the panel
 
-**The upload test** (`restream.MeasureUpload`) runs only when the person presses **Test my upload** in Link's panel;
-nothing in Link starts it by itself. It sends random bytes to `POST https://openre.stream/api/v1/own-workers/upload-test`
+**The upload test** (`restream.MeasureUpload`) runs only when the person presses **Test my upload** in Link's panel,
+or types `openvibe-link restream test` (`restream on` says in one line that it exists); nothing in Link starts it by
+itself. It sends random bytes to `POST https://openre.stream/api/v1/own-workers/upload-test`
 for 8 s (never more than 64 MB), with no credential, and counts them against the time until the answer. Bytes
-still in a buffer when the 8 s end count only once they arrived. The panel refuses it while Link is paused, while a
-restream sends (it would take the places' upload), or while another test runs; a pause during the test ends it at
-once and keeps nothing. OpenRestream answers that route with `204` once it has read the body, and keeps nothing. An
-answer that comes before the test has sent its bytes (a proxy, a sign-in page) measured nothing and is not kept.
+still in a buffer when the 8 s end count only once they arrived. Both refuse it while Link is paused and while a
+restream sends to a place (it would take the places' upload); the service on with no place to send to leaves the
+upload free. The panel also refuses a second test while one runs, and a pause during the panel's test ends it at once
+and keeps nothing. OpenRestream answers that route with `204` once it has read the body, and keeps nothing. An answer
+that comes before the test has sent its bytes (a proxy, a sign-in page) measured nothing and is not kept.
 
 **About N places** (`restream.Fits`) keeps a fifth of the upload free for everything else, at "your quality": what
 one live place carries now, or 6 Mbit/s (1080p at 30 frames) before a stream says its own. `restream.Warning` is
 the warning to show **before** starting on more places than that ("5 places are on, and your upload carries about 2
-at 6 Mbit/s. Turn some off before you start, or the last ones will stutter."). It says nothing without a test.
+at 6 Mbit/s. Turn some off before you start, or the last ones will stutter."). It says nothing without a test. While the service sends, each heartbeat says the last test's "about N places" to
+OpenRestream as `fits` (below), so OpenVibe's Restream tab can show it.
 
 **Link's panel** has a "Restream" section: the ffmpeg it uses (or the one command that installs it), the source,
 each place in its state with its last error (or, while it waits for a limit, why), the upload in use, where the keys
@@ -175,8 +178,10 @@ asks before it turns on, and only the panel on this machine sets it.
 
 ## Installing ffmpeg
 
-Link uses the `ffmpeg` on `PATH` and installs nothing. Without one, the panel (`restream.FindFFmpeg`) and
-`install.sh --restream` say the one command for this system: `sudo apt install ffmpeg` (Debian, Ubuntu, Raspberry
+Link uses the `ffmpeg` on `PATH`. `install.sh --restream` installs it when it is missing, with the first of apt,
+dnf (`ffmpeg-free`), pacman, zypper, apk and brew that it finds, and says so in one line. When that fails it goes on
+without it, and `--no-ffmpeg` leaves it out; Link's service then waits for ffmpeg and tries again every minute. Without
+one, the panel (`restream.FindFFmpeg`), `restream status` and the installer say the one command for this system: `sudo apt install ffmpeg` (Debian, Ubuntu, Raspberry
 Pi OS), `sudo dnf install ffmpeg-free` (Fedora), `sudo pacman -S ffmpeg` (Arch), `sudo apk add ffmpeg` (Alpine),
 `sudo zypper install ffmpeg` (openSUSE), `brew install ffmpeg` (macOS), `winget install --id Gyan.FFmpeg -e`
 (Windows), `sudo pkg install ffmpeg` (FreeBSD). Anywhere else (RHEL and its kin need EPEL and RPM Fusion first) it
@@ -209,7 +214,9 @@ only that person's outputs. `internal/restream/openre_test.go` runs this against
   - `404 openre.own_machines_off`: not switched on there. `401`/`403`: the token is refused. Both end `restream start`
     with a plain reason. A `5xx` or `429` when signing in again during a run is tried again at the next heartbeat, as
     when OpenRestream cannot be reached.
-- `POST /api/v1/own-machine/{id}/heartbeat` every `heartbeat_ms`, with no body. **The heartbeat is the lease.**
+- `POST /api/v1/own-machine/{id}/heartbeat` every `heartbeat_ms`, with `{fits}` once the person has run an upload test
+  (how many places it carries, `restream.Fits` at 6 Mbit/s, 0 to 1000; OpenRestream keeps the last one), else with
+  no body. **The heartbeat is the lease.**
   - Answers `{machine, outputs: [{id, epoch, session_id, state, desired: "run"|"stop", destination: {id, platform,
     name, server_url, srt_latency_ms, quality_preset, custom_…}, sealed: {stream_key, srt_passphrase}}]}`.
   - Link runs every output with `desired: "run"` and stops any it holds that is gone, is `stop`, or has another epoch.
@@ -226,7 +233,10 @@ only that person's outputs. `internal/restream/openre_test.go` runs this against
     and signs in again with a new key.
 - `POST /api/v1/own-machine/{id}/outputs/{output}/report`
   - Sends `{epoch, state, last_error, progress: {frames, fps, kbps}}` when an output's state or error changes, and a
-    live one's progress every 5 s. `state` is OpenRestream's: `starting`, `live`, `error` (retrying, or waiting for a
+    live one's progress every 5 s. `frames` and `fps` are left out while ffmpeg counts none: ffmpeg 6 with `-c copy`
+    prints no `frame=` or `fps=` (or 0 for both) while the picture runs, so a place that sends never shows "0 fps".
+    A place is live once a `-progress` block has both its `out_time_us` and its bytes (`total_size`) past 0, never
+    by its frames (`testdata/ffmpeg6-copy-progress.txt` is ffmpeg 6.1's own output). `state` is OpenRestream's: `starting`, `live`, `error` (retrying, or waiting for a
     limit), `failed` (also a refused place) or `stopped`.
   - An answer without `applied` (or a heartbeat answer without `outputs`) is not OpenRestream's: it counts as no
     answer, and the report is sent again. `{applied: false}`: that epoch is not this machine's any more. Link stops that output at once and never starts
@@ -282,6 +292,16 @@ set only on this machine: the panel's Restream section, `openvibe-link restream 
 - **Waiting:** without ffmpeg, the switch waits. The panel and `restream on` say the one command that installs it, the
   log says it once, and Link tries again every minute. A machine not yet added to OpenVibe, or a `restream start`
   by hand, waits the same way.
+- **What it waits for:** the service writes it to `restream-waits.json` in the state folder each time it changes (no
+  key, no token, no address), and removes it when the switch goes off or the service ends. `restream status` and the
+  panel read it while nothing sends: "On. It waits for ffmpeg: sudo apt install ffmpeg. Link tries again every
+  minute.", "On. It waits for this machine to be added to OpenVibe: …", "On. It waits: everything is stopped on this
+  machine. It sends again after: openvibe-link resume", "On. It waits: `openvibe-link restream start` runs by hand
+  here. …", or "On. The last try ended (…). Link starts it again in 20s.". Off, they say "Off. Turn it on with:
+  openvibe-link restream on" (the panel: "with the switch above"). `restream status --json` adds `on`, and while it
+  waits `waits` (`ffmpeg`, `pairing`, `stop`, `by-hand`, `restart`, `starting`, or `service` when Link's service is
+  not running here, whatever wait it left behind) and `do`. A switch it cannot read (the state folder is the
+  service's own: run it with sudo) is an error, never "Off".
 - **One lock for both:** `restream-start.lock` in the state folder of the home this Link uses. It says who holds it
   (written under `restream-start-who.lock` before anyone can find it taken), so `restream start` says "Link's
   service already sends your streams from this machine" and ends while the service sends.
@@ -294,7 +314,7 @@ openvibe-link restream list          # never the key
 openvibe-link restream off "Home Kick"
 openvibe-link restream on            # Link's service sends from now on, and after every restart (off: hands it all back)
 openvibe-link restream start         # by hand, for a try, until Ctrl-C; --threads N, --server for another coordinator
-openvibe-link restream status        # each output's state, attempts, last error and bitrate
+openvibe-link restream status        # on or off and what it waits for; sending: each output's state, attempts, last error and bitrate
 ```
 
 `add` reads the key from stdin, never from the command line: there is no `--key`. The places live in

@@ -20,6 +20,7 @@ trap 'rm -rf "$T"' EXIT
 {
 	printf '%s\n' 'set -eu' 'SUDO=""' \
 		"say() { printf '%s\\n' \"openvibe-link: \$*\"; }" \
+		"tell() { printf '%s\\n' \"openvibe-link: \$*\"; }" \
 		"die() { printf '%s\\n' \"openvibe-link: error: \$*\" >&2; exit 1; }"
 	# install.sh makes its temp folder before the download steps (the release updater runs from it first): take
 	# those two lines too.
