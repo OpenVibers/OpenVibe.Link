@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -98,16 +99,19 @@ type ownWorker struct {
 	mu                    sync.Mutex
 	outs                  map[string]*held
 	sessions              map[string]*session
-	stale                 map[string]int64 // output → an epoch OpenRestream did not apply: never started again
-	problems              map[string]OutputState
+	stale                 map[string]int64       // output → an epoch OpenRestream did not apply: never started again
+	problems              map[string]OutputState // under mu: the panel's snapshot reads it while a request waits
 	sent                  map[string]mark
 	hold                  *leaseTimer // cut after the last answered heartbeat was sent, on a timer of its own
 	cleared               int64       // the lease's ends this loop has already stopped everything for
+	signedIn              atomic.Bool // w.id is set
+	shown                 sync.Mutex  // one Status at a time
 }
 
 var (
 	errSignInAgain = errors.New("OpenRestream let this machine go; it signs in again")
 	errUnreachable = errors.New("could not reach OpenRestream")
+	errTryLater    = errors.New("OpenRestream could not take this machine just now") // a 5xx or 429: tried again
 )
 
 // RunOwn is way A: this machine signs in as one of its person's own machines, runs the outputs OpenRestream gives it
@@ -127,7 +131,21 @@ func RunOwn(ctx context.Context, opt OwnOptions) error {
 	if err := w.register(ctx); err != nil {
 		return err
 	}
+	// The panel's snapshot is written every showEvery on its own, not between OpenRestream's requests: one that waits
+	// for its answer (up to 15 s each) never leaves places live and the panel saying nothing is sent.
+	showCtx, endShow := context.WithCancel(ctx)
+	shown := make(chan struct{})
+	go func() {
+		defer close(shown)
+		t := time.NewTicker(showEvery)
+		defer t.Stop()
+		for sleepOrTick(showCtx, t.C) {
+			w.show()
+		}
+	}()
 	defer func() {
+		endShow()
+		<-shown // nothing is written after RunOwn returns (restream start then clears the snapshot)
 		w.hold.stop()
 		w.stopAll()
 		w.s.procs.Wait() // no ffmpeg of this run is left: only then are the outputs given back
@@ -140,8 +158,6 @@ func RunOwn(ctx context.Context, opt OwnOptions) error {
 	every := w.heartbeat
 	tick := time.NewTicker(every)
 	defer tick.Stop()
-	show := time.NewTicker(showEvery) // the panel takes a snapshot older than 15 s for a restream that ended
-	defer show.Stop()
 	for {
 		var err error
 		if w.id == "" {
@@ -150,9 +166,10 @@ func RunOwn(ctx context.Context, opt OwnOptions) error {
 			w.stopAll()
 			w.s.procs.Wait() // the old epochs have stopped before a new run may be given them
 			w.id = ""
+			w.signedIn.Store(false)
 			err = w.register(ctx)
 		}
-		if errors.Is(err, errUnreachable) {
+		if errors.Is(err, errUnreachable) || errors.Is(err, errTryLater) {
 			err = nil // signed in again at the next heartbeat
 		}
 		if err != nil && ctx.Err() == nil {
@@ -168,17 +185,45 @@ func RunOwn(ctx context.Context, opt OwnOptions) error {
 				return nil
 			case <-tick.C:
 				waiting = false
-			case <-show.C:
-				if opt.Status != nil && w.id != "" {
-					opt.Status(w.states(), w.s)
-				}
 			}
 		}
 	}
 }
 
-// showEvery is how often the panel's snapshot is written whatever OpenRestream's heartbeat is (up to a minute).
+// showEvery is how often the panel's snapshot is written whatever OpenRestream's heartbeat is (up to a minute) and
+// however long its answers take: the panel takes a snapshot older than 15 s for a restream that ended.
 var showEvery = 5 * time.Second
+
+func sleepOrTick(ctx context.Context, c <-chan time.Time) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-c:
+		return true
+	}
+}
+
+// show gives Status what this machine holds now, one call at a time.
+func (w *ownWorker) show() {
+	if w.opt.Status == nil || !w.signedIn.Load() {
+		return
+	}
+	w.shown.Lock()
+	defer w.shown.Unlock()
+	w.opt.Status(w.states(), w.s)
+}
+
+func (w *ownWorker) setProblem(id string, st OutputState) {
+	w.mu.Lock()
+	w.problems[id] = st
+	w.mu.Unlock()
+}
+
+func (w *ownWorker) dropProblem(id string) {
+	w.mu.Lock()
+	delete(w.problems, id)
+	w.mu.Unlock()
+}
 
 func loopback(host string) bool {
 	ip := net.ParseIP(host)
@@ -208,6 +253,8 @@ func (w *ownWorker) register(ctx context.Context) error {
 		return errors.New("restreaming from your own machine is not switched on at OpenRestream yet")
 	case code == http.StatusUnauthorized || code == http.StatusForbidden:
 		return fmt.Errorf("OpenRestream did not take this machine's sign-in (HTTP %d): add it again on openvibe.bot/machines", code)
+	case code >= 500 || code == http.StatusTooManyRequests:
+		return fmt.Errorf("%w (HTTP %d)", errTryLater, code)
 	case code != http.StatusCreated && code != http.StatusOK:
 		return fmt.Errorf("OpenRestream did not take this machine (HTTP %d)", code)
 	case out.Machine.ID == "" || strings.ContainsAny(out.Machine.ID, "/?#% ") || len(out.Machine.ID) > 100:
@@ -218,6 +265,7 @@ func (w *ownWorker) register(ctx context.Context) error {
 		return err
 	}
 	w.id, w.run, w.heartbeat, w.lease = out.Machine.ID, run, heartbeat, lease
+	w.signedIn.Store(true)
 	w.cut = max(w.lease-2*w.heartbeat, w.lease/2) // stopped before OpenRestream may give the outputs to another machine
 	if w.hold != nil {
 		w.hold.stop()
@@ -259,18 +307,19 @@ func (w *ownWorker) beat(ctx context.Context) error {
 	w.catchUp()
 	sent := w.hold.mark()
 	var hb struct {
-		Outputs []heartOut `json:"outputs"`
+		Outputs *[]heartOut `json:"outputs"`
 	}
 	code, _, err := w.call(ctx, http.MethodPost, "/api/v1/own-machine/"+w.id+"/heartbeat", nil, &hb)
 	switch {
 	case err != nil:
+	case code == http.StatusOK && hb.Outputs == nil: // not OpenRestream's answer (it always lists them): no answer
 	case code == http.StatusOK:
 		// A late answer renews nothing, and the outputs it names start only under a lease that held from its send
 		// until now: an answer to a heartbeat sent before the lease ran out is thrown away.
 		w.hold.renew(sent)
 		w.catchUp()
 		if lctx := w.hold.live(sent); lctx != nil {
-			w.reconcile(lctx, hb.Outputs)
+			w.reconcile(lctx, *hb.Outputs)
 		}
 	case code == http.StatusNotFound:
 		return errSignInAgain
@@ -282,9 +331,7 @@ func (w *ownWorker) beat(ctx context.Context) error {
 		return err
 	}
 	w.catchUp()
-	if w.opt.Status != nil {
-		w.opt.Status(w.states(), w.s)
-	}
+	w.show()
 	return nil
 }
 
@@ -418,12 +465,12 @@ func (w *ownWorker) reconcile(ctx context.Context, outs []heartOut) {
 			delete(w.stale, id)
 		}
 	}
+	w.mu.Lock()
 	for id, p := range w.problems {
 		if o, ok := want[id]; !ok || o.Epoch != p.Epoch {
 			delete(w.problems, id)
 		}
 	}
-	w.mu.Lock()
 	var drop []*held
 	ids := []string{}
 	for id, h := range w.outs {
@@ -435,7 +482,7 @@ func (w *ownWorker) reconcile(ctx context.Context, outs []heartOut) {
 	for i, id := range ids {
 		w.stop(id)
 		if o, ok := listed[id]; ok && o.Epoch == drop[i].epoch && o.Desired != "run" { // stopped as asked: said once
-			w.problems[id] = OutputState{OutputID: id, Epoch: o.Epoch, Name: drop[i].name, State: "stopped"}
+			w.setProblem(id, OutputState{OutputID: id, Epoch: o.Epoch, Name: drop[i].name, State: "stopped"})
 		}
 	}
 	for id, o := range want {
@@ -451,15 +498,15 @@ func (w *ownWorker) reconcile(ctx context.Context, outs []heartOut) {
 		}
 		src, err := w.feedOf(o)
 		if err != nil {
-			w.problems[id] = OutputState{OutputID: id, Epoch: o.Epoch, Name: name, State: "retrying", LastError: err.Error()}
+			w.setProblem(id, OutputState{OutputID: id, Epoch: o.Epoch, Name: name, State: "retrying", LastError: err.Error()})
 			continue
 		}
 		p, err := w.place(o, name)
 		if err != nil {
-			w.problems[id] = OutputState{OutputID: id, Epoch: o.Epoch, Name: name, State: "failed", LastError: err.Error()}
+			w.setProblem(id, OutputState{OutputID: id, Epoch: o.Epoch, Name: name, State: "failed", LastError: err.Error()})
 			continue
 		}
-		delete(w.problems, id)
+		w.dropProblem(id)
 		w.start(ctx, o, p, src)
 	}
 }
@@ -579,7 +626,9 @@ func (w *ownWorker) stopAll() {
 	for _, id := range ids {
 		w.stop(id)
 	}
+	w.mu.Lock()
 	clear(w.problems)
+	w.mu.Unlock()
 }
 
 // wireState is the sender's state in OpenRestream's words: starting, live, error (still tried), failed or stopped.
@@ -609,17 +658,18 @@ func (w *ownWorker) reportAll(ctx context.Context) error {
 			body["progress"] = map[string]any{"frames": st.Frame, "fps": st.FPS, "kbps": st.Kbps}
 		}
 		var out struct {
-			Applied bool `json:"applied"`
+			Applied *bool `json:"applied"`
 		}
 		code, _, err := w.call(ctx, http.MethodPost, "/api/v1/own-machine/"+w.id+"/outputs/"+url.PathEscape(st.OutputID)+"/report", body, &out)
 		switch {
 		case err != nil:
 		case code == http.StatusNotFound:
 			return errSignInAgain
-		case code == http.StatusOK && !out.Applied:
+		case code == http.StatusOK && out.Applied == nil: // not OpenRestream's answer: as if none came, sent again
+		case code == http.StatusOK && !*out.Applied:
 			w.stale[st.OutputID] = st.Epoch
 			w.stop(st.OutputID)
-			delete(w.problems, st.OutputID)
+			w.dropProblem(st.OutputID)
 		case code == http.StatusOK:
 			w.sent[st.OutputID] = mark{what, now}
 		}
@@ -641,10 +691,10 @@ func (w *ownWorker) states() []OutputState {
 		out = append(out, OutputState{OutputID: id, Epoch: h.epoch, Name: h.name, State: st.State, Attempts: st.Attempts,
 			LastError: st.LastError, Waits: st.Waits, Frame: st.Frame, FPS: st.FPS, OutMS: st.OutMS, Kbps: st.Kbps})
 	}
-	w.mu.Unlock()
 	for _, p := range w.problems {
 		out = append(out, p)
 	}
+	w.mu.Unlock()
 	return out
 }
 

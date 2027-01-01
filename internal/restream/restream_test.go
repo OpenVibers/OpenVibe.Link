@@ -182,7 +182,7 @@ func TestThePlacesAnswerReachesFFmpegWithoutTheKey(t *testing.T) {
 	}})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	port, _, err := s.relay(ctx, s.add("split"), target{host: "ingest.example", addr: "203.0.114.7:1935"}, ph, key)
+	port, _, err := s.relay(ctx, s.add("split"), target{host: "ingest.example", addr: "203.0.114.7:1935"}, ph, key, anyone)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -513,7 +513,7 @@ func TestARelayEndsWithItsAttemptWhenThePlaceNeverAnswers(t *testing.T) {
 			return net.Dial("tcp", addr)
 		}})
 		ctx, cancel := context.WithCancel(context.Background())
-		port, done, err := s.relay(ctx, s.add("silent"), target{tls: tlsOn, host: "ingest.example", addr: addr}, []byte("ph"), []byte("kk"))
+		port, done, err := s.relay(ctx, s.add("silent"), target{tls: tlsOn, host: "ingest.example", addr: addr}, []byte("ph"), []byte("kk"), anyone)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -546,7 +546,7 @@ func TestAPlaceThatStopsTakingTheStreamEndsItsRelay(t *testing.T) {
 			a, _ := net.Pipe() // the far end is never read
 			return a, nil
 		}})
-	port, done, err := s.relay(context.Background(), s.add("stalls"), target{host: "ingest.example", addr: "203.0.114.7:1935"}, []byte("ph"), []byte("kk"))
+	port, done, err := s.relay(context.Background(), s.add("stalls"), target{host: "ingest.example", addr: "203.0.114.7:1935"}, []byte("ph"), []byte("kk"), anyone)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -129,9 +129,10 @@ func placeholder(n int) []byte {
 	return b
 }
 
-// relay takes exactly one connection from this place's ffmpeg on 127.0.0.1, dials the checked address (TLS with the
-// real name for rtmps) and swaps the key in on the way out. It reports why it ended, or nil.
-func (s *Sender) relay(ctx context.Context, at slot, t target, ph, key []byte) (int, <-chan error, error) {
+// relay takes exactly one connection from this place's ffmpeg on 127.0.0.1 (ours says which: one from any other
+// process is closed unread), dials the checked address (TLS with the real name for rtmps) and swaps the key in on the
+// way out. It reports why it ended, or nil.
+func (s *Sender) relay(ctx context.Context, at slot, t target, ph, key []byte, ours peerCheck) (int, <-chan error, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return 0, nil, err
@@ -140,12 +141,20 @@ func (s *Sender) relay(ctx context.Context, at slot, t target, ph, key []byte) (
 	go func() {
 		stop := context.AfterFunc(ctx, func() { ln.Close() })
 		defer stop()
-		c, err := ln.Accept()
-		ln.Close()
-		if err != nil {
-			done <- nil
-			return
+		var c net.Conn
+		for c == nil {
+			conn, err := ln.Accept()
+			if err != nil {
+				done <- nil
+				return
+			}
+			if ours(ctx, "tcp", conn.RemoteAddr(), conn.LocalAddr()) {
+				c = conn
+			} else {
+				conn.Close()
+			}
 		}
+		ln.Close()
 		defer c.Close()
 		raw, err := s.opt.Dial(ctx, "tcp", t.addr)
 		if err != nil {

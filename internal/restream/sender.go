@@ -202,7 +202,7 @@ func (s *Sender) keep(ctx context.Context, args []string, open func(context.Cont
 				continue
 			}
 		}
-		_ = s.ffmpeg(ctx, args, in, body, func(r io.Reader) {
+		_ = s.ffmpeg(ctx, args, in, body, nil, func(r io.Reader) {
 			if in == nil { // the source: what comes in is counted once
 				r = counted{r, &s.in}
 			}
@@ -328,19 +328,20 @@ func (s *Sender) once(ctx context.Context, at slot, t target, p Place, feed *hub
 		"-max_muxing_queue_size", "4096"}
 	var port int
 	var relayErr <-chan error
+	ff := newChild() // the relay takes only this ffmpeg's connection
 	if t.srt {
 		sw := &srtSwap{sid: []byte(p.Key), pass: p.Passphrase}
 		if p.Passphrase != "" {
 			sw.phPass = string(placeholder(32))
 		}
 		sid := string(placeholder(16))
-		if port, relayErr, err = s.srtRelay(pctx, at, t, sw); err != nil {
+		if port, relayErr, err = s.srtRelay(pctx, at, t, sw, ff.owns); err != nil {
 			return 0, 0, err
 		}
 		args = append(args, srtArgs(port, p, sid, sw.phPass)...)
 	} else {
 		ph := placeholder(len(p.Key))
-		if port, relayErr, err = s.relay(pctx, at, t, ph, []byte(p.Key)); err != nil {
+		if port, relayErr, err = s.relay(pctx, at, t, ph, []byte(p.Key), ff.owns); err != nil {
 			return 0, 0, err
 		}
 		args = append(args, "-rtmp_live", "live", "-rtmp_app", t.app, "-rtmp_playpath", string(ph),
@@ -351,7 +352,7 @@ func (s *Sender) once(ctx context.Context, at slot, t target, p Place, feed *hub
 	var unanswered atomic.Bool
 	ack := time.AfterFunc(s.opt.Backoff.LiveAck, func() { unanswered.Store(true); cancel() })
 	defer ack.Stop()
-	err = s.ffmpeg(pctx, args, feed, nil, func(r io.Reader) {
+	err = s.ffmpeg(pctx, args, feed, nil, ff.started, func(r io.Reader) {
 		sc := bufio.NewScanner(r)
 		for sc.Scan() {
 			k, v, _ := strings.Cut(sc.Text(), "=")
@@ -378,8 +379,9 @@ func (s *Sender) once(ctx context.Context, at slot, t target, p Place, feed *hub
 	return time.Since(start), liveFor, err
 }
 
-// ffmpeg runs one process: in or body (if any) feeds its stdin, read gets its stdout. The error is short and plain.
-func (s *Sender) ffmpeg(ctx context.Context, args []string, in *hub, body io.Reader, read func(io.Reader)) error {
+// ffmpeg runs one process: in or body (if any) feeds its stdin, read gets its stdout, started (if set) its process id
+// once it runs. The error is short and plain.
+func (s *Sender) ffmpeg(ctx context.Context, args []string, in *hub, body io.Reader, started func(int), read func(io.Reader)) error {
 	if s.opt.spawned != nil {
 		s.opt.spawned(ctx, args)
 	}
@@ -403,6 +405,9 @@ func (s *Sender) ffmpeg(ctx context.Context, args []string, in *hub, body io.Rea
 	}
 	if err := cmd.Start(); err != nil {
 		return errors.New("ffmpeg did not start: " + err.Error())
+	}
+	if started != nil {
+		started(cmd.Process.Pid)
 	}
 	if in != nil {
 		ch := in.join()

@@ -562,3 +562,135 @@ func TestTheLeaseRunsOutOnItsOwnTimer(t *testing.T) {
 	}
 	l.stop()
 }
+
+// A 502 or 503 while signing in again (OpenRestream being deployed, say) used to end `restream start` for good: it is
+// tried again at the next heartbeat, as when OpenRestream cannot be reached.
+func TestSigningInAgainIsTriedAgainAfterA5xx(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	var regs, beats atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/own-machine/register":
+			switch regs.Add(1) {
+			case 2:
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			case 3:
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			case 4:
+				cancel() // signed in again after both
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"machine": map[string]any{"id": "wkr_1"}, "heartbeat_ms": 200, "lease_ms": 1500})
+		case "/api/v1/own-machine/wkr_1/heartbeat":
+			if beats.Add(1) == 1 {
+				w.WriteHeader(http.StatusNotFound) // let go: sign in again
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"outputs": []any{}})
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srv.Close()
+	err := RunOwn(ctx, OwnOptions{Base: srv.URL, Token: func(context.Context) (string, error) { return "node-token-test", nil }})
+	if err != nil || regs.Load() < 4 {
+		t.Fatalf("a 5xx while signing in again must be tried again: %v after %d sign-ins", err, regs.Load())
+	}
+}
+
+// An answer that is not OpenRestream's (a 200 without `applied`, a heartbeat without `outputs`, from a proxy in the
+// way) is no answer. It used to read as "not applied", so the output stopped and its epoch never ran again, and as
+// "run nothing", so every output stopped.
+func TestAnAnswerThatIsNotOpenRestreamsIsNoAnswer(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	var beats, reports atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/own-machine/register":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"machine": map[string]any{"id": "wkr_1"}, "heartbeat_ms": 200, "lease_ms": 10000})
+		case "/api/v1/own-machine/wkr_1/heartbeat":
+			if beats.Add(1) > 1 {
+				_, _ = w.Write([]byte("{}"))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"outputs": []any{map[string]any{"id": "out_1", "epoch": 1, "session_id": "ses_1", "desired": "run"}}})
+		case "/api/v1/own-machine/wkr_1/outputs/out_1/report":
+			if reports.Add(1) == 4 {
+				cancel()
+			}
+			w.WriteHeader(http.StatusOK) // and no body
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srv.Close()
+	var mu sync.Mutex
+	var last []OutputState
+	_ = RunOwn(ctx, OwnOptions{Base: srv.URL, Token: func(context.Context) (string, error) { return "node-token-test", nil },
+		Status: func(o []OutputState, _ *Sender) { mu.Lock(); last = o; mu.Unlock() }})
+	mu.Lock()
+	defer mu.Unlock()
+	if reports.Load() < 4 || len(last) != 1 || last[0].OutputID != "out_1" {
+		t.Fatalf("the output is kept and its report sent again (%d reports): %+v", reports.Load(), last)
+	}
+}
+
+// The panel's snapshot is what says "sending" (and keeps the upload test from taking the places' upload); one older
+// than 15 s says nothing sends. It was written only between OpenRestream's requests, so a report that got no answer
+// for 15 s under a longer lease left places live and the panel saying nothing was sent. It is written on its own now.
+func TestThePanelsSnapshotIsWrittenWhileARequestWaits(t *testing.T) {
+	old := showEvery
+	showEvery = 20 * time.Millisecond
+	defer func() { showEvery = old }()
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	waiting := make(chan time.Time, 1)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/own-machine/register":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"machine": map[string]any{"id": "wkr_1"}, "heartbeat_ms": 200, "lease_ms": 60000})
+		case "/api/v1/own-machine/wkr_1/heartbeat":
+			_ = json.NewEncoder(w).Encode(map[string]any{"outputs": []any{map[string]any{"id": "out_1", "epoch": 1, "session_id": "ses_1", "desired": "run"}}})
+		case "/api/v1/own-machine/wkr_1/outputs/out_1/report":
+			select {
+			case waiting <- time.Now():
+				<-release // a slow OpenRestream: no answer for now
+			default:
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"applied": true})
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srv.Close()
+	var free sync.Once
+	defer free.Do(func() { close(release) }) // before the server closes: it waits for the held answer
+	done := make(chan error, 1)
+	go func() {
+		done <- RunOwn(ctx, OwnOptions{Base: srv.URL, Token: func(context.Context) (string, error) { return "node-token-test", nil },
+			Status: func(_ []OutputState, s *Sender) {
+				_ = WriteSnapshot(dir, s.Snapshot(SourceOpenVibe, KeysSealed, &Meter{}, time.Now()))
+			}})
+	}()
+	var since time.Time
+	select {
+	case since = <-waiting:
+	case <-ctx.Done():
+		t.Fatal("no report came")
+	}
+	waitFor(t, "a snapshot written while the report waits for its answer", 5*time.Second, func() bool {
+		snap, ok := ReadSnapshot(dir, time.Now())
+		return ok && snap.At.After(since)
+	})
+	free.Do(func() { close(release) })
+	cancel()
+	<-done
+}

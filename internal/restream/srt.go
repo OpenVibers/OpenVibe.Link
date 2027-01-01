@@ -81,9 +81,10 @@ type srtSwap struct {
 	refused      string
 }
 
-// srtRelay takes the datagrams of this place's ffmpeg on 127.0.0.1 and sends them to the checked address, changing
-// only the stream ID and the key messages. It reports why it ended, or nil.
-func (s *Sender) srtRelay(ctx context.Context, at slot, t target, sw *srtSwap) (int, <-chan error, error) {
+// srtRelay takes the datagrams of this place's ffmpeg on 127.0.0.1 (ours says which: those of any other process are
+// dropped) and sends them to the checked address, changing only the stream ID and the key messages. It reports why it
+// ended, or nil.
+func (s *Sender) srtRelay(ctx context.Context, at slot, t target, sw *srtSwap, ours peerCheck) (int, <-chan error, error) {
 	ln, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		return 0, nil, err
@@ -130,18 +131,26 @@ func (s *Sender) srtRelay(ctx context.Context, at slot, t target, sw *srtSwap) (
 		out := s.metered(up, at)
 		buf := make([]byte, 1<<16)
 		var werr error
+		others := map[string]bool{} // senders that are not this attempt's ffmpeg
 		for {
 			n, from, err := ln.ReadFromUDP(buf)
 			if err != nil {
 				break
 			}
 			ffMu.Lock()
-			if ff == nil {
-				ff = from
-			}
-			same := ff.String() == from.String()
+			known := ff
 			ffMu.Unlock()
-			if !same { // only the one ffmpeg that sent first
+			if known == nil && !others[from.String()] {
+				if ours(ctx, "udp", from, ln.LocalAddr()) {
+					ffMu.Lock()
+					ff, known = from, from
+					ffMu.Unlock()
+				} else if others[from.String()] = true; len(others) > 64 {
+					clear(others)
+				}
+			}
+			same := known != nil && known.String() == from.String()
+			if !same { // only this attempt's own ffmpeg
 				continue
 			}
 			if _, werr = out.Write(sw.toPlace(buf[:n])); werr != nil && !isRefused(werr) {

@@ -148,3 +148,24 @@ func TestRestreamCommandsAtOnceNeverLoseAChange(t *testing.T) {
 		t.Fatalf("the lock is left behind: %v", err)
 	}
 }
+
+// Two `restream start` on one machine ended each other's run at OpenRestream over and over (one sign-in for each
+// Link): the second is refused while the first runs, and once it has ended a start goes ahead.
+func TestASecondRestreamStartIsRefusedWhileOneRuns(t *testing.T) {
+	home := t.TempDir()
+	paths := config.DefaultPaths(home)
+	running, err := lockRestreamStart(paths.StateDir) // what the first start holds while it runs
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	if code := cmdRestream([]string{"start", "--home", home}, strings.NewReader(""), io.Discard, &stderr); code == 0 ||
+		!strings.Contains(stderr.String(), "restream start is already running on this machine") {
+		t.Fatalf("a second start beside a running one: %d %q", code, stderr.String())
+	}
+	running()
+	stderr.Reset()
+	if cmdRestream([]string{"start", "--home", home}, strings.NewReader(""), io.Discard, &stderr); strings.Contains(stderr.String(), "already running") {
+		t.Fatalf("a start after the first ended: %q", stderr.String())
+	}
+}

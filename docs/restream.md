@@ -94,7 +94,9 @@ A stream key never appears on a command line, in a log, in an error or in a cras
    the machine (`ps`, `/proc/<pid>/cmdline`).
 2. So each attempt gets a random stand-in of the key's length. ffmpeg publishes with
    `-rtmp_playpath <stand-in>` to a relay that Link opens for that attempt on `127.0.0.1`. The relay takes exactly
-   one connection and then closes its port.
+   one connection, from that attempt's own ffmpeg, and then closes its port. The port and the stand-in are on
+   ffmpeg's command line too, so another account that gets there first would have its own publish sent with the
+   real key. The relay therefore asks the system whose socket it is (below) and closes any other one unread.
 3. The relay connects to the checked address. For `rtmps://` Link does the TLS itself, with the platform's real
    name. It passes the RTMP handshake (C0, C1 and C2: 3073 bytes) through untouched, then reads the RTMP chunks and
    writes the key over the stand-in inside each command message. A key longer than about 100 bytes (Facebook's and
@@ -107,8 +109,8 @@ A stream key never appears on a command line, in a log, in an error or in a cras
 
 **SRT places** (`srt://host:port`, `srt.go`) keep their stream ID and passphrase off the command line the same way.
 ffmpeg's SRT takes both only as URL options, so it gets a random stand-in for each (16 and 32 characters, new for
-every attempt) and calls a UDP relay on `127.0.0.1`. The relay takes the datagrams of the first ffmpeg that sends,
-and sends them to the checked address:
+every attempt) and calls a UDP relay on `127.0.0.1`. The relay takes the datagrams of that attempt's own ffmpeg only
+(the same check; another process's are dropped), and sends them to the checked address:
 
 1. In the handshake it writes the real stream ID into the stream ID extension (SRT sends each 4-byte word of it
    backwards).
@@ -118,6 +120,11 @@ and sends them to the checked address:
    so ffmpeg takes it as agreed.
 3. The picture passes through as it is. ffmpeg encrypted it with keys the place can now open; the relay never sees
    it in the clear.
+
+**Whose socket it is.** On Linux the relay finds the socket in `/proc/net/tcp` or `/proc/net/udp` (and their `6`
+twins) and takes it only if `/proc/<ffmpeg's pid>/fd` holds it. On macOS it asks `lsof -p <ffmpeg's pid>`; without
+lsof nothing is taken and the place is not sent to. On Windows there is no check: another account cannot read the
+command line of this account's processes.
 
 A place without a passphrase is sent without encryption, as OpenRestream does. The latency is the place's
 `srt_latency_ms`, else 120 ms; packets are 1316 bytes. A refusal is said in plain words: "the place refused the
@@ -159,7 +166,8 @@ asks before it turns on, and only the panel on this machine sets it.
 - `restream-now.json` (0600): what a running restream writes every few seconds, from `Sender.Snapshot`: `{source:
   "openvibe"|"here", keys: "sealed"|"here", places: [State], upload_kbps, quality_kbps, at}`. It holds no key and no
   address. Older than 15 s, it means nothing sends, and `restream start` removes it when it ends. It writes it after
-  every heartbeat, with the outputs it holds now (not the earlier epochs). The upload in use is the bytes the relays
+  every heartbeat and every 5 s on its own, even while a request to OpenRestream still waits for its answer, with the
+  outputs it holds now (not the earlier epochs). The upload in use is the bytes the relays
   send to the places, counted with the Link's one budget.
 
 ## Installing ffmpeg
@@ -187,14 +195,17 @@ only that person's outputs. `internal/restream/openre_test.go` runs this against
   - Sends `{seal_key, name, release}`. `seal_key` is the public half of an X25519 key made for this run (32 bytes,
     base64url), kept only in memory. `name` is the machine's host name, `release` Link's version.
   - Answers `201 {machine: {id, …}, heartbeat_ms, lease_ms}` (2000 and 15000 by default). Signing in again ends the
-    Link's earlier run, and its outputs come back with a new epoch.
+    Link's earlier run, and its outputs come back with a new epoch. So one `restream start` runs on a machine at a
+    time: a second one is refused while the first runs (a lock on `restream-start.lock` in the state folder, which
+    the system lets go when the process ends). Two would end each other's run at every heartbeat.
   - Link never holds outputs longer than the `lease_ms` it was granted: it only ever cuts it, to 10 minutes. An
     answer without a `lease_ms` (or with 0 or less) is refused and the run ends before any output starts: Link never
     makes a lease up. It cuts `heartbeat_ms` instead, to at most a fifth of
     `lease_ms`, so at least three heartbeats fit before it stops its outputs (below) and two may be lost. A
     `lease_ms` under 1000 ms is refused, because this machine sends a heartbeat at most every 200 ms.
   - `404 openre.own_machines_off`: not switched on there. `401`/`403`: the token is refused. Both end `restream start`
-    with a plain reason.
+    with a plain reason. A `5xx` or `429` when signing in again during a run is tried again at the next heartbeat, as
+    when OpenRestream cannot be reached.
 - `POST /api/v1/own-machine/{id}/heartbeat` every `heartbeat_ms`, with no body. **The heartbeat is the lease.**
   - Answers `{machine, outputs: [{id, epoch, session_id, state, desired: "run"|"stop", destination: {id, platform,
     name, server_url, srt_latency_ms, quality_preset, custom_…}, sealed: {stream_key, srt_passphrase}}]}`.
@@ -213,7 +224,8 @@ only that person's outputs. `internal/restream/openre_test.go` runs this against
   - Sends `{epoch, state, last_error, progress: {frames, fps, kbps}}` when an output's state or error changes, and a
     live one's progress every 5 s. `state` is OpenRestream's: `starting`, `live`, `error` (retrying, or waiting for a
     limit), `failed` (also a refused place) or `stopped`.
-  - `{applied: false}`: that epoch is not this machine's any more. Link stops that output at once and never starts
+  - An answer without `applied` (or a heartbeat answer without `outputs`) is not OpenRestream's: it counts as no
+    answer, and the report is sent again. `{applied: false}`: that epoch is not this machine's any more. Link stops that output at once and never starts
     that epoch again, even if a heartbeat still names it. `404`: sign in again.
 - `POST /api/v1/own-machine/{id}/stop` when `restream start` ends, after every ffmpeg of the run has stopped, so the
   outputs go back at once.

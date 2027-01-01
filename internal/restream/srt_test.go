@@ -282,7 +282,7 @@ func TestAnSRTRelayEndsWhenThePlaceGoesSilentAndWithItsAttempt(t *testing.T) {
 				return net.Dial("udp", place.LocalAddr().String())
 			}})
 		ctx, cancel := context.WithCancel(context.Background())
-		port, done, err := s.srtRelay(ctx, s.add("srt"), target{srt: true, addr: place.LocalAddr().String()}, &srtSwap{sid: []byte("id")})
+		port, done, err := s.srtRelay(ctx, s.add("srt"), target{srt: true, addr: place.LocalAddr().String()}, &srtSwap{sid: []byte("id")}, anyone)
 		if err != nil {
 			t.Fatal(err)
 		}

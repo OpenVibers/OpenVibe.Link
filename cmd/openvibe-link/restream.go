@@ -324,7 +324,37 @@ func ffmpegHint() string {
 	return "your system's package manager"
 }
 
+// restreamStartLock is held by the one `restream start` of this machine for as long as it runs.
+const restreamStartLock = "restream-start.lock"
+
+// errRestreamRunning: OpenRestream takes one sign-in for each Link. A second start beside the first would end the first's
+// run, and the first would sign in again and end the second's, over and over: every output restarted at each
+// heartbeat, and two streams to a place for a moment each time.
+var errRestreamRunning = errors.New("restream start is already running on this machine (openvibe-link restream status)")
+
+// lockRestreamStart keeps one `restream start` at a time on this machine. The system lets go of the lock when the
+// process ends, however it ends, so none is ever left behind.
+func lockRestreamStart(stateDir string) (func(), error) {
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(stateDir, restreamStartLock), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if !lockFile(f) {
+		f.Close()
+		return nil, errRestreamRunning
+	}
+	return func() { f.Close() }, nil
+}
+
 func restreamStart(paths config.Paths, server string, threads int, stdout, stderr io.Writer) error {
+	unlock, err := lockRestreamStart(paths.StateDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	ff, err := exec.LookPath("ffmpeg")
 	if err != nil {
 		return fmt.Errorf("ffmpeg is not installed; install it with: %s", ffmpegHint())
