@@ -769,6 +769,8 @@ class Desks:
             raise Fault("not_ready", "desk %s already runs as a %s desk: stop it first" % (name, kind_of(d)))
         if d is None or kind_of(d) != kind:
             d = self.desks[name] = self.factory() if kind == "desktop" else self.browser_factory()
+            if getattr(d, "sandboxed", False):
+                d.desk = name   # a lent desktop's sandbox follows its desk's name (a cloud desk's: its plan's bridge)
         if not d.running():
             busy = sorted((n, kind_of(other)) for n, other in self.desks.items() if n != name and other.running())
             need = sum(DESK_COST[k] for _, k in busy) + DESK_COST[kind]
