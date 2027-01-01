@@ -237,6 +237,43 @@ class LentDesktopTest(unittest.TestCase):
         self.assertNotIn("--headless=new", browser, "a window on the desktop")
 
 
+    @unittest.skipIf(os.name == "nt", "paths of a Linux desk host")
+    def test_a_cloud_desktop_goes_out_through_its_plan_only(self):
+        """A lent desktop Run assigned (a cloud desk, desk-s…) starts with its plan's bridge and no --egress public, its
+        browser app told of the bridge; describe says so (desktop_egress: plan), which Bot waits for (Bot #973) before it
+        lends a desktop on a machine kept for its owner. Any other desktop starts as before."""
+        cloud = "desk-s0123456789abcdef"
+        desk = self.boot(desk_shared_kinds=["browser", "desktop"])[0]["capabilities"]["desk"]
+        self.assertEqual(desk["desktop_egress"], "plan")
+        argv = self.plugin._desktop_sandbox_argv(cloud)
+        pairs = list(zip(argv[11:-1:2], argv[12:-1:2]))
+        self.assertIn(("--link-egress-desk", cloud), pairs)
+        self.assertIn(("--link-egress-app", "browser"), pairs)
+        self.assertNotIn("--egress", argv, "the bridge is its only way out")
+        self.assertEqual(argv[-1], "--")
+        for other in (None, "desk-a"):
+            argv = self.plugin._desktop_sandbox_argv(other)
+            self.assertIn("--egress", argv)
+            self.assertNotIn("--link-egress-desk", argv)
+        # The desktop the plugin builds reads its own name when it starts: Desks sets it before the start.
+        built = self.plugin._new_sandbox_desktop()
+        built.desk = cloud
+        self.assertIn("--link-egress-desk", built.sandbox_argv())
+        self.assertEqual(self.cmd("desk", {"action": "start", "desk": cloud, "kind": "desktop"})["op"], "ack")
+        [d] = self.started()
+        self.assertEqual(d.desk, cloud)
+
+    def test_desktop_egress_is_said_only_where_it_holds(self):
+        for config in ({"desk_shared_kinds": ["browser"]}, {"desk_shared_kinds": ["browser", "desktop"], "desk_egress": "none"}):
+            desk = self.boot(**config)[0]["capabilities"]["desk"]
+            self.assertNotIn("desktop_egress", desk, config)
+        argv = self.plugin._desktop_sandbox_argv("desk-s0123456789abcdef")
+        self.assertNotIn("--link-egress-desk", argv, "desk_egress none: no network at all, not even the bridge")
+        self.assertNotIn("--egress", argv)
+        desk = self.boot(desk_shared_kinds=["browser", "desktop"], missing=["xdotool"])[0]["capabilities"]["desk"]
+        self.assertNotIn("desktop_egress", desk, "no desktop lent here")
+
+
 @unittest.skipIf(os.name == "nt", "a lent desktop is a Linux desk host's; its pipe ends are fds 3 and 4")
 class HelperPipeTest(unittest.TestCase):
     """SandboxDesktop's side of the pipe, against a stand-in helper: hello, pictures, xdotool, stop, and bad answers."""

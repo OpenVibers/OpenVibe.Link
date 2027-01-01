@@ -6,16 +6,11 @@ credentials stay in the Node's proxy process and never enter Chrome's arguments 
 import threading
 import time
 
-from openvibe_computer import NO_PAGE_OPEN, Computer
+from openvibe_computer import NO_PAGE_OPEN, Computer, is_cloud_desk
 from openvibe_plugin import Fault
 
 LATE = "--link-egress-late"   # desk-sandbox: a warm browser whose bridge reaches nothing until a lease binds its plan
 BIND_S = 15.0                 # the most a lease waits for its plan to be bound (the Network's reply takes up to 10 s)
-
-
-def is_cloud_desk(name):
-    """A cloud desk assigned by Run (internal/egress IsCloudDesk): its egress goes through the Network."""
-    return name.startswith("desk-s") and len(name) == 22
 
 
 class LinkComputer(Computer):

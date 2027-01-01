@@ -17,6 +17,9 @@ session assigned to its own machine, and gets a fresh credential kept in its pro
 that credential. Its namespace reaches one gateway proxy socket only; all direct forwarding is refused. Chrome
 also disables direct DNS, QUIC and non-proxied WebRTC UDP, with the loopback bypass disabled.
 
+A lent desktop that is a cloud desk runs the same way (`--link-egress-desk <desk> --link-egress-app browser`, and no
+`--egress public`): the bridge's flags go to its browser app, and no program in it reaches anything but that bridge.
+
 A browser a desk host keeps warm for cloud desks runs the same way with `--link-egress-late` instead of a desk name:
 its bridge is in place and refuses everything, dialing neither the relay nor a site, until the plugin names the one
 cloud desk that took it on the sandbox's stdin. The Link then reads that desk's plan as above and binds it, once
