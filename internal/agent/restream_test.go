@@ -84,19 +84,27 @@ func TestUploadTestKeepsItsResultAndWaitsForSendingToStop(t *testing.T) {
 	if err := restream.SaveSettings(dir, restream.Settings{AllowPrivate: true}); err != nil {
 		t.Fatal(err)
 	}
-	if err := restream.WriteSnapshot(dir, restream.Snapshot{Source: restream.SourceOpenVibe, At: time.Now()}); err != nil {
+	live := []restream.State{{Place: "Twitch", State: "live"}, {Place: "Kick", State: "failed"}}
+	if err := restream.WriteSnapshot(dir, restream.Snapshot{Source: restream.SourceOpenVibe, Places: live, At: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := uploadTest(context.Background(), dir, srv.URL, srv.Client()); err == nil || !strings.HasPrefix(err.Error(), "stop sending first") || hits.Load() != 0 {
 		t.Fatalf("while sending: %v, %d requests", err, hits.Load())
 	}
-	if err := restream.WriteSnapshot(dir, restream.Snapshot{Source: restream.SourceOpenVibe, At: time.Now().Add(-time.Minute)}); err != nil {
-		t.Fatal(err)
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	// Link's service on with no place to send to leaves the upload free: the test runs.
+	if err := restream.WriteSnapshot(dir, restream.Snapshot{Source: restream.SourceOpenVibe, Places: live[1:], At: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := uploadTest(ctx, dir, srv.URL, srv.Client()); err != nil || hits.Load() != 1 {
+		t.Fatalf("while on with no place sending: %v, %d requests", err, hits.Load())
+	}
+	if err := restream.WriteSnapshot(dir, restream.Snapshot{Source: restream.SourceOpenVibe, Places: live, At: time.Now().Add(-time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
 	u, err := uploadTest(ctx, dir, srv.URL, srv.Client())
-	if err != nil || u.Kbps <= 0 || hits.Load() != 1 {
+	if err != nil || u.Kbps <= 0 || hits.Load() != 2 {
 		t.Fatalf("after sending: %+v %v", u, err)
 	}
 	if s := restream.LoadSettings(dir); !s.AllowPrivate || s.Upload == nil || s.Upload.Kbps != u.Kbps {

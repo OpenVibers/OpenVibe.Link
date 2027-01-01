@@ -25,6 +25,7 @@ import (
 	"github.com/OpenVibers/OpenVibe.Link/internal/credentials"
 	"github.com/OpenVibers/OpenVibe.Link/internal/link"
 	"github.com/OpenVibers/OpenVibe.Link/internal/restream"
+	"github.com/OpenVibers/OpenVibe.Link/internal/safety"
 	"github.com/OpenVibers/OpenVibe.Link/internal/service"
 )
 
@@ -41,6 +42,8 @@ const restreamUsage = `usage:
                   the same by hand, until Ctrl-C, for a try (not while the service sends); the places kept here
                   are not sent to yet
   openvibe-link restream status [--json]      on or off, what it waits for, or what it sends now
+  openvibe-link restream test                 the upload test: about how many places this machine carries (runs
+                  only when you type it; OpenRestream is told with the next heartbeat)
 `
 
 // restreamFile keeps the places whose keys stay only on this machine: <config>/restream-places.json, 0600, like the
@@ -213,6 +216,8 @@ func cmdRestream(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			*server = restreamServer
 		}
 		err = restreamStart(paths, *server, *threads, stdout, stderr)
+	case pos[0] == "test" && len(pos) == 1:
+		err = restreamTest(paths, stdout)
 	case pos[0] == "status" && len(pos) == 1:
 		err = restreamStatus(paths, *asJSON, *home == "" && os.Getenv(config.EnvHome) == "", stdout)
 	default:
@@ -457,7 +462,7 @@ func restreamHere(ctx context.Context, paths config.Paths, who, server string, t
 		},
 		Sender: restream.Options{FFmpeg: ff, Encoder: encoder, Threads: threads,
 			AllowPrivateNow: func() bool { return restream.LoadSettings(paths.StateDir).AllowPrivate }},
-		Status: report})
+		Status: report, Fits: func() (int, bool) { return restreamFits(paths.StateDir) }})
 }
 
 // How Link's service keeps the switch: it reads it every restreamPoll; a wait (no ffmpeg, not paired, a start by
@@ -618,9 +623,51 @@ func restreamSendHere(paths config.Paths, on, defaultHome bool, stdout io.Writer
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		fmt.Fprintf(stdout, "It waits for ffmpeg: %s. Link tries again every minute.\n", ffmpegInstall())
 	}
+	fmt.Fprintln(stdout, "How many places this machine carries: run the upload test in Link's panel, or: openvibe-link restream test")
 	if defaultHome && serviceStatus(service.Options{Arguments: []string{"run"}}) != "running" {
 		fmt.Fprintln(stdout, "Link's service is not running here: start it with `sudo openvibe-link install`.")
 	}
+	return nil
+}
+
+// restreamFits is how many places the person's last upload test carries at the usual quality, for the heartbeat's
+// `fits`; false before a test.
+func restreamFits(stateDir string) (int, bool) {
+	u := restream.LoadSettings(stateDir).Upload
+	if u == nil {
+		return 0, false
+	}
+	return restream.Fits(u.Kbps, restream.DefaultQualityKbps), true
+}
+
+// restreamUploadTestURL is where `restream test` sends its bytes; a test points it at its own server.
+var restreamUploadTestURL = restream.DefaultUploadTest
+
+// restreamTest is `openvibe-link restream test`: the panel's upload test from the terminal, run only when typed. The
+// result is kept beside the panel's, and OpenRestream is told with the next heartbeat.
+func restreamTest(paths config.Paths, stdout io.Writer) error {
+	if l, _ := safety.OpenLatch(paths.LatchFile()); l != nil && l.State().Stopped() {
+		return errors.New("Link is paused: resume it first (openvibe-link resume)")
+	}
+	if restream.Busy(paths.StateDir, time.Now()) {
+		return errors.New("stop sending first: the test would take the upload your places use (openvibe-link restream off)")
+	}
+	fmt.Fprintf(stdout, "Testing your upload for %s…\n", restream.UploadTestFor)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	u, err := restream.MeasureUpload(ctx, nil, restreamUploadTestURL, restream.UploadTestFor)
+	if err != nil {
+		return err
+	}
+	if err := restream.ChangeSettings(paths.StateDir, func(s *restream.Settings) { s.Upload = &u }); err != nil {
+		return fmt.Errorf("could not keep the result in %s (run with sudo): %w", paths.StateDir, err)
+	}
+	for _, f := range []string{"restream.json", restream.SettingsLock} {
+		chownLikeDir(filepath.Join(paths.StateDir, f), paths.StateDir)
+	}
+	n := restream.Fits(u.Kbps, restream.DefaultQualityKbps)
+	fmt.Fprintf(stdout, "Your upload: %s. It carries about %d %s at %s. OpenRestream is told with the next heartbeat.\n",
+		restream.Rate(u.Kbps), n, map[bool]string{true: "place", false: "places"}[n == 1], restream.Rate(restream.DefaultQualityKbps))
 	return nil
 }
 
@@ -635,7 +682,7 @@ func restreamReporter(stateDir, server string, set restream.Settings, stdout io.
 		fmt.Fprintf(stdout, "Your upload test said %s: about %d %s at %s.\n", restream.Rate(u.Kbps), n,
 			map[bool]string{true: "place", false: "places"}[n == 1], restream.Rate(restream.DefaultQualityKbps))
 	} else {
-		fmt.Fprintln(stdout, "No upload test yet: run one in Link's panel to know how many places this machine carries.")
+		fmt.Fprintln(stdout, "No upload test yet: run one in Link's panel, or `openvibe-link restream test`, to know how many places this machine carries.")
 	}
 	status := filepath.Join(stateDir, restreamStatusFile)
 	var meter restream.Meter

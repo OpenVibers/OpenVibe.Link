@@ -63,7 +63,7 @@ func uploadTest(ctx context.Context, dir, url string, client *http.Client) (rest
 		return restream.Upload{}, errors.New("an upload test is already running")
 	}
 	defer restreamTesting.Unlock()
-	if _, sending := restream.ReadSnapshot(dir, time.Now()); sending {
+	if restream.Busy(dir, time.Now()) {
 		return restream.Upload{}, errors.New("stop sending first: the test would take the upload your places use")
 	}
 	u, err := restream.MeasureUpload(ctx, client, url, restream.UploadTestFor)

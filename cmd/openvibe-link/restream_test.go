@@ -5,16 +5,20 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/config"
 	"github.com/OpenVibers/OpenVibe.Link/internal/restream"
+	"github.com/OpenVibers/OpenVibe.Link/internal/safety"
 )
 
 func TestRestreamKeepsAPlacesKeyOnlyHereReadFromStdin(t *testing.T) {
@@ -167,5 +171,57 @@ func TestASecondRestreamStartIsRefusedWhileOneRuns(t *testing.T) {
 	stderr.Reset()
 	if cmdRestream([]string{"start", "--home", home}, strings.NewReader(""), io.Discard, &stderr); strings.Contains(stderr.String(), "already running") {
 		t.Fatalf("a start after the first ended: %q", stderr.String())
+	}
+}
+
+// `restream test` is the panel's upload test from the terminal, run only when typed: it keeps its result where the
+// panel keeps it, and the service's heartbeat says it to OpenRestream as `fits`. `restream on` says it exists.
+func TestRestreamTestRunsTheUploadTestWhenTyped(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+	}))
+	defer srv.Close()
+	old := restreamUploadTestURL
+	restreamUploadTestURL = srv.URL
+	defer func() { restreamUploadTestURL = old }()
+	home := t.TempDir()
+	paths := config.DefaultPaths(home)
+	run := func(args ...string) (int, string, string) {
+		var out, errb bytes.Buffer
+		code := cmdRestream(append(args, "--home", home), strings.NewReader(""), &out, &errb)
+		return code, out.String(), errb.String()
+	}
+	if code, out, _ := run("on"); code != 0 || !strings.Contains(out, "How many places this machine carries: run the upload test in Link's panel, or: openvibe-link restream test\n") {
+		t.Fatalf("restream on says the test exists: %d %q", code, out)
+	}
+	if n, ok := restreamFits(paths.StateDir); ok || n != 0 || hits.Load() != 0 {
+		t.Fatalf("no test before it is typed: fits %d %v, %d requests", n, ok, hits.Load())
+	}
+	// While places are sent to, the test would take their upload: refused, nothing sent.
+	if err := restream.WriteSnapshot(paths.StateDir, restream.Snapshot{Places: []restream.State{{Place: "Twitch", State: "live"}}, At: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errs := run("test"); code != 1 || !strings.Contains(errs, "stop sending first") || hits.Load() != 0 {
+		t.Fatalf("while a place is sent to: %d %q, %d requests", code, errs, hits.Load())
+	}
+	restream.ClearSnapshot(paths.StateDir)
+	code, out, errs := run("test")
+	u := restream.LoadSettings(paths.StateDir)
+	if code != 0 || hits.Load() != 1 || u.Upload == nil || u.Upload.Kbps <= 0 || !u.Send ||
+		!strings.Contains(out, "Your upload: "+restream.Rate(u.Upload.Kbps)+". It carries about") || !strings.HasSuffix(out, "OpenRestream is told with the next heartbeat.\n") {
+		t.Fatalf("restream test: %d %q %q, kept %+v", code, out, errs, u)
+	}
+	if n, ok := restreamFits(paths.StateDir); !ok || n != restream.Fits(u.Upload.Kbps, restream.DefaultQualityKbps) {
+		t.Fatalf("the heartbeat's fits: %d %v", n, ok)
+	}
+	// Paused: nothing runs until resume.
+	latch, _ := safety.OpenLatch(paths.LatchFile())
+	if _, err := latch.SetLocal(); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errs := run("test"); code != 1 || !strings.Contains(errs, "Link is paused") || hits.Load() != 1 {
+		t.Fatalf("while paused: %d %q", code, errs)
 	}
 }
