@@ -163,10 +163,34 @@ func (w *ownWorker) register(ctx context.Context) error {
 	if out.WorkerID == "" || strings.ContainsAny(out.WorkerID, "/?#% ") || len(out.WorkerID) > 100 {
 		return errors.New("OpenVibe answered without a worker id")
 	}
-	w.id, w.generation = out.WorkerID, out.Generation
-	w.report = clamp(time.Duration(out.ReportMS)*time.Millisecond, 200*time.Millisecond, time.Minute, 5*time.Second)
-	w.lease = clamp(time.Duration(out.LeaseMS)*time.Millisecond, 2*w.report, 10*time.Minute, 6*w.report)
+	lease, report, err := grant(out.LeaseMS, out.ReportMS)
+	if err != nil {
+		return err
+	}
+	w.id, w.generation, w.lease, w.report = out.WorkerID, out.Generation, lease, report
 	return nil
+}
+
+// minReport is the shortest report interval this machine keeps to.
+const minReport = 200 * time.Millisecond
+
+// grant is the lease and report interval this machine keeps to. The lease is never longer than OpenVibe granted
+// (OpenVibe may give the outputs to another machine once it is over, so holding on longer could send one platform
+// two streams); it is only ever cut, to 10 minutes. The report interval is cut instead, to half the lease, so one
+// report may be lost and the next still renews in time. A lease too short for that is refused.
+func grant(leaseMS, reportMS int64) (lease, report time.Duration, err error) {
+	report = clamp(time.Duration(reportMS)*time.Millisecond, minReport, time.Minute, 5*time.Second)
+	if leaseMS <= 0 {
+		lease = 6 * report
+	} else {
+		lease = min(time.Duration(leaseMS)*time.Millisecond, 10*time.Minute)
+	}
+	report = min(report, lease/2)
+	if report < minReport {
+		return 0, 0, fmt.Errorf("OpenVibe granted a restream lease of %d ms, too short for this machine to renew (at least %d ms)",
+			leaseMS, 2*minReport.Milliseconds())
+	}
+	return lease, report, nil
 }
 
 func clamp(d, lo, hi, zero time.Duration) time.Duration {

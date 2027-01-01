@@ -83,6 +83,9 @@ never names a person, and it is given only that person's outputs.
     key. `encoders` is `copy`, `libx264` and, with the GPU, `h264_vaapi`. `upload_kbps` is 0 until measuring exists.
   - Answers `{worker_id, generation, lease_ms, report_ms}`. A restart registers again, with a new key and a new
     generation. The old generation's outputs are dead from then on.
+  - Link never holds outputs longer than the `lease_ms` it was granted (it only ever cuts it, to 10 minutes). When
+    `report_ms` is more than half of `lease_ms`, Link reports every `lease_ms / 2` instead, so one lost report can
+    be made up in time. A `lease_ms` under 400 ms is refused: this machine reports at most every 200 ms.
 - `GET /api/v1/own-workers/{worker_id}/outputs?generation=G`
   - Answers `{feed, outputs: [...]}`. `feed` is the one feed to read (way A) or `null` (way B: the local intake).
   - `feed` is RTMP (`rtmp://`, `rtmps://`) or SRT (`srt://`) on the coordinator's own host or a name under it.

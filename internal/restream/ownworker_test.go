@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -66,9 +67,13 @@ type coordinator struct {
 	stale    []string
 	stops    []map[string]any
 	// hold, if set, is called before a request is read: it keeps the answer back as a slow network would.
-	hold func(path string)
+	hold func(path string) bool
 	// reported, if set, gets every progress report as it arrives.
 	reported chan progressBody
+	// reportMS is the report_ms register grants with lease_ms 3000: 200 when unset.
+	reportMS int64
+	// progressAt is when the last progress report came in that was not held: at or after it was sent.
+	progressAt time.Time
 }
 
 func (c *coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -76,11 +81,13 @@ func (c *coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
+	arrived := time.Now()
 	c.mu.Lock()
 	hold := c.hold
 	c.mu.Unlock()
+	held := false
 	if hold != nil {
-		hold(r.URL.Path)
+		held = hold(r.URL.Path)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -90,7 +97,11 @@ func (c *coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/v1/own-workers/register":
 		c.register, _ = json.Marshal(body)
 		_ = json.Unmarshal(body["run_key"], &c.runKey)
-		_ = json.NewEncoder(w).Encode(map[string]any{"worker_id": "row_1", "generation": 3, "lease_ms": 3000, "report_ms": 200})
+		report := c.reportMS
+		if report == 0 {
+			report = 200
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"worker_id": "row_1", "generation": 3, "lease_ms": 3000, "report_ms": report})
 	case "/api/v1/own-workers/row_1/outputs":
 		if r.URL.Query().Get("generation") != "3" {
 			w.WriteHeader(http.StatusConflict)
@@ -102,6 +113,9 @@ func (c *coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		raw, _ := json.Marshal(body)
 		_ = json.Unmarshal(raw, &p)
 		c.reports = append(c.reports, p)
+		if !held {
+			c.progressAt = arrived
+		}
 		if c.reported != nil {
 			select {
 			case c.reported <- p:
@@ -273,14 +287,14 @@ type wayA struct {
 
 // startWayA runs way A until both outputs are live. The next request whose path ends in hold, once armed, is kept
 // back until release is closed or at most holdFor has gone by.
-func startWayA(t *testing.T, hold string, holdFor time.Duration) *wayA {
+func startWayA(t *testing.T, reportMS int64, hold string, holdFor time.Duration) *wayA {
 	t.Helper()
 	ff, clip := testClip(t)
 	sealedKey, hereKey := "fake-sealed-key-3", "fake-here-key-44"
 	sealedServer, sealedEnded := fakePlatform(t, ff, sealedKey)
 	hereServer, hereEnded := fakePlatform(t, ff, hereKey)
 	a := &wayA{sealed: sealedEnded, here: hereEnded, holding: make(chan time.Time, 1), release: make(chan struct{})}
-	a.c = &coordinator{feed: fakeFeed(t, ff, clip), reported: make(chan progressBody, 64)}
+	a.c = &coordinator{feed: fakeFeed(t, ff, clip), reported: make(chan progressBody, 64), reportMS: reportMS}
 	a.c.outputs = func(k lockeropen.JWK) []map[string]any {
 		return []map[string]any{
 			{"output_id": "out_sealed", "epoch": 7, "desired": "run", "order": 0, "platform": "custom", "name": "Sealed",
@@ -288,14 +302,16 @@ func startWayA(t *testing.T, hold string, holdFor time.Duration) *wayA {
 			{"output_id": "out_here", "epoch": 2, "desired": "run", "order": 1, "platform": "custom", "name": "home", "keys_here": true},
 		}
 	}
-	a.c.hold = func(path string) {
+	a.c.hold = func(path string) bool {
 		if strings.HasSuffix(path, "/"+hold) && a.armed.CompareAndSwap(true, false) {
 			a.holding <- time.Now()
 			select {
 			case <-a.release:
 			case <-time.After(holdFor):
 			}
+			return true
 		}
+		return false
 	}
 	srv := httptest.NewServer(a.c)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -353,52 +369,60 @@ func byID(p progressBody) map[string]OutputState {
 
 // The lease (3000 ms here) runs out on its own timer while a request is still waiting for its answer: both outputs
 // stop before the answer comes, the late answer neither restarts them nor stretches the lease, and they start again
-// only from an outputs answer after a fresh good report (docs/restream.md, "The epoch rule").
+// only from an outputs answer after a fresh good report (docs/restream.md, "The epoch rule"). With report_ms 2000,
+// more than half the lease, the lease is still 3000 ms from the last answered report: Link reports sooner instead.
 func TestWayAStopsEveryOutputWhenTheLeaseRunsOutDuringARequest(t *testing.T) {
-	for _, hold := range []string{"outputs", "progress"} {
-		t.Run(hold, func(t *testing.T) {
-			a := startWayA(t, hold, 4*time.Second)
-			for len(a.c.reported) > 0 {
-				<-a.c.reported
-			}
-			a.armed.Store(true)
-			var at time.Time
-			select {
-			case at = <-a.holding:
-			case <-time.After(5 * time.Second):
-				t.Fatal("the held request never came")
-			}
-			before := time.After(4*time.Second - time.Since(at))
-			for name, ended := range map[string]<-chan struct{}{"the sealed output": a.sealed, "the output kept here": a.here} {
-				select {
-				case <-ended:
-				case <-before:
-					t.Fatalf("%s still streamed when the %s answer came back 4000 ms late, past the 3000 ms lease", name, hold)
-				}
-			}
-			a.releaseOnce()
-			held := hold == "progress" // the held report itself arrives now, with what ran before the lease ran out
-			a.next(t, "a report after the late answer", 5*time.Second, func(p progressBody) bool {
-				if held {
-					held = false
-					return false
-				}
-				if len(p.Outputs) != 0 {
-					t.Fatalf("the late %s answer started outputs again or kept them: %+v", hold, p.Outputs)
-				}
-				return true
-			})
-			a.next(t, "the outputs start again from a fresh answer", 10*time.Second, func(p progressBody) bool {
-				l := byID(p)
-				return l["out_sealed"].Epoch == 7 && l["out_here"].Epoch == 2
-			})
-		})
+	for _, report := range []int64{200, 2000} {
+		for _, hold := range []string{"outputs", "progress"} {
+			t.Run(fmt.Sprintf("report_ms=%d/%s", report, hold), func(t *testing.T) { leaseRunsOutDuring(t, report, hold) })
+		}
 	}
+}
+
+func leaseRunsOutDuring(t *testing.T, report int64, hold string) {
+	a := startWayA(t, report, hold, 4*time.Second)
+	for len(a.c.reported) > 0 {
+		<-a.c.reported
+	}
+	a.armed.Store(true)
+	select {
+	case <-a.holding:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the held request never came")
+	}
+	a.c.mu.Lock()
+	sent := a.c.progressAt // the last answered report was sent no later than this
+	a.c.mu.Unlock()
+	// 3000 ms from that send the outputs are cancelled; their ffmpeg and the platform's take a moment to notice.
+	before := time.After(time.Until(sent.Add(3000*time.Millisecond + 700*time.Millisecond)))
+	for name, ended := range map[string]<-chan struct{}{"the sealed output": a.sealed, "the output kept here": a.here} {
+		select {
+		case <-ended:
+		case <-before:
+			t.Fatalf("%s still streamed 3000 ms after the last answered report (report_ms %d, %s held)", name, report, hold)
+		}
+	}
+	a.releaseOnce()
+	held := hold == "progress" // the held report itself arrives now, with what ran before the lease ran out
+	a.next(t, "a report after the late answer", 5*time.Second, func(p progressBody) bool {
+		if held {
+			held = false
+			return false
+		}
+		if len(p.Outputs) != 0 {
+			t.Fatalf("the late %s answer started outputs again or kept them: %+v", hold, p.Outputs)
+		}
+		return true
+	})
+	a.next(t, "the outputs start again from a fresh answer", 10*time.Second, func(p progressBody) bool {
+		l := byID(p)
+		return l["out_sealed"].Epoch == 7 && l["out_here"].Epoch == 2
+	})
 }
 
 // The control: an answer 200 ms late, well inside the lease, stops nothing.
 func TestWayAKeepsItsOutputsThroughASlowAnswerInsideTheLease(t *testing.T) {
-	a := startWayA(t, "outputs", 200*time.Millisecond)
+	a := startWayA(t, 200, "outputs", 200*time.Millisecond)
 	a.armed.Store(true)
 	select {
 	case <-a.holding:
@@ -420,5 +444,83 @@ func TestWayAKeepsItsOutputsThroughASlowAnswerInsideTheLease(t *testing.T) {
 			t.Fatalf("%s stopped over a 200 ms late answer", name)
 		default:
 		}
+	}
+}
+
+// A short grant: lease_ms 3000 with report_ms 2000 or 200. The lease this machine keeps is the one granted, 3000 ms
+// from the send of the last answered report, never stretched to fit the report interval; the report interval is cut
+// to fit the lease instead. A lease too short to renew is refused. (docs/restream.md, register.)
+func TestWayAShortGrantKeepsTheGrantedLease(t *testing.T) {
+	for _, tc := range []struct{ lease, report, wantLease, wantReport int64 }{
+		{3000, 2000, 3000, 1500}, {3000, 200, 3000, 200}, {3000, 1499, 3000, 1499}, {3000, 1500, 3000, 1500},
+		{3000, 1501, 3000, 1500}, {400, 5000, 400, 200}, {3_600_000, 0, 600_000, 5000},
+	} {
+		lease, report, err := grant(tc.lease, tc.report)
+		if err != nil || lease != time.Duration(tc.wantLease)*time.Millisecond || report != time.Duration(tc.wantReport)*time.Millisecond {
+			t.Errorf("grant %d/%d: this machine keeps lease %s, reports every %s (%v); want %d/%d ms",
+				tc.lease, tc.report, lease, report, err, tc.wantLease, tc.wantReport)
+		}
+	}
+	if _, _, err := grant(399, 200); err == nil {
+		t.Error("a lease under 400 ms cannot be renewed every 200 ms: refused")
+	}
+
+	for _, report := range []int64{2000, 200} {
+		t.Run(fmt.Sprintf("3000/%d", report), func(t *testing.T) {
+			c := &coordinator{reportMS: report, outputs: func(lockeropen.JWK) []map[string]any { return nil }}
+			srv := httptest.NewServer(c)
+			defer srv.Close()
+			base, _ := url.Parse(srv.URL)
+			w := &ownWorker{opt: OwnOptions{Machine: "lnk_test", Version: "test", HTTP: srv.Client(),
+				Token: func(context.Context) (string, error) { return "node-token-test", nil }, Here: func() []Place { return nil }},
+				base: base}
+			if err := w.register(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if w.lease != 3000*time.Millisecond || w.report > w.lease/2 {
+				t.Fatalf("granted 3000/%d: this machine keeps lease %s and reports every %s", report, w.lease, w.report)
+			}
+			ms := time.Millisecond
+
+			// Sent 3001 ms ago and never renewed: over now, whatever the report interval.
+			l := newLease(context.Background(), w.lease, time.Now().Add(-3001*ms))
+			if l.live(l.mark()) != nil {
+				t.Fatal("3001 ms after the last answered send the outputs still had a live context")
+			}
+			l.stop()
+
+			// Sent 2900 ms ago: live now, and cancelled by its own timer at 3000 ms.
+			sent := time.Now().Add(-2900 * ms)
+			l = newLease(context.Background(), w.lease, sent)
+			ctx := l.live(l.mark())
+			if ctx == nil {
+				t.Fatal("2900 ms after the last answered send the lease is still held")
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Until(sent.Add(3100 * ms))):
+				t.Fatal("the outputs' context was not cancelled 3000 ms after the last answered send")
+			}
+			if since := time.Since(sent); since < 2990*ms {
+				t.Fatalf("the lease ran out early, at %s", since)
+			}
+			l.stop()
+
+			// A timely renewal: the report sent now keeps the lease past the old end, to 3000 ms after it.
+			sent = time.Now().Add(-2900 * ms)
+			l = newLease(context.Background(), w.lease, sent)
+			ctx = l.live(l.mark())
+			m := l.mark()
+			l.renew(m)
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Until(m.at.Add(3100 * ms))):
+				t.Fatal("a renewed lease never ran out")
+			}
+			if since := time.Since(m.at); since < 2990*ms {
+				t.Fatalf("a timely renewal still let the lease run out at %s after it (%s after the first send)", since, time.Since(sent))
+			}
+			l.stop()
+		})
 	}
 }
