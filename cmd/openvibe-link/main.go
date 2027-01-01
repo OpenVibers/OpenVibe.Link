@@ -518,16 +518,20 @@ func finishPair(g *globals, a pairArgs, cfg *config.Config, noConfig bool, stdou
 	}
 	// The service has one name on a machine (service.Name) whatever --home it runs, so a pairing in another --home
 	// (a second node, a test node) must not restart it: that would restart a different node (11-02: a test node
-	// paired in its own folder beside a working robot's service). Only the default home's pairing restarts it.
-	if g.home != "" {
+	// paired in its own folder beside a working robot's service). Only the default home's pairing restarts it, and
+	// OPENVIBE_LINK_HOME picks another home just as --home does.
+	if g.home != "" || os.Getenv(config.EnvHome) != "" {
 		if serviceStatus(serviceOptions(g, "")) == "running" {
 			fmt.Fprintln(stdout, "A node service is running on this machine; it was left alone. If it runs this --home, restart it (Windows: `sc stop openvibe-link` then `sc start openvibe-link`; Linux: `sudo systemctl restart openvibe-link`).")
 		}
 		return nil
 	}
 	if serviceStatus(serviceOptions(g, "")) == "running" {
-		_ = serviceControl(serviceOptions(g, ""), "restart")
-		fmt.Fprintln(stdout, "The service was running and has been restarted with the new credential.")
+		if err := serviceControl(serviceOptions(g, ""), "restart"); err != nil {
+			fmt.Fprintf(stdout, "The service is running but could not be restarted (%v): restart it to use the new credential.\n", err)
+		} else {
+			fmt.Fprintln(stdout, "The service was running and has been restarted with the new credential.")
+		}
 	}
 	return nil
 }
@@ -792,7 +796,30 @@ func cmdRun(g *globals, dryRun bool) error {
 	}
 	g.log.Info("openvibe-link starting", "version", version, "config", g.paths.ConfigDir, "plugins", len(cfg.Plugins))
 	return service.Run(serviceOptions(g, ""), func(ctx context.Context) error {
-		if err := n.Run(ctx); !errors.Is(err, agent.ErrQuit) {
+		// "Send my streams from this machine" (docs/restream.md): the own worker in this process while it is on and
+		// no stop is latched (a node that starts stopped sends nothing until `resume`). It has handed every output
+		// back before the Link ends.
+		rctx, endRestream := context.WithCancel(ctx)
+		restreamDone := make(chan struct{})
+		latched := make(chan struct{}, 1)
+		n.OnStopChange(func(bool) {
+			select {
+			case latched <- struct{}{}:
+			default:
+			}
+		})
+		go func() {
+			defer close(restreamDone)
+			if !dryRun {
+				restreamService(rctx, g.paths.StateDir, g.log, restreamStop{held: n.StopHeld, changed: latched}, func(ctx context.Context) error {
+					return restreamHere(ctx, g.paths, restreamByService, restreamServer, 2, io.Discard, io.Discard)
+				})
+			}
+		}()
+		err := n.Run(ctx)
+		endRestream()
+		<-restreamDone
+		if !errors.Is(err, agent.ErrQuit) {
 			return err
 		}
 		g.log.Info("openvibe-link exited: every actuator stopped, nothing latched")

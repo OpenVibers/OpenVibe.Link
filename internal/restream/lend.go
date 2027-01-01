@@ -181,6 +181,9 @@ func (w *ownWorker) lent(outs []heartOut) map[string]OutputState {
 	now, no := time.Now(), map[string]OutputState{}
 	w.mu.Lock()
 	for id, h := range w.outs {
+		if h.at.r == nil { // not given to the sender yet: nothing it sent to measure
+			continue
+		}
 		st := w.s.state(h.at)
 		if k := max(st.Kbps, float64(st.OutKbps)); k > 0 {
 			w.used[id] = k

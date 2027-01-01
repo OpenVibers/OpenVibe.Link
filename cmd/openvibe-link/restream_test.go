@@ -199,7 +199,7 @@ func TestARestreamLockBeingLetGoOnWindowsIsWaitedFor(t *testing.T) {
 func TestASecondRestreamStartIsRefusedWhileOneRuns(t *testing.T) {
 	home := t.TempDir()
 	paths := config.DefaultPaths(home)
-	running, err := lockRestreamStart(paths.StateDir) // what the first start holds while it runs
+	running, err := lockRestreamStart(paths.StateDir, restreamByHand) // what the first start holds while it runs
 	if err != nil {
 		t.Fatal(err)
 	}

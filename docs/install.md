@@ -46,11 +46,11 @@ shasum -a 256 --check --ignore-missing SHA256SUMS    # macOS
 
 Install [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) (for example `brew install cosign` on
 macOS or `go install github.com/sigstore/cosign/v2/cmd/cosign@latest`), set `TAG` to the exact release tag you
-downloaded (for example `v0.98.0`; never a wildcard), then verify the file against that tag and this repository's
+downloaded (for example `v0.99.0`; never a wildcard), then verify the file against that tag and this repository's
 release workflow:
 
 ```sh
-TAG=v0.98.0   # the exact release tag you are verifying
+TAG=v0.99.0   # the exact release tag you are verifying
 cosign verify-blob \
   --bundle openvibe-link-linux-amd64.sigstore.json \
   --certificate-identity "https://github.com/OpenVibers/OpenVibe.Link/.github/workflows/release.yml@refs/tags/${TAG}" \
@@ -71,7 +71,7 @@ To verify that the artifact was built by this repository's release workflow on G
 the GitHub CLI and pin both the release workflow and the tag:
 
 ```sh
-TAG=v0.98.0   # the exact release tag you are verifying
+TAG=v0.99.0   # the exact release tag you are verifying
 gh attestation verify openvibe-link-linux-amd64 \
   --repo OpenVibers/OpenVibe.Link \
   --cert-identity "https://github.com/OpenVibers/OpenVibe.Link/.github/workflows/release.yml@refs/tags/${TAG}" \
@@ -286,7 +286,9 @@ resolves only to the latest full release, so a host whose release is still a pre
 Requirements: `python3` with `venv` (`sudo apt install python3 python3-venv`), `curl` or `wget`. For the Adeept camera,
 `rpicam-apps` (preinstalled on Raspberry Pi OS). For Cozmo's voice, `espeak-ng`. `ffmpeg` is optional (better video
 from plugins that send JPEG frames). Restreaming needs it: `--restream` uses the one that is there, or prints the one
-command that installs it on this system ([restream.md](restream.md#installing-ffmpeg)).
+command that installs it on this system ([restream.md](restream.md#installing-ffmpeg)). `--restream` also turns on
+"Send my streams from this machine" (`openvibe-link restream on`): Link's service then sends your streams with no window
+open ([restream.md](restream.md#in-links-service)).
 
 ## First run (guided and measured)
 

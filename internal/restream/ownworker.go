@@ -505,7 +505,9 @@ func (w *ownWorker) reconcile(ctx context.Context, outs []heartOut) {
 	w.mu.Unlock()
 	for i, id := range ids {
 		w.stop(id)
-		if o, ok := listed[id]; ok && o.Epoch == drop[i].epoch && o.Desired != "run" { // stopped as asked: said once
+		// Stopped as asked, said once, at the epoch OpenRestream lists: it raises the epoch when a stream ends, so a
+		// 'stop' at a higher epoch than the one held is this output's end too, and a report at the old epoch is not applied.
+		if o, ok := listed[id]; ok && o.Epoch >= drop[i].epoch && o.Desired != "run" {
 			w.setProblem(id, OutputState{OutputID: id, Epoch: o.Epoch, Name: drop[i].name, For: drop[i].who, State: "stopped"})
 		}
 	}

@@ -825,3 +825,32 @@ func TestRestreamUploadTestRunsOnlyWhenAskedAndTheSwitchStartsOff(t *testing.T) 
 		t.Fatalf("switch: %d %v", w.Code, allow)
 	}
 }
+
+// "Send my streams from this machine" starts off, and only this window with its token and its own origin sets it.
+func TestRestreamSendSwitchStartsOffAndOnlyThisWindowSetsIt(t *testing.T) {
+	var sends []bool
+	srv := testServer(t, Options{
+		State:           func() State { return State{Restream: &Restream{QualityKbps: 6000}} },
+		SetRestreamSend: func(on bool) error { sends = append(sends, on); return nil },
+	})
+	if w := do(t, srv, http.MethodGet, "/panel/api/state", testToken, "", ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"send":false`) {
+		t.Fatalf("state: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/restream/send", "", "", `{"on":true}`); w.Code != http.StatusForbidden {
+		t.Fatalf("no token: %d", w.Code)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/restream/send", testToken, "http://evil.example", `{"on":true}`); w.Code != http.StatusForbidden {
+		t.Fatalf("another origin: %d", w.Code)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/restream/send", testToken, "", `{}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("no on: %d", w.Code)
+	}
+	for _, on := range []string{"true", "false"} {
+		if w := do(t, srv, http.MethodPost, "/panel/api/restream/send", testToken, "", `{"on":`+on+`}`); w.Code != http.StatusOK {
+			t.Fatalf("on %s: %d", on, w.Code)
+		}
+	}
+	if !reflect.DeepEqual(sends, []bool{true, false}) {
+		t.Fatalf("the switch was set %v, want on then off", sends)
+	}
+}

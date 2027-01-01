@@ -200,6 +200,7 @@
     "tested_at": "2026-11-07T09:30:00Z",
     "quality_kbps": 6100,
     "fits": 3,
-    "allow_private": false
+    "allow_private": false,
+    "send": false
   }
 }
