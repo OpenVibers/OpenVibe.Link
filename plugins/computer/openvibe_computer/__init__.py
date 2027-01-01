@@ -160,8 +160,8 @@ from .guide import GuideError, clean_expect, clean_why, verdict as guide_verdict
 from .browser import (EXACT_HTTPS_ORIGIN, PROFILE_MAX_BYTES, KEY_CODES, TAB_HANDLE, Browser, BrowserError, find_binary,
                       find_headless_shell, page_chord, profile_bytes)
 from .origins import OriginError, allowed as origins_allow, parse_origins
-from .curtain import (Curtain, EnvPrintDetector, Hotkey, PasswordFieldDetector, SecretFileDetector, SiteDetector,
-                      _active_window, install_sigusr1)
+from .curtain import (Curtain, DeskFocusProbe, EnvPrintDetector, Hotkey, PasswordFieldDetector, SecretFileDetector,
+                      SiteDetector, _active_window, install_sigusr1)
 from .desk import DESK_NAME, MAX_DESKS_CAP, BrowserDesk, Desks, PrivateDesk, default_max_desks
 from . import desk_look
 from .sandbox_desk import SandboxDesktop, _under_usr
@@ -5306,7 +5306,8 @@ class Computer(Plugin):
         if not isinstance(sid, str) or not (1 <= len(sid) <= 128):
             sid = os.urandom(8).hex()
         current_url = (lambda: browser.last_navigation) if browser_desk else None
-        detectors = self._desk_stream_detectors(allow_sites, env if not browser_desk else None, current_url)
+        detectors = self._desk_stream_detectors(allow_sites, env if not browser_desk else None, current_url,
+                                                desk_env=env if desk != "main" and not browser_desk else None)
         curtain = Curtain(detectors=list(detectors.values()),
                           on_change=lambda up, reason: self._desk_stream_curtain_changed(sid, up, reason))
         # Fail closed: the picture starts blank and only clears after every detector has been clear for two seconds.
@@ -5398,6 +5399,13 @@ class Computer(Plugin):
             thread.join(1.0)
         st["hotkey"].stop()
         st["curtain"].stop()
+        for det in st["detectors"].values():
+            close = getattr(det, "close", None)
+            if close is not None:
+                try:
+                    close()   # a desk's focus helper ends with its stream
+                except Exception:  # noqa: BLE001 - the rest of the teardown still runs
+                    pass
         if self._sigusr1_old is not None:
             try:
                 signal.signal(signal.SIGUSR1, self._sigusr1_old)
@@ -5407,12 +5415,15 @@ class Computer(Plugin):
                 self._sigusr1_old = None
         self.log("desk stream ended (%s)", reason)
 
-    def _desk_stream_detectors(self, allow_sites, env=None, current_url=None):
+    def _desk_stream_detectors(self, allow_sites, env=None, current_url=None, desk_env=None):
         wanted = self.desk_stream_detectors or ("password_field", "secret_file", "env_print", "site")
         out = {}
         if "password_field" in wanted:
             # The walk stops while the person types (18.1#7): no accessibility reading under their hands.
-            out["password_field"] = PasswordFieldDetector(person_active=self._person_active_now)
+            # A whole desk's focus is on that desk's own AT-SPI bus, never the plugin's (the owner's): a desk without
+            # one is unsure, so its curtain stays up (DESK-02).
+            probe = DeskFocusProbe(desk_env) if desk_env is not None else None
+            out["password_field"] = PasswordFieldDetector(probe=probe, person_active=self._person_active_now)
         if "secret_file" in wanted:
             out["secret_file"] = SecretFileDetector(window=(lambda: _active_window(env)) if env else None)
         if "env_print" in wanted:

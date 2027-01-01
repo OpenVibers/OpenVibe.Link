@@ -66,7 +66,11 @@ taken through the plugin's own `screen` command. `encode: true` restarts the cap
 The plugin's detectors answer `None` (clear), a reason (raise), or raise (fail closed). Every one of these raises it:
 
 * `password_field` — the focused AT-SPI element is a password field (UI Automation on Windows, the AX API on macOS;
-  a missing accessibility stack is *unsure*, which raises it);
+  a missing accessibility stack is *unsure*, which raises it). On a whole private desk it reads that desk's own AT-SPI
+  bus (`desk_accessibility: true`), through a helper started in the desk's environment, never the plugin's own bus,
+  which is the owner's desktop. A desk without a bus of its own is *unsure*, so its curtain stays up until the owner
+  lowers it (leave `password_field` out of `desk_stream_detectors` to stream such a desk). A browser desk still reads
+  the plugin's own bus;
 * `secret_file` — the focused window's title or class looks secret, or a secret-named file was read through `fs` or
   named in an `exec` (`/.env`, `*credentials*`, `id_rsa`, `*.pem`, `*.key`, a password manager);
 * `env_print` — an `exec` ran `env`/`printenv` or printed three or more environment assignments;

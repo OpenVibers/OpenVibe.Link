@@ -741,6 +741,9 @@ An agent can work on a desk of its own instead of your screen (plan track K: Vib
   switch: a lent desktop runs no AT-SPI. Tested on a real Xvfb desk with a GTK window (role `frame`, its exact box
   and its button):
   `OPENVIBE_EXPECT_ATSPI=1 python3 plugins/computer/tests/test_desk_accessibility.py -v`.
+  A desk stream's `password_field` curtain check reads this bus too (a helper in the desk's environment, one request
+  at a time, a late answer never counts as clear). A desk without it is unsure and keeps its curtain up; the
+  plugin's own bus, the owner's desktop, is never read for a desk ([stream.md](stream.md#the-curtain)).
 - **Using it.** `desk` `{"action": "start", "width"?, "height"?}` (1280×800 by default), `stop` or `status`. Then
   `screen`, `screen_stream`, `input` and `browser` take `"desk": "private"`: screenshots and the live screen of the desk,
   the mouse and keyboard on the desk (points scale to the desk's own size), and the agent's browser shown on the desk

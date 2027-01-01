@@ -8,7 +8,8 @@ down only when every detector has been clear for two seconds, or when the owner 
 
 Detectors:
   * ``password_field`` — the focused accessible element is a password field (AT-SPI on Linux, UI Automation on Windows,
-    the AX API on macOS; the probe is injected so each platform, and the tests, supply their own);
+    the AX API on macOS; the probe is injected so each platform, and the tests, supply their own). A whole desk's
+    focus is read on that desk's own AT-SPI bus by DeskFocusProbe, never on the plugin's (the owner's);
   * ``secret_file`` — the focused window's title or class looks secret, or a secret-named file was just read;
   * ``env_print`` — an ``exec`` printed environment values or ran ``env``/``printenv``;
   * ``manual`` — the person pressed the hotkey or chose Curtain now;
@@ -95,6 +96,11 @@ class PasswordFieldDetector(Detector):
 
     def _active(self):
         return self.person_active is not None and bool(self.person_active())
+
+    def close(self):
+        close = getattr(self.probe, "close", None)
+        if close is not None:
+            close()
 
     def poll(self):
         if self._active():
@@ -405,14 +411,14 @@ _WALK_BUSY = threading.Lock()
 
 
 def _bounded_walk(read, budget_s=AT_WALK_BUDGET_S, max_nodes=AT_WALK_MAX_NODES, clock=time.monotonic,
-                  person_active=None, check_s=AT_WALK_TYPING_CHECK_S):
+                  person_active=None, check_s=AT_WALK_TYPING_CHECK_S, busy=_WALK_BUSY):
     """read(walk) in its own thread, answered within budget_s of real time whatever the app does.
 
     A read that blocks past the deadline cannot be interrupted, so the caller stops waiting and answers None; the
     thread notices the stop flag after that read returns and issues no further one. While it is still stuck, a new
     probe answers None at once instead of starting another walk into the same stalled app. While waiting, the caller
     asks person_active every check_s and stops the walk (None) as soon as the person types."""
-    if not _WALK_BUSY.acquire(blocking=False):
+    if not busy.acquire(blocking=False):
         return None
     walk = _Walk(clock() + budget_s, max_nodes, clock)
     done = threading.Event()
@@ -424,13 +430,13 @@ def _bounded_walk(read, budget_s=AT_WALK_BUDGET_S, max_nodes=AT_WALK_MAX_NODES, 
         except Exception:
             box["v"] = None
         finally:
-            _WALK_BUSY.release()
+            busy.release()
             done.set()
 
     try:
         threading.Thread(target=run, name="computer-curtain-walk", daemon=True).start()
     except Exception:
-        _WALK_BUSY.release()
+        busy.release()
         return None
     end = time.monotonic() + budget_s
     while not done.is_set():
@@ -458,6 +464,138 @@ def _atspi_password_focused(pyatspi, walk):
     role = focused.getRole()
     walk.check()
     return role == pyatspi.ROLE_PASSWORD_TEXT
+
+
+# A desk's helper that ended is started again no sooner than this (a Python without pyatspi ends at once).
+DESK_FOCUS_RESTART_S = 5.0
+# The helper loads this file by its path and answers on stdin/stdout; -I keeps the owner's PYTHONPATH and site out.
+_DESK_FOCUS_BOOT = ("import importlib.util, sys; s = importlib.util.spec_from_file_location('openvibe_desk_focus', "
+                    "sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+                    "sys.exit(m.serve_focus(sys.stdin, sys.stdout))")
+
+
+class DeskFocusProbe:
+    """The password_field probe of a desk stream (DESK-02): is the focused element on that desk's own AT-SPI bus a
+    password field? True, False or None (unsure, which raises the curtain).
+
+    libatspi talks to one accessibility bus per process, and the plugin's is the owner's desktop, which says nothing
+    about a desk. So a helper started in the desk's environment does the walk. A desk without a bus of its own
+    (desk_accessibility off, or its registry did not start) has nothing to read: always unsure, never the owner's bus.
+    The helper answers one numbered request at a time, and an answer counts only if it is for the request just sent
+    and comes within budget_s. While one is late no new request goes out (unsure). A helper that ended is started
+    again no sooner than DESK_FOCUS_RESTART_S later, and close() ends it for good."""
+
+    def __init__(self, env, python=None, popen=None, budget_s=AT_WALK_BUDGET_S, clock=time.monotonic):
+        address = (env or {}).get("AT_SPI_BUS_ADDRESS") or ""
+        self.env = dict(env) if address.startswith("unix:path=") else None
+        self.python = python or sys.executable
+        self.popen = popen or subprocess.Popen
+        self.budget_s = budget_s
+        self.clock = clock
+        self.busy = threading.Lock()   # this desk's own: a stalled desk app never holds up the owner's screen walk
+        self.mu = threading.Lock()
+        self.proc = None
+        self.seq = 0
+        self.next_start = 0.0
+        self.closed = False
+
+    def __call__(self):
+        if self.env is None:
+            return None
+        return _bounded_walk(self._ask, budget_s=self.budget_s, clock=self.clock, busy=self.busy)
+
+    def _helper(self):
+        with self.mu:
+            if self.closed:
+                return None
+            if self.proc is not None and self.proc.poll() is None:
+                return self.proc
+            self.proc = None
+            if self.clock() < self.next_start:
+                return None
+            self.next_start = self.clock() + DESK_FOCUS_RESTART_S
+            try:
+                self.proc = self.popen([self.python, "-I", "-c", _DESK_FOCUS_BOOT, os.path.abspath(__file__)],
+                                       env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+            except (OSError, ValueError):
+                return None
+            return self.proc
+
+    def _ask(self, walk):
+        proc = self._helper()
+        if proc is None:
+            return None
+        with self.mu:
+            self.seq += 1
+            n = str(self.seq)
+        try:
+            proc.stdin.write(n + "\n")
+            proc.stdin.flush()
+            line = proc.stdout.readline(64)
+        except (OSError, ValueError):
+            line = ""
+        got = line.split()
+        if len(got) != 2 or got[0] != n or got[1] not in ("yes", "no", "unsure"):
+            # Ended, or out of step with what was asked: this helper's next answer could be for another request.
+            self._end(proc)
+            return None
+        return {"yes": True, "no": False}.get(got[1])
+
+    def _end(self, proc):
+        with self.mu:
+            if self.proc is proc:
+                self.proc = None
+        _end_helper(proc)
+
+    def close(self):
+        with self.mu:
+            self.closed = True
+            proc, self.proc = self.proc, None
+        if proc is not None:
+            _end_helper(proc)
+
+
+def _end_helper(proc):
+    try:
+        proc.stdin.close()
+    except Exception:  # noqa: BLE001 - a write in flight or already closed
+        pass
+    try:
+        proc.kill()
+        proc.wait(timeout=2)
+    except Exception:  # noqa: BLE001 - already gone
+        pass
+    try:
+        proc.stdout.close()   # after the kill: a read still waiting on it has its end of file by now
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def serve_focus(inp, out, atspi=None):
+    """The desk helper's loop: each line on inp is a request number, answered on out as "<n> yes|no|unsure". It reads
+    only the bus AT_SPI_BUS_ADDRESS names (a desk's own) and refuses to run without one, so it never falls back to the
+    session's or the owner's accessibility bus. Ends at the end of inp (the plugin closed it, or ended)."""
+    if not os.environ.get("AT_SPI_BUS_ADDRESS", "").startswith("unix:path="):
+        return 2
+    if atspi is None:
+        try:
+            import pyatspi as atspi
+        except Exception:  # noqa: BLE001 - no accessibility stack here: every answer is unsure
+            atspi = None
+    while True:
+        n = inp.readline(64).strip()
+        if not n.isdigit():
+            return 0
+        got = None
+        if atspi is not None:
+            walk = _Walk(time.monotonic() + AT_WALK_BUDGET_S, AT_WALK_MAX_NODES, time.monotonic)
+            try:
+                got = _atspi_password_focused(atspi, walk)
+            except Exception:  # noqa: BLE001 - out of budget or a failed read: unsure
+                got = None
+        out.write("%s %s\n" % (n, {True: "yes", False: "no"}.get(got, "unsure")))
+        out.flush()
 
 
 def _focused_accessible(node, pyatspi, depth=0, budget_s=AT_WALK_BUDGET_S, max_nodes=AT_WALK_MAX_NODES,

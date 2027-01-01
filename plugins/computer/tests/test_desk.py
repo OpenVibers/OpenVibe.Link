@@ -1350,7 +1350,7 @@ class DeskPluginTest(unittest.TestCase):
             with self.subTest(how=how):
                 self.boot("trusted", max_desks=2)
                 self.plugin.browser_factory = FakePageBrowser
-                self.plugin._desk_stream_detectors = lambda *args: {}
+                self.plugin._desk_stream_detectors = lambda *args, **kw: {}
                 for desk in ("desk-a", "desk-b"):
                     started = self.cmd("desk", {"action": "start", "desk": desk, "kind": "browser"})
                     self.assertEqual(reply(self.out, started)["op"], "ack")
@@ -1388,7 +1388,7 @@ class DeskPluginTest(unittest.TestCase):
                 self.boot("trusted", max_desks=2)
                 p = self.plugin
                 p.browser_factory = FakePageBrowser
-                p._desk_stream_detectors = lambda *args: {}
+                p._desk_stream_detectors = lambda *args, **kw: {}
                 # Only the browser identity and origin change matter here; the fake browser makes no network calls.
                 p._set_task_origins = lambda b, origins: setattr(b, "allowed_origins", tuple(origins or ()))
 
