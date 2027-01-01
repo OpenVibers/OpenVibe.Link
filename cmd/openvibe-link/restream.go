@@ -1,0 +1,391 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/OpenVibers/OpenVibe.Link/internal/config"
+	"github.com/OpenVibers/OpenVibe.Link/internal/credentials"
+	"github.com/OpenVibers/OpenVibe.Link/internal/link"
+	"github.com/OpenVibers/OpenVibe.Link/internal/restream"
+)
+
+const restreamUsage = `usage:
+  openvibe-link restream add <NAME> --platform twitch|kick|youtube|custom --server rtmp(s)://… [--need low|medium|high|ultra]
+                  keep a place whose key stays only on this machine; the key is read from stdin, never from the
+                  command line (echo "$KEY" | … or paste it when asked)
+  openvibe-link restream list [--json]        the places kept here (never their keys)
+  openvibe-link restream on|off <NAME>        send to that place, or not
+  openvibe-link restream start [--server URL] [--threads N]
+                  send your stream from this machine to your places until Ctrl-C: it takes the one feed from
+                  OpenVibe (https://openre.stream) and the places you chose "My machine" for there, and these
+  openvibe-link restream status [--json]      what "start" is doing now
+`
+
+// restreamFile keeps the places whose keys stay only on this machine: <config>/restream-places.json, 0600, like the
+// Link's other secrets. OpenVibe is told a place's name and platform, never its server or key.
+const restreamFile = "restream-places.json"
+
+// restreamStatusFile is what `restream start` writes after every report, for `restream status`. It holds no key.
+const restreamStatusFile = "restream-status.json"
+
+// restreamAudience is the node-token audience of OpenRestream's coordinator.
+const restreamAudience = "openvibe.restream"
+
+var restreamName = regexp.MustCompile(`^[\pL\pN][\pL\pN _.-]{0,39}$`)
+
+// restreamPlace is one place kept here. Key is a Secret: it never prints.
+type restreamPlace struct {
+	Name, Platform, Server, Need string
+	Key                          credentials.Secret
+	On                           bool
+}
+
+type restreamPlaceFile struct {
+	Name     string `json:"name"`
+	Platform string `json:"platform"`
+	Server   string `json:"server"`
+	Need     string `json:"need,omitempty"`
+	Key      string `json:"key"`
+	On       bool   `json:"on"`
+}
+
+func loadRestreamPlaces(dir string) ([]restreamPlace, error) {
+	path := filepath.Join(dir, restreamFile)
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if st, err := os.Stat(path); err == nil && runtime.GOOS != "windows" && st.Mode().Perm()&0o077 != 0 {
+		if err := os.Chmod(path, 0o600); err != nil {
+			return nil, fmt.Errorf("%s is readable by others and could not be fixed", path)
+		}
+	}
+	var f struct {
+		Places []restreamPlaceFile `json:"places"`
+	}
+	if json.Unmarshal(b, &f) != nil { // never the decoder's error: it can quote a key
+		return nil, fmt.Errorf("%s is not valid JSON", path)
+	}
+	out := make([]restreamPlace, 0, len(f.Places))
+	for _, p := range f.Places {
+		out = append(out, restreamPlace{Name: p.Name, Platform: p.Platform, Server: p.Server, Need: p.Need, Key: credentials.NewSecret(p.Key), On: p.On})
+	}
+	return out, nil
+}
+
+func saveRestreamPlaces(dir string, places []restreamPlace) error {
+	f := struct {
+		Version int                 `json:"version"`
+		Places  []restreamPlaceFile `json:"places"`
+	}{Version: 1, Places: []restreamPlaceFile{}}
+	for _, p := range places {
+		f.Places = append(f.Places, restreamPlaceFile{Name: p.Name, Platform: p.Platform, Server: p.Server, Need: p.Need, Key: p.Key.Reveal(), On: p.On})
+	}
+	b, err := json.MarshalIndent(f, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".restream-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if err := tmp.Chmod(0o600); err != nil && runtime.GOOS != "windows" {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(append(b, '\n')); err != nil {
+		tmp.Close()
+		return errors.New("could not write the places")
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), filepath.Join(dir, restreamFile))
+}
+
+func cmdRestream(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("restream", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() { fmt.Fprint(stderr, restreamUsage) }
+	home := fs.String("home", "", "config and state directory")
+	fs.String("log-level", "info", "log level")
+	platform := fs.String("platform", "custom", "twitch, kick, youtube or custom (add)")
+	server := fs.String("server", "", "the place's rtmp(s):// address (add); OpenVibe's restream server (start)")
+	need := fs.String("need", "", "low, medium, high or ultra: one more encode, shared by every place with it (add)")
+	threads := fs.Int("threads", 2, "the processor threads each extra encode may use, when there is no GPU (start)")
+	asJSON := fs.Bool("json", false, "print JSON (list, status)")
+	var pos []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return 2
+		}
+		if args = fs.Args(); len(args) == 0 {
+			break
+		}
+		pos, args = append(pos, args[0]), args[1:]
+	}
+	paths := config.DefaultPaths(*home)
+	if len(pos) == 0 {
+		fs.Usage()
+		return 2
+	}
+	var err error
+	switch {
+	case pos[0] == "add" && len(pos) == 2:
+		err = restreamAdd(paths, pos[1], *platform, *server, *need, stdin, stdout, stderr)
+	case pos[0] == "list" && len(pos) == 1:
+		err = restreamList(paths, *asJSON, stdout)
+	case (pos[0] == "on" || pos[0] == "off") && len(pos) == 2:
+		err = restreamSwitch(paths, pos[1], pos[0] == "on", stdout)
+	case pos[0] == "start" && len(pos) == 1:
+		if *server == "" {
+			*server = "https://openre.stream"
+		}
+		err = restreamStart(paths, *server, *threads, stdout, stderr)
+	case pos[0] == "status" && len(pos) == 1:
+		err = restreamStatus(paths, *asJSON, stdout)
+	default:
+		fs.Usage()
+		return 2
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	return 0
+}
+
+func restreamAdd(paths config.Paths, name, platform, server, need string, stdin io.Reader, stdout, stderr io.Writer) error {
+	if !restreamName.MatchString(name) {
+		return errors.New("a name is 1 to 40 letters, digits, spaces, dots, dashes or underscores")
+	}
+	if !slices.Contains([]string{"twitch", "kick", "youtube", "custom"}, platform) {
+		return errors.New("--platform is twitch, kick, youtube or custom")
+	}
+	if u, err := url.Parse(server); err != nil || (u.Scheme != "rtmp" && u.Scheme != "rtmps") || u.Hostname() == "" || u.User != nil {
+		return errors.New("--server is the place's rtmp:// or rtmps:// address, without the key")
+	}
+	if need != "" && !slices.Contains(restream.Needs, need) {
+		return errors.New("--need is low, medium, high or ultra (leave it out to send the picture as it is)")
+	}
+	if f, ok := stdin.(*os.File); ok {
+		if st, err := f.Stat(); err == nil && st.Mode()&os.ModeCharDevice != 0 {
+			fmt.Fprintf(stderr, "Paste the stream key for %s, then press Enter: ", name)
+		}
+	}
+	line, err := bufio.NewReaderSize(io.LimitReader(stdin, 4096), 4096).ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return errors.New("could not read the key from stdin")
+	}
+	key := strings.TrimSpace(line)
+	if key == "" || strings.ContainsFunc(key, func(r rune) bool { return r <= ' ' || r == 0x7f }) {
+		return errors.New("no key on stdin (one line, no spaces)")
+	}
+	places, err := loadRestreamPlaces(paths.ConfigDir)
+	if err != nil {
+		return err
+	}
+	word := "Added"
+	places = slices.DeleteFunc(places, func(p restreamPlace) bool {
+		if p.Name == name {
+			word = "Replaced"
+		}
+		return p.Name == name
+	})
+	places = append(places, restreamPlace{Name: name, Platform: platform, Server: server, Need: need, Key: credentials.NewSecret(key), On: true})
+	if err := saveRestreamPlaces(paths.ConfigDir, places); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "%s %s. Its key is kept only on this machine (%s); OpenVibe is told its name and platform.\n",
+		word, name, filepath.Join(paths.ConfigDir, restreamFile))
+	return nil
+}
+
+func restreamList(paths config.Paths, asJSON bool, stdout io.Writer) error {
+	places, err := loadRestreamPlaces(paths.ConfigDir)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		out := []map[string]any{}
+		for _, p := range places {
+			out = append(out, map[string]any{"name": p.Name, "platform": p.Platform, "server": p.Server, "need": p.Need, "on": p.On, "key": "kept here"})
+		}
+		return json.NewEncoder(stdout).Encode(out)
+	}
+	if len(places) == 0 {
+		fmt.Fprintln(stdout, "No places kept on this machine. Add one with: openvibe-link restream add <NAME> --server rtmps://… (the key on stdin)")
+		return nil
+	}
+	for _, p := range places {
+		state, need := "off", p.Need
+		if p.On {
+			state = "on"
+		}
+		if need == "" {
+			need = "as it is"
+		}
+		fmt.Fprintf(stdout, "%-20s %-3s  %-8s %-9s %s  key kept only here\n", p.Name, state, p.Platform, need, p.Server)
+	}
+	return nil
+}
+
+func restreamSwitch(paths config.Paths, name string, on bool, stdout io.Writer) error {
+	places, err := loadRestreamPlaces(paths.ConfigDir)
+	if err != nil {
+		return err
+	}
+	i := slices.IndexFunc(places, func(p restreamPlace) bool { return p.Name == name })
+	if i < 0 {
+		return fmt.Errorf("no place called %q here (openvibe-link restream list)", name)
+	}
+	places[i].On = on
+	if err := saveRestreamPlaces(paths.ConfigDir, places); err != nil {
+		return err
+	}
+	word := "off: it stops within a few seconds if it is sending"
+	if on {
+		word = "on: it is sent to while `restream start` runs"
+	}
+	fmt.Fprintf(stdout, "%s is %s.\n", name, word)
+	return nil
+}
+
+// ffmpegHint is the one command that installs ffmpeg here.
+func ffmpegHint() string {
+	switch runtime.GOOS {
+	case "darwin":
+		return "brew install ffmpeg"
+	case "windows":
+		return "winget install Gyan.FFmpeg"
+	}
+	for _, c := range [][2]string{{"apt-get", "sudo apt-get install ffmpeg"}, {"dnf", "sudo dnf install ffmpeg"},
+		{"pacman", "sudo pacman -S ffmpeg"}, {"apk", "sudo apk add ffmpeg"}, {"zypper", "sudo zypper install ffmpeg"}} {
+		if _, err := exec.LookPath(c[0]); err == nil {
+			return c[1]
+		}
+	}
+	return "your system's package manager"
+}
+
+func restreamStart(paths config.Paths, server string, threads int, stdout, stderr io.Writer) error {
+	ff, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		return fmt.Errorf("ffmpeg is not installed; install it with: %s", ffmpegHint())
+	}
+	creds, err := credentials.Load(paths.CredentialFile(), nil)
+	if err != nil || !creds.NetworkPaired() {
+		return errors.New("this machine is not added to OpenVibe yet: add it on openvibe.bot/machines first")
+	}
+	cfg, err := config.Load(paths.ConfigFile())
+	if err != nil {
+		return err
+	}
+	if threads < 1 || threads > 64 {
+		return errors.New("--threads is 1 to 64")
+	}
+	encoder := deskEncoder(cfg)
+	encoders := []string{"copy", "libx264"}
+	if encoder == "vaapi" {
+		encoders = append(encoders, "h264_vaapi")
+	}
+	ts := link.NewTokenSourceFor(creds, nil, "openvibe-link/"+version, restreamAudience)
+	here := func() []restream.Place {
+		places, err := loadRestreamPlaces(paths.ConfigDir)
+		if err != nil {
+			fmt.Fprintln(stderr, "restream:", err)
+			return nil
+		}
+		var out []restream.Place
+		for _, p := range places {
+			if p.On {
+				out = append(out, restream.Place{ID: p.Name, Platform: p.Platform, Server: p.Server, Need: p.Need, Key: p.Key.Reveal()})
+			}
+		}
+		return out
+	}
+	if err := paths.Ensure(); err != nil {
+		return err
+	}
+	status := filepath.Join(paths.StateDir, restreamStatusFile)
+	defer os.Remove(status)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	fmt.Fprintf(stdout, "Sending from this machine for %s, until Ctrl-C. Encoder: %s. See `openvibe-link restream status`.\n", server,
+		map[bool]string{true: "the GPU (VA-API)", false: fmt.Sprintf("libx264 on at most %d threads per encode", threads)}[encoder == "vaapi"])
+	return restream.RunOwn(ctx, restream.OwnOptions{Base: server, Machine: creds.Principal, Version: version, Encoders: encoders,
+		Token: func(ctx context.Context) (string, error) {
+			tok, err := ts.Token(ctx)
+			return tok.Reveal(), err
+		},
+		Here:   here,
+		Sender: restream.Options{FFmpeg: ff, Encoder: encoder, Threads: threads},
+		Status: func(outs []restream.OutputState) {
+			b, _ := json.Marshal(map[string]any{"updated_at": time.Now().UTC(), "server": server, "outputs": outs})
+			if os.WriteFile(status+".tmp", append(b, '\n'), 0o600) == nil {
+				_ = os.Rename(status+".tmp", status)
+			}
+		}})
+}
+
+func restreamStatus(paths config.Paths, asJSON bool, stdout io.Writer) error {
+	var st struct {
+		UpdatedAt time.Time              `json:"updated_at"`
+		Server    string                 `json:"server"`
+		Outputs   []restream.OutputState `json:"outputs"`
+	}
+	b, err := os.ReadFile(filepath.Join(paths.StateDir, restreamStatusFile))
+	running := err == nil && json.Unmarshal(b, &st) == nil && time.Since(st.UpdatedAt) < time.Minute
+	if asJSON {
+		if !running {
+			st.Outputs = nil
+		}
+		return json.NewEncoder(stdout).Encode(map[string]any{"running": running, "server": st.Server, "outputs": st.Outputs})
+	}
+	if !running {
+		fmt.Fprintln(stdout, "Restream is not running on this machine. Start it with: openvibe-link restream start")
+		return nil
+	}
+	fmt.Fprintf(stdout, "Sending for %s (updated %s ago).\n", st.Server, time.Since(st.UpdatedAt).Round(time.Second))
+	if len(st.Outputs) == 0 {
+		fmt.Fprintln(stdout, "No places to send to right now: choose \"My machine\" for them in OpenVibe's Restream tab.")
+	}
+	for _, o := range st.Outputs {
+		line := fmt.Sprintf("%-20s %-9s", o.Name, o.State)
+		if o.Kbps > 0 {
+			line += fmt.Sprintf(" %.0f kbit/s", o.Kbps)
+		}
+		if o.Attempts > 0 {
+			line += fmt.Sprintf(" attempt %d", o.Attempts)
+		}
+		if o.LastError != "" {
+			line += ": " + o.LastError
+		}
+		fmt.Fprintln(stdout, line)
+	}
+	return nil
+}

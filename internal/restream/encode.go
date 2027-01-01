@@ -1,0 +1,128 @@
+package restream
+
+import (
+	"context"
+	"strconv"
+	"sync"
+)
+
+// preset is one of OpenRestream's quality presets (workers/restream/ffmpeg-args.js QUALITY_PRESETS), with the same
+// numbers, so a place gets the same picture from this machine as from OpenVibe's server.
+type preset struct {
+	video, maxrate, bufsize, audio, x264 string
+	width, height                        int // 0: the source's size
+}
+
+var presets = map[string]preset{
+	"low":    {video: "1500k", maxrate: "1800k", bufsize: "1500k", audio: "96k", x264: "ultrafast", width: 1280, height: 720},
+	"medium": {video: "2500k", maxrate: "3000k", bufsize: "2500k", audio: "128k", x264: "ultrafast", width: 1280, height: 720},
+	"high":   {video: "4000k", maxrate: "4500k", bufsize: "4000k", audio: "160k", x264: "superfast", width: 1280, height: 720},
+	"ultra":  {video: "6000k", maxrate: "6500k", bufsize: "6000k", audio: "192k", x264: "veryfast"},
+}
+
+// Needs are the qualities a place may ask for besides "" (the picture as it is), for the command line and the panel.
+var Needs = []string{"low", "medium", "high", "ultra"}
+
+const (
+	fps          = "30"
+	gop          = "60"
+	vaapiDevice  = "/dev/dri/renderD128" // ov-desk's and `desk check`'s render node
+	x264Defaults = 2                     // OpenRestream's -threads for each encode
+)
+
+// feeds is what the places of one run read: the source as it is, and one encode for each need that some place has
+// right now. The encode starts with the first place that needs it and stops with the last.
+type feeds struct {
+	s      *Sender
+	ctx    context.Context
+	source *hub
+	mu     sync.Mutex
+	enc    map[string]*encode
+}
+
+type encode struct {
+	out   *hub
+	users int
+	stop  context.CancelFunc
+}
+
+func newHub() *hub { return &hub{subs: map[chan []byte]bool{}} }
+
+// feeds starts the one ffmpeg that reads the source, for as long as ctx.
+func (s *Sender) feeds(ctx context.Context, src Source) *feeds {
+	f := &feeds{s: s, ctx: ctx, source: newHub(), enc: map[string]*encode{}}
+	args := append(append([]string{"-hide_banner", "-loglevel", "warning"}, src.Input...), "-i", src.URL,
+		"-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-f", "mpegts", "pipe:1")
+	s.procs.Add(1)
+	go func() { defer s.procs.Done(); s.keep(ctx, args, nil, f.source) }()
+	return f
+}
+
+// take gives a place the feed for its need, and a release for when the place is done with it. Every place with the
+// same need shares one encode, which reads the source once.
+func (f *feeds) take(need string) (*hub, func()) {
+	if need == "" {
+		return f.source, func() {}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	e := f.enc[need]
+	if e == nil {
+		ctx, cancel := context.WithCancel(f.ctx)
+		e = &encode{out: newHub(), stop: cancel}
+		f.enc[need] = e
+		f.s.procs.Add(1)
+		go func() { defer f.s.procs.Done(); f.s.keep(ctx, f.s.encodeArgs(need), f.source, e.out) }()
+	}
+	e.users++
+	var once sync.Once
+	return e.out, func() {
+		once.Do(func() {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if e.users--; e.users == 0 {
+				e.stop()
+				delete(f.enc, need)
+			}
+		})
+	}
+}
+
+// encodeArgs is one extra encode: MPEG-TS from the source on stdin, the preset's picture and sound on stdout. The GPU
+// (h264_vaapi) when `desk check` reports "encoder": "vaapi", else libx264 on at most Options.Threads threads.
+func (s *Sender) encodeArgs(need string) []string {
+	p := presets[need]
+	vaapi := s.opt.Encoder == "vaapi"
+	a := []string{"-hide_banner", "-loglevel", "warning"}
+	if vaapi {
+		a = append(a, "-vaapi_device", vaapiDevice)
+	}
+	a = append(a, "-f", "mpegts", "-i", "pipe:0", "-map", "0:v:0")
+	scale := ""
+	if p.width > 0 {
+		w, h := strconv.Itoa(p.width), strconv.Itoa(p.height)
+		scale = "scale=" + w + ":" + h + ":force_original_aspect_ratio=decrease,pad=" + w + ":" + h + ":(ow-iw)/2:(oh-ih)/2"
+	}
+	if vaapi {
+		vf := "fps=" + fps + ",format=nv12,hwupload"
+		if scale != "" {
+			vf = scale + "," + vf
+		}
+		a = append(a, "-vf", vf, "-c:v", "h264_vaapi", "-rc_mode", "CBR", "-b:v", p.video, "-maxrate", p.maxrate,
+			"-bufsize", p.bufsize, "-g", gop, "-bf", "0")
+	} else {
+		threads := s.opt.Threads
+		if threads <= 0 {
+			threads = x264Defaults
+		}
+		a = append(a, "-c:v", "libx264", "-preset", p.x264, "-tune", "zerolatency", "-b:v", p.video, "-minrate", p.video,
+			"-maxrate", p.maxrate, "-bufsize", p.bufsize, "-g", gop, "-keyint_min", gop, "-sc_threshold", "0",
+			"-flags", "+cgop", "-pix_fmt", "yuv420p", "-threads", strconv.Itoa(threads), "-x264-params", "nal-hrd=cbr:force-cfr=1")
+		if scale != "" {
+			a = append(a, "-vf", scale)
+		}
+		a = append(a, "-r", fps, "-fps_mode", "cfr")
+	}
+	return append(a, "-map", "0:a:0?", "-c:a", "aac", "-b:a", p.audio, "-ar", "48000", "-ac", "2",
+		"-muxdelay", "0", "-muxpreload", "0", "-flush_packets", "1", "-f", "mpegts", "pipe:1")
+}

@@ -37,6 +37,8 @@ type Options struct {
 	Backoff      Backoff
 	Resolve      func(context.Context, string) ([]net.IPAddr, error)
 	Dial         func(context.Context, string, string) (net.Conn, error)
+	Encoder      string         // "vaapi" when `desk check` reports it, else libx264 (encode.go)
+	Threads      int            // libx264's threads for each extra encode; 0 is 2, as OpenRestream's
 	spawned      func([]string) // tests
 }
 
@@ -47,6 +49,10 @@ type State struct {
 	Attempts  int       `json:"attempts"`
 	LastError string    `json:"last_error,omitempty"`
 	NextTry   time.Time `json:"next_try,omitzero"`
+	// What ffmpeg's -progress says about this attempt: frames, time sent and bitrate.
+	Frame int64   `json:"frame,omitempty"`
+	OutMS int64   `json:"out_ms,omitempty"`
+	Kbps  float64 `json:"bitrate_kbps,omitempty"`
 }
 
 // Sender runs one source to many places; each place on its own, so one that fails never touches the others.
@@ -54,6 +60,7 @@ type Sender struct {
 	opt    Options
 	mu     sync.Mutex
 	states []State
+	procs  sync.WaitGroup // the source, encode and place loops the own worker started: it waits for their ffmpegs
 }
 
 func New(opt Options) *Sender {
@@ -90,9 +97,7 @@ func (s *Sender) Run(ctx context.Context, src Source, places []Place) error {
 	s.mu.Lock()
 	s.states = states
 	s.mu.Unlock()
-	source := &hub{subs: map[chan []byte]bool{}}
-	args := append(append([]string{"-hide_banner", "-loglevel", "warning"}, src.Input...), "-i", src.URL, "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-f", "mpegts", "pipe:1")
-	go s.keep(ctx, args, source)
+	source := s.feeds(ctx, src)
 	var wg sync.WaitGroup
 	for i, p := range places {
 		wg.Add(1)
@@ -102,16 +107,24 @@ func (s *Sender) Run(ctx context.Context, src Source, places []Place) error {
 	return ctx.Err()
 }
 
-// keep runs the source for the whole run, again after a pause if it ends.
-func (s *Sender) keep(ctx context.Context, args []string, out *hub) {
+// add is a place that joins a send already running (the own worker): the index of its state.
+func (s *Sender) add(id string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.states = append(s.states, State{Place: id, State: "starting"})
+	return len(s.states) - 1
+}
+
+// keep runs the source (or one encode, reading in) for as long as ctx, again after a pause if it ends.
+func (s *Sender) keep(ctx context.Context, args []string, in, out *hub) {
 	for delay := s.opt.Backoff.Base; ctx.Err() == nil; delay = min(delay*3/2, s.opt.Backoff.Max) {
-		_ = s.ffmpeg(ctx, args, nil, func(r io.Reader) { out.pump(r) })
+		_ = s.ffmpeg(ctx, args, in, func(r io.Reader) { out.pump(r) })
 		sleep(ctx, delay)
 	}
 }
 
 // place keeps one place going with growing pauses, and gives up by OpenRestream's rules.
-func (s *Sender) place(ctx context.Context, i int, p Place, feed *hub) {
+func (s *Sender) place(ctx context.Context, i int, p Place, f *feeds) {
 	t, err := s.check(ctx, p)
 	if err != nil {
 		s.set(i, func(st *State) {
@@ -119,10 +132,12 @@ func (s *Sender) place(ctx context.Context, i int, p Place, feed *hub) {
 		})
 		return
 	}
+	feed, release := f.take(p.Need)
+	defer release()
 	b := s.opt.Backoff
 	delay, attempts, rapid, everLive := b.Base, 0, 0, false
 	for {
-		s.set(i, func(st *State) { st.State, st.NextTry = "starting", time.Time{} })
+		s.set(i, func(st *State) { st.State, st.NextTry, st.Frame, st.OutMS, st.Kbps = "starting", time.Time{}, 0, 0, 0 })
 		ran, liveFor, err := s.once(ctx, i, t, p.Key, feed)
 		if ctx.Err() != nil {
 			s.set(i, func(st *State) { st.State = "stopped" })
@@ -176,6 +191,7 @@ func (s *Sender) once(ctx context.Context, i int, t target, key string, feed *hu
 		sc := bufio.NewScanner(r)
 		for sc.Scan() {
 			k, v, _ := strings.Cut(sc.Text(), "=")
+			progress(s, i, k, v)
 			if liveAt.IsZero() && (k == "frame" || k == "out_time_us") && v != "0" && v != "N/A" {
 				liveAt = time.Now()
 				ack.Stop()

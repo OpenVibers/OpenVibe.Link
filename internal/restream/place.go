@@ -24,6 +24,7 @@ type Place struct {
 	Platform string // twitch, kick, youtube or custom
 	Server   string // rtmp:// or rtmps://host[:port]/app
 	Key      string
+	Need     string // "" passes the picture on as it is; else a preset of encode.go, one encode shared by all with it
 }
 
 // target is a checked place: the one address that is dialled, and what ffmpeg is told (never the key).
@@ -50,6 +51,9 @@ func (s *Sender) check(ctx context.Context, p Place) (target, error) {
 	}
 	if p.Key == "" {
 		return target{}, errors.New("this place has no key")
+	}
+	if _, ok := presets[p.Need]; p.Need != "" && !ok {
+		return target{}, errors.New("this place asks for a quality Link does not know")
 	}
 	app := strings.Trim(u.Path, "/")
 	if p.Platform == "kick" && !strings.HasSuffix("/"+app, "/app") {

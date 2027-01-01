@@ -15,6 +15,12 @@ as many places as it can carry. OpenVibe sets no number of places. The plan is i
   started again, and the others never notice. A place that falls behind is dropped and starts again. It never
   slows the source or the other places.
 - There is no number of places anywhere in the code.
+- **One extra encode for each need.** A place may ask for `low`, `medium`, `high` or `ultra`: OpenRestream's quality
+  presets from `workers/restream/ffmpeg-args.js`, with the same bitrates, sizes and x264 presets. Every place with
+  the same need shares one encode, which reads the source once. It starts with the first place that needs it and
+  stops with the last. The encode runs on the GPU (`h264_vaapi` on `/dev/dri/renderD128`) when
+  `openvibe-link desk check` reports `"encoder": "vaapi"`. Else it runs `libx264` on at most `Options.Threads`
+  threads (2 by default, as OpenRestream's; `restream start --threads N`).
 - `States()` gives each place's state in the person's order: `starting`, `live`, `retrying` (with the attempt
   count, the last error and the next try), `failed`, `refused` or `stopped`.
 
@@ -64,26 +70,38 @@ own.
 ## Way A: OpenVibe first (the `restream-own` worker)
 
 **This is a draft.** OpenRestream is building its half of the same plan on the branch
-`claude/outputs-on-your-own-machine`. Both halves build against this text, and Link's tests use a fake of it. It is
-plain HTTPS from the machine to openre.stream, authorised by the Link's device credential in the `Authorization`
-header (the same credential Link already has). The coordinator works out the person from that credential. A machine
+`claude/outputs-on-your-own-machine`. Both halves build against this text, and Link's tests use a fake of it
+(`internal/restream/ownworker_test.go`). It is plain HTTPS from the machine to openre.stream, authorised in the
+`Authorization` header by the machine's own node token, bought from OpenVibe.Network for the audience
+`openvibe.restream` (the credential Link already has). The coordinator works out the person from that credential. A machine
 never names a person, and it is given only that person's outputs.
 
 - `POST /api/v1/own-workers/register`
-  - Sends `{machine, version, run_key, can: {upload_kbps, encoders}}`. `run_key` is the public half of a P-256 key
-    made for this run, kept only in memory.
+  - Sends `{machine, version, run_key, here, can: {upload_kbps, encoders}}`. `run_key` is the public half of a P-256
+    key made for this run (a JWK with `kty`, `crv`, `x`, `y`), kept only in memory. `here` is
+    `[{name, platform}]` for each place whose key is kept only on this machine and that is on: never its server or
+    key. `encoders` is `copy`, `libx264` and, with the GPU, `h264_vaapi`. `upload_kbps` is 0 until measuring exists.
   - Answers `{worker_id, generation, lease_ms, report_ms}`. A restart registers again, with a new key and a new
     generation. The old generation's outputs are dead from then on.
 - `GET /api/v1/own-workers/{worker_id}/outputs?generation=G`
   - Answers `{feed, outputs: [...]}`. `feed` is the one feed to read (way A) or `null` (way B: the local intake).
-  - Each output is `{output_id, epoch, desired: "run"|"stop", order, platform, name, sealed | keys_here}`.
-  - `sealed` is a `locker.envelope.v1` (openvibe-sdk/locker, opened here with `internal/lockeropen`) sealed to
-    `run_key`, holding `{server, key}`. It is opened in memory and never written to disk.
-  - `keys_here: true` means the key lives only in Link's own store on this machine. OpenVibe knows only the
-    platform's name and its state.
+  - `feed` is RTMP (`rtmp://`, `rtmps://`) or SRT (`srt://`) on the coordinator's own host or a name under it.
+    Anything else is refused, and ffmpeg reads it with `-protocol_whitelist` set to that protocol only, so an
+    address from the network can never make ffmpeg open a file on this machine.
+  - Each output is `{output_id, epoch, desired: "run"|"stop", order, platform, name, need, sealed | keys_here}`.
+    `need` is empty (the picture as it is) or one of `low`, `medium`, `high`, `ultra`.
+  - `sealed` is a `locker.envelope.v1` (openvibe-sdk/locker, opened here with `internal/lockeropen`), base64, with
+    one people slot for the subject `{type: "restream-own", id: <worker_id>}` and the key `run_key`. It holds
+    `{server, key}`. It is opened in memory and never written to disk. A key sealed to another run does not open,
+    and that output alone is reported `failed`.
+  - `keys_here: true` means the key lives only in Link's own store on this machine, matched by `name` and
+    `platform`. OpenVibe knows only the platform's name and its state.
 - `POST /api/v1/own-workers/{worker_id}/progress` every `report_ms` (about 5 s). This is also the heartbeat.
   - Sends `{generation, outputs: [{output_id, epoch, state, attempts, last_error, frame, out_ms, bitrate_kbps}]}`.
-  - `409 {stale: [output_id]}`: that output's epoch is no longer this machine's. Stop it at once.
+  - `409 {stale: [output_id]}`: that output's epoch is no longer this machine's. Link stops it at once and never
+    starts that epoch again, even if a slower outputs answer still names it.
+  - `401`, `403`, `404` or `410` on outputs or progress: the run is over. Link stops everything and
+    `restream start` ends with the reason.
 - `POST /api/v1/own-workers/{worker_id}/stop`
   - Sends `{generation, output_id, epoch, reason}`. It gives an output back before the lease ends, for example when
     the person turns the place off here.
@@ -91,4 +109,21 @@ never names a person, and it is given only that person's outputs.
 **The epoch rule.** One output runs in one place at a time. The coordinator gives an output a new epoch only after
 the old holder's lease has ended (no progress for `lease_ms`) or the old holder said stop. So a platform never gets
 two streams. A machine that loses its connection stops its outputs when its own lease runs out, without waiting to
-be told.
+be told. Link does this: with no answered progress for `lease_ms` it stops every output. It starts them again from
+the next outputs answer.
+
+## On a server without a screen
+
+```sh
+echo "$KICK_KEY" | openvibe-link restream add "Home Kick" --platform kick --server rtmps://ingest.example/app --need medium
+openvibe-link restream list          # never the key
+openvibe-link restream off "Home Kick"
+openvibe-link restream start         # until Ctrl-C; --threads N for the processor, --server for another coordinator
+openvibe-link restream status        # each output's state, attempts, last error and bitrate
+```
+
+`add` reads the key from stdin, never from the command line: there is no `--key`. The places live in
+`<config>/restream-places.json`, mode 0600, like the Link's other secrets. `on` and `off` take effect within one
+report while `start` runs. A place turned off here is given back with `POST …/stop` and the reason
+"turned off on this machine". `start` needs ffmpeg. When it is missing, Link names the one command that installs
+it here (`sudo apt-get install ffmpeg`, `brew install ffmpeg`, …).

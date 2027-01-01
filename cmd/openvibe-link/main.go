@@ -118,6 +118,9 @@ Usage:
   openvibe-link stream --probe --whip-url URL [--seconds N] [--size WxH] [--json]
                     publish a QR of the millisecond clock for the headless latency viewer (the ticket comes from
                     OPENVIBE_STREAM_TICKET, never argv)
+  openvibe-link restream add|list|on|off|start|status
+                    send your stream from this machine to your places (OpenVibe's Restream tab, "My machine"); add
+                    keeps a place whose key stays only here, read from stdin (openvibe-link restream)
   openvibe-link share --key ovc_… --port N           put this machine's port N on the web (OpenVibe Connect),
                                                    behind OpenVibe sign-in, until Ctrl-C
   openvibe-link share add|list|remove …             the shares the Link service keeps up (openvibe-link share)
@@ -214,6 +217,9 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 	}
 	if cmd == "desk-display" { // inside a lent desktop's sandbox: its display, apps and pipe (internal/deskdisplay)
 		return cmdDeskDisplay(rest, stderr)
+	}
+	if cmd == "restream" { // its own flags: add reads the key from stdin
+		return cmdRestream(rest, stdin, stdout, stderr)
 	}
 	if cmd == "stream" { // its own flags: --probe and the latency probe's
 		return cmdStream(rest, stdin, stdout, stderr)
