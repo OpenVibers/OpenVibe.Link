@@ -70,6 +70,100 @@ The same limits for a person's machine and for an official one (`restream.Limits
 Not built yet: a share of the measured upload, other limits at other hours, "leave room when somebody is using the
 line", the small picture of each place, and the panel and web pages that set the limits and show them.
 
+## Recipes: what this machine does with the feed
+
+The feed goes through OpenVibe once; the machine does the rest (`design-openre-one-system.md`, "The feed goes
+through us, the device does the rest"). What it does is a **recipe**: branches, each a short list of blocks in an
+order. For example: wide to Twitch and Kick, upright to TikTok, a copy on this disk.
+
+**The recipe, version 1** (`restream.Parse`). It is JSON:
+`{"version": 1, "name": "…", "branches": [{"name": "…", "blocks": [{"type": "…", …}]}]}`.
+
+- There are 1 to 16 branches and 1 to 16 blocks in each. A name is 1 to 40 letters, digits, spaces, dots or dashes,
+  and each branch has its own.
+- The blocks that change the picture and the sound come first, each type once. After them come `record` and `send`,
+  at least one of the two.
+- A field is left out for its default. Anything else is refused in plain words: an unknown block, a field a block
+  does not have, a value of the wrong kind or out of range. For example, `a crop block has no setting "width"`.
+
+| Block | Fields (type, range, default) | What it does |
+|---|---|---|
+| `pass` | none | The picture as it is, copied. Nothing after it may change the picture. |
+| `video` | `width` even 160–7680, `height` even 90–4320 (one alone keeps the shape), `fps` 1–120, `codec` h264 · hevc · av1 (h264), `kbps` 100–100000 (4500) | Another size, rate or codec. |
+| `crop` | `shape` upright (9:16) · square, `at` 0 (left) to 1 (right) (0.5) | Upright or square from a wide source, with the crop placed. |
+| `picture` | `picture` a .png or .jpg file name, `corner` top-left · top-right · bottom-left · bottom-right (top-left) | A picture on top. It is a bare name in Link's recordings folder, never a path. |
+| `text` | `text` 1–80 letters, digits, spaces or `. ! ? # @ ( ) & + -`, `corner` as above | Text on top. No character that ffmpeg's filters read as syntax is allowed. |
+| `sound` | `gain_db` -30 to 20 (0), `track` 0–7 (0) | Louder or softer, or another sound track (no music, another language). |
+| `delay` | `seconds` 1–600 | Link holds the feed this long before this branch. It costs memory, not processor. |
+| `record` | `name` 1–40 letters, digits or dashes, `format` mkv · mp4 · ts · flv · hls (mkv), `floor_gb` 0.5–10000 (5) | A file in Link's recordings folder (`<state>/recordings`), named for when it began: `show-2027-01-01-201505.mkv`. It waits when the disk has less than the floor free. |
+| `send` | `places` place names, or `"*"` for every place no other branch names, `platforms` such as tiktok | Sends to places, by their names only. The addresses come from the places, under their rules (above). |
+| `own` | `filter` one chain of ffmpeg video filters, without `;`, `[`, `]` or new lines | Own command: see below. |
+
+- `captions` and `chat` are known names. They are refused for now with "captions made here come later" and "the one
+  chat on top comes later". `srt` as a format is refused until SRT places come.
+- **Own command.** An `own` block is read only from a recipe written on this machine (`restream.FromHere`: Link's
+  panel, or a file given to `openvibe-link restream recipe check`). It is refused from the web ("never sent from
+  the web") and in a shared recipe ("a shared recipe holds blocks only"). On an official machine it is refused too
+  ("one of OpenVibe's machines"), and on a lent one ("lent to other people"). A machine counts as lent when it runs
+  other people's jobs (`worker.serve_others`) or desks (`desk_isolation: "sandbox"`), or when its config cannot be
+  read.
+- A shared recipe holds blocks only, never a key or an own command.
+
+**The planner** (`restream.Make(recipe, places, device, now)`) is pure: it starts nothing and touches no file. It
+gives the fewest ffmpeg processes:
+
+- One process for each distinct delay. It reads the feed on its stdin once and decodes it once. A `split` gives each
+  chain that changes the picture its own copy.
+- One encode for each distinct need. Branches with the same blocks before `record` and `send` share it. The cost row
+  says "shares upright's encode".
+- The encode goes out through `tee` when it has more than one output: MPEG-TS on a pipe (fd 3, 4 …) for its places,
+  and each recording. A copied picture needs no tee: each copy has an output of its own, because copying costs almost
+  nothing.
+- Places whose branch keeps the picture as it is read the feed itself. No process is added for them.
+- Every place keeps its own small copy ffmpeg and key relay (above), so one place never touches another. ffmpeg's
+  arguments are an array, never a shell line, and they never hold a key.
+- It uses a graphics encoder (`_nvenc`, `_qsv`, `_vaapi`) when the device has one for that codec, else libx264,
+  libx265 or libsvtav1.
+
+**What each block costs** on this device (`Plan.Costs`, and `Plan.Total`). Each row has the branch, the block,
+processor in % of one core, graphics encoders, upload, disk in GB an hour and memory. The numbers are estimates from
+the picture's size and rate:
+
+- A processor encode of 720p at 30 fps is about one core: hevc ×3, av1 ×2.
+- One decode of 1080p30 is a quarter of a core.
+- A graphics encode takes one encoder and 5% of a core.
+- Each place takes 1% of a core and what it sends (the picture's rate, plus 160 kbit/s of sound when encoded).
+
+`Plan.Notes` says what does not fit, before anything starts:
+
+- "needs about 2 processor cores, this machine has 1".
+- "sends about 21.2 Mbit/s, this machine measured 10.0 Mbit/s: the last places in your order wait".
+- "up: record up waits: 20.0 GB free, the floor is 500.0 GB".
+
+**Ready recipes** ([`internal/restream/recipes`](../internal/restream/recipes)):
+
+- "Everywhere as it is".
+- "Wide and upright": upright 720×1280 to TikTok and Instagram.
+- "Keep a copy on my disk": mkv, with 5 GB kept free.
+- "Low data": 720p30 at 2.5 Mbit/s.
+
+```
+openvibe-link restream recipe list
+openvibe-link restream recipe show wide-and-upright [--places Twitch,Kick,TikTok] [--json]
+openvibe-link restream recipe check my-recipe.json [--json]
+```
+
+`show` and `check` print each branch as one row of blocks, with what each costs on this machine, then the total and
+the notes. They change nothing.
+
+Not built yet:
+
+- Running a plan in the sender, where a change to one branch while live leaves the other branches untouched.
+- `recipe use`.
+- Watching the free-space floor while recording.
+- The panel's page.
+- Taking a feed that carries every sound track: the sender's source keeps track 0 only today.
+
 ## Where the keys go, and where they never go
 
 A stream key never appears on a command line, in a log, in an error or in a crash report. ffmpeg never sees it:

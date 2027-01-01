@@ -1,0 +1,3 @@
+{"version": 1, "name": "Everywhere as it is", "branches": [
+  {"name": "all", "blocks": [{"type": "pass"}, {"type": "send", "places": ["*"]}]}
+]}

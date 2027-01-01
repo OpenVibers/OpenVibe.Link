@@ -1,0 +1,5 @@
+{"version": 1, "name": "Low data", "branches": [
+  {"name": "all", "blocks": [
+    {"type": "video", "width": 1280, "height": 720, "fps": 30, "codec": "h264", "kbps": 2500},
+    {"type": "send", "places": ["*"]}]}
+]}

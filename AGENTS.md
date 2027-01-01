@@ -36,6 +36,7 @@ openvibe-link share <port> | share add | party host <party-id>
 openvibe-link access request|list|approve|deny|revoke ...  |  openvibe-link mcp [--print-config]
 openvibe-link clone '<link>' | git connect '<link>'
 openvibe-link profile verify community.<name> [--key-id <id>]
+openvibe-link restream recipe list|show|check     # what this machine does with the one feed, and what each block costs
 ```
 
 Install: `curl -fsSL https://openvibe.link/install | sh` (and `--robot/--driver`, `--network/--pairing/--code`,
