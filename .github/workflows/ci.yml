@@ -341,12 +341,13 @@ jobs:
           OPENVIBE_EXPECT_X11=1 python -m pytest -q -rs -s plugins/computer/tests/test_native_outcomes.py | tee /tmp/outcomes.log
           grep -qE '[0-9]+ passed' /tmp/outcomes.log && ! grep -qE '^SKIPPED|[0-9]+ skipped' /tmp/outcomes.log
       # A desk's own AT-SPI (DESK-02): a real Xvfb desk starts at-spi2-registryd on a bus of its own, and a GTK window's
-      # role and box are read there. GTK and Atspi come from the system's python3-gi; a missing tool fails, not skips.
+      # role and box are read there, and the curtain sees a focused password entry there. GTK, Atspi and pyatspi come
+      # from the system's python3-gi and python3-pyatspi; a missing tool fails, not skips.
       - name: computer plugin desk accessibility (Xvfb, AT-SPI)
         if: matrix.python == '3.11'
         run: |
           set -o pipefail
-          sudo apt-get install -y -qq xvfb dbus at-spi2-core python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0
+          sudo apt-get install -y -qq xvfb dbus at-spi2-core python3-gi python3-pyatspi gir1.2-gtk-3.0 gir1.2-atspi-2.0
           OPENVIBE_EXPECT_ATSPI=1 python -m pytest -q -rs plugins/computer/tests/test_desk_accessibility.py | tee /tmp/atspi.log
           grep -qE '[0-9]+ passed' /tmp/atspi.log && ! grep -qE '^SKIPPED|[0-9]+ skipped' /tmp/atspi.log
       - run: python -m pytest -q plugins/voice/tests

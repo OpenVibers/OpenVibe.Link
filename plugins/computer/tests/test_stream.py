@@ -276,7 +276,7 @@ class PluginTest(unittest.TestCase):
         p.setup({"level": "trusted", "roots": [self.dir], **config})
         p.desks.desks["private"] = FakeDesk()
         # The detectors need a real accessibility stack and display; the plugin's start path is what this tests.
-        p._desk_stream_detectors = lambda allow_sites, env=None, current_url=None: {}
+        p._desk_stream_detectors = lambda allow_sites, env=None, current_url=None, desk_env=None: {}
         return p
 
     def cmd(self, value):
@@ -371,7 +371,7 @@ class PluginTest(unittest.TestCase):
     def test_secret_read_raises_the_curtain(self):
         p = self.make()
         p.handle(self.cmd({"action": "start", "desk": "private"}))
-        p._desk_stream_detectors = lambda allow_sites, env=None, current_url=None: {}
+        p._desk_stream_detectors = lambda allow_sites, env=None, current_url=None, desk_env=None: {}
         p._desk_stream_saw_path("/home/a/.env")
         # No secret detector in this injected set: nothing changes, which is why the real set always includes one.
         self.assertTrue(p.handle(self.cmd({"action": "status"}))["streaming"])

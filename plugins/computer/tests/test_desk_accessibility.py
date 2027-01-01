@@ -1,9 +1,10 @@
 """A private desk's own AT-SPI (DESK-02, desk.py with desk_accessibility): on a real Xvfb desk, the desk starts its own
 accessibility bus and at-spi2-registryd, a GTK fixture window opens there, and its role, name and box are read back
-through AT-SPI on that bus, never the owner's. Stopping the desk ends the registry and its bus.
+through AT-SPI on that bus, never the owner's. Stopping the desk ends the registry and its bus. The curtain's
+password_field check on a desk stream reads that bus too: a focused password entry there is seen, a button is not.
 
-It needs Xvfb, dbus-daemon, dbus-send, at-spi2-registryd and a Python with GTK 3 and Atspi (python3-gi,
-gir1.2-gtk-3.0, gir1.2-atspi-2.0). Without them it is skipped; OPENVIBE_EXPECT_ATSPI=1 makes that a failure.
+It needs Xvfb, dbus-daemon, dbus-send, at-spi2-registryd and a Python with GTK 3, Atspi and pyatspi (python3-gi,
+gir1.2-gtk-3.0, gir1.2-atspi-2.0, python3-pyatspi). Without them it is skipped; OPENVIBE_EXPECT_ATSPI=1 makes that a failure.
 """
 import json
 import os
@@ -17,17 +18,18 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 
+from openvibe_computer.curtain import DeskFocusProbe  # noqa: E402
 from openvibe_computer.desk import WINDOW_MANAGERS, PrivateDesk  # noqa: E402
 
 APP = os.path.join(HERE, "toolkit_fixture_app.py")
 READER = os.path.join(HERE, "atspi_windows.py")
 TITLE = "OpenVibe desk fixture"
 BOX = [40, 30, 200, 120]
-PROBE = "import gi; gi.require_version('Gtk', '3.0'); gi.require_version('Atspi', '2.0'); from gi.repository import Gtk, Atspi"
+PROBE = "import gi; gi.require_version('Gtk', '3.0'); gi.require_version('Atspi', '2.0'); from gi.repository import Gtk, Atspi; import pyatspi"
 
 
 def toolkit_python():
-    """A Python that has GTK 3 and Atspi: this one, or the system's (a CI's setup-python has no gi)."""
+    """A Python that has GTK 3, Atspi and pyatspi: this one, or the system's (a CI's setup-python has no gi)."""
     for python in dict.fromkeys((sys.executable, "/usr/bin/python3")):
         try:
             if os.path.exists(python) and subprocess.run([python, "-I", "-c", PROBE], env={"PATH": os.defpath},
@@ -45,7 +47,7 @@ def missing():
     if PrivateDesk(which=lambda n: None if n == "at-spi2-registryd" else shutil.which(n)).registryd() is None:
         tools.append("at-spi2-registryd")
     if toolkit_python() is None:
-        tools.append("a Python with GTK 3 and Atspi")
+        tools.append("a Python with GTK 3, Atspi and pyatspi")
     return ", ".join(tools)
 
 
@@ -105,6 +107,47 @@ class RealDeskAccessibilityTest(unittest.TestCase):
             with self.assertRaises(ProcessLookupError):
                 os.kill(pid, 0)
         self.assertFalse(os.path.exists(runtime), "the desk's runtime folder, with both buses, is gone")
+
+    def test_the_curtain_sees_a_password_field_on_the_desks_own_bus(self):
+        desk = PrivateDesk(which=no_window_manager, accessibility=True)
+        self.addCleanup(desk.stop)
+        self.assertTrue(desk.start(800, 600)["accessibility"])
+        env = desk.env()
+        probe = DeskFocusProbe(env, python=self.python, budget_s=5.0)
+        self.addCleanup(probe.close)
+
+        def answer(want, seconds=15):
+            got, end = None, time.monotonic() + seconds
+            while got is not want and time.monotonic() < end:
+                got = probe()
+                if got is not want:
+                    time.sleep(0.2)
+            return got
+        self.assertIs(answer(False), False, "a desk with nothing focused is clear")
+        apps = []
+        for kind in ("button", "password"):
+            app = subprocess.Popen([self.python, "-I", APP, TITLE] + [str(n) for n in BOX] + [kind], env=env,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            apps.append(app)
+            self.addCleanup(lambda app=app: app.poll() is None and (app.kill(), app.wait()))
+            if kind == "button":
+                time.sleep(1.0)
+                self.assertIs(probe(), False, "a button window: no password field")
+        self.assertIs(answer(True), True, "the focused password entry on the desk raises the curtain")
+        for app in apps:
+            self.assertIsNone(app.poll())
+
+        # The desk's registry ends while the password entry stays on its screen: libatspi then counts no children and
+        # raises nothing, which is a lost bus, not a desk with nothing focused.
+        registry, = [proc for name, proc in desk.procs if name == "at-spi2-registryd"]
+        registry.kill()
+        registry.wait()
+        got, end = [], time.monotonic() + 3.0
+        while time.monotonic() < end:
+            got.append(probe())
+        self.assertNotIn(False, set(got), "a desk that lost its registry is never clear")
+        self.assertIn(None, set(got), "it is unsure once the loss is seen")
+        self.assertIsNone(apps[-1].poll(), "the password entry is still on the desk")
 
 
 if __name__ == "__main__":
