@@ -96,7 +96,12 @@ func (s *Sender) States() []State {
 	return append([]State(nil), s.states...)
 }
 
-func (s *Sender) set(i int, f func(*State)) { s.mu.Lock(); f(&s.states[i]); s.mu.Unlock() }
+// set changes one place of one run: a run that is still ending never writes into a newer run's places.
+func (s *Sender) set(states []State, i int, f func(*State)) {
+	s.mu.Lock()
+	f(&states[i])
+	s.mu.Unlock()
+}
 
 // Run sends until ctx ends. The source is read once and its picture passed on as it is to every place.
 func (s *Sender) Run(ctx context.Context, src Source, places []Place) error {
@@ -117,7 +122,7 @@ func (s *Sender) Run(ctx context.Context, src Source, places []Place) error {
 	var wg sync.WaitGroup
 	for i, p := range places {
 		wg.Add(1)
-		go func() { defer wg.Done(); s.place(ctx, i, p, source) }()
+		go func() { defer wg.Done(); s.place(ctx, states, i, p, source) }()
 	}
 	wg.Wait()
 	stopSource()
@@ -134,13 +139,13 @@ func (s *Sender) keep(ctx context.Context, args []string, out *hub) {
 }
 
 // place keeps one place going with growing pauses, and gives up by OpenRestream's rules.
-func (s *Sender) place(ctx context.Context, i int, p Place, feed *hub) {
+func (s *Sender) place(ctx context.Context, states []State, i int, p Place, feed *hub) {
 	var t target
 	resolved := false
 	b := s.opt.Backoff
 	delay, attempts, rapid, everLive := b.Base, 0, 0, false
 	for {
-		s.set(i, func(st *State) { st.State, st.NextTry = "starting", time.Time{} })
+		s.set(states, i, func(st *State) { st.State, st.NextTry = "starting", time.Time{} })
 		var ran, liveFor time.Duration
 		var err error
 		if !resolved {
@@ -149,17 +154,17 @@ func (s *Sender) place(ctx context.Context, i int, p Place, feed *hub) {
 			if t, err = s.check(ctx, p); err == nil {
 				resolved = true
 			} else if ctx.Err() == nil && err != errUnresolved {
-				s.set(i, func(st *State) {
+				s.set(states, i, func(st *State) {
 					st.State, st.LastError = map[bool]string{true: "refused", false: "failed"}[err == errRefused], err.Error()
 				})
 				return
 			}
 		}
 		if resolved {
-			ran, liveFor, err = s.once(ctx, i, t, p.Key, feed)
+			ran, liveFor, err = s.once(ctx, states, i, t, p.Key, feed)
 		}
 		if ctx.Err() != nil {
-			s.set(i, func(st *State) { st.State = "stopped" })
+			s.set(states, i, func(st *State) { st.State = "stopped" })
 			return
 		}
 		everLive = everLive || liveFor > 0
@@ -173,23 +178,23 @@ func (s *Sender) place(ctx context.Context, i int, p Place, feed *hub) {
 		}
 		msg := err.Error()
 		if attempts >= b.MaxRestarts || (rapid >= b.RapidGiveUp && !everLive) {
-			s.set(i, func(st *State) { st.State, st.LastError = "failed", msg+" (gave up)" })
+			s.set(states, i, func(st *State) { st.State, st.LastError = "failed", msg+" (gave up)" })
 			return
 		}
 		wait := delay
 		delay, attempts = min(delay*3/2, b.Max), attempts+1
-		s.set(i, func(st *State) {
+		s.set(states, i, func(st *State) {
 			st.State, st.Attempts, st.LastError, st.NextTry = "retrying", attempts, msg, time.Now().Add(wait)
 		})
 		if !sleep(ctx, wait) {
-			s.set(i, func(st *State) { st.State = "stopped" })
+			s.set(states, i, func(st *State) { st.State = "stopped" })
 			return
 		}
 	}
 }
 
 // once is one ffmpeg for one place: it reads the feed from its stdin and publishes to the relay, never with the key.
-func (s *Sender) once(ctx context.Context, i int, t target, key string, feed *hub) (ran, liveFor time.Duration, err error) {
+func (s *Sender) once(ctx context.Context, states []State, i int, t target, key string, feed *hub) (ran, liveFor time.Duration, err error) {
 	pctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	ph := placeholder(len(key))
@@ -213,7 +218,7 @@ func (s *Sender) once(ctx context.Context, i int, t target, key string, feed *hu
 			if liveAt.IsZero() && (k == "frame" || k == "out_time_us") && v != "0" && v != "N/A" {
 				liveAt = time.Now()
 				ack.Stop()
-				s.set(i, func(st *State) { st.State, st.LastError = "live", "" })
+				s.set(states, i, func(st *State) { st.State, st.LastError = "live", "" })
 			}
 		}
 	})

@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -135,7 +136,9 @@ func (s *Sender) relay(ctx context.Context, t target, ph, key []byte) (int, <-ch
 		var cut, closed atomic.Bool
 		unwatch := context.AfterFunc(ctx, func() { cut.Store(true); raw.Close(); c.Close() })
 		defer unwatch()
-		go func() { _, _ = io.Copy(c, up); closed.Store(!cut.Load()); c.Close() }()
+		// The place's answers go to ffmpeg with the key put back to the stand-in (a platform may say "<key> is now
+		// published"), so ffmpeg never has the key, not even in what it reads.
+		go func() { _ = swapCopy(c, up, key, ph); closed.Store(!cut.Load()); c.Close() }()
 		var bad *tls.CertificateVerificationError
 		if err := swapCopy(stallGuard{up, s.opt.Backoff.LiveAck}, c, ph, key); errors.As(err, &bad) {
 			done <- errors.New("the place's certificate is not valid for its name")
@@ -164,13 +167,15 @@ func (g stallGuard) Write(b []byte) (int, error) {
 	return g.Conn.Write(b)
 }
 
-// swapCopy copies ffmpeg's bytes to the place, writing key over every placeholder in the RTMP commands after the
-// handshake (C0, C1, C2: 3073 bytes). It holds back only a tail that could be the start of a placeholder, so a
-// command is never kept waiting for more bytes.
-func swapCopy(dst io.Writer, src io.Reader, ph, key []byte) error {
+// swapCopy copies one side of an RTMP connection, writing to over every from (the same length) inside the command
+// messages after the handshake (C0, C1, C2 or S0, S1, S2: 3073 bytes). It reads the chunk stream, so a stand-in that
+// ffmpeg splits over two chunks (a key longer than about 100 bytes, at RTMP's first chunk size of 128) is still found,
+// and every chunk keeps its size and place. It holds back only a command (or a chunk size) whose last chunk has not
+// come yet, never a picture. After the first 64 KB it is a plain copy.
+func swapCopy(dst io.Writer, src io.Reader, from, to []byte) error {
 	skip, window := 1+1536+1536, 64<<10
 	buf := make([]byte, 32<<10)
-	var held []byte
+	sw := chunkSwap{from: from, to: to, size: 128, streams: map[uint32]*chunkStream{}}
 	for window > 0 {
 		n, err := src.Read(buf)
 		data := buf[:n]
@@ -182,26 +187,172 @@ func swapCopy(dst io.Writer, src io.Reader, ph, key []byte) error {
 		}
 		if len(data) > 0 {
 			window -= len(data)
-			held = bytes.ReplaceAll(append(held, data...), ph, key)
-			keep := 0
-			for k := min(len(ph)-1, len(held)); k > 0 && window > 0; k-- {
-				if bytes.HasSuffix(held, ph[:k]) {
-					keep = k
-					break
+			if out := sw.feed(data, window <= 0); len(out) > 0 {
+				if _, werr := dst.Write(out); werr != nil {
+					return werr
 				}
 			}
-			if _, werr := dst.Write(held[:len(held)-keep]); werr != nil {
-				return werr
-			}
-			held = append([]byte(nil), held[len(held)-keep:]...)
 		}
 		if err != nil {
-			_, _ = dst.Write(held)
+			_, _ = dst.Write(sw.rest())
 			return err
 		}
 	}
 	_, err := io.Copy(dst, src)
 	return err
+}
+
+// chunkStream is one RTMP chunk stream's last header, and where the message being read sits in the held bytes.
+type chunkStream struct {
+	length, got int
+	typ         byte
+	ext         bool     // its last header carried an extended timestamp, so a continuing chunk does too
+	spans       [][2]int // where a held message's bytes are, from the start of the held bytes
+}
+
+// held is whether this message is kept until it is whole: a command (AMF0 or AMF3) that may carry the stand-in, or a
+// chunk size that changes how the next chunks are read.
+func (c *chunkStream) held() bool { return c.typ == 20 || c.typ == 17 || c.typ == 1 }
+
+type chunkSwap struct {
+	from, to []byte
+	size     int
+	streams  map[uint32]*chunkStream
+	pending  []byte // bytes read and not yet written
+	pos      int    // pending[:pos] is read as chunks
+	left     int    // bytes left in the payload of the chunk at pos
+	cur      *chunkStream
+}
+
+// feed takes the next bytes and gives back what can be written now (everything, when all is true).
+func (w *chunkSwap) feed(data []byte, all bool) []byte {
+	w.pending = append(w.pending, data...)
+	for {
+		if w.left > 0 {
+			n := min(w.left, len(w.pending)-w.pos)
+			if n == 0 {
+				break
+			}
+			if w.cur.held() {
+				w.cur.spans = append(w.cur.spans, [2]int{w.pos, w.pos + n})
+			}
+			w.cur.got, w.left, w.pos = w.cur.got+n, w.left-n, w.pos+n
+			if w.left == 0 && w.cur.got == w.cur.length {
+				w.whole(w.cur)
+			}
+			continue
+		}
+		if !w.header() {
+			break
+		}
+	}
+	if all {
+		return w.rest()
+	}
+	keep := w.pos // a header not yet whole waits for the rest of it
+	for _, c := range w.streams {
+		if c.got < c.length && len(c.spans) > 0 {
+			keep = min(keep, c.spans[0][0])
+		}
+	}
+	return w.take(keep)
+}
+
+// header reads one chunk header at pos, or reports that it has not all come yet.
+func (w *chunkSwap) header() bool {
+	b := w.pending[w.pos:]
+	if len(b) < 1 {
+		return false
+	}
+	format, id, n := b[0]>>6, uint32(b[0]&0x3f), 1
+	switch id {
+	case 0:
+		if len(b) < 2 {
+			return false
+		}
+		id, n = 64+uint32(b[1]), 2
+	case 1:
+		if len(b) < 3 {
+			return false
+		}
+		id, n = 64+uint32(b[1])+uint32(b[2])<<8, 3
+	}
+	c := w.streams[id]
+	if c == nil {
+		c = &chunkStream{}
+	}
+	m := [4]int{11, 7, 3, 0}[format]
+	if len(b) < n+m {
+		return false
+	}
+	h := b[n : n+m]
+	ext := c.ext
+	if m >= 3 {
+		ext = h[0] == 0xff && h[1] == 0xff && h[2] == 0xff
+	}
+	if ext {
+		m += 4
+	}
+	if len(b) < n+m {
+		return false
+	}
+	w.streams[id], c.ext = c, ext
+	if format <= 1 {
+		c.length, c.typ, c.got = int(h[3])<<16|int(h[4])<<8|int(h[5]), h[6], 0
+		c.spans = nil
+	} else if c.got >= c.length {
+		c.got, c.spans = 0, nil // the next message, with the last one's length and type
+	}
+	w.pos += n + m
+	w.cur, w.left = c, min(w.size, c.length-c.got)
+	if c.got == c.length {
+		w.whole(c)
+	}
+	return true
+}
+
+// whole handles a message that has all come: the stand-in is swapped in a command, and a chunk size is taken.
+func (w *chunkSwap) whole(c *chunkStream) {
+	if !c.held() {
+		return
+	}
+	var msg []byte
+	for _, s := range c.spans {
+		msg = append(msg, w.pending[s[0]:s[1]]...)
+	}
+	if c.typ == 1 {
+		if len(msg) >= 4 {
+			w.size = max(1, int(binary.BigEndian.Uint32(msg)&0x7fffffff))
+		}
+	} else if len(w.from) > 0 && len(w.from) == len(w.to) {
+		msg = bytes.ReplaceAll(msg, w.from, w.to)
+		for _, s := range c.spans {
+			msg = msg[copy(w.pending[s[0]:s[1]], msg):]
+		}
+	}
+	c.spans = nil
+}
+
+// take gives back the first n held bytes and moves every place kept in them along.
+func (w *chunkSwap) take(n int) []byte {
+	out := append([]byte(nil), w.pending[:n]...)
+	w.pending, w.pos = append(w.pending[:0], w.pending[n:]...), w.pos-n
+	for _, c := range w.streams {
+		for i := range c.spans {
+			c.spans[i][0], c.spans[i][1] = c.spans[i][0]-n, c.spans[i][1]-n
+		}
+	}
+	return out
+}
+
+// rest gives back everything still held, as it is.
+func (w *chunkSwap) rest() []byte {
+	out := w.take(len(w.pending))
+	for _, c := range w.streams {
+		c.spans = nil
+	}
+	w.pos, w.left = 0, 0
+	return out
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }
