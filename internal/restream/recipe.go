@@ -111,7 +111,7 @@ func Parse(data []byte, from From, m Machine) (Recipe, error) {
 		return Recipe{}, errors.New("a recipe has 1 to 16 branches")
 	}
 	r := Recipe{Version: 1, Name: raw.Name}
-	seen := map[string]bool{}
+	seen, files := map[string]bool{}, map[string]string{} // files: each recording's name and format, and its branch
 	for _, rb := range raw.Branches {
 		if !nameRe.MatchString(rb.Name) || seen[rb.Name] {
 			return Recipe{}, fmt.Errorf("branch %q: each branch needs a name of its own (1 to 40 letters)", rb.Name)
@@ -125,6 +125,13 @@ func Parse(data []byte, from From, m Machine) (Recipe, error) {
 			bl, err := parseBlock(msg, from, m)
 			if err != nil {
 				return Recipe{}, fmt.Errorf("branch %s, block %d: %v", rb.Name, i+1, err)
+			}
+			if bl.Type == "record" { // one file for two recordings: the second would write over the first
+				file := bl.Name + "." + or(bl.Format, "mkv")
+				if other, ok := files[file]; ok {
+					return Recipe{}, fmt.Errorf("branch %s, block %d: branch %s already records %s as %s: give each recording a name of its own", rb.Name, i+1, other, bl.Name, or(bl.Format, "mkv"))
+				}
+				files[file] = rb.Name
 			}
 			b.Blocks = append(b.Blocks, bl)
 		}

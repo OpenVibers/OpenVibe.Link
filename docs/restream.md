@@ -95,7 +95,7 @@ order. For example: wide to Twitch and Kick, upright to TikTok, a copy on this d
 | `text` | `text` 1–80 letters, digits, spaces or `. ! ? # @ ( ) & + -`, `corner` as above | Text on top. No character that ffmpeg's filters read as syntax is allowed. |
 | `sound` | `gain_db` -30 to 20 (0), `track` 0–7 (0) | Louder or softer, or another sound track (no music, another language). |
 | `delay` | `seconds` 1–600 | Link holds the feed this long before this branch. It costs memory, not processor. |
-| `record` | `name` 1–40 letters, digits or dashes, `format` mkv · mp4 · ts · flv · hls (mkv), `floor_gb` 0.5–10000 (5) | A file in Link's recordings folder (`<state>/recordings`), named for when it began: `show-2027-01-01-201505.mkv`. It waits when the disk has less than the floor free. |
+| `record` | `name` 1–40 letters, digits or dashes, `format` mkv · mp4 · ts · flv · hls (mkv), `floor_gb` 0.5–10000 (5) | A file in Link's recordings folder (`<state>/recordings`), named for when it began: `show-2027-01-01-201505.mkv`. Two recordings in a recipe may not share a name and format (they would be one file). It waits when the disk has less than the floor free. |
 | `send` | `places` place names, or `"*"` for every place no other branch names, `platforms` such as tiktok | Sends to places, by their names only. The addresses come from the places, under their rules (above). |
 | `own` | `filter` one chain of ffmpeg video filters, without `;`, `[`, `]` or new lines | Own command: see below. |
 

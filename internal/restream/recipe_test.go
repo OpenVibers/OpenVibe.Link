@@ -35,11 +35,20 @@ func TestParseRefusesInPlainWords(t *testing.T) {
 		{string(recipeOf(`{"name": "a", "blocks": [{"type": "pass"}, {"type": "crop", "shape": "square"}, {"type": "send", "places": ["*"]}]}`)), "pass keeps the picture as it is"},
 		{string(recipeOf(`{"name": "a", "blocks": [{"type": "crop", "shape": "square"}, {"type": "crop", "shape": "upright"}, {"type": "send", "places": ["*"]}]}`)), "a branch has one crop block"},
 		{string(recipeOf(`{"name": "a", "blocks": [{"type": "pass"}, {"type": "send", "places": ["*"]}]}, {"name": "a", "blocks": [{"type": "pass"}, {"type": "send", "places": ["*"]}]}`)), "each branch needs a name of its own"},
+		{string(recipeOf(`{"name": "wide", "blocks": [{"type": "pass"}, {"type": "record", "name": "stream"}]}, {"name": "up", "blocks": [{"type": "crop", "shape": "upright"}, {"type": "record", "name": "stream", "format": "mkv"}]}`)), "branch up, block 2: branch wide already records stream as mkv: give each recording a name of its own"},
+		{string(recipeOf(`{"name": "a", "blocks": [{"type": "pass"}, {"type": "record", "name": "x", "format": "ts"}, {"type": "record", "name": "x", "format": "ts"}]}`)), "branch a, block 3: branch a already records x as ts"},
 	} {
 		_, err := Parse([]byte(c.in), FromWeb, Machine{})
 		if err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s\n  got %v, want %q", c.in, err, c.want)
 		}
+	}
+}
+
+// TestRecordingsAreFilesOfTheirOwn: the same name in two formats is two files, so both are kept.
+func TestRecordingsAreFilesOfTheirOwn(t *testing.T) {
+	if _, err := Parse(recipeOf(`{"name": "wide", "blocks": [{"type": "pass"}, {"type": "record", "name": "stream"}]}, {"name": "up", "blocks": [{"type": "crop", "shape": "upright"}, {"type": "record", "name": "stream", "format": "mp4"}]}`), FromWeb, Machine{}); err != nil {
+		t.Fatal(err)
 	}
 }
 
