@@ -590,7 +590,7 @@ rtmp://127.0.0.1:*)
   hp="${last#rtmp://}"; hp="${hp%%/*}"
   exec 3<>"/dev/tcp/127.0.0.1/${hp#*:}" || exit 1
   head -c 1537 /dev/zero >&3 || exit 1
-  case " $* " in *stalls.example*) echo frame=1; echo progress=continue; exec cat /dev/zero >&3 ;; esac
+  case " $* " in *stalls.example*) echo out_time_us=40000; echo total_size=1537; echo progress=continue; exec cat /dev/zero >&3 ;; esac
   exec cat <&3 >/dev/null ;;
 *) exec tail -f /dev/null ;;
 esac

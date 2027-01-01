@@ -285,10 +285,28 @@ resolves only to the latest full release, so a host whose release is still a pre
 
 Requirements: `python3` with `venv` (`sudo apt install python3 python3-venv`), `curl` or `wget`. For the Adeept camera,
 `rpicam-apps` (preinstalled on Raspberry Pi OS). For Cozmo's voice, `espeak-ng`. `ffmpeg` is optional (better video
-from plugins that send JPEG frames). Restreaming needs it: `--restream` uses the one that is there, or prints the one
-command that installs it on this system ([restream.md](restream.md#installing-ffmpeg)). `--restream` also turns on
-"Send my streams from this machine" (`openvibe-link restream on`): Link's service then sends your streams with no window
-open ([restream.md](restream.md#in-links-service)).
+from plugins that send JPEG frames). Restreaming needs it: `--restream` uses the one that is there, or installs it with
+apt, dnf (`ffmpeg-free`), pacman, zypper, apk or brew and says so in one line. When that fails, or with `--no-ffmpeg`, it
+goes on without it and says the one command ([restream.md](restream.md#installing-ffmpeg)); Link waits for ffmpeg and
+tries again every minute. `--restream` also turns on "Send my streams from this machine" (`openvibe-link restream on`):
+Link's service then sends your streams with no window open ([restream.md](restream.md#in-links-service)).
+
+`--restream` on its own (no `--worker`, `--driver`, `--computer`, `--desk-host` or `--ai`) prints only what a person who
+restreams needs, about seven lines:
+
+```text
+openvibe-link: installed /usr/local/bin/openvibe-link (openvibe-link v0.99.0 linux/amd64)
+openvibe-link: paired with OpenVibe as studio-pc
+openvibe-link: ffmpeg: installed with apt
+openvibe-link: restream is on: Link's service sends your streams to the places you chose "My machine" for on OpenVibe
+openvibe-link: how many places this machine carries: the upload test in Link's panel, or: sudo openvibe-link restream test
+openvibe-link: stop restreaming: sudo openvibe-link restream off
+openvibe-link: remove Link: sudo openvibe-link uninstall, then the rest as …/docs/install.md#uninstall says
+```
+
+Warnings still show. With any of those options the installer says each step as before. Either way, what pip,
+setuptools and the package manager print goes to a log file (`/tmp/openvibe-link-install.XXXXXX`), which is kept and
+named only when the install, or a step in it, failed.
 
 ## First run (guided and measured)
 
@@ -457,7 +475,9 @@ internet (Ethernet, or a second Wi-Fi adapter). Install with `--driver cozmo`; t
 
 ```sh
 sudo openvibe-link uninstall
-sudo rm -rf /usr/local/bin/openvibe-link /etc/openvibe-link /var/lib/openvibe-link
+sudo systemctl disable --now openvibe-link-update.timer    # Linux: the timer that keeps Link current
+sudo rm -rf /usr/local/bin/openvibe-link /usr/local/lib/openvibe-link /etc/openvibe-link /var/lib/openvibe-link \
+  /etc/systemd/system/openvibe-link-update.service /etc/systemd/system/openvibe-link-update.timer
 sudo userdel openvibe-link
 ```
 
