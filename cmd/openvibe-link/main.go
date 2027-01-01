@@ -796,14 +796,22 @@ func cmdRun(g *globals, dryRun bool) error {
 	}
 	g.log.Info("openvibe-link starting", "version", version, "config", g.paths.ConfigDir, "plugins", len(cfg.Plugins))
 	return service.Run(serviceOptions(g, ""), func(ctx context.Context) error {
-		// "Send my streams from this machine" (docs/restream.md): the own worker in this process while it is on. It
-		// has handed every output back before the Link ends.
+		// "Send my streams from this machine" (docs/restream.md): the own worker in this process while it is on and
+		// no stop is latched (a node that starts stopped sends nothing until `resume`). It has handed every output
+		// back before the Link ends.
 		rctx, endRestream := context.WithCancel(ctx)
 		restreamDone := make(chan struct{})
+		latched := make(chan struct{}, 1)
+		n.OnStopChange(func(bool) {
+			select {
+			case latched <- struct{}{}:
+			default:
+			}
+		})
 		go func() {
 			defer close(restreamDone)
 			if !dryRun {
-				restreamService(rctx, g.paths.StateDir, g.log, func(ctx context.Context) error {
+				restreamService(rctx, g.paths.StateDir, g.log, restreamStop{held: n.StopHeld, changed: latched}, func(ctx context.Context) error {
 					return restreamHere(ctx, g.paths, restreamByService, restreamServer, 2, io.Discard)
 				})
 			}

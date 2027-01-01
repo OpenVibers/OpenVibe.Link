@@ -161,7 +161,7 @@ asks before it turns on, and only the panel on this machine sets it.
 **Two files in Link's state folder** join the panel and a running restream (`openvibe-link restream start`):
 
 - `restream.json` (0600): `{allow_private, send, upload: {kbps, at}}`. Only the panel (and, for `send`,
-  `restream on|off`) writes it; a missing or broken file
+  `restream on|off`) writes it, each change under `restream.json.lock` so one never loses another's; a missing or broken file
   is "everything off". `restream start` reads it once: `allow_private` into `Options.AllowPrivate`, and the last
   test, which it says before anything is sent ("Your upload test said 20 Mbit/s: about 2 places at 6 Mbit/s."). When
   OpenRestream hands over more places than that, it prints `restream.Warning` once for each new count.
@@ -275,12 +275,15 @@ set only on this machine: the panel's Restream section, `openvibe-link restream 
   a reboot the service reads the switch and starts it by itself.
 - **Off:** the service notices within 2 s and ends the run. RunOwn stops every output, waits for every ffmpeg, and
   hands the outputs back with its stop call before it returns. The service stopping does the same.
+- **The kill switch holds it too:** `openvibe-link stop`, Pause everything, or the owner's stop from the network
+  ends the run at once the same way, and while a stop is latched nothing is sent, the switch kept as it is. A node
+  that starts with the stop latched (a reboot after `stop`) starts stopped: it sends only after `openvibe-link resume`.
 - **Waiting:** without ffmpeg, the switch waits. The panel and `restream on` say the one command that installs it, the
   log says it once, and Link tries again every minute. A machine not yet added to OpenVibe, or a `restream start`
   by hand, waits the same way.
-- **One lock for both:** `restream-start.lock` in the state folder of the home this Link uses. It says who holds it,
-  so `restream start` says "Link's service already sends your streams from this machine" and ends while the service
-  sends.
+- **One lock for both:** `restream-start.lock` in the state folder of the home this Link uses. It says who holds it
+  (written under `restream-start-who.lock` before anyone can find it taken), so `restream start` says "Link's
+  service already sends your streams from this machine" and ends while the service sends.
 
 ## On a server without a screen
 

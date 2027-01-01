@@ -6,8 +6,10 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -70,7 +72,10 @@ func TestTheServiceSendsWhileTheSwitchIsOnAndStartsAgainByItself(t *testing.T) {
 	count := func() int { mu.Lock(); defer mu.Unlock(); return len(starts) }
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { defer close(done); restreamService(ctx, dir, log, run) }()
+	go func() {
+		defer close(done)
+		restreamService(ctx, dir, log, restreamStop{held: func() bool { return false }}, run)
+	}()
 
 	time.Sleep(50 * time.Millisecond) // the default is off
 	if n := count(); n != 0 {
@@ -143,5 +148,140 @@ func TestRestreamOnAndOffSetTheMachinesSwitch(t *testing.T) {
 	if code := cmdRestream([]string{"off", "--home", home}, strings.NewReader(""), &out, io.Discard); code != 0 ||
 		!strings.Contains(out.String(), "hands every place back") || restream.LoadSettings(home).Send {
 		t.Fatalf("off: %d %q", code, out.String())
+	}
+}
+
+// within waits for a signal on ch, failing the test when none comes.
+func within(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(10 * time.Second):
+		t.Fatal(what)
+	}
+}
+
+// The kill switch holds restream too (review of 9d4d7a50): a stop latched before the restart means nothing is sent
+// from the first moment; a stop while sending ends the run (every place handed back); only the resume sends again.
+func TestTheServiceSendsNothingWhileAStopIsLatched(t *testing.T) {
+	shortRestreamTimes(t)
+	dir := t.TempDir()
+	setSend(t, dir, true)
+	var stopped atomic.Bool
+	stopped.Store(true) // latched on disk before the restart: the node starts stopped
+	looked := make(chan struct{}, 64)
+	changed := make(chan struct{}, 1)
+	stop := restreamStop{held: func() bool {
+		select {
+		case looked <- struct{}{}:
+		default:
+		}
+		return stopped.Load()
+	}, changed: changed}
+	latch := func(on bool) {
+		stopped.Store(on)
+		select {
+		case changed <- struct{}{}:
+		default:
+		}
+	}
+	var runs atomic.Int32
+	started, ended := make(chan struct{}, 4), make(chan struct{}, 4)
+	run := func(ctx context.Context) error {
+		runs.Add(1)
+		started <- struct{}{}
+		<-ctx.Done() // RunOwn hands every output back here
+		ended <- struct{}{}
+		return nil
+	}
+	lookedAgain := func(what string) {
+		for len(looked) > 0 {
+			<-looked
+		}
+		for i := 0; i < 3; i++ {
+			within(t, looked, what)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); restreamService(ctx, dir, slog.New(slog.DiscardHandler), stop, run) }()
+
+	lookedAgain("the service never looked at the latch")
+	if n := runs.Load(); n != 0 {
+		t.Fatalf("the switch is on but a stop is latched: the own worker ran %d times", n)
+	}
+	latch(false) // resume
+	within(t, started, "the resume did not send again")
+	latch(true) // openvibe-link stop, or Pause everything, while live
+	within(t, ended, "a stop while sending did not end the run")
+	lookedAgain("the service stopped looking at the latch")
+	if n := runs.Load(); n != 1 {
+		t.Fatalf("the own worker started again while stopped: %d runs", n)
+	}
+	latch(false)
+	within(t, started, "the second resume did not send again")
+	cancel()
+	within(t, done, "the service's restream did not end with the service")
+}
+
+// The panel's change of restream.json (the upload test, the address switch) beside `restream on` in another process
+// lost one of them (review of 9d4d7a50): the switch now waits for the same lock.
+func TestRestreamOnBesideThePanelsChangeKeepsBoth(t *testing.T) {
+	paths := config.DefaultPaths(t.TempDir())
+	waiting := make(chan struct{}, 1)
+	restream.LockWaits = func(path string) {
+		if filepath.Base(path) == restream.SettingsLock {
+			waiting <- struct{}{}
+		}
+	}
+	t.Cleanup(func() { restream.LockWaits = nil })
+	switched := make(chan error, 1)
+	err := restream.ChangeSettings(paths.StateDir, func(s *restream.Settings) { // the panel, between its read and write
+		go func() { switched <- restreamSendHere(paths, true, false, io.Discard) }()
+		select {
+		case <-waiting:
+		case err := <-switched: // written in the middle of the panel's change: the panel's write below loses it
+			switched <- err
+		}
+		s.AllowPrivate = true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-switched; err != nil {
+		t.Fatal(err)
+	}
+	if got := restream.LoadSettings(paths.StateDir); !got.Send || !got.AllowPrivate {
+		t.Fatalf("one change was lost: %+v", got)
+	}
+}
+
+// A start by hand at the moment the service has taken the lock, before it wrote who holds it, said the start by hand
+// ran (review of 9d4d7a50): who is now written before anyone can find the lock taken.
+func TestAStartAsTheServiceTakesTheLockSaysTheServiceSends(t *testing.T) {
+	dir := t.TempDir()
+	waiting := make(chan struct{}, 1)
+	restream.LockWaits = func(path string) {
+		if filepath.Base(path) == restreamWhoLock {
+			waiting <- struct{}{}
+		}
+	}
+	answer := make(chan error, 1)
+	restreamLockTaken = func() { // the service holds the lock; who is not written yet
+		go func() { _, err := lockRestreamStart(dir, restreamByHand); answer <- err }()
+		select {
+		case <-waiting:
+		case err := <-answer:
+			answer <- err
+		}
+	}
+	t.Cleanup(func() { restream.LockWaits, restreamLockTaken = nil, nil })
+	held, err := lockRestreamStart(dir, restreamByService)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held()
+	if err := <-answer; !errors.Is(err, errRestreamService) {
+		t.Fatalf("a start by hand beside the service: %v, want %v", err, errRestreamService)
 	}
 }

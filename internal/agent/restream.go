@@ -11,11 +11,8 @@ import (
 	"github.com/OpenVibers/OpenVibe.Link/internal/restream"
 )
 
-// One upload test at a time on this machine, and one writer of restream.json.
-var (
-	restreamTesting  sync.Mutex
-	restreamSettings sync.Mutex
-)
+// One upload test at a time on this machine.
+var restreamTesting sync.Mutex
 
 // panelRestream is the panel's "Restream" section, from this machine's own files.
 func (n *Agent) panelRestream() *panel.Restream {
@@ -97,10 +94,8 @@ func (n *Agent) setRestreamSend(on bool) error {
 	return nil
 }
 
+// changeRestream is the panel's change of restream.json: under the lock `openvibe-link restream on|off` holds too, so
+// neither loses the other's change.
 func changeRestream(dir string, f func(*restream.Settings)) error {
-	restreamSettings.Lock()
-	defer restreamSettings.Unlock()
-	s := restream.LoadSettings(dir)
-	f(&s)
-	return restream.SaveSettings(dir, s)
+	return restream.ChangeSettings(dir, f)
 }

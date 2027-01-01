@@ -336,8 +336,15 @@ func ffmpegHint() string {
 
 // restreamStartLock is held by the one sender of this machine for as long as it runs: `restream start`, or Link's
 // service while "Send my streams from this machine" is on. Who holds it is written after the first byte (the one
-// Windows locks), so the other can say who sends.
-const restreamStartLock = "restream-start.lock"
+// Windows locks), so the other can say who sends. restreamWhoLock is held, for a moment only, around taking it and
+// writing who, and around finding it taken and reading who: the other never reads who before it is written.
+const (
+	restreamStartLock = "restream-start.lock"
+	restreamWhoLock   = "restream-start-who.lock"
+)
+
+// restreamLockTaken, when set (a test only), is called once the sender's lock is taken, before who is written.
+var restreamLockTaken func()
 
 // Who holds the lock.
 const (
@@ -360,6 +367,13 @@ func lockRestreamStart(stateDir, who string) (func(), error) {
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return nil, err
 	}
+	whoLock := filepath.Join(stateDir, restreamWhoLock)
+	endWho, err := restream.Lock(whoLock)
+	if err != nil {
+		return nil, err
+	}
+	defer endWho()
+	chownLikeDir(whoLock, stateDir) // a start by hand with sudo leaves it to the service's account
 	f, err := os.OpenFile(filepath.Join(stateDir, restreamStartLock), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
@@ -372,6 +386,9 @@ func lockRestreamStart(stateDir, who string) (func(), error) {
 			return nil, errRestreamService
 		}
 		return nil, errRestreamRunning
+	}
+	if restreamLockTaken != nil {
+		restreamLockTaken()
 	}
 	_, _ = f.WriteAt([]byte(fmt.Sprintf("%-8s", who)), 1) // a fixed width: nothing of an earlier holder is left
 	return func() { f.Close() }, nil
@@ -454,11 +471,22 @@ var (
 	restreamSteady     = time.Minute
 )
 
-// restreamService is "Send my streams from this machine" in Link's service: while the switch is on it runs the own
-// worker (run), starts it again after a crash with a growing pause, and after a restart of the service by itself.
-// Off ends run's context: RunOwn hands every output back (its stop call) before it returns. It returns once ctx
-// ends and run has returned. Each reason to wait is logged once, not at every try.
-func restreamService(ctx context.Context, stateDir string, log *slog.Logger, run func(context.Context) error) {
+// restreamStop is the kill switch as the service's restream obeys it: held says whether a stop is latched now
+// (`openvibe-link stop`, Pause everything, the owner's stop from the network, or one left on disk from before a
+// restart), and changed has a signal after each change of the latch.
+type restreamStop struct {
+	held    func() bool
+	changed <-chan struct{}
+}
+
+// restreamService is "Send my streams from this machine" in Link's service: while the switch is on and no stop is
+// latched it runs the own worker (run), starts it again after a crash with a growing pause, and after a restart of
+// the service by itself. Off, or a stop, ends run's context: RunOwn hands every output back (its stop call) before
+// it returns, and nothing runs again until the switch is on and the stop is released. It returns once ctx ends and
+// run has returned. Each reason to wait is logged once, not at every try.
+const restreamHolds = "restream holds: everything is stopped on this machine; it sends again after `openvibe-link resume`"
+
+func restreamService(ctx context.Context, stateDir string, log *slog.Logger, stop restreamStop, run func(context.Context) error) {
 	pause, said := restreamFirstPause, ""
 	say := func(msg string, args ...any) {
 		if s := fmt.Sprint(append([]any{msg}, args...)...); s != said {
@@ -467,19 +495,24 @@ func restreamService(ctx context.Context, stateDir string, log *slog.Logger, run
 		}
 	}
 	for ctx.Err() == nil {
-		if !restream.LoadSettings(stateDir).Send {
-			if said != "" {
+		send := restream.LoadSettings(stateDir).Send
+		if held := stop.held(); held || !send {
+			switch {
+			case send:
+				say(restreamHolds)
+			case said != "":
 				log.Info("restream: sending from this machine is off")
+				said = ""
 			}
-			pause, said = restreamFirstPause, ""
-			restreamWait(ctx, stateDir, restreamPoll, false)
+			pause = restreamFirstPause
+			restreamWait(ctx, stateDir, restreamPoll, stop, false)
 			continue
 		}
 		rctx, cancel := context.WithCancel(ctx)
 		watched := make(chan struct{})
-		go func() { defer close(watched); restreamWait(rctx, stateDir, 0, true); cancel() }() // off ends the run
+		go func() { defer close(watched); restreamWait(rctx, stateDir, 0, stop, true); cancel() }() // off or a stop ends the run
 		began := time.Now()
-		if said == "" {
+		if said == "" || said == restreamHolds {
 			log.Info("restream: sending from this machine is on")
 			said = "on"
 		}
@@ -504,12 +537,13 @@ func restreamService(ctx context.Context, stateDir string, log *slog.Logger, run
 			wait, pause = pause, min(pause*2, restreamMaxPause)
 			say("restream ended; it starts again by itself", "err", err, "pause", wait.String())
 		}
-		restreamWait(ctx, stateDir, wait, true)
+		restreamWait(ctx, stateDir, wait, stop, true)
 	}
 }
 
-// restreamWait waits d (without end when d is 0) or until ctx ends; with untilOff, also until the switch is off.
-func restreamWait(ctx context.Context, stateDir string, d time.Duration, untilOff bool) {
+// restreamWait waits d (without end when d is 0) or until ctx ends. With untilOff it also ends once the switch is
+// off or a stop is latched, at once on the latch's signal; without, any change of the latch ends it.
+func restreamWait(ctx context.Context, stateDir string, d time.Duration, stop restreamStop, untilOff bool) {
 	var end <-chan time.Time
 	if d > 0 {
 		t := time.NewTimer(d)
@@ -524,8 +558,12 @@ func restreamWait(ctx context.Context, stateDir string, d time.Duration, untilOf
 			return
 		case <-end:
 			return
+		case <-stop.changed:
+			if !untilOff || stop.held() {
+				return
+			}
 		case <-tick.C:
-			if untilOff && !restream.LoadSettings(stateDir).Send {
+			if untilOff && (stop.held() || !restream.LoadSettings(stateDir).Send) {
 				return
 			}
 		}
@@ -534,12 +572,13 @@ func restreamWait(ctx context.Context, stateDir string, d time.Duration, untilOf
 
 // restreamSendHere is `openvibe-link restream on|off`: the machine's switch, set only on this machine.
 func restreamSendHere(paths config.Paths, on, defaultHome bool, stdout io.Writer) error {
-	set := restream.LoadSettings(paths.StateDir)
-	set.Send = on
-	if err := restream.SaveSettings(paths.StateDir, set); err != nil {
+	// Under the lock the panel's changes hold too: its upload test or address switch saved at the same moment is kept.
+	if err := restream.ChangeSettings(paths.StateDir, func(s *restream.Settings) { s.Send = on }); err != nil {
 		return fmt.Errorf("could not keep the switch in %s (run with sudo): %w", paths.StateDir, err)
 	}
-	chownLikeDir(filepath.Join(paths.StateDir, "restream.json"), paths.StateDir) // the service's account reads it
+	for _, f := range []string{"restream.json", restream.SettingsLock} { // the service's account reads and locks them
+		chownLikeDir(filepath.Join(paths.StateDir, f), paths.StateDir)
+	}
 	if !on {
 		fmt.Fprintln(stdout, "Sending from this machine is off. Link's service hands every place back to OpenRestream within a few seconds, then stops.")
 		return nil

@@ -36,8 +36,25 @@ func LoadSettings(dir string) Settings {
 	return s
 }
 
-// SaveSettings writes them for this machine's user only.
+// SaveSettings writes them for this machine's user only. A change of what is there goes through ChangeSettings.
 func SaveSettings(dir string, s Settings) error { return writeJSON(dir, settingsFile, s) }
+
+// SettingsLock is the lock file beside restream.json that every change of it holds.
+const SettingsLock = settingsFile + ".lock"
+
+// ChangeSettings reads the settings, changes them with f and writes them back, one change at a time across every
+// process of this machine: `openvibe-link restream on|off` beside the panel's upload test or address switch never
+// loses either change.
+func ChangeSettings(dir string, f func(*Settings)) error {
+	unlock, err := Lock(filepath.Join(dir, SettingsLock))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	s := LoadSettings(dir)
+	f(&s)
+	return SaveSettings(dir, s)
+}
 
 // The two sources, and the two ways keys are kept, as Snapshot says them.
 const (
