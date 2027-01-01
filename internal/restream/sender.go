@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/OpenVibers/OpenVibe.Link/internal/egress"
 )
 
 // Source is what this machine sends on: a feed from OpenRestream (way A) or the local intake (way B).
@@ -39,16 +41,20 @@ type Options struct {
 	Dial         func(context.Context, string, string) (net.Conn, error)
 	Encoder      string         // "vaapi" when `desk check` reports it, else libx264 (encode.go)
 	Threads      int            // libx264's threads for each extra encode; 0 is 2, as OpenRestream's
+	Budget       *egress.Budget // the Link's one Budget (egress.Serve's): what goes out is counted there, day and month
 	spawned      func([]string) // tests
+	tick         time.Duration  // tests; 1 s
 }
 
 // State is what the person sees for one place.
 type State struct {
 	Place     string    `json:"place"`
-	State     string    `json:"state"` // starting, live, retrying, failed, refused, stopped
+	State     string    `json:"state"` // starting, live, retrying, waiting (a limit), failed, refused, stopped
 	Attempts  int       `json:"attempts"`
 	LastError string    `json:"last_error,omitempty"`
 	NextTry   time.Time `json:"next_try,omitzero"`
+	Waits     string    `json:"waits,omitempty"` // why it waits, in plain words
+	OutKbps   int       `json:"out_kbps"`        // what it sent over the last 5 s
 	// What ffmpeg's -progress says about this attempt: frames, time sent and bitrate.
 	Frame int64   `json:"frame,omitempty"`
 	OutMS int64   `json:"out_ms,omitempty"`
@@ -57,10 +63,16 @@ type State struct {
 
 // Sender runs one source to many places; each place on its own, so one that fails never touches the others.
 type Sender struct {
-	opt    Options
-	mu     sync.Mutex
-	states []State
-	procs  sync.WaitGroup // the source, encode and place loops the own worker started: it waits for their ffmpegs
+	opt       Options
+	mu        sync.Mutex
+	states    []State
+	here, web Limits
+	in        meter
+	inKbps    int
+	out       []*meter
+	running   []context.CancelFunc // the attempt each place runs now
+	woke      time.Time
+	procs     sync.WaitGroup // the source, encode and place loops the own worker started: it waits for their ffmpegs
 }
 
 func New(opt Options) *Sender {
@@ -72,6 +84,9 @@ func New(opt Options) *Sender {
 	}
 	if opt.Resolve == nil {
 		opt.Resolve = net.DefaultResolver.LookupIPAddr
+	}
+	if opt.tick <= 0 {
+		opt.tick = time.Second
 	}
 	if opt.Dial == nil {
 		opt.Dial = (&net.Dialer{Timeout: 10 * time.Second}).DialContext
@@ -95,9 +110,13 @@ func (s *Sender) Run(ctx context.Context, src Source, places []Place) error {
 		states[i] = State{Place: p.ID, State: "starting"}
 	}
 	s.mu.Lock()
-	s.states = states
+	s.states, s.out, s.running = states, make([]*meter, len(places)), make([]context.CancelFunc, len(places))
+	for i := range s.out {
+		s.out[i] = &meter{}
+	}
 	s.mu.Unlock()
 	source := s.feeds(ctx, src)
+	go s.watch(ctx)
 	var wg sync.WaitGroup
 	for i, p := range places {
 		wg.Add(1)
@@ -112,13 +131,19 @@ func (s *Sender) add(id string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.states = append(s.states, State{Place: id, State: "starting"})
+	s.out, s.running = append(s.out, &meter{}), append(s.running, nil)
 	return len(s.states) - 1
 }
 
 // keep runs the source (or one encode, reading in) for as long as ctx, again after a pause if it ends.
 func (s *Sender) keep(ctx context.Context, args []string, in, out *hub) {
 	for delay := s.opt.Backoff.Base; ctx.Err() == nil; delay = min(delay*3/2, s.opt.Backoff.Max) {
-		_ = s.ffmpeg(ctx, args, in, func(r io.Reader) { out.pump(r) })
+		_ = s.ffmpeg(ctx, args, in, func(r io.Reader) {
+			if in == nil { // the source: what comes in is counted once
+				r = counted{r, &s.in}
+			}
+			out.pump(r)
+		})
 		sleep(ctx, delay)
 	}
 }
@@ -137,11 +162,24 @@ func (s *Sender) place(ctx context.Context, i int, p Place, f *feeds) {
 	b := s.opt.Backoff
 	delay, attempts, rapid, everLive := b.Base, 0, 0, false
 	for {
-		s.set(i, func(st *State) { st.State, st.NextTry, st.Frame, st.OutMS, st.Kbps = "starting", time.Time{}, 0, 0, 0 })
+		if !s.waitTurn(ctx, i) {
+			s.set(i, func(st *State) { st.State = "stopped" })
+			return
+		}
+		s.set(i, func(st *State) {
+			st.State, st.NextTry, st.Waits, st.Frame, st.OutMS, st.Kbps = "starting", time.Time{}, "", 0, 0, 0
+		})
 		ran, liveFor, err := s.once(ctx, i, t, p.Key, feed)
 		if ctx.Err() != nil {
 			s.set(i, func(st *State) { st.State = "stopped" })
 			return
+		}
+		day, month := s.usage()
+		s.mu.Lock()
+		held := s.whyLocked(i, day, month) != ""
+		s.mu.Unlock()
+		if held { // a limit stopped it: that is not a failure, and it waits for its turn
+			continue
 		}
 		everLive = everLive || liveFor > 0
 		if liveFor >= b.Stable {
@@ -173,8 +211,10 @@ func (s *Sender) place(ctx context.Context, i int, p Place, f *feeds) {
 func (s *Sender) once(ctx context.Context, i int, t target, key string, feed *hub) (ran, liveFor time.Duration, err error) {
 	pctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	s.set(i, func(*State) { s.running[i] = cancel })
+	defer s.set(i, func(*State) { s.running[i] = nil })
 	ph := placeholder(len(key))
-	port, relayErr, err := s.relay(pctx, t, ph, []byte(key))
+	port, relayErr, err := s.relay(pctx, i, t, ph, []byte(key))
 	if err != nil {
 		return 0, 0, err
 	}

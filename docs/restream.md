@@ -44,6 +44,38 @@ allow that in Link's panel on this machine". Only `Options.AllowPrivate` lifts t
 this machine may set it, never a request from the web. Link connects only to the checked address, so a name that
 resolves to a different address later cannot move the stream.
 
+## Limits
+
+The same limits for a person's machine and for an official one (`restream.Limits`; zero is no limit):
+
+| Limit | JSON |
+|---|---|
+| Upload at most, in kbit/s | `upload_kbps` |
+| Today (UTC) and this month, in GB (10^9 bytes) | `day_gb`, `month_gb` |
+| Places at most | `places` |
+
+- **Two sides, the stricter holds.** `SetLimits(here, web)`: `here` comes only from Link's own panel or config on
+  this machine, `web` from the machine's owner on OpenVibe (for an official machine, the staff who own it). Field by
+  field the smaller one holds, so the web can lower a limit set here but never raise it. Raising it is done here.
+- **The sender holds them, within 2 s.** Once a second Link measures what comes in and what each place sends (over
+  the last 5 s). Each place gets the picture as it comes in, so each uses what comes in. A limit is held by choosing
+  how many places go, never by slowing a live stream. Places go in the person's order: the last ones wait, never the
+  first. A place that waits is `waiting` with its reason in `waits`, for example "waits: the places before it use
+  the upload limit of 6 Mbit/s (set on this machine)". It is not counted as a failed attempt. When the limit is
+  raised, waiting places start again one a second.
+- **One budget.** What goes out to a place is reserved in the Link's one usage file before it is sent (the browsing
+  exit's `egress.Budget`, now with a day as well), 1 MB at a time. A crash overcounts at most that much for each
+  place, and never undercounts. A day or month limit without that file makes every place wait: it cannot be held.
+- **The picture.** `Flow()` is what the picture needs: `in_kbps`, `out_kbps`, the limit that holds, today's and
+  this month's bytes, and every place with its state, `out_kbps` and `waits`. It never holds a key.
+  `Report(ctx, looking, send)` sends it once a second while somebody looks, else every 10 s.
+- **From the web (draft).** The answer of `GET /api/v1/own-workers/{worker_id}/outputs` gains
+  `limits: {upload_kbps, day_gb, month_gb, places}`, checked by `Limits.Valid` before it is used. The progress
+  report carries the `Flow`.
+
+Not built yet: a share of the measured upload, other limits at other hours, "leave room when somebody is using the
+line", the small picture of each place, and the panel and web pages that set the limits and show them.
+
 ## Where the keys go, and where they never go
 
 A stream key never appears on a command line, in a log, in an error or in a crash report. ffmpeg never sees it:
