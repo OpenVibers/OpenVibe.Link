@@ -27,7 +27,7 @@ func (l *listFlag) Set(v string) error { *l = append(*l, v); return nil }
 
 const deskSandboxUsage = `usage: openvibe-link desk-sandbox [--home DIR] [--memory-mb N] [--cpu-millis N] [--disk-mb N] [--pids N]
          [--bind PATH]... [--setenv NAME=VALUE]... [--egress public] [--ptys]
-         [--link-egress-desk DESK | --link-egress-late] -- PROGRAM [ARG]...
+         [--link-egress-desk DESK [--link-egress-app NAME] | --link-egress-late] -- PROGRAM [ARG]...
 
 Runs one desk's program (its browser) confined, for a desk host that serves people other than its owner: in the
 jobs' sandbox (worker.run_as, its own namespaces and cgroup, only the system paths, its /tmp and the read-only binds
@@ -36,7 +36,9 @@ jobs need (root with worker.run_as, cgroup v2 delegated); --egress public needs 
 program's code; 125 when the sandbox could not be set up. --ptys gives it pseudo-terminals of its own (a new devpts
 instance: a lent desktop's terminal needs them). --link-egress-late starts a warm browser for a cloud desk not yet
 known: its bridge reaches nothing until one cloud desk's name arrives as one line on stdin; it answers "bound" on
-stdout once that desk's plan is in place, or "refused" and ends the desk.
+stdout once that desk's plan is in place, or "refused" and ends the desk. A cloud desk reaches its plan's bridge and
+nothing else, without --egress public. --link-egress-app NAME is a lent desktop's: the bridge's browser flags go to
+its app NAME (in desk-display's apps, the last argument), not to the program.
 `
 
 // deskPipe answers the desk's two pipe ends (its fds 3 and 4); tests replace it.
@@ -56,6 +58,7 @@ func cmdDeskSandbox(args []string, stderr io.Writer) int {
 	egress := fs.String("egress", "", `"public" to reach the public internet (never the host's networks); none by default`)
 	linkDesk := fs.String("link-egress-desk", "", "the cloud desk assigned by Run")
 	late := fs.Bool("link-egress-late", false, "a warm browser: the cloud desk's name comes on stdin, its plan is bound then")
+	proxyApp := fs.String("link-egress-app", "", "a lent desktop: the app that gets the bridge's browser flags (browser)")
 	ptys := fs.Bool("ptys", false, "pseudo-terminals of its own (a new devpts instance), for a lent desktop's terminal")
 	var binds, env listFlag
 	fs.Var(&binds, "bind", "a read-only path the program needs (repeatable): its install directory, /etc/fonts")
@@ -64,7 +67,7 @@ func cmdDeskSandbox(args []string, stderr io.Writer) int {
 		return 2
 	}
 	argv := fs.Args()
-	if len(argv) == 0 || (*late && *linkDesk != "") {
+	if len(argv) == 0 || (*late && *linkDesk != "") || (*proxyApp != "" && *linkDesk == "") {
 		fs.Usage()
 		return 2
 	}
@@ -133,7 +136,7 @@ func cmdDeskSandbox(args []string, stderr io.Writer) int {
 			return listener.Addr().String(), func() { cancelProxy(); _ = server.Close() }, nil
 		}
 	}
-	code, err := worker.RunDesk(ctx, wcfg, worker.DeskSpec{Argv: argv, Env: env, Binds: binds, Proxy: proxy,
+	code, err := worker.RunDesk(ctx, wcfg, worker.DeskSpec{Argv: argv, Env: env, Binds: binds, Proxy: proxy, ProxyApp: *proxyApp,
 		MemBytes: *memMB << 20, CPUMillis: *cpu, DiskBytes: *diskMB << 20, Pids: *pids, Egress: *egress, Ptys: *ptys,
 		In: in, Out: out, Stderr: os.Stderr})
 	if err != nil && ctx.Err() == nil {
