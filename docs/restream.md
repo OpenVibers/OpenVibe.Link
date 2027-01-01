@@ -14,6 +14,8 @@ as many places as it can carry. OpenVibe sets no number of places. The plan is i
   publishes them. Copying costs almost no processor time, and it keeps each place on its own: one that fails is
   started again, and the others never notice. A place that falls behind is dropped and starts again. It never
   slows the source or the other places.
+- The source runs only while some place is still going: once every place has ended (`failed`, `refused` or
+  `stopped`), the source is stopped too and `Run` returns, with nothing of the run left working.
 - There is no number of places anywhere in the code.
 - `States()` gives each place's state in the person's order: `starting`, `live`, `retrying` (with the attempt
   count, the last error and the next try), `failed`, `refused` or `stopped`.

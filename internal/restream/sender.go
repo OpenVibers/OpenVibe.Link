@@ -56,7 +56,7 @@ type Options struct {
 	Backoff      Backoff
 	Resolve      func(context.Context, string) ([]net.IPAddr, error)
 	Dial         func(context.Context, string, string) (net.Conn, error)
-	spawned      func([]string) // tests
+	spawned      func(context.Context, []string) // tests: every ffmpeg about to start, with the context it runs under
 }
 
 // State is what the person sees for one place.
@@ -109,13 +109,19 @@ func (s *Sender) Run(ctx context.Context, src Source, places []Place) error {
 	s.mu.Unlock()
 	source := &hub{subs: map[chan []byte]bool{}}
 	args := append(append([]string{"-hide_banner", "-loglevel", "warning"}, src.Input...), "-i", src.URL, "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-f", "mpegts", "pipe:1")
-	go s.keep(ctx, args, source)
+	// The source lives only as long as a place does: once every place has ended (by itself or with ctx), it is
+	// stopped and waited for, so nothing of this run is left working after Run returns.
+	sctx, stopSource := context.WithCancel(ctx)
+	sourceDone := make(chan struct{})
+	go func() { defer close(sourceDone); s.keep(sctx, args, source) }()
 	var wg sync.WaitGroup
 	for i, p := range places {
 		wg.Add(1)
 		go func() { defer wg.Done(); s.place(ctx, i, p, source) }()
 	}
 	wg.Wait()
+	stopSource()
+	<-sourceDone
 	return ctx.Err()
 }
 
@@ -229,7 +235,7 @@ func (s *Sender) once(ctx context.Context, i int, t target, key string, feed *hu
 // ffmpeg runs one process: in (if any) feeds its stdin, read gets its stdout. The error is short and plain.
 func (s *Sender) ffmpeg(ctx context.Context, args []string, in *hub, read func(io.Reader)) error {
 	if s.opt.spawned != nil {
-		s.opt.spawned(args)
+		s.opt.spawned(ctx, args)
 	}
 	cmd := exec.CommandContext(ctx, s.opt.FFmpeg, args...)
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }

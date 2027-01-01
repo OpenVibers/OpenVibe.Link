@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -152,7 +153,7 @@ func TestOneSourceGoesToEveryPlaceAndAFailingPlaceFailsAlone(t *testing.T) {
 	var spawned [][]string
 	s := New(Options{FFmpeg: ff, AllowPrivate: true,
 		Backoff: Backoff{Base: 20 * time.Millisecond, Max: 200 * time.Millisecond, RapidCrash: 5 * time.Second, Stable: time.Minute, LiveAck: 20 * time.Second, MaxRestarts: 30, RapidGiveUp: 3},
-		spawned: func(a []string) { mu.Lock(); spawned = append(spawned, a); mu.Unlock() }})
+		spawned: func(_ context.Context, a []string) { mu.Lock(); spawned = append(spawned, a); mu.Unlock() }})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- s.Run(ctx, Source{URL: clip, Input: []string{"-re", "-stream_loop", "-1"}}, places) }()
@@ -238,6 +239,88 @@ func TestAFirstResolveThatGetsNoAnswerIsTriedAgain(t *testing.T) {
 	}
 	if st[1].State != "failed" || st[1].LastError != "the place's name does not resolve (gave up)" || asked["never.example"] != 3 {
 		t.Fatalf("a name that never resolves gives up by the quick-failure rule (asked %d times): %+v", asked["never.example"], st[1])
+	}
+}
+
+// The source is read only while some place is still going: with one place live it keeps being started, and when the
+// last place ends by itself it is stopped and waited for, even though the caller's context is still live.
+func TestTheSourceStopsWithTheLastPlace(t *testing.T) {
+	letGo := make(chan struct{})
+	var mu sync.Mutex
+	asked := map[string]int{}
+	resolve := func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		mu.Lock()
+		asked[host]++
+		n := asked[host]
+		mu.Unlock()
+		switch {
+		case host == "blip.example" && n == 1:
+			return nil, &net.DNSError{Err: "server misbehaving", Name: host, IsTemporary: true}
+		case host == "never.example":
+			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+		case host == "last.example": // stays going until the test lets it end
+			select {
+			case <-letGo:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return []net.IPAddr{{IP: net.ParseIP("10.0.0.9")}}, nil // refused here: no ffmpeg is needed
+	}
+	var s *Sender
+	var starts, whileOneLive atomic.Int32
+	returned := make(chan struct{})
+	verdict := make(chan string, 1)
+	var atVerdict int32
+	hook := func(ctx context.Context, a []string) {
+		if !strings.Contains(strings.Join(a, " "), "-i pipe:0 -map 0:v:0") {
+			return // a place's ffmpeg, not the source's
+		}
+		n := starts.Add(1)
+		st := s.States()
+		if len(st) != 3 || st[0].State != "refused" || st[1].State != "failed" || st[2].State != "starting" {
+			return
+		}
+		if whileOneLive.Add(1) != 3 {
+			return
+		}
+		// Two places are long over and one is still going: the source kept going. Now the last place ends.
+		atVerdict = n
+		close(letGo)
+		select {
+		case <-ctx.Done():
+			verdict <- ""
+		case <-returned:
+			verdict <- "Run returned while its source was still being started"
+		}
+	}
+	s = New(Options{FFmpeg: filepath.Join(t.TempDir(), "no-ffmpeg"), Resolve: resolve, spawned: hook,
+		Backoff: Backoff{Base: time.Millisecond, Max: 4 * time.Millisecond, RapidCrash: 5 * time.Second, Stable: time.Minute, LiveAck: time.Second, MaxRestarts: 30, RapidGiveUp: 3}})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var runErr error
+	go func() {
+		runErr = s.Run(ctx, Source{URL: "pipe:0"}, []Place{{ID: "blip", Server: "rtmp://blip.example/live", Key: "k"},
+			{ID: "never", Server: "rtmp://never.example/live", Key: "k"}, {ID: "last", Server: "rtmp://last.example/live", Key: "k"}})
+		close(returned)
+	}()
+	select {
+	case msg := <-verdict:
+		if msg != "" {
+			t.Fatal(msg)
+		}
+	case <-ctx.Done():
+		t.Fatalf("the source was not started again while one place was still going: %d starts, %+v", starts.Load(), s.States())
+	}
+	<-returned
+	if runErr != nil || ctx.Err() != nil {
+		t.Fatalf("the places did not end by themselves: %v %+v", runErr, s.States())
+	}
+	if got := starts.Load(); got != atVerdict {
+		t.Fatalf("the source was started again after the last place ended: %d starts, %d when it ended", got, atVerdict)
+	}
+	if st := s.States(); st[0].State != "refused" || st[1].State != "failed" || st[2].State != "refused" {
+		t.Fatalf("after the run: %+v", st)
 	}
 }
 
