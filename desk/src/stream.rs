@@ -27,7 +27,9 @@
 //! On Windows (plan 306) the screen comes from DXGI Desktop Duplication (dxgi.rs), which reads only the rows Windows
 //! says changed, into this same loop (`-skip-still` included). There is no SIGUSR1 there: keyframes come every 2
 //! seconds. VA-API is Linux's: `-encoder vaapi` there says it is unavailable and OpenH264 encodes, as above.
-#[cfg(unix)]
+//!
+//! On macOS (plan 306) it comes from CGDisplayStream (quartz.rs), which also reads only the rows macOS says changed.
+#[cfg(all(unix, not(target_os = "macos")))]
 use crate::display::Display as Capture;
 #[cfg(windows)]
 use crate::dxgi::Dxgi as Capture;
@@ -396,7 +398,8 @@ fn encoder(o: &Options) -> Result<Encoder, String> {
 /// How long the screen has to hand over its first picture before the run fails (DXGI waits up to 500 ms a tick for it).
 const FIRST_PICTURE_WITHIN: Duration = Duration::from_secs(10);
 
-/// A screen `produce` reads: X11 through MIT-SHM (display.rs) or DXGI Desktop Duplication (dxgi.rs).
+/// A screen `produce` reads: X11 through MIT-SHM (display.rs), DXGI Desktop Duplication (dxgi.rs) or CGDisplayStream
+/// (quartz.rs).
 pub trait Source {
     /// The capture and JPEG paths, as Display::paths.
     fn paths(&self) -> (&'static str, &'static str);
@@ -417,10 +420,21 @@ impl Source for crate::dxgi::Dxgi {
     fn picture(&mut self, max_width: usize) -> Result<Option<(&[u8], usize, usize)>, String> { self.frame_bgrx(max_width) }
 }
 
+/// Quartz waits for macOS's first frame itself (3 s at most, then an error), so it always has a picture to give.
+#[cfg(target_os = "macos")]
+impl Source for crate::quartz::Quartz {
+    fn paths(&self) -> (&'static str, &'static str) { crate::quartz::Quartz::paths(self) }
+    fn picture(&mut self, max_width: usize) -> Result<Option<(&[u8], usize, usize)>, String> { self.frame_bgrx(max_width).map(Some) }
+}
+
 /// The screen, captured and encoded at the paced rate: each access unit goes to `sink` with its time since the start
 /// (the capture's); the loop ends when `sink` says Stop, after -seconds, or on a capture or encoder error. `stream` and
 /// `publish` share it.
 pub fn produce(o: &Options, keyframe: &AtomicBool, what: &str, sink: impl FnMut(&[u8], Duration) -> Delivery) -> Result<Stats, String> {
+    // macOS: the window server's own stream, which says what changed (quartz.rs); Windows: DXGI; elsewhere X11.
+    #[cfg(target_os = "macos")]
+    let mut d = crate::quartz::Quartz::open(&o.display, o.fps)?;
+    #[cfg(not(target_os = "macos"))]
     let mut d = Capture::open(&o.display)?;
     let enc = Screen::new(o, what)?;
     produce_from(o, &mut d, enc, FIRST_PICTURE_WITHIN, keyframe, what, sink)
