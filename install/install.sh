@@ -1851,6 +1851,8 @@ if [ "$MANAGED" != 1 ]; then
 	[ "$CLAIM" = 0 ] || detect_kit
 fi
 
+# Most of the time goes into the steps that say nothing (a download, a Python environment, ffmpeg): said once.
+[ "$QUIET" = 0 ] || tell "setting up this machine; it takes a minute or two"
 # ---- download ----
 # Downloaded or from --local DIR (offline: an unpacked tarball, or the release files copied over), every file is checked
 # against the release's SHA256SUMS before anything here changes. A file with no line there counts as unchecked, not good
