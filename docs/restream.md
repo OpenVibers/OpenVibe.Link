@@ -298,7 +298,9 @@ set only on this machine: the panel's Restream section, `openvibe-link restream 
   machine. It sends again after: openvibe-link resume", "On. It waits: `openvibe-link restream start` runs by hand
   here. …", or "On. The last try ended (…). Link starts it again in 20s.". Off, they say "Off. Turn it on with:
   openvibe-link restream on" (the panel: "with the switch above"). `restream status --json` adds `on`, and while it
-  waits `waits` (`ffmpeg`, `pairing`, `stop`, `by-hand`, `restart` or `starting`) and `do`.
+  waits `waits` (`ffmpeg`, `pairing`, `stop`, `by-hand`, `restart`, `starting`, or `service` when Link's service is
+  not running here, whatever wait it left behind) and `do`. A switch it cannot read (the state folder is the
+  service's own: run it with sudo) is an error, never "Off".
 - **One lock for both:** `restream-start.lock` in the state folder of the home this Link uses. It says who holds it
   (written under `restream-start-who.lock` before anyone can find it taken), so `restream start` says "Link's
   service already sends your streams from this machine" and ends while the service sends.

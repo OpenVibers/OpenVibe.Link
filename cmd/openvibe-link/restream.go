@@ -713,25 +713,37 @@ func restreamReporter(stateDir, server string, set restream.Settings, stdout io.
 	}
 }
 
-// restreamNow is the switch and, while nothing sends, what Link's service waits for, in one or two sentences.
-func restreamNow(paths config.Paths, defaultHome bool) string {
+// restreamNow is, while nothing sends, what Link's service waits for: in one or two sentences, and as status --json's
+// waits and do (empty while off). A service that is not running says nothing any more, whatever file it left behind
+// (killed, or stopped while systemd waited to start it again): its last wait is not what happens now.
+func restreamNow(paths config.Paths, defaultHome bool) (say, waits, do string) {
 	if !restream.LoadSettings(paths.StateDir).Send {
-		return "Off. Turn it on with: openvibe-link restream on"
-	}
-	if w, ok := restream.ReadWait(paths.StateDir); ok {
-		return w.Say(time.Now())
+		return "Off. Turn it on with: openvibe-link restream on", "", ""
 	}
 	if defaultHome && serviceStatus(service.Options{Arguments: []string{"run"}}) != "running" {
-		return "On. It waits for Link's service, which is not running here: sudo openvibe-link install"
+		return "On. It waits for Link's service, which is not running here: sudo openvibe-link install", restreamWaitService, "sudo openvibe-link install"
 	}
-	return "On. It is starting."
+	if w, ok := restream.ReadWait(paths.StateDir); ok {
+		return w.Say(time.Now()), w.For, w.Do
+	}
+	return "On. It is starting.", "", ""
 }
+
+// restreamWaitService is status --json's waits while the switch is on and Link's service is not running.
+const restreamWaitService = "service"
 
 func restreamStatus(paths config.Paths, asJSON, defaultHome bool, stdout io.Writer) error {
 	var st struct {
 		UpdatedAt time.Time              `json:"updated_at"`
 		Server    string                 `json:"server"`
 		Outputs   []restream.OutputState `json:"outputs"`
+	}
+	// The switch read as off when it could not be read (the service's state folder is 0700 for its account) would
+	// tell a person whose restream is on to turn it on.
+	if f, err := os.Open(filepath.Join(paths.StateDir, "restream.json")); err == nil {
+		f.Close()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("could not read the switch in %s (run with sudo): %w", paths.StateDir, err)
 	}
 	b, err := os.ReadFile(filepath.Join(paths.StateDir, restreamStatusFile))
 	running := err == nil && json.Unmarshal(b, &st) == nil && time.Since(st.UpdatedAt) < time.Minute
@@ -740,13 +752,14 @@ func restreamStatus(paths config.Paths, asJSON, defaultHome bool, stdout io.Writ
 			st.Outputs = nil
 		}
 		out := map[string]any{"running": running, "server": st.Server, "outputs": st.Outputs, "on": restream.LoadSettings(paths.StateDir).Send}
-		if w, ok := restream.ReadWait(paths.StateDir); ok && !running && out["on"] == true {
-			out["waits"], out["do"] = w.For, w.Do
+		if _, waits, do := restreamNow(paths, defaultHome); waits != "" && !running {
+			out["waits"], out["do"] = waits, do
 		}
 		return json.NewEncoder(stdout).Encode(out)
 	}
 	if !running {
-		fmt.Fprintln(stdout, restreamNow(paths, defaultHome))
+		say, _, _ := restreamNow(paths, defaultHome)
+		fmt.Fprintln(stdout, say)
 		return nil
 	}
 	fmt.Fprintf(stdout, "Sending for %s (updated %s ago).\n", st.Server, time.Since(st.UpdatedAt).Round(time.Second))
