@@ -20,6 +20,9 @@ import (
 type Source struct {
 	URL   string
 	Input []string // ffmpeg flags before -i, set by Link's own code only
+	// Open, when set, is the feed pulled by Link itself (with its credential in a header ffmpeg never sees): each
+	// start of the source ffmpeg opens it again and reads it as FLV on stdin. URL is then only its name.
+	Open func(context.Context) (io.ReadCloser, error)
 }
 
 // Backoff holds the rules OpenRestream's output runner learned (workers/restream/output-runner.js).
@@ -57,6 +60,7 @@ type State struct {
 	OutKbps   int       `json:"out_kbps"`        // what it sent over the last 5 s
 	// What ffmpeg's -progress says about this attempt: frames, time sent and bitrate.
 	Frame int64   `json:"frame,omitempty"`
+	FPS   float64 `json:"fps,omitempty"`
 	OutMS int64   `json:"out_ms,omitempty"`
 	Kbps  float64 `json:"bitrate_kbps,omitempty"`
 }
@@ -135,15 +139,27 @@ func (s *Sender) add(id string) int {
 	return len(s.states) - 1
 }
 
-// keep runs the source (or one encode, reading in) for as long as ctx, again after a pause if it ends.
-func (s *Sender) keep(ctx context.Context, args []string, in, out *hub) {
+// keep runs the source (or one encode, reading in) for as long as ctx, again after a pause if it ends. open, when
+// set, is a pulled feed: opened again for each start, and ffmpeg's stdin.
+func (s *Sender) keep(ctx context.Context, args []string, open func(context.Context) (io.ReadCloser, error), in, out *hub) {
 	for delay := s.opt.Backoff.Base; ctx.Err() == nil; delay = min(delay*3/2, s.opt.Backoff.Max) {
-		_ = s.ffmpeg(ctx, args, in, func(r io.Reader) {
+		var body io.ReadCloser
+		if open != nil {
+			var err error
+			if body, err = open(ctx); err != nil {
+				sleep(ctx, delay)
+				continue
+			}
+		}
+		_ = s.ffmpeg(ctx, args, in, body, func(r io.Reader) {
 			if in == nil { // the source: what comes in is counted once
 				r = counted{r, &s.in}
 			}
 			out.pump(r)
 		})
+		if body != nil {
+			body.Close()
+		}
 		sleep(ctx, delay)
 	}
 }
@@ -167,7 +183,7 @@ func (s *Sender) place(ctx context.Context, i int, p Place, f *feeds) {
 			return
 		}
 		s.set(i, func(st *State) {
-			st.State, st.NextTry, st.Waits, st.Frame, st.OutMS, st.Kbps = "starting", time.Time{}, "", 0, 0, 0
+			st.State, st.NextTry, st.Waits, st.Frame, st.FPS, st.OutMS, st.Kbps = "starting", time.Time{}, "", 0, 0, 0, 0
 		})
 		ran, liveFor, err := s.once(ctx, i, t, p.Key, feed)
 		if ctx.Err() != nil {
@@ -227,7 +243,7 @@ func (s *Sender) once(ctx context.Context, i int, t target, key string, feed *hu
 	var unanswered atomic.Bool
 	ack := time.AfterFunc(s.opt.Backoff.LiveAck, func() { unanswered.Store(true); cancel() })
 	defer ack.Stop()
-	err = s.ffmpeg(pctx, args, feed, func(r io.Reader) {
+	err = s.ffmpeg(pctx, args, feed, nil, func(r io.Reader) {
 		sc := bufio.NewScanner(r)
 		for sc.Scan() {
 			k, v, _ := strings.Cut(sc.Text(), "=")
@@ -254,8 +270,8 @@ func (s *Sender) once(ctx context.Context, i int, t target, key string, feed *hu
 	return time.Since(start), liveFor, err
 }
 
-// ffmpeg runs one process: in (if any) feeds its stdin, read gets its stdout. The error is short and plain.
-func (s *Sender) ffmpeg(ctx context.Context, args []string, in *hub, read func(io.Reader)) error {
+// ffmpeg runs one process: in or body (if any) feeds its stdin, read gets its stdout. The error is short and plain.
+func (s *Sender) ffmpeg(ctx context.Context, args []string, in *hub, body io.Reader, read func(io.Reader)) error {
 	if s.opt.spawned != nil {
 		s.opt.spawned(args)
 	}
@@ -264,6 +280,9 @@ func (s *Sender) ffmpeg(ctx context.Context, args []string, in *hub, read func(i
 	cmd.WaitDelay = 5 * time.Second
 	var tail lastLines
 	cmd.Stderr = &tail
+	if body != nil {
+		cmd.Stdin = body
+	}
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return err

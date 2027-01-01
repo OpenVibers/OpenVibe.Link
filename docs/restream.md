@@ -69,9 +69,8 @@ The same limits for a person's machine and for an official one (`restream.Limits
 - **The picture.** `Flow()` is what the picture needs: `in_kbps`, `out_kbps`, the limit that holds, today's and
   this month's bytes, and every place with its state, `out_kbps` and `waits`. It never holds a key.
   `Report(ctx, looking, send)` sends it once a second while somebody looks, else every 10 s.
-- **From the web (draft).** The answer of `GET /api/v1/own-workers/{worker_id}/outputs` gains
-  `limits: {upload_kbps, day_gb, month_gb, places}`, checked by `Limits.Valid` before it is used. The progress
-  report carries the `Flow`.
+- **From the web (draft).** OpenRestream's heartbeat answer would gain `limits: {upload_kbps, day_gb, month_gb,
+  places}`, checked by `Limits.Valid` before it is used. It has none yet.
 
 Not built yet: a share of the measured upload, other limits at other hours, "leave room when somebody is using the
 line", the small picture of each place, and the panel and web pages that set the limits and show them.
@@ -99,50 +98,68 @@ It would still never learn the key. Someone who can do that on your machine can 
 SRT places come later. ffmpeg's SRT takes its passphrase and stream ID only as options, so they need a way of their
 own.
 
-## Way A: OpenVibe first (the `restream-own` worker)
+## Way A: OpenVibe first (OpenRestream's own machines)
 
-**This is a draft.** OpenRestream is building its half of the same plan on the branch
-`claude/outputs-on-your-own-machine`. Both halves build against this text, and Link's tests use a fake of it
-(`internal/restream/ownworker_test.go`). It is plain HTTPS from the machine to openre.stream, authorised in the
-`Authorization` header by the machine's own node token, bought from OpenVibe.Network for the audience
-`openvibe.restream` (the credential Link already has). The coordinator works out the person from that credential. A machine
-never names a person, and it is given only that person's outputs.
+Link speaks OpenRestream's `server/api/own-machines.js` (OpenRestream #667, off there until `OPENRE_OWN_MACHINES`).
+It is plain HTTPS from the machine to openre.stream. Every call carries the Link's node token in the
+`Authorization` header: audience `openvibe.openre`, capability `openre.output.write`, `on_behalf_of` the machine's
+owner. OpenRestream learns the Link and the person from the token. A machine never names a person, and it is given
+only that person's outputs. `internal/restream/openre_test.go` runs this against OpenRestream itself.
 
-- `POST /api/v1/own-workers/register`
-  - Sends `{machine, version, run_key, here, can: {upload_kbps, encoders}}`. `run_key` is the public half of a P-256
-    key made for this run (a JWK with `kty`, `crv`, `x`, `y`), kept only in memory. `here` is
-    `[{name, platform}]` for each place whose key is kept only on this machine and that is on: never its server or
-    key. `encoders` is `copy`, `libx264` and, with the GPU, `h264_vaapi`. `upload_kbps` is 0 until measuring exists.
-  - Answers `{worker_id, generation, lease_ms, report_ms}`. A restart registers again, with a new key and a new
-    generation. The old generation's outputs are dead from then on.
-- `GET /api/v1/own-workers/{worker_id}/outputs?generation=G`
-  - Answers `{feed, outputs: [...]}`. `feed` is the one feed to read (way A) or `null` (way B: the local intake).
-  - `feed` is RTMP (`rtmp://`, `rtmps://`) or SRT (`srt://`) on the coordinator's own host or a name under it.
-    Anything else is refused, and ffmpeg reads it with `-protocol_whitelist` set to that protocol only, so an
-    address from the network can never make ffmpeg open a file on this machine.
-  - Each output is `{output_id, epoch, desired: "run"|"stop", order, platform, name, need, sealed | keys_here}`.
-    `need` is empty (the picture as it is) or one of `low`, `medium`, `high`, `ultra`.
-  - `sealed` is a `locker.envelope.v1` (openvibe-sdk/locker, opened here with `internal/lockeropen`), base64, with
-    one people slot for the subject `{type: "restream-own", id: <worker_id>}` and the key `run_key`. It holds
-    `{server, key}`. It is opened in memory and never written to disk. A key sealed to another run does not open,
-    and that output alone is reported `failed`.
-  - `keys_here: true` means the key lives only in Link's own store on this machine, matched by `name` and
-    `platform`. OpenVibe knows only the platform's name and its state.
-- `POST /api/v1/own-workers/{worker_id}/progress` every `report_ms` (about 5 s). This is also the heartbeat.
-  - Sends `{generation, outputs: [{output_id, epoch, state, attempts, last_error, frame, out_ms, bitrate_kbps}]}`.
-  - `409 {stale: [output_id]}`: that output's epoch is no longer this machine's. Link stops it at once and never
-    starts that epoch again, even if a slower outputs answer still names it.
-  - `401`, `403`, `404` or `410` on outputs or progress: the run is over. Link stops everything and
-    `restream start` ends with the reason.
-- `POST /api/v1/own-workers/{worker_id}/stop`
-  - Sends `{generation, output_id, epoch, reason}`. It gives an output back before the lease ends, for example when
-    the person turns the place off here.
+- `POST /api/v1/own-machine/register`
+  - Sends `{seal_key, name, release}`. `seal_key` is the public half of an X25519 key made for this run (32 bytes,
+    base64url), kept only in memory. `name` is the machine's host name, `release` Link's version.
+  - Answers `201 {machine: {id, …}, heartbeat_ms, lease_ms}` (2000 and 15000 by default). Signing in again ends the
+    Link's earlier run, and its outputs come back with a new epoch.
+  - `404 openre.own_machines_off`: not switched on there. `401`/`403`: the token is refused. Both end `restream start`
+    with a plain reason.
+- `POST /api/v1/own-machine/{id}/heartbeat` every `heartbeat_ms`, with no body. **The heartbeat is the lease.**
+  - Answers `{machine, outputs: [{id, epoch, session_id, state, desired: "run"|"stop", destination: {id, platform,
+    name, server_url, srt_latency_ms, quality_preset, custom_…}, sealed: {stream_key, srt_passphrase}}]}`.
+  - Link runs every output with `desired: "run"` and stops any it holds that is gone, is `stop`, or has another epoch.
+    An output stopped because it is `stop` is reported `stopped` once.
+  - With no answered heartbeat for `lease_ms − 2 × heartbeat_ms` (at least half the lease), counted from when the
+    last answered one was sent, Link stops every output by itself. So it has stopped before OpenRestream may give
+    them to another machine, and a platform never gets two streams.
+  - `404`: this run was let go (its lease ran out, or it said stop). Link stops everything, waits for its ffmpegs,
+    and signs in again with a new key.
+- `POST /api/v1/own-machine/{id}/outputs/{output}/report`
+  - Sends `{epoch, state, last_error, progress: {frames, fps, kbps}}` when an output's state or error changes, and a
+    live one's progress every 5 s. `state` is OpenRestream's: `starting`, `live`, `error` (retrying, or waiting for a
+    limit), `failed` (also a refused place) or `stopped`.
+  - `{applied: false}`: that epoch is not this machine's any more. Link stops that output at once and never starts
+    that epoch again, even if a heartbeat still names it. `404`: sign in again.
+- `POST /api/v1/own-machine/{id}/stop` when `restream start` ends, after every ffmpeg of the run has stopped, so the
+  outputs go back at once.
 
-**The epoch rule.** One output runs in one place at a time. The coordinator gives an output a new epoch only after
-the old holder's lease has ended (no progress for `lease_ms`) or the old holder said stop. So a platform never gets
-two streams. A machine that loses its connection stops its outputs when its own lease runs out, without waiting to
-be told. Link does this: with no answered progress for `lease_ms` it stops every output. It starts them again from
-the next outputs answer.
+**The sealed keys** (`server/own-seal.js`, opened by `ownseal.go`). Each value is
+`{alg: "X25519-HKDF-SHA256-A256GCM", epk, iv, ct, tag}`, base64url:
+
+    key = HKDF-SHA256(X25519(epk, run key), salt "<epk>.<seal_key>", info "openre.own-machine.v1:<context>", 32 bytes)
+    AES-256-GCM, 12-byte iv, the same info as additional data; context = "<machine>/<output>/<epoch>/stream_key"
+
+So a key opens only on this run, for that output and that epoch. It is opened in memory, never written to disk,
+and an output whose key does not open fails alone. `testdata/own-seal.json` holds values made by the real
+`own-seal.js` (`node internal/restream/testdata/own-seal-fixture.js <OpenRestream checkout>` makes it again).
+
+SRT places and `srt_passphrase` are not sent from this machine yet. An empty `server_url` is refused ("a place needs
+an rtmp:// or rtmps:// address"). Places added with `restream add` (keys kept only here) are not carried by
+OpenRestream yet. Each place gets the picture as it is, because the heartbeat does not name a place's shape.
+
+### The feed
+
+OpenRestream gives a machine **no feed yet**: the heartbeat names each output's `session_id` and nothing to read it
+from. Until it does, each output is reported `error` with "OpenRestream gives this machine no feed of the stream
+yet", and nothing is sent. Link is ready for this proposal:
+
+- Each heartbeat output gains `feed: "/api/v1/own-machine/{id}/sessions/{session_id}/feed"`, this machine's own
+  route on the same origin. Link takes no other address.
+- `GET` on it, with the same node token in `Authorization`, answers `200 video/x-flv`: that live session's picture
+  and sound as they came in (the bytes of its internal HTTP-FLV), for as long as the session is live. `404` when the
+  machine was let go or carries no output of that session.
+- Link pulls it itself, so the token never reaches ffmpeg's command line, and pipes it into the one source ffmpeg
+  (`-f flv -i pipe:0`). Every output of one session shares that one pull. It is opened again after a pause if it
+  ends, and stops with the session's last output.
 
 ## On a server without a screen
 
@@ -155,7 +172,6 @@ openvibe-link restream status        # each output's state, attempts, last error
 ```
 
 `add` reads the key from stdin, never from the command line: there is no `--key`. The places live in
-`<config>/restream-places.json`, mode 0600, like the Link's other secrets. `on` and `off` take effect within one
-report while `start` runs. A place turned off here is given back with `POST …/stop` and the reason
-"turned off on this machine". `start` needs ffmpeg. When it is missing, Link names the one command that installs
+`<config>/restream-places.json`, mode 0600, like the Link's other secrets. `start` does not send to them yet:
+OpenRestream has no way to hand this machine a place whose key it does not hold. `start` needs ffmpeg. When it is missing, Link names the one command that installs
 it here (`sudo apt-get install ffmpeg`, `brew install ffmpeg`, …).

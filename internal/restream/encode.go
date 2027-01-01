@@ -51,10 +51,14 @@ func newHub() *hub { return &hub{subs: map[chan []byte]bool{}} }
 // feeds starts the one ffmpeg that reads the source, for as long as ctx.
 func (s *Sender) feeds(ctx context.Context, src Source) *feeds {
 	f := &feeds{s: s, ctx: ctx, source: newHub(), enc: map[string]*encode{}}
-	args := append(append([]string{"-hide_banner", "-loglevel", "warning"}, src.Input...), "-i", src.URL,
+	input := append(append([]string(nil), src.Input...), "-i", src.URL)
+	if src.Open != nil {
+		input = []string{"-f", "flv", "-i", "pipe:0"}
+	}
+	args := append(append([]string{"-hide_banner", "-loglevel", "warning"}, input...),
 		"-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-f", "mpegts", "pipe:1")
 	s.procs.Add(1)
-	go func() { defer s.procs.Done(); s.keep(ctx, args, nil, f.source) }()
+	go func() { defer s.procs.Done(); s.keep(ctx, args, src.Open, nil, f.source) }()
 	return f
 }
 
@@ -72,7 +76,7 @@ func (f *feeds) take(need string) (*hub, func()) {
 		e = &encode{out: newHub(), stop: cancel}
 		f.enc[need] = e
 		f.s.procs.Add(1)
-		go func() { defer f.s.procs.Done(); f.s.keep(ctx, f.s.encodeArgs(need), f.source, e.out) }()
+		go func() { defer f.s.procs.Done(); f.s.keep(ctx, f.s.encodeArgs(need), nil, f.source, e.out) }()
 	}
 	e.users++
 	var once sync.Once

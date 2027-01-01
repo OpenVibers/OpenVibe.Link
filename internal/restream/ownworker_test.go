@@ -2,7 +2,6 @@ package restream
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -11,11 +10,8 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/OpenVibers/OpenVibe.Link/internal/lockeropen"
 )
 
 // fakePlatform is platform() that also says when the real ffmpeg behind it ended (its publisher went away).
@@ -36,87 +32,94 @@ func fakePlatform(t *testing.T, ff, key string) (string, <-chan struct{}) {
 	return "rtmp://127.0.0.1:" + port + "/live", ended
 }
 
-// fakeFeed is OpenRestream's one feed: a real ffmpeg serving the clip over RTMP to the one reader that plays it.
-func fakeFeed(t *testing.T, ff, clip string) string {
-	ln, _ := net.Listen("tcp", "127.0.0.1:0")
-	port := itoa(ln.Addr().(*net.TCPAddr).Port)
-	ln.Close()
-	cmd := exec.Command(ff, "-hide_banner", "-loglevel", "error", "-re", "-stream_loop", "-1", "-i", clip, "-c", "copy", "-f", "flv", "-listen", "1", "rtmp://127.0.0.1:"+port+"/feed/run")
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
-	time.Sleep(300 * time.Millisecond) // it listens
-	return "rtmp://127.0.0.1:" + port + "/feed/run"
+type report struct {
+	Output    string
+	Epoch     int64          `json:"epoch"`
+	State     string         `json:"state"`
+	LastError string         `json:"last_error"`
+	Progress  map[string]any `json:"progress"`
 }
 
-type progressBody struct {
-	Generation int64         `json:"generation"`
-	Outputs    []OutputState `json:"outputs"`
+// fakeOpenRestream speaks server/api/own-machines.js (its real half runs in openre_test.go).
+type fakeOpenRestream struct {
+	ff, clip   string
+	mu         sync.Mutex
+	sealKeys   []string
+	down, gone bool // heartbeats: no answer / 404
+	outputs    func(machineKey string) []map[string]any
+	reports    []report
+	notApplied map[string]bool
+	stops      int
+	feedAuth   []string
 }
 
-// coordinator is a fake of docs/restream.md's way A, as OpenRestream is building it.
-type coordinator struct {
-	mu       sync.Mutex
-	register []byte
-	runKey   lockeropen.JWK
-	outputs  func(lockeropen.JWK) []map[string]any
-	feed     string
-	reports  []progressBody
-	stale    []string
-	stops    []map[string]any
-}
-
-func (c *coordinator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (f *fakeOpenRestream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("Authorization") != "Bearer node-token-test" {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	var body map[string]json.RawMessage
+	f.mu.Lock()
+	var body map[string]any
 	_ = json.NewDecoder(r.Body).Decode(&body)
-	switch r.URL.Path {
-	case "/api/v1/own-workers/register":
-		c.register, _ = json.Marshal(body)
-		_ = json.Unmarshal(body["run_key"], &c.runKey)
-		_ = json.NewEncoder(w).Encode(map[string]any{"worker_id": "row_1", "generation": 3, "lease_ms": 3000, "report_ms": 200})
-	case "/api/v1/own-workers/row_1/outputs":
-		if r.URL.Query().Get("generation") != "3" {
-			w.WriteHeader(http.StatusConflict)
+	switch p := r.URL.Path; {
+	case p == "/api/v1/own-machine/register":
+		k, _ := body["seal_key"].(string)
+		f.sealKeys, f.gone = append(f.sealKeys, k), false
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"machine": map[string]any{"id": "wkr_1", "state": "ready"}, "heartbeat_ms": 200, "lease_ms": 1500})
+	case p == "/api/v1/own-machine/wkr_1/heartbeat":
+		if f.down {
+			f.mu.Unlock()
+			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"feed": c.feed, "outputs": c.outputs(c.runKey)})
-	case "/api/v1/own-workers/row_1/progress":
-		var p progressBody
-		raw, _ := json.Marshal(body)
-		_ = json.Unmarshal(raw, &p)
-		c.reports = append(c.reports, p)
-		if len(c.stale) > 0 {
-			w.WriteHeader(http.StatusConflict)
-			_ = json.NewEncoder(w).Encode(map[string]any{"stale": c.stale})
-			c.stale = nil
+		if f.gone {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": "openre.machine_not_found"})
+			break
 		}
-	case "/api/v1/own-workers/row_1/stop":
-		stop := map[string]any{}
+		_ = json.NewEncoder(w).Encode(map[string]any{"machine": map[string]any{"id": "wkr_1"}, "outputs": f.outputs(f.sealKeys[len(f.sealKeys)-1])})
+	case strings.HasPrefix(p, "/api/v1/own-machine/wkr_1/outputs/") && strings.HasSuffix(p, "/report"):
+		var rep report
 		raw, _ := json.Marshal(body)
-		_ = json.Unmarshal(raw, &stop)
-		c.stops = append(c.stops, stop)
+		_ = json.Unmarshal(raw, &rep)
+		rep.Output = strings.Split(p, "/")[6]
+		f.reports = append(f.reports, rep)
+		_ = json.NewEncoder(w).Encode(map[string]any{"applied": !f.notApplied[rep.Output]})
+	case p == "/api/v1/own-machine/wkr_1/sessions/ses_1/feed":
+		f.feedAuth = append(f.feedAuth, r.Header.Get("Authorization"))
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "video/x-flv")
+		cmd := exec.CommandContext(r.Context(), f.ff, "-hide_banner", "-loglevel", "error", "-re", "-stream_loop", "-1", "-i", f.clip, "-c", "copy", "-f", "flv", "pipe:1")
+		cmd.Stdout = flushWriter{w}
+		_ = cmd.Run()
+		return
+	case p == "/api/v1/own-machine/wkr_1/stop":
+		f.stops++
+		w.WriteHeader(http.StatusNoContent)
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
+	f.mu.Unlock()
 }
 
-func (c *coordinator) last() map[string]OutputState {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	m := map[string]OutputState{}
-	if len(c.reports) > 0 {
-		for _, o := range c.reports[len(c.reports)-1].Outputs {
-			m[o.OutputID] = o
+type flushWriter struct{ w http.ResponseWriter }
+
+func (f flushWriter) Write(p []byte) (int, error) {
+	n, err := f.w.Write(p)
+	f.w.(http.Flusher).Flush()
+	return n, err
+}
+
+func (f *fakeOpenRestream) last(output string) report {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := len(f.reports) - 1; i >= 0; i-- {
+		if f.reports[i].Output == output {
+			return f.reports[i]
 		}
 	}
-	return m
+	return report{}
 }
 
 func waitFor(t *testing.T, what string, d time.Duration, ok func() bool) {
@@ -128,119 +131,135 @@ func waitFor(t *testing.T, what string, d time.Duration, ok func() bool) {
 	}
 }
 
-func seal(t *testing.T, to lockeropen.JWK, worker, server, key string) string {
-	plain, _ := json.Marshal(map[string]string{"server": server, "key": key})
-	env, err := lockeropen.Seal(plain, lockeropen.Subject{Type: "restream-own", ID: worker}, to, lockeropen.SealOptions{})
-	if err != nil {
-		t.Fatal(err)
+func ended(t *testing.T, ch <-chan struct{}, d time.Duration, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(d):
+		t.Fatal(what)
 	}
-	return base64.StdEncoding.EncodeToString(env)
 }
 
-func TestWayARunsTheOutputsOpenVibeGivesAndStopsOneAtOnceOnAStaleEpoch(t *testing.T) {
+func TestWayASpeaksOpenRestreamsOwnMachines(t *testing.T) {
 	ff, clip := testClip(t)
-	sealedKey, hereKey := "fake-sealed-key-1", "fake-here-key-22"
-	sealedServer, sealedEnded := fakePlatform(t, ff, sealedKey)
-	hereServer, hereEnded := fakePlatform(t, ff, hereKey)
-	c := &coordinator{feed: fakeFeed(t, ff, clip)}
-	c.outputs = func(k lockeropen.JWK) []map[string]any {
+	const key7, key8, keyWrong = "fake-key-epoch-7", "fake-key-epoch-8", "fake-key-wrong-1"
+	server7, ended7 := fakePlatform(t, ff, key7)
+	server8, ended8 := fakePlatform(t, ff, key8)
+	f := &fakeOpenRestream{ff: ff, clip: clip, notApplied: map[string]bool{}}
+	var epoch int64 = 7
+	f.outputs = func(mk string) []map[string]any {
+		server, key := server7, key7
+		if epoch == 8 {
+			server, key = server8, key8
+		}
+		ctx := func(id string, e int64) string { return "wkr_1/" + id + "/" + itoa(int(e)) + "/stream_key" }
 		return []map[string]any{
-			{"output_id": "out_sealed", "epoch": 7, "desired": "run", "order": 0, "platform": "custom", "name": "Sealed",
-				"sealed": seal(t, k, "row_1", sealedServer, sealedKey)},
-			{"output_id": "out_here", "epoch": 2, "desired": "run", "order": 1, "platform": "custom", "name": "home", "keys_here": true},
-			{"output_id": "out_wrong", "epoch": 1, "desired": "run", "order": 2, "platform": "custom", "name": "Wrong",
-				"sealed": seal(t, k, "row_someone_else", sealedServer, sealedKey)},
+			{"id": "out_a", "epoch": epoch, "session_id": "ses_1", "state": "pending", "desired": "run",
+				"feed":        "/api/v1/own-machine/wkr_1/sessions/ses_1/feed",
+				"destination": map[string]any{"id": "dst_a", "platform": "custom", "name": "Place A", "server_url": server},
+				"sealed":      map[string]any{"stream_key": sealTo(t, mk, key, ctx("out_a", epoch)), "srt_passphrase": nil}},
+			{"id": "out_wrong", "epoch": 3, "session_id": "ses_1", "desired": "run", "feed": "/api/v1/own-machine/wkr_1/sessions/ses_1/feed",
+				"destination": map[string]any{"platform": "custom", "name": "Wrong", "server_url": server7},
+				"sealed":      map[string]any{"stream_key": sealTo(t, mk, keyWrong, ctx("out_wrong", 2))}},
 		}
 	}
-	srv := httptest.NewServer(c)
+	srv := httptest.NewServer(f)
 	defer srv.Close()
-	var on atomic.Bool
-	on.Store(true)
 	var mu sync.Mutex
 	var spawned []string
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- RunOwn(ctx, OwnOptions{Base: srv.URL, Machine: "lnk_test", Version: "test", Encoders: []string{"libx264"},
+		done <- RunOwn(ctx, OwnOptions{Base: srv.URL, Name: "Home PC", Version: "test",
 			Token: func(context.Context) (string, error) { return "node-token-test", nil },
-			Here: func() []Place {
-				if !on.Load() {
-					return nil
-				}
-				return []Place{{ID: "home", Platform: "custom", Server: hereServer, Key: hereKey}}
-			},
 			Sender: Options{FFmpeg: ff, AllowPrivate: true, Backoff: quickBackoff,
 				spawned: func(a []string) { mu.Lock(); spawned = append(spawned, strings.Join(a, " ")); mu.Unlock() }}})
 	}()
-	defer func() { cancel(); <-done }()
+	stopped := false
+	defer func() {
+		if !stopped {
+			cancel()
+			<-done
+		}
+	}()
 
-	waitFor(t, "both outputs live, reported with the time they sent", 40*time.Second, func() bool {
-		l := c.last()
-		return l["out_sealed"].State == "live" && l["out_sealed"].OutMS > 0 && l["out_here"].State == "live" && l["out_here"].OutMS > 0
+	waitFor(t, "out_a live, reported with its bitrate", 40*time.Second, func() bool {
+		r := f.last("out_a")
+		return r.State == "live" && r.Epoch == 7 && r.Progress["kbps"].(float64) > 0
 	})
-	if l := c.last(); l["out_wrong"].State != "failed" || l["out_wrong"].LastError != "the place's key was not sealed to this run" {
-		t.Fatalf("a key sealed to another run opens nowhere, and fails alone: %+v", l["out_wrong"])
+	if r := f.last("out_wrong"); r.State != "failed" || r.LastError != "the place's key was not sealed to this machine for this run" {
+		t.Fatalf("a key sealed for another epoch opens nowhere, and fails alone: %+v", r)
 	}
-	c.mu.Lock()
-	reg := string(c.register)
-	if c.runKey.D != "" || c.runKey.Crv != "P-256" || c.runKey.X == "" || strings.Contains(reg, hereKey) || strings.Contains(reg, hereServer) ||
-		!strings.Contains(reg, `"here":[{"name":"home","platform":"custom"}]`) {
-		t.Fatalf("register sends the run's public key and only the names of the places kept here: %s", reg)
+	f.mu.Lock()
+	if len(f.sealKeys) != 1 || len(f.sealKeys[0]) != 43 || len(f.feedAuth) == 0 || f.feedAuth[0] != "Bearer node-token-test" {
+		t.Fatalf("register sends the run's X25519 key; the feed is pulled with the token in the header: %v %v", f.sealKeys, f.feedAuth)
 	}
-	if n := len(c.reports); n < 3 {
-		t.Fatalf("progress every report_ms: %d reports", n)
+	f.notApplied["out_a"] = true // epoch 7 is somebody else's now
+	mark := len(f.reports)
+	f.mu.Unlock()
+	ended(t, ended7, 10*time.Second, "a report OpenRestream did not apply (a live one is sent every 5 s) stops that output at once")
+	time.Sleep(time.Second) // the heartbeat still names epoch 7: it must not start again
+	f.mu.Lock()
+	n := 0
+	for _, r := range f.reports[mark:] {
+		if r.Output == "out_a" && r.Epoch == 7 {
+			n++
+		}
 	}
-	c.stale = []string{"out_sealed"}
-	c.mu.Unlock()
-	select {
-	case <-sealedEnded:
-	case <-time.After(5 * time.Second):
-		t.Fatal("a 409 stale epoch stops that output at once")
+	f.notApplied["out_a"], epoch = false, 8
+	f.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("epoch 7 is reported once more and then never again: %d reports", n)
 	}
-	time.Sleep(time.Second) // the outputs answer still names epoch 7: it must not start again
-	if l := c.last(); l["out_sealed"].State != "" || l["out_here"].State != "live" {
-		t.Fatalf("after the 409 only the stale output is gone: %+v", l)
-	}
-	select {
-	case <-hereEnded:
-		t.Fatal("the other output never notices")
-	default:
-	}
+	waitFor(t, "the new epoch goes live", 40*time.Second, func() bool { r := f.last("out_a"); return r.State == "live" && r.Epoch == 8 })
 
-	on.Store(false) // the person turns the place off on this machine
-	select {
-	case <-hereEnded:
-	case <-time.After(5 * time.Second):
-		t.Fatal("a place turned off here stops")
-	}
-	waitFor(t, "the place is given back with /stop", 3*time.Second, func() bool {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		return len(c.stops) == 1 && c.stops[0]["output_id"] == "out_here" && c.stops[0]["epoch"] == float64(2) && c.stops[0]["reason"] == "turned off on this machine"
+	f.mu.Lock()
+	f.down = true // heartbeats go unanswered: the lease runs out here first
+	f.mu.Unlock()
+	ended(t, ended8, 5*time.Second, "without an answered heartbeat for most of lease_ms every output stops")
+	f.mu.Lock()
+	f.down, f.gone = false, true // OpenRestream let the machine go: 404, sign in again
+	f.mu.Unlock()
+	waitFor(t, "a 404 heartbeat signs in again with a new key", 5*time.Second, func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return len(f.sealKeys) == 2 && f.sealKeys[1] != f.sealKeys[0]
 	})
+	cancel()
+	<-done
+	stopped = true
+	f.mu.Lock()
+	if f.stops != 1 {
+		t.Fatalf("the end of the run says stop: %d", f.stops)
+	}
+	f.mu.Unlock()
 	mu.Lock()
 	defer mu.Unlock()
 	for _, line := range spawned {
-		if strings.Contains(line, sealedKey) || strings.Contains(line, hereKey) {
-			t.Fatalf("a key reached ffmpeg's command line: %s", line)
+		if strings.Contains(line, key7) || strings.Contains(line, key8) || strings.Contains(line, "node-token-test") {
+			t.Fatalf("a key or the token reached ffmpeg's command line: %s", line)
 		}
 	}
 }
 
-func TestTheFeedMustBeOpenVibesAndCannotOpenAFile(t *testing.T) {
+func TestTheFeedIsOnlyThisMachinesOwnRoute(t *testing.T) {
 	base, _ := url.Parse("https://openre.stream")
-	w := &ownWorker{base: base}
-	for _, bad := range []string{"file:///etc/passwd", "rtmp://evil.example/live", "rtmp://openre.stream.evil.example/x",
-		"https://ingest.openre.stream/feed.m3u8", "rtmp://u:p@ingest.openre.stream/x", "concat:/etc/passwd|/etc/hosts"} {
-		if _, err := w.source(bad); err == nil {
-			t.Errorf("%s was taken as a feed", bad)
+	w := &ownWorker{base: base, id: "wkr_1", opt: OwnOptions{HTTP: http.DefaultClient}}
+	for _, bad := range [][2]string{{"/api/v1/own-machine/wkr_2/sessions/ses_1/feed", "ses_1"}, {"/api/v1/own-machine/wkr_1/sessions/ses_2/feed", "ses_1"},
+		{"https://evil.example/api/v1/own-machine/wkr_1/sessions/ses_1/feed", "ses_1"}, {"rtmp://openre.stream/live/x", "ses_1"},
+		{"/api/v1/own-machine/wkr_1/sessions/../feed", ".."}, {"file:///etc/passwd", "ses_1"}} {
+		if _, err := w.pulled(bad[0], bad[1]); err == nil {
+			t.Errorf("%s was taken as a feed", bad[0])
 		}
 	}
-	src, err := w.source("rtmps://ingest.openre.stream/feed/run_1")
-	if err != nil || strings.Join(src.Input, " ") != "-protocol_whitelist rtmps,rtmp,tcp,tls" {
-		t.Fatalf("an OpenVibe feed is read with only its protocols: %+v %v", src, err)
+	src, err := w.pulled("/api/v1/own-machine/wkr_1/sessions/ses_1/feed", "ses_1")
+	if err != nil || src.Open == nil || src.URL != "https://openre.stream/api/v1/own-machine/wkr_1/sessions/ses_1/feed" {
+		t.Fatalf("this machine's own route: %+v %v", src, err)
 	}
 	if err := RunOwn(context.Background(), OwnOptions{Base: "http://openre.stream"}); err == nil {
-		t.Fatal("the coordinator is https (plain http only on this machine, for tests)")
+		t.Fatal("OpenRestream is https (plain http only on this machine, for tests)")
+	}
+	if wireState("retrying") != "error" || wireState("waiting") != "error" || wireState("refused") != "failed" || wireState("live") != "live" {
+		t.Fatal("the sender's states in OpenRestream's words")
 	}
 }

@@ -33,20 +33,20 @@ const restreamUsage = `usage:
   openvibe-link restream list [--json]        the places kept here (never their keys)
   openvibe-link restream on|off <NAME>        send to that place, or not
   openvibe-link restream start [--server URL] [--threads N]
-                  send your stream from this machine to your places until Ctrl-C: it takes the one feed from
-                  OpenVibe (https://openre.stream) and the places you chose "My machine" for there, and these
+                  send your stream from this machine until Ctrl-C to the places you chose "My machine" for on
+                  OpenRestream (https://openre.stream); the places kept here are not sent to yet
   openvibe-link restream status [--json]      what "start" is doing now
 `
 
 // restreamFile keeps the places whose keys stay only on this machine: <config>/restream-places.json, 0600, like the
-// Link's other secrets. OpenVibe is told a place's name and platform, never its server or key.
+// Link's other secrets. OpenVibe is never told its server or key.
 const restreamFile = "restream-places.json"
 
 // restreamStatusFile is what `restream start` writes after every report, for `restream status`. It holds no key.
 const restreamStatusFile = "restream-status.json"
 
-// restreamAudience is the node-token audience of OpenRestream's coordinator.
-const restreamAudience = "openvibe.restream"
+// restreamAudience is the node-token audience OpenRestream takes from a machine (with openre.output.write).
+const restreamAudience = "openvibe.openre"
 
 var restreamName = regexp.MustCompile(`^[\pL\pN][\pL\pN _.-]{0,39}$`)
 
@@ -309,25 +309,8 @@ func restreamStart(paths config.Paths, server string, threads int, stdout, stder
 		return errors.New("--threads is 1 to 64")
 	}
 	encoder := deskEncoder(cfg)
-	encoders := []string{"copy", "libx264"}
-	if encoder == "vaapi" {
-		encoders = append(encoders, "h264_vaapi")
-	}
 	ts := link.NewTokenSourceFor(creds, nil, "openvibe-link/"+version, restreamAudience)
-	here := func() []restream.Place {
-		places, err := loadRestreamPlaces(paths.ConfigDir)
-		if err != nil {
-			fmt.Fprintln(stderr, "restream:", err)
-			return nil
-		}
-		var out []restream.Place
-		for _, p := range places {
-			if p.On {
-				out = append(out, restream.Place{ID: p.Name, Platform: p.Platform, Server: p.Server, Need: p.Need, Key: p.Key.Reveal()})
-			}
-		}
-		return out
-	}
+	name, _ := os.Hostname()
 	if err := paths.Ensure(); err != nil {
 		return err
 	}
@@ -337,12 +320,11 @@ func restreamStart(paths config.Paths, server string, threads int, stdout, stder
 	defer stop()
 	fmt.Fprintf(stdout, "Sending from this machine for %s, until Ctrl-C. Encoder: %s. See `openvibe-link restream status`.\n", server,
 		map[bool]string{true: "the GPU (VA-API)", false: fmt.Sprintf("libx264 on at most %d threads per encode", threads)}[encoder == "vaapi"])
-	return restream.RunOwn(ctx, restream.OwnOptions{Base: server, Machine: creds.Principal, Version: version, Encoders: encoders,
+	return restream.RunOwn(ctx, restream.OwnOptions{Base: server, Name: name, Version: version,
 		Token: func(ctx context.Context) (string, error) {
 			tok, err := ts.Token(ctx)
 			return tok.Reveal(), err
 		},
-		Here:   here,
 		Sender: restream.Options{FFmpeg: ff, Encoder: encoder, Threads: threads},
 		Status: func(outs []restream.OutputState) {
 			b, _ := json.Marshal(map[string]any{"updated_at": time.Now().UTC(), "server": server, "outputs": outs})
