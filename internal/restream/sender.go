@@ -92,12 +92,10 @@ type State struct {
 type Sender struct {
 	opt       Options
 	mu        sync.Mutex
-	states    []State
+	r         *run // the newest run's places: States, Flow and add read this one
 	here, web Limits
 	in        meter
 	inKbps    int
-	out       []*meter
-	running   []context.CancelFunc // the attempt each place runs now
 	woke      time.Time
 	sent      atomic.Int64   // bytes sent to the places, all of them: the upload in use, before each platform's framing
 	procs     sync.WaitGroup // the source, encode and place loops the own worker started: it waits for their ffmpegs
@@ -117,40 +115,63 @@ func New(opt Options) *Sender {
 	if opt.Dial == nil {
 		opt.Dial = (&net.Dialer{Timeout: 10 * time.Second}).DialContext
 	}
-	return &Sender{opt: opt}
+	return &Sender{opt: opt, r: &run{}}
 }
 
 // States is a copy of every place's state, in the person's order.
 func (s *Sender) States() []State {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]State(nil), s.states...)
+	return append([]State(nil), s.r.states...)
 }
 
-func (s *Sender) set(i int, f func(*State)) { s.mu.Lock(); f(&s.states[i]); s.mu.Unlock() }
+// run is the places of one Run, or of the own worker (which adds one for each output it starts): their states, what
+// each sends and the attempt each runs now. A new Run starts a new one, and the person sees the newest.
+type run struct {
+	states  []State
+	out     []*meter
+	running []context.CancelFunc
+}
+
+// slot is one place of one run.
+type slot struct {
+	r *run
+	i int
+}
+
+// set changes one place of one run: a run that is still ending never writes into a newer run's places.
+func (s *Sender) set(at slot, f func(*State)) {
+	s.mu.Lock()
+	f(&at.r.states[at.i])
+	s.mu.Unlock()
+}
+
+// state is one place's state now.
+func (s *Sender) state(at slot) State {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return at.r.states[at.i]
+}
 
 // Run sends until ctx ends. The source is read once and its picture passed on as it is to every place.
 func (s *Sender) Run(ctx context.Context, src Source, places []Place) error {
-	states := make([]State, len(places))
+	r := &run{states: make([]State, len(places)), out: make([]*meter, len(places)), running: make([]context.CancelFunc, len(places))}
 	for i, p := range places {
-		states[i] = State{Place: p.ID, State: "starting"}
+		r.states[i], r.out[i] = State{Place: p.ID, State: "starting"}, &meter{}
 	}
 	s.mu.Lock()
-	s.states, s.out, s.running = states, make([]*meter, len(places)), make([]context.CancelFunc, len(places))
-	for i := range s.out {
-		s.out[i] = &meter{}
-	}
+	s.r = r
 	s.mu.Unlock()
 	// The source (and every encode of it) lives only as long as a place does: once every place has ended (by itself
 	// or with ctx), it is stopped and waited for, so nothing of this run is left working after Run returns.
 	sctx, stopSource := context.WithCancel(ctx)
 	source := s.feeds(sctx, src)
 	watched := make(chan struct{})
-	go func() { defer close(watched); s.watch(sctx) }()
+	go func() { defer close(watched); s.watch(sctx, r) }()
 	var wg sync.WaitGroup
 	for i, p := range places {
 		wg.Add(1)
-		go func() { defer wg.Done(); s.place(ctx, i, p, source) }()
+		go func() { defer wg.Done(); s.place(ctx, slot{r, i}, p, source) }()
 	}
 	wg.Wait()
 	stopSource()
@@ -159,13 +180,14 @@ func (s *Sender) Run(ctx context.Context, src Source, places []Place) error {
 	return ctx.Err()
 }
 
-// add is a place that joins a send already running (the own worker): the index of its state.
-func (s *Sender) add(id string) int {
+// add is a place that joins a send already running (the own worker), in the newest run: its slot.
+func (s *Sender) add(id string) slot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.states = append(s.states, State{Place: id, State: "starting"})
-	s.out, s.running = append(s.out, &meter{}), append(s.running, nil)
-	return len(s.states) - 1
+	r := s.r
+	r.states = append(r.states, State{Place: id, State: "starting"})
+	r.out, r.running = append(r.out, &meter{}), append(r.running, nil)
+	return slot{r, len(r.states) - 1}
 }
 
 // keep runs the source (or one encode, reading in) for as long as ctx, again after a pause if it ends. open, when
@@ -194,7 +216,7 @@ func (s *Sender) keep(ctx context.Context, args []string, open func(context.Cont
 }
 
 // place keeps one place going with growing pauses, and gives up by OpenRestream's rules.
-func (s *Sender) place(ctx context.Context, i int, p Place, f *feeds) {
+func (s *Sender) place(ctx context.Context, at slot, p Place, f *feeds) {
 	var t target
 	var feed *hub
 	resolved := false
@@ -209,35 +231,35 @@ func (s *Sender) place(ctx context.Context, i int, p Place, f *feeds) {
 			if t, err = s.check(ctx, p); err == nil {
 				resolved = true
 				var end func()
-				ctx, end = s.guardPrivate(ctx, i, t)
+				ctx, end = s.guardPrivate(ctx, at, t)
 				defer end()
 				var release func()
 				feed, release = f.take(p.Need) // its encode starts only once the place can be sent to
 				defer release()
 			} else if ctx.Err() == nil && err != errUnresolved {
-				s.set(i, func(st *State) {
+				s.set(at, func(st *State) {
 					st.State, st.LastError = map[bool]string{true: "refused", false: "failed"}[err == errRefused], err.Error()
 				})
 				return
 			}
 		}
 		if resolved {
-			if !s.waitTurn(ctx, i) {
-				s.set(i, func(st *State) { st.State = "stopped" })
+			if !s.waitTurn(ctx, at) {
+				s.set(at, func(st *State) { st.State = "stopped" })
 				return
 			}
-			s.set(i, func(st *State) {
+			s.set(at, func(st *State) {
 				st.State, st.NextTry, st.Waits, st.Frame, st.FPS, st.OutMS, st.Kbps = "starting", time.Time{}, "", 0, 0, 0, 0
 			})
-			ran, liveFor, err = s.once(ctx, i, t, p, feed)
+			ran, liveFor, err = s.once(ctx, at, t, p, feed)
 		}
 		if ctx.Err() != nil {
-			s.set(i, func(st *State) { st.State = "stopped" })
+			s.set(at, func(st *State) { st.State = "stopped" })
 			return
 		}
 		day, month := s.usage()
 		s.mu.Lock()
-		held := resolved && s.whyLocked(i, day, month) != ""
+		held := resolved && s.whyLocked(at, day, month) != ""
 		s.mu.Unlock()
 		if held { // a limit stopped it: that is not a failure, and it waits for its turn
 			continue
@@ -253,16 +275,16 @@ func (s *Sender) place(ctx context.Context, i int, p Place, f *feeds) {
 		}
 		msg := err.Error()
 		if attempts >= b.MaxRestarts || (rapid >= b.RapidGiveUp && !everLive) {
-			s.set(i, func(st *State) { st.State, st.LastError = "failed", msg+" (gave up)" })
+			s.set(at, func(st *State) { st.State, st.LastError = "failed", msg+" (gave up)" })
 			return
 		}
 		wait := delay
 		delay, attempts = min(delay*3/2, b.Max), attempts+1
-		s.set(i, func(st *State) {
+		s.set(at, func(st *State) {
 			st.State, st.Attempts, st.LastError, st.NextTry = "retrying", attempts, msg, time.Now().Add(wait)
 		})
 		if !sleep(ctx, wait) {
-			s.set(i, func(st *State) { st.State = "stopped" })
+			s.set(at, func(st *State) { st.State = "stopped" })
 			return
 		}
 	}
@@ -270,7 +292,7 @@ func (s *Sender) place(ctx context.Context, i int, p Place, f *feeds) {
 
 // guardPrivate watches a place inside a network: the panel's switch is asked every second while it is sent to, and
 // turning it off ends the place at once, as refused. end stops the watch and says so.
-func (s *Sender) guardPrivate(ctx context.Context, i int, t target) (context.Context, func()) {
+func (s *Sender) guardPrivate(ctx context.Context, at slot, t target) (context.Context, func()) {
 	a, err := netip.ParseAddrPort(t.addr)
 	if err != nil || egress.Public(a.Addr()) {
 		return ctx, func() {}
@@ -288,17 +310,17 @@ func (s *Sender) guardPrivate(ctx context.Context, i int, t target) (context.Con
 	return ctx, func() {
 		cancel()
 		if off.Load() {
-			s.set(i, func(st *State) { st.State, st.LastError = "refused", errRefused.Error() })
+			s.set(at, func(st *State) { st.State, st.LastError = "refused", errRefused.Error() })
 		}
 	}
 }
 
 // once is one ffmpeg for one place: it reads the feed from its stdin and publishes to the relay, never with the key.
-func (s *Sender) once(ctx context.Context, i int, t target, p Place, feed *hub) (ran, liveFor time.Duration, err error) {
+func (s *Sender) once(ctx context.Context, at slot, t target, p Place, feed *hub) (ran, liveFor time.Duration, err error) {
 	pctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	s.set(i, func(*State) { s.running[i] = cancel })
-	defer s.set(i, func(*State) { s.running[i] = nil })
+	s.set(at, func(*State) { at.r.running[at.i] = cancel })
+	defer s.set(at, func(*State) { at.r.running[at.i] = nil })
 	args := []string{"-hide_banner", "-loglevel", "warning", "-progress", "pipe:1", "-stats_period", "1",
 		"-analyzeduration", "1000000", "-f", "mpegts", "-i", "pipe:0", "-map", "0", "-c", "copy", "-muxdelay", "0", "-muxpreload", "0", "-flush_packets", "1",
 		"-max_muxing_queue_size", "4096"}
@@ -310,13 +332,13 @@ func (s *Sender) once(ctx context.Context, i int, t target, p Place, feed *hub) 
 			sw.phPass = string(placeholder(32))
 		}
 		sid := string(placeholder(16))
-		if port, relayErr, err = s.srtRelay(pctx, i, t, sw); err != nil {
+		if port, relayErr, err = s.srtRelay(pctx, at, t, sw); err != nil {
 			return 0, 0, err
 		}
 		args = append(args, srtArgs(port, p, sid, sw.phPass)...)
 	} else {
 		ph := placeholder(len(p.Key))
-		if port, relayErr, err = s.relay(pctx, i, t, ph, []byte(p.Key)); err != nil {
+		if port, relayErr, err = s.relay(pctx, at, t, ph, []byte(p.Key)); err != nil {
 			return 0, 0, err
 		}
 		args = append(args, "-rtmp_live", "live", "-rtmp_app", t.app, "-rtmp_playpath", string(ph),
@@ -331,11 +353,11 @@ func (s *Sender) once(ctx context.Context, i int, t target, p Place, feed *hub) 
 		sc := bufio.NewScanner(r)
 		for sc.Scan() {
 			k, v, _ := strings.Cut(sc.Text(), "=")
-			progress(s, i, k, v)
+			progress(s, at, k, v)
 			if liveAt.IsZero() && (k == "frame" || k == "out_time_us") && v != "0" && v != "N/A" {
 				liveAt = time.Now()
 				ack.Stop()
-				s.set(i, func(st *State) { st.State, st.LastError = "live", "" })
+				s.set(at, func(st *State) { st.State, st.LastError = "live", "" })
 			}
 		}
 	})

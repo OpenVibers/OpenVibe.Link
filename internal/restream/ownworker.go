@@ -72,7 +72,7 @@ type heartOut struct {
 type held struct {
 	epoch         int64
 	name, session string
-	idx           int
+	at            slot
 	cancel        context.CancelFunc
 }
 
@@ -543,12 +543,12 @@ func (w *ownWorker) start(ctx context.Context, o heartOut, p Place, src Source) 
 		w.sessions[o.SessionID] = ss
 	}
 	ss.users++
-	idx := w.s.add(p.ID) // a state of its own for each epoch: an old one still stopping never writes over it
+	at := w.s.add(p.ID) // a state of its own for each epoch: an old one still stopping never writes over it
 	octx, cancel := context.WithCancel(ctx)
-	w.outs[o.ID] = &held{epoch: o.Epoch, name: p.ID, session: o.SessionID, idx: idx, cancel: cancel}
+	w.outs[o.ID] = &held{epoch: o.Epoch, name: p.ID, session: o.SessionID, at: at, cancel: cancel}
 	f := ss.feeds
 	w.s.procs.Add(1)
-	go func() { defer w.s.procs.Done(); w.s.place(octx, idx, p, f) }()
+	go func() { defer w.s.procs.Done(); w.s.place(octx, at, p, f) }()
 }
 
 // stop ends one output now, and its session's feed with its last output; the caller never waits for an ffmpeg.
@@ -634,11 +634,10 @@ func (w *ownWorker) reportAll(ctx context.Context) error {
 
 // states is every output this machine holds now, and every one it could not start.
 func (w *ownWorker) states() []OutputState {
-	all := w.s.States()
 	out := []OutputState{}
 	w.mu.Lock()
 	for id, h := range w.outs {
-		st := all[h.idx]
+		st := w.s.state(h.at)
 		out = append(out, OutputState{OutputID: id, Epoch: h.epoch, Name: h.name, State: st.State, Attempts: st.Attempts,
 			LastError: st.LastError, Waits: st.Waits, Frame: st.Frame, FPS: st.FPS, OutMS: st.OutMS, Kbps: st.Kbps})
 	}
@@ -699,23 +698,23 @@ func (w *ownWorker) do(ctx context.Context, c *http.Client, method, path string,
 }
 
 // progress keeps what ffmpeg's -progress says about one place: its frames, fps, time out and bitrate.
-func progress(s *Sender, i int, k, v string) {
+func progress(s *Sender, at slot, k, v string) {
 	switch k {
 	case "frame":
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
-			s.set(i, func(st *State) { st.Frame = n })
+			s.set(at, func(st *State) { st.Frame = n })
 		}
 	case "fps":
 		if n, err := strconv.ParseFloat(v, 64); err == nil {
-			s.set(i, func(st *State) { st.FPS = n })
+			s.set(at, func(st *State) { st.FPS = n })
 		}
 	case "out_time_us":
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
-			s.set(i, func(st *State) { st.OutMS = n / 1000 })
+			s.set(at, func(st *State) { st.OutMS = n / 1000 })
 		}
 	case "bitrate":
 		if n, err := strconv.ParseFloat(strings.TrimSuffix(strings.TrimSpace(v), "kbits/s"), 64); err == nil {
-			s.set(i, func(st *State) { st.Kbps = n })
+			s.set(at, func(st *State) { st.Kbps = n })
 		}
 	}
 }

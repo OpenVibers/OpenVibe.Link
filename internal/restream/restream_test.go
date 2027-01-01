@@ -45,14 +45,87 @@ func TestPlacesInsideANetworkAreRefusedUnlessAllowedHere(t *testing.T) {
 	}
 }
 
+// rtmpChunks frames one message as RTMP does: a full header on chunk stream id, then a one-byte header before every
+// further size bytes of it.
+func rtmpChunks(id, typ byte, msg []byte, size int) []byte {
+	out := []byte{id, 0, 0, 0, byte(len(msg) >> 16), byte(len(msg) >> 8), byte(len(msg)), typ, 1, 0, 0, 0}
+	for i := 0; i < len(msg); i += size {
+		if i > 0 {
+			out = append(out, 0xc0|id)
+		}
+		out = append(out, msg[i:min(i+size, len(msg))]...)
+	}
+	return out
+}
+
+// amfCommand is an AMF0 command the way ffmpeg writes publish: its name, a number, a null, then strings.
+func amfCommand(name string, args ...string) []byte {
+	out := []byte{2, 0, byte(len(name))}
+	out = append(append(out, name...), 0, 0x40, 0x10, 0, 0, 0, 0, 0, 0, 5)
+	for _, a := range args {
+		out = append(append(out, 2, byte(len(a)>>8), byte(len(a))), a...)
+	}
+	return out
+}
+
+// unchunk reads the payloads of messages back out of bytes framed by rtmpChunks.
+func unchunk(b []byte, size int) []byte {
+	var out []byte
+	for len(b) >= 12 {
+		n := int(b[4])<<16 | int(b[5])<<8 | int(b[6])
+		b = b[12:]
+		for i := 0; i < n; i += size {
+			if i > 0 {
+				b = b[1:]
+			}
+			k := min(size, n-i)
+			out, b = append(out, b[:k]...), b[k:]
+		}
+	}
+	return out
+}
+
+// A key longer than about 100 bytes (Facebook's and Instagram's often are) does not fit in RTMP's first chunk of 128
+// bytes, so ffmpeg splits publish with a chunk header inside the stand-in: before, the relay looked for the stand-in
+// in the raw bytes, never found it, and the platform was sent the stand-in instead of the key.
+func TestTheRelayFindsAKeySplitOverTwoChunks(t *testing.T) {
+	handshake := bytes.Repeat([]byte{'x'}, 3073)
+	for _, n := range []int{110, 300} {
+		ph, key := placeholder(n), bytes.Repeat([]byte{'K'}, n)
+		copy(handshake[100:], ph[:20]) // random handshake bytes are never touched
+		publish := amfCommand("publish", string(ph), "live")
+		msgs := append(rtmpChunks(3, 20, amfCommand("releaseStream", string(ph)), 128), rtmpChunks(3, 20, publish, 128)...)
+		in := append(append([]byte(nil), handshake...), msgs...)
+		// After a chunk size of 4096 (ffmpeg's own, or another sender's), one chunk holds the whole command.
+		in = append(in, rtmpChunks(2, 1, []byte{0, 0, 0x10, 0}, 128)...)
+		in = append(in, rtmpChunks(3, 20, publish, 4096)...)
+		var out bytes.Buffer
+		if err := swapCopy(&out, bytes.NewReader(in), ph, key); err != io.EOF {
+			t.Fatal(err)
+		}
+		got := out.Bytes()
+		if len(got) != len(in) || !bytes.Equal(got[:3073], handshake) {
+			t.Fatalf("n=%d: every chunk keeps its size and the handshake is untouched", n)
+		}
+		if bytes.Contains(got[3073:], ph) || bytes.Count(unchunk(got[3073:3073+len(msgs)], 128), key) != 2 {
+			t.Fatalf("n=%d: the platform must get the key in releaseStream and publish, not the stand-in", n)
+		}
+		if tail := got[len(got)-len(publish)-12:]; !bytes.Contains(tail, key) {
+			t.Fatalf("n=%d: the key is swapped in after a new chunk size too", n)
+		}
+	}
+}
+
+// A command whose last chunk has come is passed on at once, and so is a picture that is still coming; only a command
+// that is not whole yet waits for the rest of it.
 func TestTheRelaySwapsTheKeyInAfterTheHandshakeWithoutHoldingACommand(t *testing.T) {
-	ph, key := []byte("abcdefgh12"), []byte("live_SECRET")[:10]
+	ph, key := []byte("abcdefgh12"), []byte("live_SECRE")
 	handshake := bytes.Repeat([]byte{'x'}, 3073)
 	copy(handshake[100:], ph) // random handshake bytes are never touched
 	src, feed := io.Pipe()
 	var mu sync.Mutex
 	var out bytes.Buffer
-	got := make(chan struct{}, 16)
+	got := make(chan struct{}, 64)
 	w := writerFunc(func(b []byte) (int, error) {
 		mu.Lock()
 		out.Write(b)
@@ -61,27 +134,69 @@ func TestTheRelaySwapsTheKeyInAfterTheHandshakeWithoutHoldingACommand(t *testing
 		return len(b), nil
 	})
 	go func() { _ = swapCopy(w, src, ph, key) }()
-	feed.Write(handshake)
-	feed.Write([]byte("publish\x02\x00\x0aabcde")) // half a placeholder: held back
-	feed.Write([]byte("fgh12 then more"))
-	feed.Write([]byte("command")) // nothing like a placeholder: must arrive at once
-	deadline := time.After(5 * time.Second)
-	for {
-		mu.Lock()
-		s := out.String()
-		mu.Unlock()
-		if strings.HasSuffix(s, "command") {
-			if !strings.Contains(s[3073:], string(key)) || strings.Contains(s[3073:], string(ph)) || !bytes.Equal([]byte(s[:3073]), handshake) {
-				t.Fatalf("after the handshake the key must replace the placeholder: %q", s[3073:])
+	waitFor := func(want []byte, what string) {
+		deadline := time.After(5 * time.Second)
+		for {
+			mu.Lock()
+			s := out.Bytes()
+			ok := bytes.HasSuffix(s, want)
+			mu.Unlock()
+			if ok {
+				return
 			}
-			feed.Close()
-			return
+			select {
+			case <-got:
+			case <-deadline:
+				t.Fatalf("%s was held back: %q", what, s)
+			}
 		}
-		select {
-		case <-got:
-		case <-deadline:
-			t.Fatalf("a command was held back: %q", s)
-		}
+	}
+	feed.Write(handshake)
+	publish := rtmpChunks(4, 20, amfCommand("publish", string(ph), strings.Repeat("l", 130)), 128)
+	feed.Write(publish[:20]) // half a command: held back
+	feed.Write(publish[20:])
+	waitFor(publish[len(publish)-20:], "a whole command")
+	picture := rtmpChunks(6, 9, bytes.Repeat([]byte{7}, 100), 128)
+	feed.Write(picture[:40]) // a picture that is still coming
+	waitFor(picture[:40], "a picture")
+	mu.Lock()
+	s := out.Bytes()
+	if !bytes.Equal(s[:3073], handshake) || !bytes.Contains(s[3073:], key) || bytes.Contains(s[3073:], ph) {
+		t.Fatalf("after the handshake the key must replace the placeholder: %q", s[3073:])
+	}
+	mu.Unlock()
+	feed.Close()
+}
+
+// The place's answers reach ffmpeg with the stand-in where the key was: a platform that says "<key> is now published"
+// (ffmpeg's own server does) gave ffmpeg the key it must never have.
+func TestThePlacesAnswerReachesFFmpegWithoutTheKey(t *testing.T) {
+	ph, key := []byte("abcdefgh12"), []byte("live_SECRE")
+	status := rtmpChunks(5, 20, amfCommand("onStatus", string(key)+" is now published"), 128)
+	s := New(Options{Dial: func(context.Context, string, string) (net.Conn, error) {
+		a, b := net.Pipe()
+		go func() { _, _ = io.Copy(io.Discard, b) }()
+		go func() { _, _ = b.Write(append(bytes.Repeat([]byte{'s'}, 3073), status...)) }()
+		return a, nil
+	}})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	port, _, err := s.relay(ctx, s.add("split"), target{host: "ingest.example", addr: "203.0.114.7:1935"}, ph, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ff, err := net.Dial("tcp", "127.0.0.1:"+itoa(port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ff.Close()
+	_ = ff.SetReadDeadline(time.Now().Add(10 * time.Second))
+	got := make([]byte, 3073+len(status))
+	if _, err := io.ReadFull(ff, got); err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(got, key) || !bytes.Contains(got[3073:], ph) {
+		t.Fatalf("ffmpeg read the key from the place: %q", got[3073:])
 	}
 }
 
@@ -141,7 +256,8 @@ func TestOneSourceGoesToEveryPlaceAndAFailingPlaceFailsAlone(t *testing.T) {
 			c.Close()
 		}
 	}()
-	keys := []string{"fake-place-one", "fake-place-two-x", "fake-place-three-xy"}
+	// The third key is longer than fits in one of RTMP's first chunks (as Facebook's and Instagram's often are).
+	keys := []string{"fake-place-one", "fake-place-two-x", "fake-place-three-" + strings.Repeat("x", 93)}
 	var places []Place
 	var logs []*safeBuffer
 	for i, key := range keys {
@@ -536,5 +652,38 @@ esac
 		if st.State != "stopped" {
 			t.Fatalf("after Stop: %+v", st)
 		}
+	}
+}
+
+// A run that is still ending while a newer one has begun on the same Sender (a new list of places, a new epoch)
+// writes only its own places: before, its "stopped" went into the newer run's list, and past that list's end it
+// panicked, which ends all of Link (its kill switch and its motors' deadman with it).
+func TestARunThatEndsLateNeverTouchesANewerRun(t *testing.T) {
+	waiting := make(chan struct{}, 3)
+	s := New(Options{FFmpeg: filepath.Join(t.TempDir(), "no-ffmpeg"),
+		Resolve: func(ctx context.Context, host string) ([]net.IPAddr, error) {
+			if host == "newer.example" {
+				return []net.IPAddr{{IP: net.ParseIP("192.168.1.9")}}, nil
+			}
+			waiting <- struct{}{}
+			<-ctx.Done() // the older run's places wait until it is stopped
+			return nil, ctx.Err()
+		}})
+	older, stop := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- s.Run(older, Source{URL: "pipe:0"}, []Place{{ID: "a", Server: "rtmp://a.example/live", Key: "k"},
+			{ID: "b", Server: "rtmp://b.example/live", Key: "k"}, {ID: "c", Server: "rtmp://c.example/live", Key: "k"}})
+	}()
+	for range 3 {
+		<-waiting
+	}
+	if err := s.Run(context.Background(), Source{URL: "pipe:0"}, []Place{{ID: "newer", Server: "rtmp://newer.example/live", Key: "k"}}); err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	<-done
+	if st := s.States(); len(st) != 1 || st[0].Place != "newer" || st[0].State != "refused" {
+		t.Fatalf("the older run wrote into the newer one: %+v", st)
 	}
 }

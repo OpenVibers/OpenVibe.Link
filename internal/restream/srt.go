@@ -83,7 +83,7 @@ type srtSwap struct {
 
 // srtRelay takes the datagrams of this place's ffmpeg on 127.0.0.1 and sends them to the checked address, changing
 // only the stream ID and the key messages. It reports why it ended, or nil.
-func (s *Sender) srtRelay(ctx context.Context, i int, t target, sw *srtSwap) (int, <-chan error, error) {
+func (s *Sender) srtRelay(ctx context.Context, at slot, t target, sw *srtSwap) (int, <-chan error, error) {
 	ln, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		return 0, nil, err
@@ -127,7 +127,7 @@ func (s *Sender) srtRelay(ctx context.Context, i int, t target, sw *srtSwap) (in
 	go func() { // ffmpeg → the place, counted
 		defer stop()
 		defer up.Close()
-		out := s.metered(up, i)
+		out := s.metered(up, at)
 		buf := make([]byte, 1<<16)
 		var werr error
 		for {

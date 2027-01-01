@@ -95,10 +95,14 @@ A stream key never appears on a command line, in a log, in an error or in a cras
    `-rtmp_playpath <stand-in>` to a relay that Link opens for that attempt on `127.0.0.1`. The relay takes exactly
    one connection and then closes its port.
 3. The relay connects to the checked address. For `rtmps://` Link does the TLS itself, with the platform's real
-   name. It passes the RTMP handshake (C0, C1 and C2: 3073 bytes) through untouched, then writes the key over the
-   stand-in in the connect and publish commands. It holds back only bytes that could be the start of the stand-in,
-   so a command never waits. After the first 64 KB it is a plain copy.
-4. `-rtmp_tcurl` carries the platform's real address without the key, as platforms that route by it expect.
+   name. It passes the RTMP handshake (C0, C1 and C2: 3073 bytes) through untouched, then reads the RTMP chunks and
+   writes the key over the stand-in inside each command message. A key longer than about 100 bytes (Facebook's and
+   Instagram's often are) is split over two of RTMP's first 128-byte chunks, and it is still found. The key and the
+   stand-in are the same length, so every chunk keeps its size. Only a command whose last chunk has not come yet is
+   held back, never a picture. After the first 64 KB it is a plain copy.
+4. The place's answers go back to ffmpeg with the key put back to the stand-in, because a platform may answer
+   "<key> is now published" (ffmpeg's own server does). So ffmpeg does not have the key even in what it reads.
+5. `-rtmp_tcurl` carries the platform's real address without the key, as platforms that route by it expect.
 
 **SRT places** (`srt://host:port`, `srt.go`) keep their stream ID and passphrase off the command line the same way.
 ffmpeg's SRT takes both only as URL options, so it gets a random stand-in for each (16 and 32 characters, new for
