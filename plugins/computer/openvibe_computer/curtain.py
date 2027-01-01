@@ -626,6 +626,25 @@ def _walk_focused(node, pyatspi, depth, walk):
             return node
     except Exception:
         walk.incomplete = True
+    # A registry or bus that went away does not raise: libatspi marks the node defunct and counts its children as -1,
+    # which iterates as none. That is a failed read, not an empty desktop.
+    defunct = getattr(pyatspi, "STATE_DEFUNCT", None)
+    try:
+        if defunct is not None and node_state is not None and node_state.contains(defunct):
+            walk.incomplete = True
+            return None
+    except Exception:
+        walk.incomplete = True
+    count = getattr(type(node), "childCount", None)
+    if count is not None:
+        try:
+            count = node.childCount
+        except Exception:
+            count = -1
+        walk.check()
+        if not isinstance(count, int) or count < 0:
+            walk.incomplete = True
+            return None
     try:
         children = iter(node)
     except Exception:

@@ -137,6 +137,18 @@ class RealDeskAccessibilityTest(unittest.TestCase):
         for app in apps:
             self.assertIsNone(app.poll())
 
+        # The desk's registry ends while the password entry stays on its screen: libatspi then counts no children and
+        # raises nothing, which is a lost bus, not a desk with nothing focused.
+        registry, = [proc for name, proc in desk.procs if name == "at-spi2-registryd"]
+        registry.kill()
+        registry.wait()
+        got, end = [], time.monotonic() + 3.0
+        while time.monotonic() < end:
+            got.append(probe())
+        self.assertNotIn(False, set(got), "a desk that lost its registry is never clear")
+        self.assertIn(None, set(got), "it is unsure once the loss is seen")
+        self.assertIsNone(apps[-1].poll(), "the password entry is still on the desk")
+
 
 if __name__ == "__main__":
     unittest.main()

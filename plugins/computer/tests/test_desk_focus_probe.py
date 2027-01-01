@@ -224,6 +224,63 @@ class ServeFocusTest(unittest.TestCase):
         self.assertEqual((got.returncode, got.stdout), (2, ""), got.stderr)
 
 
+class LibatspiNode:
+    """A node as pyatspi gives it: children by index up to childCount (no __iter__), a state set. After the desk's
+    registry or bus goes away libatspi raises nothing: the count is -1, which iterates as no children, and the state
+    holds DEFUNCT (seen on a real desk, test_desk_accessibility.py)."""
+
+    def __init__(self, children=(), focused=False, role="", count=None, defunct=False):
+        self.children, self.focused, self.role, self.defunct = list(children), focused, role, defunct
+        self.count = len(self.children) if count is None else count
+
+    @property
+    def childCount(self):
+        return self.count
+
+    def getState(self):
+        return SimpleNamespace(contains=lambda s: (self.focused and s == "focused") or (self.defunct and s == "defunct"))
+
+    def getRole(self):
+        return self.role
+
+    def __getitem__(self, i):   # pyatspi's Accessible_getitem
+        if i < 0 or i >= self.count:
+            raise IndexError
+        return self.children[i]
+
+
+def libatspi(tree):
+    return types.SimpleNamespace(Registry=types.SimpleNamespace(getDesktop=lambda i: tree), STATE_DEFUNCT="defunct",
+                                 **vars(FAKE_ATSPI))
+
+
+class LostRegistryTest(unittest.TestCase):
+    """A desk whose AT-SPI registry or bus ended while a password field stayed on its screen: not a clear."""
+
+    def lost(self):
+        password = LibatspiNode([LibatspiNode(focused=True, role="password")])
+        return {"count -1": LibatspiNode([password], count=-1),
+                "defunct": LibatspiNode([], defunct=True),
+                "a defunct app": LibatspiNode([LibatspiNode([], defunct=True)])}
+
+    def test_the_desk_helper_answers_unsure(self):
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"AT_SPI_BUS_ADDRESS": BUS}):
+            serve_focus(io.StringIO("1\n"), out, atspi=libatspi(LibatspiNode([LibatspiNode([], focused=False)])))
+            self.assertEqual(out.getvalue(), "1 no\n", "a live desk with no password field is clear")
+            for name, tree in self.lost().items():
+                out = io.StringIO()
+                serve_focus(io.StringIO("2\n"), out, atspi=libatspi(tree))
+                self.assertEqual(out.getvalue(), "2 unsure\n", name)
+
+    def test_the_owners_screen_read_is_unsure_too(self):
+        for name, tree in self.lost().items():
+            with mock.patch.dict(sys.modules, {"pyatspi": libatspi(tree)}), \
+                    mock.patch.object(curtain.sys, "platform", "linux"):
+                self.assertIsNone(curtain._password_field_focused(budget_s=10.0), name)
+                self.assertEqual(PasswordFieldDetector().poll(), "password_field", name)
+
+
 class PluginWiringTest(unittest.TestCase):
     def make(self):
         p = Computer(which=lambda n: "/usr/bin/" + n if n in ("Xvfb", "xdotool", "import", "xprop") else None,
