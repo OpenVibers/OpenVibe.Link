@@ -155,12 +155,14 @@ at 6 Mbit/s. Turn some off before you start, or the last ones will stutter."). I
 **Link's panel** has a "Restream" section: the ffmpeg it uses (or the one command that installs it), the source,
 each place in its state with its last error (or, while it waits for a limit, why), the upload in use, where the keys
 are kept ("Kept only on this machine" or "Sealed for this run"), the last test and "about N places", the warning, and
-the **Allow places inside my network** switch. The switch is off by default,
+the **Allow places inside my network** switch, and **Send my streams from this machine** (below, "In Link's
+service"). The switch is off by default,
 asks before it turns on, and only the panel on this machine sets it.
 
 **Two files in Link's state folder** join the panel and a running restream (`openvibe-link restream start`):
 
-- `restream.json` (0600): `{allow_private, upload: {kbps, at}}`. Only the panel writes it; a missing or broken file
+- `restream.json` (0600): `{allow_private, send, upload: {kbps, at}}`. Only the panel (and, for `send`,
+  `restream on|off`) writes it, each change under `restream.json.lock` so one never loses another's; a missing or broken file
   is "everything off". `restream start` reads it once: `allow_private` into `Options.AllowPrivate`, and the last
   test, which it says before anything is sent ("Your upload test said 20 Mbit/s: about 2 places at 6 Mbit/s."). When
   OpenRestream hands over more places than that, it prints `restream.Warning` once for each new count.
@@ -211,7 +213,8 @@ only that person's outputs. `internal/restream/openre_test.go` runs this against
   - Answers `{machine, outputs: [{id, epoch, session_id, state, desired: "run"|"stop", destination: {id, platform,
     name, server_url, srt_latency_ms, quality_preset, custom_…}, sealed: {stream_key, srt_passphrase}}]}`.
   - Link runs every output with `desired: "run"` and stops any it holds that is gone, is `stop`, or has another epoch.
-    An output stopped because it is `stop` is reported `stopped` once.
+    An output stopped because it is `stop` is reported `stopped` once, at the epoch listed: OpenRestream raises the
+    epoch when a stream ends, so a `stop` at a higher epoch than the one held is that output's end too.
   - With no answered heartbeat for `lease_ms − 2 × heartbeat_ms` (at least half the lease), counted from when the
     last answered one was *sent*, Link stops every output and its feed by itself. A timer of its own does this, even
     while a heartbeat or a report is still waiting for its answer. So it has stopped before OpenRestream may give
@@ -261,13 +264,36 @@ yet", and nothing is sent. Link is ready for this proposal:
   (`-f flv -i pipe:0`). Every output of one session shares that one pull. It is opened again after a pause if it
   ends, and stops with the session's last output.
 
+## In Link's service
+
+**Send my streams from this machine** is one switch, off to begin with. It is kept in `restream.json` (`send`) and
+set only on this machine: the panel's Restream section, `openvibe-link restream on|off`, or `install.sh --restream`
+(the person's own command, which pairs, installs and turns it on in one go). Nothing from the web sets it.
+
+- **On:** Link's running service (the Linux or macOS service, the Windows service, or the Windows user-session start)
+  runs the same own worker as `restream start`, in its own process. A run that ends with an error starts again after
+  a pause of 5 s that doubles up to 5 minutes, and from 5 s again after a run that held a minute. After a restart or
+  a reboot the service reads the switch and starts it by itself.
+- **Off:** the service notices within 2 s and ends the run. RunOwn stops every output, waits for every ffmpeg, and
+  hands the outputs back with its stop call before it returns. The service stopping does the same.
+- **The kill switch holds it too:** `openvibe-link stop`, Pause everything, or the owner's stop from the network
+  ends the run at once the same way, and while a stop is latched nothing is sent, the switch kept as it is. A node
+  that starts with the stop latched (a reboot after `stop`) starts stopped: it sends only after `openvibe-link resume`.
+- **Waiting:** without ffmpeg, the switch waits. The panel and `restream on` say the one command that installs it, the
+  log says it once, and Link tries again every minute. A machine not yet added to OpenVibe, or a `restream start`
+  by hand, waits the same way.
+- **One lock for both:** `restream-start.lock` in the state folder of the home this Link uses. It says who holds it
+  (written under `restream-start-who.lock` before anyone can find it taken), so `restream start` says "Link's
+  service already sends your streams from this machine" and ends while the service sends.
+
 ## On a server without a screen
 
 ```sh
 echo "$KICK_KEY" | openvibe-link restream add "Home Kick" --platform kick --server rtmps://ingest.example/app --need medium
 openvibe-link restream list          # never the key
 openvibe-link restream off "Home Kick"
-openvibe-link restream start         # until Ctrl-C; --threads N for the processor, --server for another coordinator
+openvibe-link restream on            # Link's service sends from now on, and after every restart (off: hands it all back)
+openvibe-link restream start         # by hand, for a try, until Ctrl-C; --threads N, --server for another coordinator
 openvibe-link restream status        # each output's state, attempts, last error and bitrate
 ```
 

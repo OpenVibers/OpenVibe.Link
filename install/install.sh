@@ -2486,13 +2486,20 @@ print("  camera   %s%s" % (v.get("state") or "off", (" (" + v["last_error"] + ")
 fi
 
 # ---- restream: use the ffmpeg that is there, else say the one command for this system (it installs nothing) ----
+# --restream is the person's own yes in their own command: it turns on "Send my streams from this machine".
 if [ "$RESTREAM" = 1 ]; then
 	if _ff="$(command -v ffmpeg 2>/dev/null)"; then
 		say "restream: uses ffmpeg at $_ff"
 	elif _hint="$(ffmpeg_hint /etc/os-release)" && [ -n "$_hint" ]; then
-		say "restream needs ffmpeg. Install it with: $_hint"
+		say "restream needs ffmpeg. Install it with: $_hint   (Link waits for it and tries again every minute)"
 	else
-		say "restream needs ffmpeg. Get it from https://ffmpeg.org/download.html"
+		say "restream needs ffmpeg. Get it from https://ffmpeg.org/download.html   (Link waits for it and tries again every minute)"
+	fi
+	if $SUDO "$BIN_DIR/openvibe-link" restream on >/dev/null; then
+		say "restream is on: Link's service sends your streams to the places you chose \"My machine\" for on OpenVibe,"
+		say "  with no window open, and starts again by itself after a crash or a restart. Turn it off: sudo openvibe-link restream off"
+	else
+		say "restream could not be turned on here; turn it on with: sudo openvibe-link restream on"
 	fi
 fi
 
