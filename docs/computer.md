@@ -1176,6 +1176,14 @@ only where both are on.
 - **What `describe` says.** `desk.kinds` lists `desktop` when it is lent and the machine has everything a desktop needs
   (else only `browser`, and starting one says what is missing), with `window_manager` and `desktop_limits`. A desktop
   counts as a whole desk against `max_desks`.
+- **A cloud desktop goes out through its plan only.** A lent desktop Run assigned (a cloud desk, `desk-s…`) starts with
+  `desk-sandbox --link-egress-desk <desk> --link-egress-app browser`, not `--egress public`: its network reaches the
+  Link's bridge for that desk's Network plan and nothing else (no direct connection, DNS, QUIC, WebRTC UDP, IPv6 or
+  host port), for every program in it, the terminal too. Its browser gets the bridge's flags; the other programs are
+  not told of it and reach nothing. With `desk_egress: public` and desktops lent, `describe` says
+  `desk.desktop_egress: "plan"`; OpenVibe.Bot lends a desktop on a machine kept for its owner only then. Under
+  `desk_egress: none` a desktop reaches nothing and `describe` says nothing of it. A desktop with any other name starts as
+  before (`--egress public`).
 
 ## Config
 
