@@ -11,9 +11,11 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/egress"
 )
@@ -118,20 +120,27 @@ func (s *Sender) relay(ctx context.Context, t target, ph, key []byte) (int, <-ch
 			return
 		}
 		defer c.Close()
-		up, err := s.opt.Dial(ctx, "tcp", t.addr)
+		raw, err := s.opt.Dial(ctx, "tcp", t.addr)
 		if err != nil {
 			done <- errors.New("could not reach the place")
 			return
 		}
+		up := raw
 		if t.tls {
-			up = tls.Client(up, &tls.Config{ServerName: t.host, MinVersion: tls.VersionTLS12})
+			up = tls.Client(raw, &tls.Config{ServerName: t.host, MinVersion: tls.VersionTLS12})
 		}
 		defer up.Close()
-		var closed atomic.Bool
-		go func() { _, _ = io.Copy(c, up); closed.Store(true); c.Close() }()
+		// The end of the attempt (no answer in time, or Stop) ends the relay too, even while it waits on a place that
+		// says nothing, or on a TLS handshake it never finishes. A close of ours is not the place closing.
+		var cut, closed atomic.Bool
+		unwatch := context.AfterFunc(ctx, func() { cut.Store(true); raw.Close(); c.Close() })
+		defer unwatch()
+		go func() { _, _ = io.Copy(c, up); closed.Store(!cut.Load()); c.Close() }()
 		var bad *tls.CertificateVerificationError
-		if err := swapCopy(up, c, ph, key); errors.As(err, &bad) {
+		if err := swapCopy(stallGuard{up, s.opt.Backoff.LiveAck}, c, ph, key); errors.As(err, &bad) {
 			done <- errors.New("the place's certificate is not valid for its name")
+		} else if errors.Is(err, os.ErrDeadlineExceeded) {
+			done <- errors.New("the place stopped taking the stream")
 		} else if closed.Load() {
 			done <- errors.New("the place closed the connection")
 		} else {
@@ -139,6 +148,20 @@ func (s *Sender) relay(ctx context.Context, t target, ph, key []byte) (int, <-ch
 		}
 	}()
 	return ln.Addr().(*net.TCPAddr).Port, done, nil
+}
+
+// stallGuard is the way to the place: a write that the place does not take within d (it stopped reading) fails, so
+// the relay ends, ffmpeg's connection closes and the place starts again instead of hanging "live" with nothing sent.
+type stallGuard struct {
+	net.Conn
+	d time.Duration
+}
+
+func (g stallGuard) Write(b []byte) (int, error) {
+	if err := g.Conn.SetWriteDeadline(time.Now().Add(g.d)); err != nil {
+		return 0, err
+	}
+	return g.Conn.Write(b)
 }
 
 // swapCopy copies ffmpeg's bytes to the place, writing key over every placeholder in the RTMP commands after the

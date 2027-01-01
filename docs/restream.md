@@ -13,7 +13,8 @@ as many places as it can carry. OpenVibe sets no number of places. The plan is i
 - Link hands each chunk to every place. Each place has its own small ffmpeg that wraps the same bytes as FLV and
   publishes them. Copying costs almost no processor time, and it keeps each place on its own: one that fails is
   started again, and the others never notice. A place that falls behind is dropped and starts again. It never
-  slows the source or the other places.
+  slows the source or the other places. A place that stops taking the stream, or never answers at all (over rtmps
+  too), has its attempt ended by the rule below and is tried again; Stop ends it at once.
 - The source runs only while some place is still going: once every place has ended (`failed`, `refused` or
   `stopped`), the source is stopped too and `Run` returns, with nothing of the run left working.
 - There is no number of places anywhere in the code.
@@ -27,7 +28,7 @@ as many places as it can carry. OpenVibe sets no number of places. The plan is i
 |---|---|
 | First pause, then ×1.5 after each attempt | 5 s, at most 2 min |
 | A place is live when ffmpeg reports a frame or output time | the live check |
-| No answer within this time: stop that attempt | 20 s |
+| No answer within this time, or a place that takes nothing more for this long: stop that attempt | 20 s |
 | A quick failure (shorter than this, never live) doubles the pause | 5 s |
 | This many quick failures without ever going live: give up | 4 |
 | Live this long: attempts and pause start again from zero | 30 s |
