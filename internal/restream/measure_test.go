@@ -96,13 +96,10 @@ func TestTheInstallCommandIsTheSameInLinkAndInstallSh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := string(script)
-	i := strings.Index(body, "\nffmpeg_hint() {")
-	j := strings.Index(body[i+1:], "\n}\n")
-	if i < 0 || j < 0 {
+	fn, ok := ffmpegHintFunc(script)
+	if !ok {
 		t.Fatal("install.sh has no ffmpeg_hint")
 	}
-	fn := body[i+1 : i+1+j+2]
 	dir := t.TempDir()
 	for rel, want := range cases {
 		if got := InstallCommand("linux", []byte(rel)); got != want {
@@ -122,6 +119,39 @@ func TestTheInstallCommandIsTheSameInLinkAndInstallSh(t *testing.T) {
 	}
 	if InstallCommand("darwin", nil) != "brew install ffmpeg" || InstallCommand("windows", nil) != "winget install --id Gyan.FFmpeg -e" {
 		t.Fatal("macOS and Windows")
+	}
+}
+
+// ffmpegHintFunc cuts the ffmpeg_hint function out of install.sh. A Windows checkout turns the file's line ends
+// into CRLF, so they are made plain first; otherwise the function's closing "\n}\n" is never found there.
+func ffmpegHintFunc(script []byte) (string, bool) {
+	body := strings.ReplaceAll(string(script), "\r\n", "\n")
+	i := strings.Index(body, "\nffmpeg_hint() {")
+	if i < 0 {
+		return "", false
+	}
+	j := strings.Index(body[i+1:], "\n}\n")
+	if j < 0 {
+		return "", false
+	}
+	return body[i+1 : i+1+j+2], true
+}
+
+// The same install.sh checked out with CRLF line ends (as on Windows) still yields the whole function.
+func TestFfmpegHintIsFoundWhateverTheLineEnds(t *testing.T) {
+	script, err := os.ReadFile(filepath.Join("..", "..", "install", "install.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lf := strings.ReplaceAll(string(script), "\r\n", "\n")
+	crlf := strings.ReplaceAll(lf, "\n", "\r\n")
+	a, okLF := ffmpegHintFunc([]byte(lf))
+	b, okCRLF := ffmpegHintFunc([]byte(crlf))
+	if !okLF || !okCRLF {
+		t.Fatalf("found with LF %v, with CRLF %v", okLF, okCRLF)
+	}
+	if a != b || !strings.HasPrefix(a, "ffmpeg_hint() {\n") || !strings.HasSuffix(a, "\n}") || strings.Contains(a, "\r") {
+		t.Fatalf("LF and CRLF give different functions:\n%q\n%q", a, b)
 	}
 }
 
