@@ -163,7 +163,7 @@ func (s *Sender) relay(ctx context.Context, i int, t target, ph, key []byte) (in
 		go func() { _, _ = io.Copy(c, up); closed.Store(!cut.Load()); c.Close() }()
 		var bad *tls.CertificateVerificationError
 		// Counted (and reserved in the one budget) before it is sent, and each write must be taken within LiveAck.
-		out := &metered{w: stallGuard{up, s.opt.Backoff.LiveAck}, s: s, i: i}
+		out := s.metered(stallGuard{up, s.opt.Backoff.LiveAck}, i)
 		if err := swapCopy(out, c, ph, key); errors.As(err, &bad) {
 			done <- errors.New("the place's certificate is not valid for its name")
 		} else if errors.Is(err, egress.ErrDayUsed) || errors.Is(err, egress.ErrMonthUsed) {

@@ -127,7 +127,7 @@ func (s *Sender) srtRelay(ctx context.Context, i int, t target, sw *srtSwap) (in
 	go func() { // ffmpeg → the place, counted
 		defer stop()
 		defer up.Close()
-		out := &metered{w: up, s: s, i: i}
+		out := s.metered(up, i)
 		buf := make([]byte, 1<<16)
 		var werr error
 		for {

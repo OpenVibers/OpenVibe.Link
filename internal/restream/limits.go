@@ -186,8 +186,14 @@ func (c counted) Read(p []byte) (int, error) {
 type metered struct {
 	w      io.Writer
 	s      *Sender
-	i      int
+	out    *meter // place i's, taken under the sender's lock: the own worker appends places while others send
 	credit int64
+}
+
+func (s *Sender) metered(w io.Writer, i int) *metered {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return &metered{w: w, s: s, out: s.out[i]}
 }
 
 func (m *metered) Write(p []byte) (int, error) {
@@ -203,7 +209,7 @@ func (m *metered) Write(p []byte) (int, error) {
 	}
 	n, err := m.w.Write(p)
 	m.credit -= int64(n)
-	m.s.out[m.i].n.Add(int64(n))
+	m.out.n.Add(int64(n))
 	m.s.sent.Add(int64(n))
 	return n, err
 }
