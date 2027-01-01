@@ -5,12 +5,14 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -117,6 +119,60 @@ func TestALendsUploadLetsTheFirstPlacesGoAndTheRestWait(t *testing.T) {
 	delete(w.outs, "c") // given back; it used 2.5 Mbit/s when it ran, so it waits until that fits
 	if no := w.lent(outs); no["c"].State != "waiting" {
 		t.Fatalf("it does not start again into the same limit: %+v", no)
+	}
+}
+
+// The panel answers its requests at once: two saves, or End now beside a save for somebody else, must each keep what
+// the other wrote, and an ended lend is never written back.
+func TestTwoPanelCallsAtOnceNeitherLoseNorReviveALend(t *testing.T) {
+	dir, now := t.TempDir(), time.Now()
+	var wg sync.WaitGroup
+	for i := range 40 {
+		wg.Add(1)
+		go func() { defer wg.Done(); _ = SaveLend(dir, Lend{To: fmt.Sprintf("p%02d", i), Places: 1}, now) }()
+	}
+	wg.Wait()
+	if lends, err := LoadLends(dir); err != nil || len(lends) != 40 {
+		t.Fatalf("40 lends made at once, %d kept (%v)", len(lends), err)
+	}
+	for i := range 50 {
+		if err := SaveLend(dir, Lend{To: "sam", Places: 1}, now); err != nil {
+			t.Fatal(err)
+		}
+		var ended error
+		wg.Add(2)
+		go func() { defer wg.Done(); ended = EndLend(dir, "sam") }()
+		go func() { defer wg.Done(); _ = SaveLend(dir, Lend{To: fmt.Sprintf("x%02d", i), Places: 1}, now) }()
+		wg.Wait()
+		lends, _ := LoadLends(dir)
+		if ended != nil || slices.ContainsFunc(lends, func(l Lend) bool { return l.To == "sam" }) ||
+			!slices.ContainsFunc(lends, func(l Lend) bool { return l.To == fmt.Sprintf("x%02d", i) }) {
+			t.Fatalf("End now said %v, and the lends are %d with sam or without x%02d", ended, len(lends), i)
+		}
+	}
+}
+
+// Places that have not sent yet have no measure: under an upload limit they start one at a time, never all at once
+// past what was lent.
+func TestALendsUploadStartsUnmeasuredPlacesOneAtATime(t *testing.T) {
+	w := &ownWorker{s: New(Options{}), outs: map[string]*running{}, used: map[string]float64{},
+		opt: OwnOptions{Lends: func() []Lend { return []Lend{{To: "sam", Places: 10, UploadKbps: 3000}} }}}
+	outs := []output{{OutputID: "a", Desired: "run", For: "sam"}, {OutputID: "b", Desired: "run", For: "sam", Order: 1},
+		{OutputID: "c", Desired: "run", For: "sam", Order: 2}}
+	no := w.lent(outs)
+	if _, ok := no["a"]; ok || no["b"].State != "waiting" || no["c"].State != "waiting" {
+		t.Fatalf("the first goes, the rest wait until it is measured: %+v", no)
+	}
+	i := w.s.add("a")
+	w.s.set(i, func(st *State) { st.Kbps = 1000 })
+	w.outs["a"] = &running{epoch: 1, idx: i}
+	no = w.lent(outs)
+	if _, ok := no["b"]; ok || no["c"].State != "waiting" {
+		t.Fatalf("a measured at 1 of 3 Mbit/s: b goes next, c still waits: %+v", no)
+	}
+	w.opt.Lends = func() []Lend { return []Lend{{To: "sam", Places: 10}} }
+	if no := w.lent(outs); len(no) != 0 {
+		t.Fatalf("no upload limit of its own: all go: %+v", no)
 	}
 }
 

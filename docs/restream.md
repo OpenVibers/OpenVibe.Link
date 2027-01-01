@@ -132,7 +132,8 @@ against what OpenVibe says:
 - Nobody it is not lent to, and nothing outside the hours or after the end: `refused`, with the reason.
 - Their places go in their order. The first that fit in the places and the upload run; the rest are `waiting`
   ("waits: this machine is lent for 2 places at once"). The upload is what each place sent the last time it ran
-  here. A place that goes over it is stopped and waits until it fits again. The lender's own places are never
+  here. Under an upload limit, places that have not sent here yet start one at a time, each after the one before it
+  is measured. A place that goes over it is stopped and waits until it fits again. The lender's own places are never
   counted against a lend, and a borrower's place never makes them wait.
 - When a lend ends, is ended, or its hours are over, every one of that person's places stops within one report. It is
   given back with `POST …/stop` and the reason, so OpenVibe's server can carry it instead.

@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -92,6 +93,10 @@ func LoadLends(dir string) ([]Lend, error) {
 	return f.Lends, nil
 }
 
+// lendsMu makes each change to the lends file one read and one write: the panel answers requests at once, and
+// without it End now beside another save could write the ended lend back, or two saves could lose one.
+var lendsMu sync.Mutex
+
 // SaveLend keeps a lend, in place of one to the same person. Only Link's own panel on this machine calls it.
 func SaveLend(dir string, l Lend, now time.Time) error {
 	l.To = LendName(l.To)
@@ -101,6 +106,8 @@ func SaveLend(dir string, l Lend, now time.Time) error {
 	if !l.Until.IsZero() && !l.Until.After(now) {
 		return errors.New("the end is already past")
 	}
+	lendsMu.Lock()
+	defer lendsMu.Unlock()
 	lends, err := LoadLends(dir)
 	if err != nil {
 		return err
@@ -112,6 +119,8 @@ func SaveLend(dir string, l Lend, now time.Time) error {
 
 // EndLend ends the lend to one person at once: `restream start` stops their places within one report.
 func EndLend(dir, to string) error {
+	lendsMu.Lock()
+	defer lendsMu.Unlock()
 	lends, err := LoadLends(dir)
 	if err != nil {
 		return err
@@ -187,8 +196,11 @@ func (w *ownWorker) lent(outs []output) map[string]OutputState {
 			open, why = lends[i].Open(now)
 		}
 		slices.SortStableFunc(theirs, func(a, b output) int { return a.Order - b.Order })
-		n, sum := 0, 0.0
+		// unmeasured: a place that goes without a measure of its own is let go only one at a time under an upload
+		// limit, so places that have not sent yet never start together past what was lent.
+		n, sum, unmeasured := 0, 0.0, false
 		for _, o := range theirs {
+			used := w.used[o.OutputID]
 			switch {
 			case !open:
 				say(o, "refused", why)
@@ -196,11 +208,11 @@ func (w *ownWorker) lent(outs []output) map[string]OutputState {
 				say(o, "refused", "a lent machine never keeps somebody else's keys")
 			case n >= lends[i].Places:
 				say(o, "waiting", fmt.Sprintf("waits: this machine is lent for %d places at once", lends[i].Places))
-			case lends[i].UploadKbps > 0 && sum+w.used[o.OutputID] > float64(lends[i].UploadKbps) ||
-				lends[i].UploadKbps > 0 && w.used[o.OutputID] == 0 && sum >= float64(lends[i].UploadKbps):
+			case lends[i].UploadKbps > 0 && (sum+used > float64(lends[i].UploadKbps) ||
+				used == 0 && (unmeasured || sum >= float64(lends[i].UploadKbps))):
 				say(o, "waiting", fmt.Sprintf("waits: the places before it use the lent upload of %g Mbit/s", float64(lends[i].UploadKbps)/1000))
 			default:
-				n, sum = n+1, sum+w.used[o.OutputID]
+				n, sum, unmeasured = n+1, sum+used, unmeasured || used == 0
 			}
 		}
 	}
