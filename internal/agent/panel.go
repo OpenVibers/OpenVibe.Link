@@ -20,12 +20,15 @@ import (
 	"unicode/utf8"
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/access"
+	"github.com/OpenVibers/OpenVibe.Link/internal/config"
 	"github.com/OpenVibers/OpenVibe.Link/internal/firstrun"
 	"github.com/OpenVibers/OpenVibe.Link/internal/link"
+	"github.com/OpenVibers/OpenVibe.Link/internal/pairwords"
 	"github.com/OpenVibers/OpenVibe.Link/internal/panel"
 	"github.com/OpenVibers/OpenVibe.Link/internal/plugins"
 	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
 	"github.com/OpenVibers/OpenVibe.Link/internal/send"
+	"github.com/OpenVibers/OpenVibe.Link/internal/worker"
 )
 
 // panelCapabilities are the switches the window shows, in its order. Every one is a switch the daemon already has:
@@ -86,6 +89,8 @@ type panelSend struct {
 	hold     func() (string, error)
 	renew    func(string) bool
 	release  func(string) bool
+	before   func(string) error
+	landed   func(string, string) (bool, error)
 }
 
 func (n *Agent) panelSendOptions(ctx context.Context) panelSend {
@@ -212,6 +217,8 @@ func (n *Agent) panelSendOptions(ctx context.Context) panelSend {
 		hold:    service.HoldClipboard,
 		renew:   service.RenewClipboard,
 		release: service.ReleaseClipboard,
+		before:  func(id string) error { return service.MarkClipboard(ctx, id) },
+		landed:  func(id, text string) (bool, error) { return service.ClipboardLanded(ctx, id, text) },
 	}
 }
 
@@ -302,7 +309,12 @@ func (n *Agent) startPanel(ctx context.Context) {
 	// owner's agents were sent through one of his servers, a shared desk host in a data centre, and every page failed
 	// with ERR_TUNNEL_CONNECTION_FAILED; a rented worker would have been offered the same way).
 	if !n.opt.NoShares && !n.sharesDesks() {
-		go egress.Run(ctx, n.opt.Creds, n.opt.Paths.StateDir)
+		if n.opt.Creds.NetworkPaired() {
+			// This Agent's own exit, so its status never shows another one's (or a finished run's) browsing.
+			act := &egress.Activity{}
+			n.browsing.Store(act)
+			go egress.Run(ctx, n.opt.Creds, n.opt.Paths.StateDir, act)
+		}
 	} else if n.sharesDesks() {
 		n.log.Info("browsing through this machine is off: it is a shared desk host")
 	}
@@ -312,7 +324,14 @@ func (n *Agent) startPanel(ctx context.Context) {
 		return
 	}
 	transfer := n.panelSendOptions(ctx)
+	// Never send a custom server's device ID to the public Network.
+	var words func(context.Context, string) (pairwords.Notice, error)
+	if c := n.opt.Creds; c == nil || (strings.TrimRight(c.Server, "/") == config.DefaultServer &&
+		(c.Network == "" || strings.TrimRight(c.Network, "/") == pairwords.OfficialOrigin)) {
+		words = pairwords.Read
+	}
 	srv, err := panel.Listen(panel.Options{
+		PairingWords:  words,
 		Token:         token,
 		State:         n.panelState,
 		Pause:         n.panelPause,
@@ -331,12 +350,15 @@ func (n *Agent) startPanel(ctx context.Context) {
 		SendAccept:    transfer.accept,
 		SendDecline:   transfer.decline,
 		SendComplete:  transfer.complete,
+		Network:       n.panelNetwork,
 		OnPageView:    n.notePanelView,
 		Log:           n.log,
 		// A Link that is not paired for Send has no service: the window then says sync is not available.
 		SendClipboardHold:    transfer.hold,
 		SendClipboardRenew:   transfer.renew,
 		SendClipboardRelease: transfer.release,
+		SendClipboardBefore:  transfer.before,
+		SendClipboardLanded:  transfer.landed,
 	})
 	if err != nil {
 		n.log.Warn("Link's window off: cannot listen on 127.0.0.1", "err", err)
@@ -378,6 +400,7 @@ func (n *Agent) panelState() panel.State {
 			OS:       runtime.GOOS,
 			Online:   st.Link.Connected,
 			Paused:   st.Latch.Stopped(),
+			Voice:    st.Voice,
 			NeedsYou: len(n.Approvals()),
 		},
 		Running:      n.panelRunning(st),
@@ -386,8 +409,8 @@ func (n *Agent) panelState() panel.State {
 		Shares:       n.panelShares(st),
 		Codes:        n.panelCodes(),
 	}
+	out.Activity = n.panelActivity(st)
 	n.mu.Lock()
-	out.Activity = append([]panel.Activity(nil), n.activity...)
 	out.FirstRun = n.panelFirst == nil || !n.panelFirst.Answered
 	out.Clipboard = n.panelClipboard
 	out.AutoAccept = n.panelAutoAccept
@@ -406,16 +429,24 @@ func machineID(st Status) string {
 // panelRunning lists what the tray already shows as running or waiting: approvals, jobs, connected shares and desks.
 func (n *Agent) panelRunning(st Status) []panel.Running {
 	out := []panel.Running{}
+	held := st.Latch.Stopped() || st.Latch.Computer
 	for _, a := range n.Approvals() {
-		title := strings.TrimSpace(a.Summary)
+		title := a.publicText()
 		if title == "" {
 			title = "Waiting for your approval"
 		}
+		detail := "Waiting for your approval"
+		switch {
+		case held && a.Plugin == "machine-access":
+			detail = "Stopped: deny it here, or answer it on your machines page"
+		case held:
+			detail = "Stopped: you can only deny it until you resume"
+		}
 		out = append(out, panel.Running{ID: "approval:" + a.ID, Kind: "agent", Title: title,
-			Detail: "Waiting for your approval", StartedAt: time.UnixMilli(a.At).UTC()})
+			Detail: detail, StartedAt: time.UnixMilli(a.At).UTC()})
 	}
 	for _, j := range st.Jobs {
-		r := panel.Running{ID: "job:" + j.ID, Kind: "agent", Title: j.Function, Detail: j.State}
+		r := panel.Running{ID: runningJobID(j.ID), Kind: "agent", Title: j.Function, Detail: j.State}
 		if j.StartedMS > 0 {
 			r.StartedAt = time.UnixMilli(j.StartedMS).UTC()
 		}
@@ -434,6 +465,9 @@ func (n *Agent) panelRunning(st Status) []panel.Running {
 		out = append(out, panel.Running{ID: "party:" + partyID, Kind: "desk",
 			Title: "Hosting a party desktop", Detail: partyID})
 	}
+	if r, ok := panelBrowser(st.Telemetry.Sensors); ok {
+		out = append(out, r)
+	}
 	if desks := sensorInt(st.Telemetry.Sensors["computer_desks"]); desks > 0 {
 		title := fmt.Sprintf("%d desks for your agents", desks)
 		if desks == 1 {
@@ -442,6 +476,58 @@ func (n *Agent) panelRunning(st Status) []panel.Running {
 		out = append(out, panel.Running{ID: "desks", Kind: "desk", Title: title, Detail: "Desktop"})
 	}
 	return out
+}
+
+// panelBrowser is the agent's browser on this machine, from the computer plugin's sensors: how many tabs it works in,
+// and whether the person has taken them over. The row's button takes the browser over or gives it back.
+func panelBrowser(sensors map[string]any) (panel.Running, bool) {
+	tabs := sensorInt(sensors["computer_browser_tabs"])
+	held, _ := sensors["computer_browser_held"].(bool)
+	count := fmt.Sprintf("%d tabs", tabs)
+	if tabs == 1 {
+		count = "1 tab"
+	}
+	switch {
+	case held:
+		return panel.Running{ID: "browser:give", Kind: "agent", Title: "You have the agent's browser",
+			Detail: count + " · the agent waits until you give it back", Action: "give"}, true
+	case tabs > 0:
+		return panel.Running{ID: "browser:take", Kind: "agent", Title: "The agent's browser",
+			Detail: count + " · the agent is using it", Action: "take"}, true
+	}
+	return panel.Running{}, false
+}
+
+// takeBrowser gives the agent's browser on this machine to the person (taken) or back to the agent. It goes to the
+// plugin that handles computer kinds as a message of the Node's own: only this window can send it. Give back hands the
+// person's tabs to the agent, so like an approval it is refused while the agent drives the mouse or keyboard (and
+// InputGuard after): the agent's own click on the open window cannot take the tabs back. Take over stays open then,
+// as Stop does: it only takes power away from the agent.
+func (n *Agent) takeBrowser(taken bool) error {
+	if !taken {
+		n.mu.Lock()
+		driving := n.drivingLocked()
+		n.mu.Unlock()
+		if driving {
+			return errors.New("the agent is using the mouse or keyboard (or just did): give the browser back again in a moment, so that its click cannot do it")
+		}
+	}
+	var p *plugins.Plugin
+	if n.mgr != nil {
+		p = n.mgr.Route(protocol.KindBrowser, "", "")
+	}
+	if p == nil {
+		return errors.New("no browser for agents on this computer")
+	}
+	if err := p.Takeover(taken); err != nil {
+		return err
+	}
+	if taken {
+		n.addActivity("You took over the agent's browser")
+	} else {
+		n.addActivity("You gave the browser back to the agent")
+	}
+	return nil
 }
 
 // panelShares lists the connected shares with the address Connect gave them.
@@ -813,12 +899,16 @@ func (n *Agent) addActivity(text string) {
 	n.appendActivityLocked(text)
 }
 
-func (n *Agent) appendActivityLocked(text string) {
+func (n *Agent) appendActivityLocked(text string) { n.appendLineLocked(text, "", "") }
+
+// appendLineLocked records a line; job is the accepted job an assignment receipt is about and task the Codes task it
+// named, "" for any other line.
+func (n *Agent) appendLineLocked(text, job, task string) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return
 	}
-	n.activity = append([]panel.Activity{{At: time.Now().UTC(), Text: text}}, n.activity...)
+	n.activity = append([]activityLine{{Activity: panel.Activity{At: time.Now().UTC(), Text: text}, job: job, task: task}}, n.activity...)
 	if len(n.activity) > activityKept {
 		n.activity = n.activity[:activityKept]
 	}
@@ -859,13 +949,9 @@ func (n *Agent) panelStop(id string) error {
 	case strings.HasPrefix(id, "approval:"):
 		return n.answerApproval(strings.TrimPrefix(id, "approval:"), false)
 	case strings.HasPrefix(id, "job:"):
-		jid := strings.TrimPrefix(id, "job:")
-		if n.worker != nil && n.worker.Cancel(jid) {
-			n.addActivity("Stopped a job")
-			return nil
-		}
-		n.jobCancel(protocol.JobCancel{ID: jid})
-		return nil
+		return n.stopJob(strings.TrimPrefix(id, "job:"))
+	case strings.HasPrefix(id, receiptStopPrefix):
+		return n.stopReceipt(strings.TrimPrefix(id, receiptStopPrefix))
 	case strings.HasPrefix(id, "share:"):
 		port, err := strconv.Atoi(strings.TrimPrefix(id, "share:"))
 		if err != nil {
@@ -876,8 +962,46 @@ func (n *Agent) panelStop(id string) error {
 		return n.stopParty(strings.TrimPrefix(id, "party:"))
 	case id == "desks":
 		return errors.New("a desk is stopped by the agent that started it, or by Pause everything")
+	case id == "browser:take" || id == "browser:give":
+		return n.takeBrowser(id == "browser:take")
 	}
 	return fmt.Errorf("nothing is running with the id %q", id)
+}
+
+// errStoppedApprove is the answer to an Approve, Accept, edit or Allow while a stop is latched: the stop lasts until a
+// local resume, so nothing waiting is let through here, and Deny still goes (the phone's "Stop agents on this phone"
+// does the same). A machine's request can still be answered on the machines page in a browser.
+var errStoppedApprove = errors.New("stopped: nothing is approved until you resume (openvibe-link resume). Deny still works, " +
+	"and a machine's request can be answered on your machines page")
+
+// approvalsHeld: a stop is latched (this machine's, the owner's remote one, or the computer's), read at the moment of
+// the answer so a stop pressed while a request waited holds.
+func (n *Agent) approvalsHeld() bool {
+	st := n.latch.State()
+	return st.Stopped() || st.Computer
+}
+
+// stopJob stops the worker job that holds jid now: Running's Stop, and a receipt's once its acceptance is checked. A
+// malformed id, a job the worker does not hold (never here, or forgotten after its end was acknowledged) and a job that
+// already ended are refused, so the panel never says "stopped" for something it did not stop. A job already being
+// stopped answers as stopped, without a second line.
+func (n *Agent) stopJob(jid string) error {
+	if !protocol.ValidJobID(jid) {
+		return errors.New("that is not a job id")
+	}
+	if n.worker == nil {
+		return errors.New("no job runs on this computer: its worker is off")
+	}
+	switch n.worker.CancelHeld(jid) {
+	case worker.CancelStopped:
+		n.addActivity("Stopped a job")
+		return nil
+	case worker.CancelStopping:
+		return nil
+	case worker.CancelEnded:
+		return errors.New("that job already ended")
+	}
+	return errors.New("no job with that id is running on this computer")
 }
 
 // answerApproval lets one waiting request run or refuses it; the tray, the CLI and the window all end here. For a copilot
@@ -899,6 +1023,9 @@ func (n *Agent) editApproval(nonce, text string) error {
 }
 
 func (n *Agent) answer(nonce string, approved bool, edit *string) error {
+	if approved && n.approvalsHeld() {
+		return errStoppedApprove
+	}
 	n.mu.Lock()
 	for _, a := range n.approvals {
 		if a.ID == nonce && a.Plugin == "machine-access" {
@@ -958,8 +1085,13 @@ func (n *Agent) answer(nonce string, approved bool, edit *string) error {
 	case a.Copilot:
 		verb = "skipped"
 	}
-	n.addActivity(fmt.Sprintf("You %s: %s", verb, strings.TrimSpace(a.Summary)))
+	n.addActivity(answeredActivity(a, verb))
 	return nil
+}
+
+// answeredActivity is the panel's activity line for an answer: never a private request's detail.
+func answeredActivity(a Approval, verb string) string {
+	return fmt.Sprintf("You %s: %s", verb, a.publicText())
 }
 
 // notePanelView reports one desktop app page view when Link's own window opens, only if analytics is enabled and

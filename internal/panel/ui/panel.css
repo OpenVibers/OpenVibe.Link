@@ -34,6 +34,7 @@ button, input { font: inherit; color: inherit; }
 .lk[data-state="paused"] .lk-ring::after { content: ""; position: absolute; left: 50%; top: 8px; bottom: 8px; width: 3px; margin-left: -1.5px; border-radius: 2px; background: var(--muted); transform: rotate(45deg); }
 .lk[data-needs="1"] .lk-ring-dot { display: block; }
 .lk-who { min-width: 0; }
+[data-lk-voice] { overflow-wrap: anywhere; }
 .lk-who h1 { margin: 0; font-size: 16px; font-weight: 800; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lk-who p { margin: 1px 0 0; color: var(--text-2); font-size: 13px; }
 .lk-pause { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 14px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface-2); cursor: pointer; font-weight: 700; }
@@ -88,6 +89,7 @@ button, input { font: inherit; color: inherit; }
 a.lk-btn { display: inline-flex; align-items: center; text-decoration: none; color: inherit; }
 a.lk-btn.is-primary { color: var(--on-accent); }
 .lk-btn.is-stop { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); }
+@media (pointer: coarse) { .lk-run .lk-btn { min-height: 44px; } }
 
 /* Capabilities: a switch each, and who may use it in one line. */
 .lk-caps { display: grid; gap: 2px; }
@@ -131,6 +133,15 @@ a.lk-btn.is-primary { color: var(--on-accent); }
 .lk-devices li::before { content: ""; position: absolute; top: 12px; right: 12px; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
 .lk-devices li.is-on::before { background: var(--ok); }
 
+.lk-net { display: grid; gap: 8px; }
+.lk-net > li { position: relative; display: grid; gap: 4px; padding: 10px 28px 10px 12px; border-radius: 12px; background: var(--surface-2); min-width: 0; }
+.lk-net > li::before { content: ""; position: absolute; top: 14px; right: 12px; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.lk-net > li.is-on::before { background: var(--ok); }
+.lk-net b, .lk-net small, .lk-net code { overflow-wrap: anywhere; }
+.lk-net small { color: var(--muted); font-size: 12px; }
+.lk-net ul { display: grid; gap: 2px; font-size: 13px; color: var(--text-2); }
+.lk-net ul li.is-none { color: var(--muted); }
+
 /* Roles: what the owner asked this computer to do; the words say the state, the dot repeats it. */
 .lk-roles { display: grid; gap: 6px; }
 .lk-roles li { position: relative; display: grid; gap: 2px; padding: 10px 28px 10px 12px; border-radius: 12px; background: var(--surface-2); }
@@ -147,6 +158,9 @@ a.lk-btn.is-primary { color: var(--on-accent); }
 .lk-activity li { display: grid; grid-template-columns: 74px minmax(0, 1fr); gap: 10px; padding: 7px 0; border-top: 1px solid var(--line); font-size: 13px; }
 .lk-activity li:first-child { border-top: 0; }
 .lk-activity time { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.lk-activity span { overflow-wrap: anywhere; }
+.lk-activity .lk-act-links { grid-column: 2; display: flex; flex-wrap: wrap; gap: 8px; }
+@media (pointer: coarse) { .lk-activity .lk-btn { min-height: 44px; } }
 
 .lk-foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; color: var(--muted); font-size: 13px; }
 
@@ -163,6 +177,10 @@ a.lk-btn.is-primary { color: var(--on-accent); }
 /* The first run: one question across the window, answers as cards you tick. */
 .lk-first { padding: 18px; border-radius: 20px; border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line)); background: radial-gradient(120% 140% at 0% 0%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 60%), var(--surface); }
 .lk-first h2 { margin: 0; font-size: 20px; font-weight: 850; letter-spacing: -.01em; text-transform: none; color: var(--text); }
+[data-lk-pair-words] { overflow-wrap: anywhere; }
+[data-lk-pair-words] p { margin: 0; }
+.lk-pair-links { display: flex; flex-wrap: wrap; gap: 0 16px; margin-bottom: 12px; }
+.lk-pair-links a { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
 .lk-first-lede { margin: 4px 0 14px; color: var(--text-2); }
 .lk-uses { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; margin: 0; }
 @media (max-width: 900px) { .lk-uses { grid-template-columns: minmax(0, 1fr); } }

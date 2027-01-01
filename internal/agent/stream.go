@@ -42,6 +42,10 @@ type deskStreamValue struct {
 	Reason     string      `json:"reason"`
 }
 
+// deskStreamFields are the fields desk.stream reads; any other is refused before Live is asked or anything starts
+// (plan item 13).
+var deskStreamFields = []string{"action", "title", "task", "visibility", "allow_sites", "desk", "up", "reason"}
+
 // deskCaptureID fences local events by plugin and by the opaque id sent before capture begins.
 type deskCaptureID struct{ plugin, sid string }
 
@@ -53,6 +57,10 @@ func (n *Agent) deskStreamCommand(c protocol.Command, entry *safety.Entry, recei
 	var v deskStreamValue
 	if err := json.Unmarshal(c.Value, &v); err != nil {
 		nack(protocol.FaultBadValue, "value must be {action, …}")
+		return
+	}
+	if msg := unknownFields(protocol.KindDeskStream, c.Value, deskStreamFields...); msg != "" {
+		nack(protocol.FaultBadValue, msg)
 		return
 	}
 	switch v.Action {

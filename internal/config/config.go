@@ -128,6 +128,9 @@ type Config struct {
 	// AgentsTalk lets this machine register its local CLIs and receive agent tasks.
 	// The owner must turn it on explicitly; the default is false.
 	AgentsTalk bool `json:"agents_talk,omitempty"`
+	// FileSend lets an agent send one file from this computer to another of the owner's own machines (fs send,
+	// through Link Send). Off unless the owner sets it here.
+	FileSend bool `json:"file_send,omitempty"`
 	// MCPBatch offers the local MCP tool machine_use_batch: a few machine_use steps on one machine in one call, each
 	// checked exactly like a single machine_use. The owner must turn it on explicitly; the default is false.
 	MCPBatch bool `json:"mcp_batch,omitempty"`
@@ -229,6 +232,10 @@ type WorkerConfig struct {
 	// LinkDirs are the Link's own directories (config, credential, state, control socket), which no job may see; the
 	// Link sets them, the config file does not.
 	LinkDirs []string `json:"-"`
+	// JobsDir is where the worker keeps a record of each job from Bot it holds, until Bot acks its job_exit, so a
+	// restart of the Link still reports every job it held (docs/worker.md); "" keeps none. The Link sets it, inside its
+	// state directory, the config file does not.
+	JobsDir string `json:"-"`
 }
 
 // MediaConfig is the OpenVibe.Media objects client the worker fetches inputs and uploads large results with. The

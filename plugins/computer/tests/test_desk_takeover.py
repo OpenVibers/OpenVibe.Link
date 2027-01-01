@@ -1,7 +1,8 @@
 """A person takes over a desk from its live screen (plan item 22, "Keep each browser tab under one controller"):
 screen_stream take/give names the desk the live screen shows. While the person has it, the agent's browser steps and
 desk stop there are refused, a step sent before the takeover never acts (even after the hand back), and the hold ends
-with the hand back or with that live screen. The person's own input on the desk still goes through."""
+with the hand back or with that live screen. The person's own input on the desk still goes through, its typing checked
+for a sign-in as anyone's (plan 315: no input from Bot is proven to be the person's)."""
 import io
 import os
 import shutil
@@ -16,6 +17,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 
 from openvibe_computer import Computer  # noqa: E402
+from openvibe_computer.browser import Browser  # noqa: E402
 from openvibe_computer.link_egress import LinkComputer  # noqa: E402
 from openvibe_plugin import Fault, Runtime  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
@@ -55,6 +57,37 @@ class Watched:
 
     def __exit__(self, *exc):
         self.lock.release()
+
+
+class SignInPage(FakePageBrowser):
+    """A browser desk whose page has the focus in a password field. Its typing is the real Browser's (insert, keys and
+    the sign-in check of plan 315), over a pipe that answers the check 'signin' and records what reached the page."""
+    insert, keys, _type, _signin_guard = Browser.insert, Browser.keys, Browser._type, Browser._signin_guard
+    platform = "linux"
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.typed = []
+
+    def _mark(self):
+        return "S-page"
+
+    def _before(self):
+        return {}
+
+    def _settle(self, *a):
+        pass
+
+    def _receipt_only(self, before):
+        return {"done": True}
+
+    def call(self, method, params=None, target_session=None, **kw):
+        if method in ("Input.insertText", "Input.dispatchKeyEvent"):
+            self.typed.append(params.get("text") or params.get("key"))
+            return {}
+        if method == "Runtime.evaluate":
+            return {"result": {"type": "string", "value": "signin"}}
+        return {"frameTree": {"frame": {"id": "top"}}, "executionContextId": 5}
 
 
 class DeskTakeoverTest(unittest.TestCase):
@@ -106,6 +139,24 @@ class DeskTakeoverTest(unittest.TestCase):
         self.assertEqual(self.cmd("screen_stream", action="take")["fault_code"], "bad_value", "never the person's own screen")
         self.assertEqual(self.cmd("screen_stream", action="take", desk="../x")["fault_code"], "bad_value")
         self.assertEqual(self.open("desk-a")["op"], "ack")
+
+    def test_a_guide_on_a_desk_with_no_page_open_starts_no_browser(self):
+        # A guide outlines a field on a page the agent opened. On a desk with none it says "open a URL first" instead
+        # of starting a blank browser there for the person to look at (LinkDeskTakeoverTest: through its override too).
+        def guide():
+            return self.cmd("browser", action="guide", selector="#avatar", why="Choose your profile photo", desk="desk-a")
+        for _ in ("none yet", "after close"):
+            r = guide()
+            self.assertEqual((r["op"], r["fault_code"]), ("nack", "not_ready"), r)
+            self.assertIn("open a URL first", r["message"])
+            self.assertEqual([b for b in self.made if b.alive()], [], "no browser was started on the desk for it")
+            self.assertEqual(self.open("desk-a")["op"], "ack")
+            drawn = []
+            self.made[-1].guide = lambda selector, why, expect=None, left=None: drawn.append(selector) or {
+                "state": "waiting", "say": None, "selector": selector}
+            self.assertEqual(guide()["op"], "ack")
+            self.assertEqual(drawn, ["#avatar"], "with a page open it is drawn there")
+            self.assertEqual(self.cmd("browser", action="close", desk="desk-a")["op"], "ack")
 
     def test_the_agents_steps_wait_while_the_person_has_the_desk(self):
         self.assertEqual(self.open("desk-a")["op"], "ack")
@@ -308,6 +359,74 @@ class DeskTakeoverTest(unittest.TestCase):
         self.cmd("screen_stream", action="give", desk="desk-a")
         self.rt.dispatch(dict(click, id="after"))
         self.assertEqual(reply(self.out, "after")["op"], "ack", "after the hand back a grant's click goes through")
+
+    def signin_page(self):
+        """desk-a's browser, its focus in a password field (SignInPage) → that browser."""
+        self.plugin.browser_factory = lambda binary, profile, headless, env=None: self.made.append(
+            SignInPage(binary, profile, headless, env)) or self.made[-1]
+        self.assertEqual(self.open("desk-a")["op"], "ack")
+        return self.made[-1]
+
+    def test_input_from_bot_on_a_desk_the_person_took_over_is_checked_for_a_sign_in(self):
+        # Plan 315 beside the live screen's keyboard (plan item 22): Bot stamps the person's live-screen keys and an
+        # agent's commands alike (operator role owner) and holds an agent off a person's screen only for a few seconds
+        # after their last input, so an agent's type during a longer pause (a person waiting for a code) arrives as any
+        # input from Bot does. No input is proven the person's: on a desk they took over, typing is checked too.
+        a = self.signin_page()
+        keys = ({"action": "type", "text": "hunter2"}, {"action": "key", "keys": "a"}, {"action": "key", "keys": "ctrl+v"})
+        for held in (False, True):
+            if held:
+                self.take()
+            for value in keys:
+                self.rt.dispatch({"op": "command", "id": "k%d" % self.n, "kind": "input", "deadline_ms": 30000,
+                                  "operator": {"subject": "usr_owner", "role": "owner"}, "value": dict(value, desk="desk-a")})
+                r = reply(self.out, "k%d" % self.n)
+                self.n += 1
+                self.assertEqual((r["op"], r.get("fault_code")), ("nack", "not_allowed"), (held, value, r))
+        self.assertEqual(a.typed, [], "nothing reached the password field, held or not")
+        # Keys that type no words still go, to a desk the person has too.
+        r = self.cmd("input", desk="desk-a", action="key", keys="Tab")
+        self.assertEqual(r["op"], "ack", r)
+        self.assertEqual(set(a.typed), {"Tab"})
+
+    def test_keys_sent_while_held_are_checked_when_the_hold_ended_before_they_go(self):
+        # Sent while the person had the desk, then waiting for an approval while the desk is given back (or given back
+        # and taken anew): the hold they were sent under has ended, so they are checked as anyone's, right before they go.
+        a = self.signin_page()
+        self.plugin.level = "ask"
+        for again in (False, True):
+            self.take()
+            cid = "held-%s" % again
+            self.rt.dispatch({"op": "command", "id": cid, "kind": "input", "deadline_ms": 30000,
+                              "value": {"action": "type", "text": "hunter2", "desk": "desk-a"}})
+            self.assertIn(cid, self.plugin.pending, "the person's words wait for an approval at ask")
+            self.cmd("screen_stream", action="give", desk="desk-a")
+            if again:
+                self.take()   # a new take is another hold: the one these were sent under ended
+            self.rt.dispatch({"op": "approval", "id": cid, "approved": True})
+            r = reply(self.out, cid)
+            self.assertEqual((r["op"], r.get("fault_code")), ("nack", "not_allowed"), (again, r))
+            self.cmd("screen_stream", action="give", desk="desk-a")
+            clock = self.plugin.clock   # past the approval's guard after input (INPUT_GUARD_S), for the next approval
+            self.plugin.clock = lambda clock=clock: clock() + 3
+        self.assertEqual(a.typed, [])
+
+    def test_a_grants_or_a_proposals_keys_on_a_held_desk_are_never_the_persons(self):
+        # Only input from Bot (the live screen) on a held desk is the person's: another machine's grant is held off the
+        # desk (not_ready), and a proposal (copilot) is the agent's, so its typing is checked when it goes.
+        a = self.signin_page()
+        self.take()
+        self.rt.dispatch({"op": "command", "id": "grant", "kind": "input", "deadline_ms": 30000,
+                          "operator": {"subject": "lnk_peer", "role": "machine"},
+                          "value": {"action": "type", "text": "hunter2", "desk": "desk-a"}})
+        self.assertEqual(reply(self.out, "grant").get("fault_code"), "not_ready")
+        self.rt.dispatch({"op": "command", "id": "proposed", "kind": "input", "deadline_ms": 30000,
+                          "value": {"action": "type", "text": "hunter2", "desk": "desk-a", "copilot": True}})
+        self.assertIn("proposed", self.plugin.pending, "the proposal waits for the person's answer")
+        self.rt.dispatch({"op": "approval", "id": "proposed", "approved": True})
+        r = reply(self.out, "proposed")
+        self.assertEqual((r["op"], r.get("fault_code")), ("nack", "not_allowed"), r)
+        self.assertEqual(a.typed, [])
 
     def test_a_take_racing_a_grants_stop_never_holds_a_desk_from_an_ended_live_screen(self):
         # The grant's stop checks that nothing is held and ends the live screen in one step under the plugin's lock; a

@@ -111,10 +111,12 @@ the release. Such a machine can now update with a plain run, which also turns it
   answer OpenVibe's small models instead of OpenVibe's server.
 
 **It keeps itself current (v0.78).** On Linux, a timer looks for a new release every six hours. When there is one and
-nothing is running (no job, no live screen, no desk stream), it checks that release's install.sh against its
-SHA256SUMS and runs it with the flags you installed with. That keeps the pairing, and nobody has to log in to the
-machine. The flags are kept in `/etc/openvibe-link/install-args`, never a code or a key. `--no-auto-update` turns it
-off; running the installer again updates by hand.
+nothing is running (no job, no live screen, no desk stream), it verifies the release installer, binary, plugin
+bundle, and any advertised desk helper before stopping Link. Both timers and manual release upgrades use the same
+recovery lock. A release upgrade keeps the existing pairing, role configuration, service unit, and Stop latch;
+it does not re-provision this machine. An interrupted upgrade keeps its backup until the expected service answers.
+`--no-auto-update` blocks new automatic updates but still allows recorded recovery. A manual upgrade does not clear
+that preference. Explicit provisioning flags configure the machine in a separate, serialized installer operation.
 
 **Put a port on the web** with [OpenVibe Connect](https://connect.openvibe.website): `openvibe-link share 8790`
 serves the share this computer was picked for at `https://<name>--<you>.openvibe.website` behind OpenVibe sign-in (or

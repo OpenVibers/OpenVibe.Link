@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,10 +15,12 @@ import (
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/access"
 	"github.com/OpenVibers/OpenVibe.Link/internal/localctl"
+	"github.com/OpenVibers/OpenVibe.Link/internal/mcp"
 	"github.com/OpenVibers/OpenVibe.Link/internal/mesh"
 	"github.com/OpenVibers/OpenVibe.Link/internal/mono"
 	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
 	"github.com/OpenVibers/OpenVibe.Link/internal/send"
+	"github.com/OpenVibers/OpenVibe.Link/internal/worker"
 )
 
 func (n *Agent) agentResultAck(taskID, failure string) {
@@ -329,7 +332,9 @@ func (n *Agent) mcpControl(name, caller string, raw json.RawMessage) localctl.Re
 		return localctl.Response{OK: true, Data: publicData(data)}
 	case "agent_tell", "agent_ask":
 		return n.sendAgentTask(name, caller, raw)
-	case "machine_use":
+	case "machine_use", mcp.MachineUseDesk:
+		// MachineUseDesk is the MCP process's name for a screen_stream start that names a desk: a Link from before it
+		// refuses the name, so that start never goes out unasked from it (plan item 13). This one asks the target first.
 		return n.machineUse(raw)
 	}
 	return localctl.Response{Error: "unknown MCP tool"}
@@ -428,6 +433,65 @@ func (n *Agent) machineUse(raw json.RawMessage) localctl.Response {
 			return localctl.Response{Error: err.Error()}
 		}
 	}
+	if args.Scope == "screen" && args.Action == protocol.KindScreenStream {
+		probe := func(data json.RawMessage) localctl.Response {
+			return n.relayUse(args.Machine, args.Scope, args.Action, data, level)
+		}
+		if err := screenDeskSupported(args.Data, probe); err != nil {
+			return localctl.Response{Error: err.Error()}
+		}
+	}
+	return n.relayUse(args.Machine, args.Scope, args.Action, args.Data, level)
+}
+
+// screenStreamProbe is what the caller asks the target before a screen_stream that names a desk: a target that streams
+// the desk named answers {"features":["desk"]}. A Link from before that answers "action is start or stop" (or has no
+// screen_stream at all), so the answer is a positive yes, never a silence read as one.
+var screenStreamProbe = json.RawMessage(`{"action":"features"}`)
+
+// screenDeskSupported refuses a screen_stream that names a desk other than main unless the target says first that it
+// streams the desk named. A Link from before plan item 13 drops the desk and streams its owner's own screen instead:
+// the caller asked for a private desk and would publish the person's screen. Nothing is asked for data that names no
+// desk (main, the person's own screen, is what every target streams). desk is matched in any letter case, as an older
+// target's encoding/json would match "action" in any case; this target refuses a "Desk" itself (unknownFields).
+// Data that gives desk more than once is refused (mcp.ErrDeskTwice) before anything is asked or sent.
+// A stop is never asked about: it starts nothing on any target (an older one drops the desk and stops), and a stop
+// held back for the question would leave the owner's live screen streaming.
+func screenDeskSupported(data json.RawMessage, ask func(json.RawMessage) localctl.Response) error {
+	if mcp.ScreenStreamStop(data) {
+		return nil
+	}
+	if mcp.ScreenStreamDeskTwice(data) {
+		// The MCP process refuses it too, but one from before plan item 13 sends it as machine_use: a map reads the
+		// last desk (a null: main) where the target's struct keeps the first, and an older target streams the owner.
+		return mcp.ErrDeskTwice
+	}
+	if !mcp.ScreenStreamNamesDesk(data) {
+		return nil
+	}
+	answer := ask(screenStreamProbe)
+	if !answer.OK {
+		return fmt.Errorf("the target did not confirm it streams the desk named (%s); nothing was started: update the target's Link", answer.Error)
+	}
+	var got struct {
+		Result struct {
+			Data struct {
+				Features []string `json:"features"`
+			} `json:"data"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(answer.Data, &got) == nil && slices.Contains(got.Result.Data.Features, "desk") {
+		return nil
+	}
+	return errors.New("the target did not confirm it streams the desk named; nothing was started: update the target's Link")
+}
+
+// relayUse runs one operation on another machine through Bot's relay, under this machine's grant for the scope.
+func (n *Agent) relayUse(machine, scope, action string, data json.RawMessage, level string) localctl.Response {
+	args := struct {
+		Machine, Scope, Action string
+		Data                   json.RawMessage
+	}{machine, scope, action, data}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	grants, err := n.accessClient.Grants(ctx)
 	cancel()
@@ -825,8 +889,18 @@ func (n *Agent) dispatchRelay(session *machineRelay, scope string, request relay
 				}
 				return true, result, nil
 			}
-			n.jobCancel(protocol.JobCancel{ID: id})
-			return true, map[string]any{"cancelled": true}, nil
+			// Answered from what the worker found, under its lock: a job that already ended (its job_exit not out yet)
+			// or is no longer held was not cancelled, and the answer must not say it was.
+			if n.worker == nil {
+				return true, nil, errors.New("job not found")
+			}
+			switch n.worker.CancelHeld(id) {
+			case worker.CancelStopped, worker.CancelStopping:
+				return true, map[string]any{"cancelled": true}, nil
+			case worker.CancelEnded:
+				return true, nil, errors.New("job already ended")
+			}
+			return true, nil, errors.New("job not found")
 		}
 		var job protocol.Job
 		if json.Unmarshal(request.Data, &job) != nil || !protocol.ValidJobID(job.ID) {
@@ -842,8 +916,11 @@ func (n *Agent) dispatchRelay(session *machineRelay, scope string, request relay
 			return true, nil, errors.New("invalid command data")
 		}
 		value := request.Data
-		if scope == "computer" {
-			// A Link from before plan item 13 also leaves the level in the data; the plugin would refuse it there.
+		if scope == "computer" || (scope == "desk" && request.Action == protocol.KindDesk) {
+			// A Link from before plan item 13 also leaves the level in the data; the plugin would refuse it there. The
+			// desk action's details offered a level too (machine_use_details@4) that nothing checked: a desk start that
+			// followed them must still be asked for, not refused for a field the caller was told to send. desk.stream
+			// was never offered a level: a level in it is refused relayed as it is sent directly (unknownFields).
 			value = withoutRelayLevel(value)
 		}
 		n.mu.Lock()
@@ -1332,34 +1409,15 @@ func (n *Agent) accessControl(action string, raw json.RawMessage) localctl.Respo
 			return responseJSON(map[string]any{"requests": publicJSON(requests), "grants": publicJSON(grants)})
 		}
 	case "machines":
-		// `mesh preview` reads the owner's other machines and the grants between them and this one. Decoding into
-		// mesh.Directory keeps only id, name, online and the grant fields: no key, address or token goes on.
-		var machines, grants json.RawMessage
-		machines, err = n.accessClient.Machines(ctx)
-		if err == nil {
-			grants, err = n.accessClient.Grants(ctx)
+		dir, err := n.meshDirectory(ctx)
+		if err != nil {
+			return localctl.Response{Error: err.Error()}
 		}
-		if err == nil {
-			// Both lists must be there: an answer without one (an empty body, `{}`, `null`) is not "none", and a
-			// preview built on it would say that nothing connects this machine when Network did not say.
-			var listed struct {
-				Machines *[]mesh.Machine `json:"machines"`
-			}
-			var held struct {
-				Grants *[]mesh.Grant `json:"grants"`
-			}
-			if json.Unmarshal(machines, &listed) != nil || json.Unmarshal(grants, &held) != nil || listed.Machines == nil || held.Grants == nil {
-				return localctl.Response{Error: "Network returned an invalid machine list"}
-			}
-			// Network lists at most mesh.GrantListCap grants, the newest first and revoked ones too, with no next page:
-			// at the cap an older current grant may be left out, so the reply says the list may be incomplete.
-			dir := mesh.Directory{Machines: *listed.Machines, Grants: *held.Grants, GrantsIncomplete: len(*held.Grants) >= mesh.GrantListCap}
-			if n.opt.Creds != nil {
-				dir.Self = n.opt.Creds.Principal
-			}
-			return responseJSON(dir)
-		}
+		return responseJSON(dir)
 	case "approve", "deny":
+		if action == "approve" && n.approvalsHeld() {
+			return localctl.Response{Error: errStoppedApprove.Error()}
+		}
 		data, err = n.accessClient.Answer(ctx, args.ID, action == "approve", args.Scopes, args.Duration)
 	case "revoke":
 		data, err = n.accessClient.Revoke(ctx, args.ID)
@@ -1373,6 +1431,49 @@ func (n *Agent) accessControl(action string, raw json.RawMessage) localctl.Respo
 		n.addActivity("Machine access " + action + " completed")
 	}
 	return localctl.Response{OK: true, Data: publicData(data)}
+}
+
+// meshDirectory is the owner's other machines and the grants between them and this one, read from Network (two GETs,
+// nothing written). `mesh preview` (the `machines` access action) and Link's window ("Your private network") both
+// read it here. Decoding into mesh.Directory keeps only id, name, online and the grant fields: no key, address or
+// token goes on. An answer without either list, or a machine whose own id is not known, is an error, never "none":
+// a list built on it would say that nothing connects this machine when Network did not say so.
+func (n *Agent) meshDirectory(ctx context.Context) (mesh.Directory, error) {
+	var dir mesh.Directory
+	if n.accessClient == nil {
+		return dir, errors.New("pair this machine through OpenVibe.Network first")
+	}
+	if n.opt.Creds == nil || n.opt.Creds.Principal == "" {
+		return dir, errors.New("this machine's own id is not known yet")
+	}
+	machines, err := n.accessClient.Machines(ctx)
+	if err != nil {
+		return dir, err
+	}
+	grants, err := n.accessClient.Grants(ctx)
+	if err != nil {
+		return dir, err
+	}
+	var listed struct {
+		Machines *[]mesh.Machine `json:"machines"`
+	}
+	var held struct {
+		Grants *[]mesh.Grant `json:"grants"`
+	}
+	if json.Unmarshal(machines, &listed) != nil || json.Unmarshal(grants, &held) != nil || listed.Machines == nil || held.Grants == nil {
+		return dir, errors.New("Network returned an invalid machine list")
+	}
+	// Network lists at most mesh.GrantListCap grants, the newest first and revoked ones too, with no next page: at the
+	// cap an older current grant may be left out, so the directory says the list may be incomplete and neither the
+	// window nor the preview reads a machine without a listed grant as "not connected".
+	return mesh.Directory{Self: n.opt.Creds.Principal, Machines: *listed.Machines, Grants: *held.Grants, GrantsIncomplete: len(*held.Grants) >= mesh.GrantListCap}, nil
+}
+
+// panelNetwork is Link's window's "Your private network": the same read as `mesh preview`, with the same time limit.
+func (n *Agent) panelNetwork() (mesh.Directory, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), localctl.AccessTimeout)
+	defer cancel()
+	return n.meshDirectory(ctx)
 }
 
 type incomingAccessRequest struct {
@@ -1476,10 +1577,14 @@ func (n *Agent) pollAccessRequests(ctx context.Context) {
 	}
 }
 
+// One look at the requests at a time: an answer that was on its way before a newer request came would take that request off the list, and it
+// would come back under another id.
 func (n *Agent) refreshAccessRequests(ctx context.Context) {
 	if n.accessClient == nil || n.opt.Creds == nil {
 		return
 	}
+	n.accessLook.Lock()
+	defer n.accessLook.Unlock()
 	callCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	raw, err := n.accessClient.List(callCtx)

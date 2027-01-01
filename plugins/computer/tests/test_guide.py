@@ -431,6 +431,11 @@ class GuidingBrowser(FakeBrowser):
     extra_args = ()   # a task's origins set a proxy on it (Computer._set_task_origins)
 
     left = None   # what the last guide's command had left when it drew
+    home = "https://example.org/"   # the page a read finds
+
+    def read(self):
+        self.calls.append(("read",))
+        return self._page(self.home)
 
     def guide(self, selector, why, expect=None, left=None):
         self.calls.append(("guide", selector, why, expect))
@@ -449,9 +454,11 @@ class GuidingBrowser(FakeBrowser):
 class GuideCommandTest(unittest.TestCase):
     def boot(self, level):
         self.made = []
+        self.home = GuidingBrowser.home
 
         def factory(binary, profile, headless):
             b = GuidingBrowser(binary, profile, headless)
+            b.home = self.home
             self.made.append(b)
             return b
 
@@ -468,9 +475,20 @@ class GuideCommandTest(unittest.TestCase):
         self.rt.dispatch({"op": "command", "id": cid, "kind": "browser", "value": value, "deadline_ms": deadline_ms})
         return reply(self.out, cid)
 
+    def opened(self, origins=None):
+        """The agent's browser with a page in it (a read starts it at ask without asking); its calls start empty."""
+        if origins:
+            self.home = origins[0] + "/"
+        got = self.cmd({"action": "read"} if origins is None else {"action": "read", "origins": origins})
+        self.assertEqual(got["op"], "ack", got)
+        b = self.made[-1]
+        b.calls.clear()
+        return b
+
     def test_guiding_draws_without_asking_and_never_acts(self):
         # At ask, acting waits for the owner; guiding is the takeover itself, so it answers at once.
         self.boot("ask")
+        self.opened()
         got = self.cmd({"action": "guide", "selector": "#avatar", "why": "Choose your profile photo",
                         "expect": {"image": True, "aspect": "1:1", "min_width": 400}})
         self.assertEqual((got["op"], got["data"]["state"]), ("ack", "waiting"), got)
@@ -486,6 +504,7 @@ class GuideCommandTest(unittest.TestCase):
         self.assertEqual(self.cmd({"action": "guide_check"})["data"]["state"], "gone")
         self.assertEqual(self.cmd({"action": "guide_end"})["data"], {"done": True, "was_shown": False})
         self.assertEqual(self.made, [], "no browser started to check a guide that was never shown")
+        self.opened()
         self.cmd({"action": "guide", "selector": "#avatar", "why": "Choose your profile photo"})
         self.assertEqual(self.cmd({"action": "close"})["data"], {"done": True})
         self.assertEqual(self.cmd({"action": "guide_check"})["data"]["state"], "gone", "closing ended the guide")
@@ -499,6 +518,7 @@ class GuideCommandTest(unittest.TestCase):
         # given its guide's state (whether the field is filled, an image's size), nor ends it.
         self.boot("ask")
         mine, theirs = ["https://a.example"], ["https://b.example"]
+        self.opened(mine)
         self.assertEqual(self.cmd({"action": "guide", "selector": "#avatar", "why": "Choose your profile photo",
                                    "origins": mine})["data"]["state"], "waiting")
         b = self.made[0]
@@ -528,6 +548,7 @@ class GuideCommandTest(unittest.TestCase):
 
     def test_a_guide_that_waited_past_its_deadline_draws_nothing(self):
         self.boot("ask")
+        self.opened()
         self.cmd({"action": "guide", "selector": "#avatar", "why": "Choose your profile photo"})
         self.queue_behind(31.0)
         got = self.cmd({"action": "guide", "selector": "#cover", "why": "Now the cover"})
@@ -537,6 +558,7 @@ class GuideCommandTest(unittest.TestCase):
 
     def test_a_guide_draws_only_within_what_its_command_has_left(self):
         self.boot("ask")
+        self.opened()
         self.cmd({"action": "guide", "selector": "#avatar", "why": "Choose your profile photo"})
         self.queue_behind(20.0)
         got = self.cmd({"action": "guide", "selector": "#cover", "why": "Now the cover"})
@@ -546,6 +568,7 @@ class GuideCommandTest(unittest.TestCase):
     def test_a_guide_with_under_a_second_left_still_draws(self):
         # Under a second left is still time: the guide draws within it (bounded by it), never answered expired.
         self.boot("ask")
+        self.opened()
         self.queue_behind(29.25)
         got = self.cmd({"action": "guide", "selector": "#avatar", "why": "Choose your profile photo"})
         self.assertEqual((got["op"], got["data"]["state"]), ("ack", "waiting"), got)
@@ -553,6 +576,7 @@ class GuideCommandTest(unittest.TestCase):
 
     def test_an_idle_browser_guides_a_command_with_750_ms(self):
         self.boot("ask")
+        self.opened()
         self.queue_behind(0.0)
         got = self.cmd({"action": "guide", "selector": "#avatar", "why": "Choose your profile photo"}, deadline_ms=750)
         self.assertEqual((got["op"], got["data"]["state"]), ("ack", "waiting"), got)
@@ -560,6 +584,7 @@ class GuideCommandTest(unittest.TestCase):
 
     def test_a_guide_whose_deadline_came_exactly_while_it_waited_draws_nothing(self):
         self.boot("ask")
+        self.opened()
         self.cmd({"action": "guide", "selector": "#avatar", "why": "Choose your profile photo"})
         self.queue_behind(30.0)
         got = self.cmd({"action": "guide", "selector": "#cover", "why": "Now the cover"})
@@ -575,6 +600,42 @@ class GuideCommandTest(unittest.TestCase):
             got = self.cmd(value)
             self.assertEqual((got["op"], got["fault_code"]), ("nack", "bad_value"), value)
         self.assertEqual(self.made, [])
+
+    def guide_refused(self, **extra):
+        got = self.cmd({"action": "guide", "selector": "#avatar", "why": "Choose your profile photo", **extra})
+        self.assertEqual((got["op"], got["fault_code"]), ("nack", "not_ready"), got)
+        self.assertIn("open a URL first", got["message"])
+
+    def test_a_guide_with_no_browser_open_starts_none(self):
+        # Nothing is open: a guide would show the person a blank browser with nothing to fill in. It says so instead.
+        self.boot("ask")
+        self.guide_refused()
+        self.assertEqual(self.made, [], "no blank browser was started for the guide")
+        self.opened()
+        self.assertEqual(self.cmd({"action": "guide", "selector": "#avatar", "why": "Choose your profile photo"})["op"], "ack")
+        self.assertEqual(len(self.made), 1)
+
+    def test_a_guide_after_close_or_a_crash_starts_none(self):
+        self.boot("ask")
+        self.opened()
+        self.assertEqual(self.cmd({"action": "close"})["data"], {"done": True})
+        self.guide_refused()
+        self.assertEqual(len(self.made), 1, "after close, no new browser for a guide")
+        self.cmd({"action": "read"})
+        self.made[-1].open_ = False   # the browser ended on its own
+        self.guide_refused()
+        self.assertEqual(len(self.made), 2, "a dead browser is not restarted for a guide")
+        self.assertEqual(self.made[-1].calls, [("read",)], "nothing was drawn")
+
+    def test_a_guide_never_replaces_another_tasks_browser(self):
+        # Another task's browser (bound to other origins) is neither guided nor closed for a blank one of this task's.
+        self.boot("ask")
+        theirs = self.opened(["https://b.example"])
+        self.addCleanup(theirs.task_egress.stop)
+        self.guide_refused(origins=["https://a.example"])
+        self.assertEqual(len(self.made), 1, "no browser was started for it")
+        self.assertTrue(theirs.alive(), "the other task's browser was not closed")
+        self.assertEqual(theirs.calls, [], "nothing was drawn on it")
 
 
 def png(width, height):
@@ -1176,6 +1237,54 @@ class RealGuideTest(unittest.TestCase):
             self.assertEqual(b.guide_check()["state"], "ready", selector)
         self.assertEqual(b.guide("#save", "Save when the rest is done")["state"], "waiting",
                          "a button's own label is not something the person filled in")
+
+    def test_words_about_a_slot_go_once_the_person_changes_it(self):
+        # The person sees an answer only while the slot holds what it was said about: a new file, a cleared field or a
+        # box ticked off puts the agent's own words back (no colour) until the next check answers for it.
+        b = self.open()
+        why = "Choose your profile photo"
+        b.guide("#avatar", why, SQUARE)
+        self.put("#avatar", self.files["square"])
+        self.assertEqual(b.guide_check()["state"], "ready")
+        self.assertEqual(self.geometry()["cls"], "box ready")
+        self.put("#avatar", self.files["wide"])   # chosen again, not checked yet: never "fits" beside it
+        g = self.geometry()
+        self.assertEqual((g["cls"], g["text"]), ("box", why))
+        self.assertEqual(b.guide_check()["state"], "wrong_crop")
+        self.assertEqual(self.geometry()["cls"], "box wrong")
+        self.put("#cover", self.files["square"])   # another slot changed: what was said about this one may not hold
+        self.assertEqual(self.geometry()["text"], why)
+
+        b = self.open("/form")
+        b.guide("#user", "Type your name")
+        b._eval("document.getElementById('user').value = 'Ada'")
+        self.assertEqual(b.guide_check()["state"], "ready")
+        self.assertEqual(self.geometry()["cls"], "box ready")
+        b._eval("document.getElementById('user').value = ''")
+        self.assertEqual((self.geometry()["cls"], self.geometry()["text"]), ("box", "Type your name"))
+        b.guide("#terms", "Tick this box")
+        b._eval("document.getElementById('terms').click()")
+        self.assertEqual(b.guide_check()["state"], "ready")
+        b._eval("document.getElementById('terms').click()")
+        self.assertEqual((self.geometry()["cls"], self.geometry()["text"]), ("box", "Tick this box"))
+
+    def test_a_field_cleared_between_the_check_and_its_words_is_read_again(self):
+        b = self.open("/form")
+        b.guide("#user", "Type your name")
+        b._eval("document.getElementById('user').value = 'Ada'")
+        plain, cleared = b._guide_eval, []
+        self.addCleanup(lambda: b.__dict__.pop("_guide_eval", None))
+
+        def between(expression, where):
+            out = plain(expression, where)
+            if expression.startswith(GUIDE_CHECK_JS.split("%")[0]) and not cleared:
+                cleared.append(b._eval("document.getElementById('user').value = ''; true"))
+            return out
+        b._guide_eval = between
+        self.assertEqual(b.guide_check()["state"], "waiting", "the answer is about the field as it is now")
+        del b._guide_eval
+        self.assertEqual(cleared, [True])
+        self.assertEqual((self.geometry()["cls"], self.geometry()["text"]), ("box", "Type your name"))
 
     def test_a_sign_in_field_is_refused_however_it_is_named(self):
         b = self.open("/form")

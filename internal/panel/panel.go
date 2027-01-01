@@ -7,6 +7,7 @@
 package panel
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"embed"
@@ -23,6 +24,8 @@ import (
 	"time"
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/firstrun"
+	"github.com/OpenVibers/OpenVibe.Link/internal/mesh"
+	"github.com/OpenVibers/OpenVibe.Link/internal/pairwords"
 )
 
 //go:embed ui/index.html ui/panel.css ui/panel.js
@@ -43,6 +46,7 @@ type Machine struct {
 	OS       string `json:"os,omitempty"`
 	Online   bool   `json:"online"`
 	Paused   bool   `json:"paused"`
+	Voice    string `json:"voice,omitempty"`
 	NeedsYou int    `json:"needs_you,omitempty"`
 }
 
@@ -53,6 +57,9 @@ type Running struct {
 	Title     string    `json:"title"`
 	Detail    string    `json:"detail,omitempty"`
 	StartedAt time.Time `json:"started_at,omitempty"`
+	// Action names the row's button when it is not Stop: "take" (Take over) or "give" (Give back). It posts to the same
+	// running/<id>/stop route.
+	Action string `json:"action,omitempty"`
 }
 
 // Capability is one permission switch: what this computer allows, for whom.
@@ -127,6 +134,10 @@ type Earnings struct {
 type Activity struct {
 	At   time.Time `json:"at"`
 	Text string    `json:"text"`
+	// Watch and Stop link an accepted assignment receipt to its work: Watch is its Codes task's page, and Stop, only
+	// while the job runs here, is the id (receipt:<n>, that acceptance's own) POST running/:id/stop takes.
+	Watch string `json:"watch,omitempty"`
+	Stop  string `json:"stop,omitempty"`
 }
 
 // CodesAgent is one coding-agent CLI on this computer: ready, needs signing in (Hint is the command), or missing
@@ -201,12 +212,34 @@ type IncomingSend struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
+// Network is GET /panel/api/network, the window's read-only "Your private network": the owner's other machines and the
+// current access grants between each and this one, from the same read as `openvibe-link mesh preview`. It connects
+// nothing and changes nothing. GrantsIncomplete: Network's grant list reached its cap (mesh.GrantListCap), so an older
+// current grant may be missing from it, as `mesh preview` says too.
+type Network struct {
+	Machines         []NetworkMachine `json:"machines"`
+	GrantsIncomplete bool             `json:"grants_incomplete"`
+}
+
+// NetworkMachine is one of them. NotListed: Network did not list it among the owner's machines, but a current grant
+// connects it (only its id is known). Online is Network's last report. No grants: it is not connected to this one,
+// unless GrantsIncomplete says Network's list was cut off and a current grant may be missing.
+type NetworkMachine struct {
+	ID               string           `json:"id"`
+	Name             string           `json:"name,omitempty"`
+	Online           bool             `json:"online"`
+	NotListed        bool             `json:"not_listed,omitempty"`
+	Grants           []mesh.PeerGrant `json:"grants"`
+	GrantsIncomplete bool             `json:"grants_incomplete"`
+}
+
 // Options are what the daemon gives the panel: its state, and the actions the window can ask for.
 type Options struct {
 	// Token is the per-run secret the page sends as X-Link-Panel. Required.
 	Token string
 	// State answers GET /panel/api/state.
-	State func() State
+	State        func() State
+	PairingWords func(context.Context, string) (pairwords.Notice, error)
 	// Pause is the local kill switch, the same one the tray's Stop everything and Resume use.
 	Pause func(paused bool) error
 	// Stop stops one running thing by the id State used.
@@ -238,6 +271,16 @@ type Options struct {
 	SendClipboardHold    func() (string, error)
 	SendClipboardRenew   func(id string) bool
 	SendClipboardRelease func(id string) bool
+	// SendClipboardBefore reads the clipboard's change count inside that hold just before the window writes received
+	// text, and SendClipboardLanded says whether that write reached the clipboard; both fail with send.ErrHoldEnded
+	// once the hold ended. The window finishes a received clipboard item only on a yes. An error with an Unchecked
+	// method that says true (send.ErrClipboardUnchecked) means Link cannot look at this clipboard at all: the answer
+	// is then "checked": false, and the window saves the text as a file instead of asking for another try.
+	SendClipboardBefore func(id string) error
+	SendClipboardLanded func(id, text string) (bool, error)
+	// Network reads the owner's machines and grants for "Your private network" (two reads on Network, no write). An
+	// error is shown as such, never as "no machines".
+	Network func() (mesh.Directory, error)
 	// OnPageView, when set, is told after the panel page itself (GET /panel/) has been served. Static assets,
 	// HEAD requests and API calls do not count as a page view; a failure here never affects the response.
 	OnPageView func(method, path string, status int, bytes int64, duration time.Duration)
@@ -357,6 +400,42 @@ func (s *Server) api() http.Handler {
 				st = s.opt.State()
 			}
 			writeJSON(w, http.StatusOK, st)
+		case path == "pairing-words" && r.Method == http.MethodGet:
+			// Keep this bounded public read separate from the panel's frequent state polls.
+			// Use the current machine only. A browser cannot supply an ID or a destination.
+			if s.opt.State == nil || s.opt.PairingWords == nil {
+				writeJSON(w, http.StatusNotFound, errBody("setup unavailable"))
+				return
+			}
+			st := s.opt.State()
+			if !st.FirstRun || st.Machine == nil {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			words, err := s.opt.PairingWords(r.Context(), st.Machine.ID)
+			if err != nil {
+				writeJSON(w, http.StatusServiceUnavailable, errBody("pairing explanation unavailable"))
+				return
+			}
+			writeJSON(w, http.StatusOK, words)
+		case path == "network" && r.Method == http.MethodGet:
+			if s.opt.Network == nil {
+				writeJSON(w, http.StatusServiceUnavailable, errBody("this Link cannot list your private network"))
+				return
+			}
+			dir, err := s.opt.Network()
+			if err == nil && dir.Self == "" {
+				err = errors.New("this machine's own id is not known yet")
+			}
+			if err != nil {
+				writeJSON(w, http.StatusServiceUnavailable, errBody(err.Error()))
+				return
+			}
+			out := Network{Machines: []NetworkMachine{}, GrantsIncomplete: dir.Capped()}
+			for _, p := range mesh.Peers(dir, "", "", time.Now()) {
+				out.Machines = append(out.Machines, NetworkMachine{ID: p.ID, Name: p.Name, Online: p.Online, NotListed: p.NotListed, Grants: p.Grants, GrantsIncomplete: p.GrantsIncomplete})
+			}
+			writeJSON(w, http.StatusOK, out)
 		case path == "send/key" && r.Method == http.MethodGet:
 			if s.opt.SendKey == nil {
 				writeJSON(w, http.StatusServiceUnavailable, errBody("receiving is not available on this machine"))
@@ -596,6 +675,42 @@ func (s *Server) api() http.Handler {
 				return
 			}
 			writeJSON(w, http.StatusCreated, map[string]string{"hold": id})
+		case strings.HasPrefix(path, "send/clipboard-hold/") && strings.HasSuffix(path, "/before") && r.Method == http.MethodPost:
+			id := strings.TrimSuffix(strings.TrimPrefix(path, "send/clipboard-hold/"), "/before")
+			if id == "" || strings.Contains(id, "/") || s.opt.SendClipboardBefore == nil {
+				writeJSON(w, http.StatusNotFound, errBody("this clipboard transfer already ended"))
+				return
+			}
+			if err := s.opt.SendClipboardBefore(id); err != nil {
+				writeJSON(w, http.StatusNotFound, errBody(err.Error()))
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case strings.HasPrefix(path, "send/clipboard-hold/") && strings.HasSuffix(path, "/landed") && r.Method == http.MethodPost:
+			id := strings.TrimSuffix(strings.TrimPrefix(path, "send/clipboard-hold/"), "/landed")
+			var body struct {
+				Text *string `json:"text"`
+			}
+			if !decode(w, r, &body) || body.Text == nil {
+				writeJSON(w, http.StatusBadRequest, errBody("text is the clipboard text the window wrote"))
+				return
+			}
+			if id == "" || strings.Contains(id, "/") || s.opt.SendClipboardLanded == nil {
+				writeJSON(w, http.StatusNotFound, errBody("this clipboard transfer already ended"))
+				return
+			}
+			landed, err := s.opt.SendClipboardLanded(id, *body.Text)
+			var unchecked interface{ Unchecked() bool }
+			if errors.As(err, &unchecked) && unchecked.Unchecked() {
+				writeJSON(w, http.StatusOK, map[string]bool{"landed": false, "checked": false})
+				return
+			}
+			if err != nil {
+				// An ended hold or a write never announced is never a yes: the item stays waiting.
+				writeJSON(w, http.StatusConflict, errBody(err.Error()))
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]bool{"landed": landed})
 		case strings.HasPrefix(path, "send/clipboard-hold/") && r.Method == http.MethodPost:
 			id := strings.TrimPrefix(path, "send/clipboard-hold/")
 			if id == "" || strings.Contains(id, "/") || s.opt.SendClipboardRenew == nil || !s.opt.SendClipboardRenew(id) {

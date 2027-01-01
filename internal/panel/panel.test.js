@@ -1,6 +1,7 @@
 // The window's roles, run in the real ui/panel.js against a small stand-in DOM: each of the five states is said in
 // words, an older state answer that arrives after a newer one is not drawn, and when Link stops answering the last
-// roles stay shown as unknown (nothing still claims to be on). Run: node --test internal/panel/panel.test.js
+// roles stay shown as unknown (nothing still claims to be on); and the private network never calls a machine not
+// connected when Network's grant list was cut off. Run: node --test internal/panel/panel.test.js
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -26,12 +27,12 @@ class El {
 }
 
 // The window, with fetch answered by the test: every state load waits until the test settles it.
-function windowUnderTest() {
+function windowUnderTest(network) {
     const found = new Map();
     const root = new El('main');
     root.querySelector = (sel) => { if (!found.has(sel)) found.set(sel, new El('x')); return found.get(sel); };
     const docListeners = {};
-    const loads = [];
+    const loads = [], notices = [];
     const sandbox = {
         document: {
             querySelector: (sel) => (sel === '.lk' ? root : null),
@@ -46,6 +47,8 @@ function windowUnderTest() {
         setInterval: () => 0,
         setTimeout: () => 0,
         fetch: (url) => {
+            if (url === '/panel/api/pairing-words') return new Promise(resolve => notices.push(body => resolve({ ok: true, json: async () => body })));
+            if (url === '/panel/api/network' && network) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(network) });
             if (url !== '/panel/api/state') return new Promise(() => {});
             return new Promise((resolve, reject) => loads.push({
                 answer: (state) => resolve({ ok: true, status: 200, json: () => Promise.resolve(state) }),
@@ -57,9 +60,13 @@ function windowUnderTest() {
     vm.runInNewContext(source, sandbox, { filename: 'panel.js' });
     const roles = () => found.get('[data-lk-roles]').children.map((li) => ({ state: li.getAttribute('data-state'), on: li.className === 'is-on', text: li.textContent }));
     return {
-        loads,
+        loads, notices,
+        words: () => root.querySelector('[data-lk-pair-words]'),
         roles,
+        voice: () => root.querySelector("[data-lk-voice]").textContent,
         rolesHidden: () => found.get('[data-lk-sec="roles"]').hidden,
+        network: () => found.get('[data-lk-net]').children.map((li) => li.children.map((c) => (c.tagName === 'ul' ? c.children.map((g) => g.textContent) : c.textContent))),
+        networkSay: () => { const p = found.get('[data-lk-net-say]'); return p.hidden ? '' : p.textContent; },
         refresh: () => docListeners.visibilitychange.forEach((f) => f()),
     };
 }
@@ -129,4 +136,71 @@ test('when Link stops answering, the last roles stay shown as unknown, not on', 
     w.loads[2].answer({ roles: [role('codes.worker', 'on', 'On here')] });
     await settle();
     assert.deepEqual(w.roles().map((r) => [r.state, r.on]), [['on', true]]);
+});
+
+test('a machine with no listed grant is not connected, unless Network\'s grant list was cut off', async () => {
+    const nas = { id: 'lnk_nas', name: 'NAS', online: true, grants: [] };
+    const pi = { id: 'lnk_pi', name: 'Pi', online: false, grants: [{ id: 'grt_1', direction: 'in', scopes: ['send'], expires_at: null }] };
+    const whole = windowUnderTest({ machines: [nas, pi], grants_incomplete: false });
+    await settle();
+    assert.deepEqual(whole.network(), [
+        ['NAS', 'Online when Network last saw it', ['Not connected to this computer']],
+        ['Pi', 'Offline when Network last saw it', ['It may use this computer: send files · until you take it back']],
+    ]);
+    assert.equal(whole.networkSay(), '');
+
+    const cut = windowUnderTest({ machines: [{ ...nas, grants_incomplete: true }, { ...pi, grants_incomplete: true }], grants_incomplete: true });
+    await settle();
+    assert.deepEqual(cut.network(), [
+        ['NAS', 'Online when Network last saw it', ['No current grant among those Network listed; an older one may still connect it']],
+        ['Pi', 'Offline when Network last saw it', ['It may use this computer: send files · until you take it back', 'More grants may exist: Network\'s list was cut off']],
+    ]);
+    assert.match(cut.networkSay(), /newest 100 grants/);
+
+    const none = windowUnderTest({ machines: [], grants_incomplete: true });
+    await settle();
+    assert.deepEqual(none.network(), []);
+    assert.doesNotMatch(none.networkSay(), /no grant connects/);
+    assert.match(none.networkSay(), /may be missing/);
+});
+
+test('voice status shows the local call word, replaces it on stop, and forgets it on disconnect', async () => {
+    const w = windowUnderTest();
+    w.loads[0].answer({ machine: { voice: 'set to listen for “hey desk”' } });
+    await settle();
+    assert.equal(w.voice(), 'Voice: set to listen for “hey desk”');
+    w.refresh();
+    w.refresh();
+    w.loads[2].answer({ machine: { voice: 'paused by stop' } });
+    await settle();
+    w.loads[1].answer({ machine: { voice: 'set to listen for “old word”' } });
+    await settle();
+    assert.equal(w.voice(), 'Voice: paused by stop');
+    w.refresh();
+    w.loads[3].fail();
+    await settle();
+    assert.equal(w.voice(), 'Voice: unavailable');
+    w.refresh();
+    w.loads[4].answer({ machine: {} }); // Older daemon supplies no voice state.
+    await settle();
+    assert.equal(w.voice(), 'Voice: unavailable');
+});
+
+test('first run shows the current public pairing line and links, not a late answer', async () => {
+    const w = windowUnderTest();
+    const state = id => ({ first_run: true, machine: { id } });
+    w.loads[0].answer(state('one')); await settle();
+    assert.equal(w.notices.length, 1);
+    w.refresh(); w.loads[1].answer(state('two')); await settle();
+    const href = 'https://openvibe.link/#browsing';
+    w.notices[1]({ text: 'Use <this> connection.', links: [{ text: 'connection', href }] });
+    await settle();
+    w.notices[0]({ text: 'Old machine' }); await settle();
+    assert.equal(w.words().children[0].textContent, 'Use <this> connection.');
+    assert.equal(w.words().children[1].children[0].href, href);
+    assert.equal(w.words().children[1].children[0].textContent, 'connection');
+    w.refresh(); w.loads[2].answer(state('two')); await settle();
+    assert.equal(w.notices.length, 2, 'ordinary panel polling does not refetch the notice');
+    w.refresh(); w.loads[3].answer({ first_run: false }); await settle();
+    assert.equal(w.words().textContent, '');
 });

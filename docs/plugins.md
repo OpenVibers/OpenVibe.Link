@@ -59,6 +59,7 @@ describes itself and waits for EOF without opening any hardware.
 | `resume`    | `cause` (`cleared`, 0.17)                                     | accept motion again; never re-arm anything of its own  |
 | `approval`  | `id`, `approved` bool                                         | the owner's answer to an `approval` event it raised    |
 | `tray`      | `attached` bool, `ttl_s`                                      | (computer plugin only) the tray shows its approvals for `ttl_s` s unless told again: its own desktop prompts may stay quiet |
+| `takeover`  | `taken` bool                                                  | (computer plugin only, from Link's window) the person took over the agent's browser, or gave it back: refuse browser steps while taken, and any sent before it ([computer.md](computer.md#taking-over-the-agents-browser-plan-item-22)) |
 | `voice`     | `on` bool, `call_word`                                        | (plugins that describe a `voice` capability) the owner's Vibe by voice setting from Bot's config: listen for `call_word` only while `on` ([voice.md](voice.md)) |
 | `voice_answer` | `id`, `state` (working, answered, refused), `text`, `url`  | (voice plugins) Vibe's answer to a `voice_ask` event the plugin raised: speak and show it |
 
@@ -458,6 +459,7 @@ Reviewed by the same authors against v0.18.0 for Windows 10 (2026-10-27, `399ef8
 | op          | fields                                                                                      |
 |-------------|---------------------------------------------------------------------------------------------|
 | `describe`  | `driver`, `version`, `protocol` (1), `capabilities` {…}, `motion_kinds` [kinds], `timing`? (`strict`, 0.30: the core refuses motion it cannot stamp with `expires_at_mono_ns`) |
+| `describe` again | the same fields, sent later (the SDK's `describe_again()`) when what the plugin offers has changed, such as an ai model that became ready after hello: the core replaces only `capabilities` (driver, version, `timing` and `motion_kinds` stay those of the first describe) and, when they changed, sends a status at once |
 | `ready`     | — setup finished, every actuator stopped                                                    |
 | `fault`     | `fault_code`, `message` — the plugin runs but cannot drive (commands get this code as nack); `ready` again when it can (the robot came back) ends the fault |
 | `ack`       | `id`                                                                                        |

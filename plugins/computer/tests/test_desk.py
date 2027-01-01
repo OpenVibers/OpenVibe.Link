@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "sdk"))
 
 from openvibe_computer import Computer  # noqa: E402
-from openvibe_computer.browser import BrowserError  # noqa: E402
+from openvibe_computer.browser import Browser, BrowserError  # noqa: E402
 from openvibe_computer.desk import BrowserDesk, Desks, PrivateDesk, default_max_desks  # noqa: E402
 from openvibe_plugin import Fault, Runtime  # noqa: E402
 from test_computer import Out, reply  # noqa: E402
@@ -182,6 +182,248 @@ class DeskModuleTest(unittest.TestCase):
             failing.start()
         self.assertFalse(os.path.exists(self.started[0].kw["env"]["XDG_RUNTIME_DIR"]))
         self.assertTrue(all(p.code is not None for p in self.started))
+
+    A11Y_TOOLS = ("Xvfb", "dbus-daemon", "dbus-send", "metacity", "at-spi2-registryd")
+
+    def registry(self, answer="   boolean true\n", code=0):
+        """dbus-send's answer to NameHasOwner(org.a11y.atspi.Registry), recorded; an exception is raised as is."""
+        self.asked = []
+
+        def run(argv, **kw):
+            self.asked.append((argv, kw))
+            if isinstance(answer, BaseException):
+                raise answer
+            return subprocess.CompletedProcess(argv, code, answer, "")
+        return run
+
+    def test_accessibility_runs_on_the_desks_own_bus_only_when_asked(self):
+        desk = self.make(have=self.A11Y_TOOLS, run=self.registry())
+        self.assertFalse(desk.start()["accessibility"], "off by default")
+        self.assertEqual([os.path.basename(p.argv[0]) for p in self.started], ["Xvfb", "dbus-daemon", "metacity"])
+        env = desk.env()
+        self.assertEqual(env["NO_AT_BRIDGE"], "1")
+        self.assertNotIn("AT_SPI_BUS_ADDRESS", env)
+        desk.stop()
+
+        wanted = [True]
+        desk = self.make(have=self.A11Y_TOOLS, run=self.registry(), accessibility=lambda: wanted[0])
+        # A temp folder whose name D-Bus must escape (a space and a comma, as a Windows runner's C:\ path has its own).
+        odd = tempfile.mkdtemp(prefix="ov fixture,tmp-")
+        self.addCleanup(shutil.rmtree, odd, True)
+        with mock.patch("openvibe_computer.desk.short_tmp_root", return_value=odd):
+            st = desk.start()
+        self.assertTrue(st["accessibility"], st)
+        self.assertEqual([os.path.basename(p.argv[0]) for p in self.started],
+                         ["Xvfb", "dbus-daemon", "dbus-daemon", "at-spi2-registryd", "metacity"])
+        env = desk.env()
+        runtime = env["XDG_RUNTIME_DIR"]
+        self.assertEqual(os.path.dirname(runtime), odd)
+        own = env["AT_SPI_BUS_ADDRESS"]
+        endpoint, guid = own.split(",")
+        # The desk's own socket, written as a D-Bus address: a byte that would end or split the value is escaped.
+        self.assertEqual(unquote(endpoint), "unix:path=" + os.path.join(runtime, "a11y"),
+                         "the desk's apps publish to the desk's own bus")
+        self.assertNotRegex(endpoint[len("unix:path="):], r"[\s,;=:\\]|%(?![0-9A-F]{2})", "escaped as D-Bus needs")
+        self.assertEqual(guid, "guid=" + "a" * 32)
+        self.assertNotIn("NO_AT_BRIDGE", env)
+        self.assertNotIn("ATSPI_BUS_ADDRESS", env, "never the owner's")
+        registryd = self.started[3]
+        self.assertEqual(registryd.argv, ["/usr/bin/at-spi2-registryd"])
+        self.assertTrue(registryd.kw["start_new_session"], "its own process group, ended by handle")
+        self.assertEqual(registryd.kw["env"]["AT_SPI_BUS_ADDRESS"], own)
+        self.assertEqual(registryd.kw["env"]["DISPLAY"], env["DISPLAY"])
+        argv, _ = self.asked[0]
+        self.assertEqual(argv[1], "--bus=" + own, "readiness is asked of the desk's own bus")
+        self.assertEqual(argv[-1], "string:org.a11y.atspi.Registry")
+        self.assertEqual(desk.start()["accessibility"], True)
+        self.assertEqual(len(self.started), 5, "a second start keeps the running desk's registry, not a second one")
+        desk.stop()
+        self.assertTrue(all(p.code is not None for p in self.started), "the registry and its bus end with the desk")
+        self.assertFalse(os.path.exists(runtime))
+
+        wanted[0] = False   # the switch is read at each start
+        self.assertFalse(desk.start()["accessibility"])
+        self.assertEqual(desk.env()["NO_AT_BRIDGE"], "1")
+
+    def test_a_registry_that_does_not_answer_is_no_accessibility(self):
+        for run in (self.registry("   boolean false\n"), self.registry("", code=1),
+                    self.registry(OSError("no dbus-send")), self.registry(subprocess.TimeoutExpired("dbus-send", 2))):
+            ticks = iter(range(10 ** 6))   # each look at the clock is a second later: the wait runs out, not hangs
+            desk = self.make(have=self.A11Y_TOOLS, run=run, accessibility=True, clock=lambda: next(ticks))
+            st = desk.start()
+            self.assertTrue(st["running"])
+            self.assertFalse(st["accessibility"], "an error or a no is never read as a running registry")
+            self.assertEqual([name for name, _ in desk.procs], ["Xvfb", "dbus-daemon", "metacity"])
+            self.assertTrue(all(p.code is not None for p in self.started[2:4]), "its bus and registry were ended")
+            env = desk.env()
+            self.assertEqual(env["NO_AT_BRIDGE"], "1")
+            self.assertNotIn("AT_SPI_BUS_ADDRESS", env)
+            desk.stop()
+        def popen(argv, **kw):
+            if argv[0].endswith("at-spi2-registryd"):
+                raise OSError("fixture registry cannot start")
+            return real(argv, **kw)
+        desk = self.make(have=self.A11Y_TOOLS, run=self.registry(), accessibility=True)
+        real, desk.popen = desk.popen, popen
+        st = desk.start()
+        self.assertEqual((st["running"], st["accessibility"]), (True, False))
+        self.assertIsNotNone(self.started[2].code, "the accessibility bus it started for the registry was ended")
+        desk.stop()
+        for missing in ("at-spi2-registryd", "dbus-send"):
+            desk = self.make(have=tuple(t for t in self.A11Y_TOOLS if t != missing), run=self.registry(), accessibility=True)
+            self.assertFalse(desk.start()["accessibility"], missing)
+            self.assertEqual(len(self.started), 3, missing)
+            desk.stop()
+
+    def during_registry_wait(self, desk, then, start):
+        """Start a desk whose registry never answers and, while the start asks it the first time, run then() on
+        another thread (the plugin's main thread, which dispatches stop and heartbeat and sends telemetry). The fake
+        clock moves only when the desk sleeps. Answers (whether then() answered while the start still waited, what it
+        answered, how often the registry was asked, the fake seconds the start waited, the start's answer or Fault)."""
+        now = [0.0]
+        desk.clock = lambda: now[0]
+        desk.sleep = lambda s: now.__setitem__(0, now[0] + s)
+        asked, got, done, in_time = [], [], [], []
+        main = threading.Thread(target=lambda: done.append(then()), daemon=True)
+
+        def run(argv, **kw):
+            asked.append(now[0])
+            if len(asked) == 1:
+                main.start()
+                main.join(5)   # never longer: a main thread stuck behind the start fails the test, not hangs it
+                in_time.append(not main.is_alive())
+            return subprocess.CompletedProcess(argv, 0, "   boolean false\n", "")
+        desk.run = run
+
+        def go():
+            try:
+                got.append(start())
+            except Fault as error:
+                got.append(error)
+        starter = threading.Thread(target=go)
+        starter.start()
+        starter.join(30)
+        main.join(30)
+        self.assertFalse(starter.is_alive() or main.is_alive())
+        return in_time == [True], done[0], len(asked), now[0], got[0]
+
+    def test_the_main_thread_never_waits_for_a_registry(self):
+        # DESK-02 review: the start held the desk's lock and the desks' own through the registry wait (up to 8 s), and
+        # telemetry (running_names), a status, a list and the kill switch wait for those on the main thread, which
+        # also dispatches stop and heartbeat: desk programs kept running after the owner pressed stop.
+        for through_desks in (False, True):
+            desk = self.make(have=self.A11Y_TOOLS, accessibility=True)
+            desks = Desks(lambda: desk, private=desk)
+            if through_desks:   # the plugin's own path: what poll and the kill switch call, while Desks.start runs
+                def then():
+                    seen = (desks.running_names(), desks.used(), desks.status("private"), desks.list()["desks"])
+                    with self.assertRaises(Fault) as e:
+                        desks.env("private")
+                    return seen, e.exception.code, desks.stop_all()
+                start = lambda: desks.start("private")  # noqa: E731
+            else:
+                then, start = desk.stop, desk.start
+            in_time, seen, asked, waited, st = self.during_registry_wait(desk, then, start)
+            self.assertTrue(in_time, "the main thread answered while the start waited for its registry (%s)" % through_desks)
+            if through_desks:
+                (names, used, status, listed), env_code, stopped = seen
+                self.assertEqual((names, listed), ([], []), "a desk still starting is no running desk to telemetry")
+                self.assertEqual(used, 2, "but it counts against max_desks")
+                self.assertEqual(status, {"running": False, "starting": True, "desk": "private", "kind": "desktop"})
+                self.assertEqual(env_code, "not_ready", "nothing is started on a desk without its window manager")
+                self.assertEqual(stopped, ["private"], "the kill switch stopped it")
+            else:
+                self.assertTrue(seen["stopped"])
+            self.assertIsInstance(st, Fault, "a desk stopped as it started is no started desk")
+            self.assertEqual(st.code, "not_ready")
+            self.assertIn("stopped", st.message)
+            self.assertEqual(asked, 1, "no question to the registry after the stop")
+            self.assertLess(waited, 1.0)
+            self.assertFalse(desk.running())
+            self.assertEqual(desk.procs, [])
+            self.assertTrue(all(p.code is not None for p in self.started), "Xvfb, both buses and the registry ended")
+            self.assertEqual([os.path.basename(p.argv[0]) for p in self.started],
+                             ["Xvfb", "dbus-daemon", "dbus-daemon", "at-spi2-registryd"], "no window manager after it")
+            self.assertTrue(desk.start()["running"], "the desk starts again after it")
+            desk.stop()
+
+    def test_the_plugins_stop_and_telemetry_run_while_a_registry_does_not_answer(self):
+        # The same through the plugin and its runtime: a desk start command at trusted (its own thread), and on the
+        # main thread the telemetry poll and the owner's stop while its registry does not answer.
+        desk = self.make(have=self.A11Y_TOOLS, accessibility=True)
+
+        def popen(argv, **kw):
+            p = FakeProc(argv, kw)
+            p.returncode = 0
+            p.communicate = lambda timeout=None: (b"", b"")
+            return p
+        plugin = Computer(env={"DISPLAY": ":0"}, platform="linux", desk=desk, desk_factory=lambda: desk, popen=popen,
+                          which=lambda n: "/usr/bin/" + n, screen_size=lambda tool: (2000, 1000))
+        out = Out()
+        rt = Runtime(plugin, infile=io.StringIO(""), outfile=out)
+        rt.dispatch({"op": "hello", "config": {"level": "trusted", "roots": [tempfile.gettempdir()], "notify": False}})
+
+        def then():
+            sensors = plugin.poll()["sensors"]
+            rt.dispatch({"op": "stop", "cause": "local_stop"})
+            return sensors
+
+        def start():
+            rt.dispatch({"op": "command", "id": "s1", "kind": "desk", "value": {"action": "start"}, "deadline_ms": 30000})
+            return reply(out, "s1")
+        in_time, sensors, asked, waited, answer = self.during_registry_wait(desk, then, start)
+        self.assertTrue(in_time, "telemetry and the stop ran while the start waited for its registry")
+        self.assertEqual(sensors["computer_desks"], 0)
+        self.assertEqual(answer["op"], "nack", answer)
+        self.assertEqual(asked, 1)
+        self.assertLess(waited, 1.0)
+        self.assertFalse(desk.running())
+        self.assertTrue(all(p.code is not None for p in self.started), "Xvfb, both buses and the registry ended")
+
+    def test_a_kill_switch_while_a_desk_starts_leaves_no_desk(self):
+        # The kill switch may look at the desks before a start that began earlier has a running desk: that start then
+        # ends what it started and says so, rather than hand out a desk after the stop.
+        desk = self.make()
+        desks = Desks(lambda: desk, private=desk)
+        real, stops = desk.start, []
+
+        def start(*a):
+            # The kill switch, on the main thread, while the desk comes up (joined at most 5 s: one stuck behind the
+            # start fails the test, never hangs it).
+            t = threading.Thread(target=lambda: stops.append(desks.stop_all()), daemon=True)
+            t.start()
+            t.join(5)
+            stops.append(not t.is_alive())
+            return real(*a)
+        desk.start = start
+        with self.assertRaises(Fault) as e:
+            desks.start("private")
+        self.assertEqual(stops, [[], True], "the kill switch answered while the desk came up")
+        self.assertIn("stopped on the machine", e.exception.message)
+        self.assertFalse(desk.running())
+        self.assertEqual(desks.status("private")["running"], False)
+
+    def test_an_accessibility_bus_that_cannot_spawn_keeps_the_desk(self):
+        # DESK-02 review: the second dbus-daemon's OSError escaped before the handler, and the start then tore down
+        # Xvfb and the desk's working session bus: the owner lost the whole desk for an optional bridge.
+        desk = self.make(have=self.A11Y_TOOLS, run=self.registry(), accessibility=True)
+        real = desk.popen
+
+        def popen(argv, **kw):
+            # The desk's own a11y socket as the desk names it (os.path.join: backslashes on Windows), never "/a11y".
+            a11y = "--address=unix:path=" + os.path.join(desk.runtime.name, "a11y")
+            if any(unquote(a) == a11y for a in argv):
+                raise OSError("fixture: no second dbus-daemon")
+            return real(argv, **kw)
+        desk.popen = popen
+        st = desk.start()
+        self.assertEqual((st["running"], st["accessibility"]), (True, False), st)
+        self.assertEqual([name for name, _ in desk.procs], ["Xvfb", "dbus-daemon", "metacity"])
+        self.assertTrue(all(p.code is None for p in self.started), "Xvfb, its bus and its window manager still run")
+        env = desk.env()
+        self.assertEqual(env["NO_AT_BRIDGE"], "1")
+        self.assertNotIn("AT_SPI_BUS_ADDRESS", env)
+        self.assertEqual(self.asked, [], "no registry was asked for on a bus that never started")
 
     @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("dbus-daemon") and shutil.which("dbus-send"),
                          "needs the Linux D-Bus test tools (not a host display)")
@@ -392,6 +634,34 @@ class ProfileBrowser:
         self.on, self.graceful = False, graceful
 
 
+class SignInWindowBrowser(FakePageBrowser):
+    """The agent's browser shown in a window (a whole desk's, or the person's screen with browser_headless off), for the
+    sign-in check of keys typed with xdotool or cliclick (plan 315). Its check is the real Browser's, over a pipe that
+    lists two pages, the one the agent drives and a tab opened from the keyboard, and answers each page's focus."""
+    signin_anywhere, _signin_guard = Browser.signin_anywhere, Browser._signin_guard
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.follow_mu = threading.Lock()
+        self.target, self.session, self.behind = "T-ours", "S-ours", []
+        self.focus = {"S-ours": "ok", "S-other": "signin"}
+        self.asked, self.detached = [], []
+
+    def call(self, method, params=None, session=True, timeout_s=None, target_session=None):
+        if method == "Target.getTargets":
+            return {"targetInfos": [{"targetId": "T-ours", "type": "page"}, {"targetId": "T-other", "type": "page"},
+                                    {"targetId": "T-worker", "type": "service_worker"}]}
+        if method == "Target.attachToTarget":
+            return {"sessionId": "S-other"}
+        if method == "Target.detachFromTarget":
+            self.detached.append(params["sessionId"])
+            return {}
+        if method == "Runtime.evaluate":
+            self.asked.append(target_session)
+            return {"result": {"type": "string", "value": self.focus[target_session]}}
+        return {"frameTree": {"frame": {"id": "top"}}, "executionContextId": 5}
+
+
 class DeskPluginTest(unittest.TestCase):
     def boot(self, level, **config):
         self.out = Out()
@@ -430,7 +700,115 @@ class DeskPluginTest(unittest.TestCase):
     def test_describe_offers_the_desk(self):
         caps = self.boot("trusted")[0]["capabilities"]
         self.assertEqual(caps["desk"], {"level": "trusted", "window_manager": "metacity", "input": True, "screen": True,
-                                        "named": True, "max_desks": default_max_desks(), "kinds": ["desktop", "browser"], "profiles": True})
+                                        "named": True, "max_desks": default_max_desks(), "kinds": ["desktop", "browser"],
+                                        "agent_seat": False,
+                                        "method": {"rung": 1, "id": "own_space", "name": "Own space, own input",
+                                                   "pointer": False, "focus": False, "clipboard": False,
+                                                   "visible": False, "needs_screen": False},
+                                        "methods": {"desktop": {"rung": 1, "id": "own_space", "name": "Own space, own input",
+                                                                "pointer": False, "focus": False, "clipboard": False,
+                                                                "visible": False, "needs_screen": False},
+                                                    "browser": {"rung": 3, "id": "exact_browser", "name": "Exact browser route",
+                                                                "pointer": False, "focus": False, "clipboard": False,
+                                                                "visible": False, "needs_screen": False}},
+                                        "profiles": True})
+
+    def test_browser_receipt_keeps_both_isolated_desk_displays_off_the_host(self):
+        class ReceiptBrowser(FakePageBrowser):
+            def press(self, key):
+                self.calls.append(("press", key))
+                return {"done": True, "receipt": {"outcome": "input_sent"}}
+
+        self.boot("trusted", browser_headless=False)
+        self.plugin.browser_factory = ReceiptBrowser
+        expected = {"rung": 3, "id": "exact_browser", "name": "Exact browser route",
+                    "pointer": False, "focus": False, "clipboard": False,
+                    "visible": False, "needs_screen": False}
+        for kind, headless in (("desktop", False), ("browser", True)):
+            desk = "desk-method-" + kind
+            with self.subTest(kind=kind):
+                start = reply(self.out, self.cmd("desk", {"action": "start", "kind": kind, "desk": desk}))
+                self.assertEqual(start["op"], "ack", start)
+                got = reply(self.out, self.cmd("browser", {"action": "press", "key": "Enter", "desk": desk}))
+                self.assertEqual(got["op"], "ack", got)
+                self.assertEqual(got["data"], {"done": True, "method": expected,
+                                               "receipt": {"outcome": "input_sent", "method": expected}})
+                self.assertIs(self.plugin.desk_browsers[desk].headless, headless)
+        self.assertEqual(self.calls, [], "no native display commands ran")
+
+    def test_describe_methods_follow_input_support(self):
+        # Each advertised rung is the one that kind's receipts carry. Native input disabled: both private kinds still
+        # act through the browser command (rung 3) and say so; native input stays refused and unadvertised.
+        # No xdotool for the desktop: the same browser command, rung 3, not an unusable rung 1.
+        class ReceiptBrowser(FakePageBrowser):
+            def press(self, key):
+                self.calls.append(("press", key))
+                return {"done": True, "receipt": {"outcome": "input_sent"}}
+
+        page = {"rung": 3, "id": "exact_browser", "name": "Exact browser route", "pointer": False, "focus": False,
+                "clipboard": False, "visible": False, "needs_screen": False}
+
+        def receipts_match(caps, tag):
+            for kind in ("desktop", "browser"):
+                desk = "desk-%s-%s" % (tag, kind)
+                start = reply(self.out, self.cmd("desk", {"action": "start", "kind": kind, "desk": desk}))
+                self.assertEqual(start["op"], "ack", start)
+                got = reply(self.out, self.cmd("browser", {"action": "press", "key": "Enter", "desk": desk}))
+                self.assertEqual(got["op"], "ack", got)
+                self.assertEqual(got["data"]["receipt"]["method"], caps["methods"][kind], (tag, kind))
+                self.assertEqual(got["data"]["method"], caps["methods"][kind], (tag, kind))
+
+        caps = self.boot("trusted", allow_input=False)[0]["capabilities"]
+        self.assertNotIn("input", caps, "native input is off")
+        self.assertEqual(caps["desk"]["methods"], {"desktop": page, "browser": page},
+                         "the browser command still acts on both kinds")
+        self.assertEqual(caps["desk"]["method"], page)
+        self.plugin.browser_factory = ReceiptBrowser
+        receipts_match(caps["desk"], "noinput")
+        r = reply(self.out, self.cmd("input", {"action": "click", "x": 1, "y": 1, "desk": "desk-noinput-desktop"}))
+        self.assertEqual((r["op"], r["fault_code"]), ("nack", "unsupported"), "native input stays off")
+
+        self.boot("trusted")
+        real_which = self.plugin.which
+        self.plugin.which = lambda n: None if n == "xdotool" else real_which(n)
+        caps = self.plugin.describe({"level": "trusted"})["desk"]
+        self.assertEqual(caps["methods"], {"desktop": page, "browser": page}, "no xdotool: no rung 1 for the desktop")
+        self.assertEqual(caps["method"], page)
+        self.plugin.browser_factory = ReceiptBrowser
+        receipts_match(caps, "noxdotool")
+
+        # The browser off and native input on: the desktop's native rung 1 only.
+        caps = self.boot("trusted", allow_browser=False)[0]["capabilities"]["desk"]
+        self.assertEqual(caps["kinds"], ["desktop"])
+        self.assertEqual(list(caps["methods"]), ["desktop"])
+        self.assertEqual(caps["methods"]["desktop"]["rung"], 1)
+        # Neither: nothing to act through, nothing advertised.
+        caps = self.boot("trusted", allow_browser=False, allow_input=False)[0]["capabilities"]["desk"]
+        self.assertEqual(caps["methods"], {})
+        self.assertNotIn("method", caps)
+
+    def test_desk_accessibility_is_off_by_default_and_never_for_a_lent_desk(self):
+        caps = self.boot("trusted")[0]["capabilities"]
+        self.assertNotIn("accessibility", caps["desk"])
+        self.assertFalse(self.plugin.desk_accessibility)
+        caps = self.boot("trusted", desk_accessibility=True)[0]["capabilities"]
+        self.assertEqual(caps["desk"]["accessibility"], "unavailable", "asked for, but this machine has no registry")
+        self.desk.registryd = lambda: "/usr/libexec/at-spi2-registryd"
+        config = {"level": "trusted", "roots": [tempfile.gettempdir()], "notify": False, "desk_accessibility": True}
+        self.assertEqual(self.plugin.describe(config)["desk"]["accessibility"], "at-spi")
+        for bad in ("yes", 1):
+            with self.assertRaises(Fault) as e:
+                self.plugin._configure(dict(config, desk_accessibility=bad))
+            self.assertEqual(e.exception.code, "bad_value")
+        with self.assertRaises(Fault) as e:
+            self.plugin._configure(dict(config, desk_isolation="sandbox"))
+        self.assertIn("lent", e.exception.message)
+        # The plugin's own desks read the switch when they start, not when they were made.
+        plugin = Computer(env={"DISPLAY": ":0"}, platform="linux", which=lambda n: None)
+        self.assertFalse(plugin.desk.accessibility())
+        plugin._configure(config)
+        self.assertTrue(plugin.desk.accessibility())
+        self.assertTrue(plugin.desk_factory().accessibility())
 
     def test_observe_reports_but_does_not_start(self):
         self.boot("observe")
@@ -458,6 +836,61 @@ class DeskPluginTest(unittest.TestCase):
         self.assertEqual(r["fault_code"], "bad_value")
         r = reply(self.out, self.cmd("desk", {"action": "stop"}))
         self.assertEqual(r["data"], {"running": False, "stopped": True, "desk": "private"})
+
+    def test_unknown_fields_are_refused_for_screen_stream_desk_and_desk_stream(self):
+        # Plan item 13: a field these kinds do not read is refused with bad_value, before the owner is asked or anything
+        # starts, never ignored (a "widht" started a 1280 px desk; a "secconds" streamed for the default ten minutes).
+        self.boot("ask")
+        self.plugin._screen_tool = lambda: ("scrot", lambda out: ["true"])
+        refused = [
+            ("desk", {"action": "start", "desk": "desk-a", "widht": 1000}, "widht"),
+            ("desk", {"action": "stop", "desk": "desk-a", "force": True}, "force"),
+            ("desk", {"action": "status", "programs": ["xterm"]}, "programs"),
+            ("screen_stream", {"action": "start", "secconds": 60}, "secconds"),
+            ("screen_stream", {"action": "stop", "stream": "s1"}, "stream"),
+            ("screen_stream", {"action": "take", "desk": "desk-a", "force": True}, "force"),
+            ("desk.stream", {"action": "start", "desk": "desk-a", "sid": "cast-a", "allow_site": ["https://a.example"]}, "allow_site"),
+            ("desk.stream", {"action": "curtain", "up": True, "sid": "cast-a", "password": "s3cret"}, "password"),
+        ]
+        for kind, value, field in refused:
+            r = reply(self.out, self.cmd(kind, value))
+            self.assertEqual((r["op"], r["fault_code"]), ("nack", "bad_value"), (kind, value))
+            self.assertIn("%s does not take %s:" % (kind, field), r["message"], (kind, value))
+        r = reply(self.out, self.cmd("desk", {"action": "start", "a": 1, "b": 2, "c": 3, "\x1b[2Jd": 4}))
+        self.assertIn("desk does not take \\x1b[2Jd, a, b …", r["message"], "named escaped, at most three")
+        self.assertNotIn("s3cret", "".join(m.get("message", "") for m in self.out.msgs()), "a value is never repeated")
+        self.assertFalse([m for m in self.out.msgs() if m.get("op") == "event"], "nobody was asked")
+        self.assertEqual((self.made_desks, self.desk.on, self.calls), ([], False, []), "no desk started, nothing ran")
+        self.assertIsNone(self.plugin.stream, "no screen stream started")
+        self.assertIsNone(self.plugin.desk_stream, "no desk stream started")
+
+        # Every field they read still gets through: bot.command@1's desk (pinned from OpenVibe.Contracts,
+        # contracts/bot/command.v1.json) and exactly what the core sends for screen_stream and desk.stream, the sid
+        # of the stream it registered or did not publish and a grant's "by" included (internal/agent/screen.go and
+        # stream.go).
+        sent = [
+            ("desk", {"action": None, "desk": None, "kind": None, "width": None, "height": None, "profile": None}),
+            ("screen_stream", {"action": "start", "seconds": 600, "fps": 2}),
+            ("screen_stream", {"action": "start", "seconds": 600, "fps": 2, "desk": "desk-a", "by": "machine"}),
+            ("screen_stream", {"action": "stop"}),
+            ("screen_stream", {"action": "stop", "sid": "s1"}),   # the capture of a start it did not publish
+            ("screen_stream", {"action": "stop", "by": "machine"}),   # another machine's grant (plan item 22)
+            ("screen_stream", {"action": "take", "desk": "desk-a"}),
+            ("screen_stream", {"action": "give", "desk": "desk-a"}),
+            ("desk.stream", {"action": "start", "desk": "desk-a", "allow_sites": [], "visibility": "private",
+                             "title": "AI agent", "sid": "cast-a"}),
+            ("desk.stream", {"action": "stop", "sid": "cast-a"}),
+            ("desk.stream", {"action": "curtain", "up": True, "reason": "manual", "sid": "cast-a"}),
+            ("exec", {"anything": 1}),   # exec is checked by its own EXEC_FIELDS, not here
+        ]
+        for kind, value in sent:
+            Computer._known_fields(kind, value)
+        r = reply(self.out, self.cmd("desk", {"action": "status", "desk": "desk-a"}))
+        self.assertEqual(r["op"], "ack")
+        cid = self.cmd("desk", {"action": "start", "desk": "desk-a", "kind": "desktop", "width": 1000, "height": 500})
+        self.out.wait_for(lambda m: m.get("name") == "approval" and m.get("id") == cid)
+        self.plugin.on_approval(cid, False)
+        self.assertEqual(reply(self.out, cid)["op"], "nack")
 
     def test_a_running_desk_comes_back_only_at_its_own_size(self):
         self.boot("trusted")
@@ -648,6 +1081,55 @@ class DeskPluginTest(unittest.TestCase):
         self.assertEqual(reply(self.out, self.cmd("desk", {"action": "start", "desk": "desk-z", "kind": "vm"}))["fault_code"], "bad_value")
         self.plugin.stop()
         self.assertFalse(made[1].alive())
+
+    def test_keys_typed_on_a_whole_desk_never_reach_its_browsers_sign_in(self):
+        # Plan 315: a whole desk shows the agent's browser in a window, and xdotool types where its focus is. Every page
+        # of that browser is asked first, a tab the agent opened from the keyboard too (on a session attached for the
+        # question and detached after): a sign-in field in one refuses the words, a paste and a key that types; keys
+        # that type no words still go. The person's own screen is checked the same way when the browser shows there.
+        self.boot("trusted", max_desks=1)
+        made = []
+        self.plugin.browser_factory = lambda binary, profile, headless, env=None: made.append(
+            SignInWindowBrowser(binary, profile, headless, env)) or made[-1]
+        self.assertEqual(reply(self.out, self.cmd("desk", {"action": "start", "desk": "desk-a", "width": 1000, "height": 500}))["op"], "ack")
+        typed = lambda: [argv for argv, _ in self.calls if argv[:1] == ["xdotool"] and argv[1] in ("type", "key")]
+        words = ({"action": "type", "text": "hunter2"}, {"action": "key", "keys": "a"}, {"action": "key", "keys": "space"},
+                 {"action": "key", "keys": "ctrl+v"}, {"action": "key", "keys": "shift+Insert"}, {"action": "key", "keys": "alt+a"})
+        for value in words:   # no browser on the desk yet: nothing to check, the keys go
+            self.assertEqual(reply(self.out, self.cmd("input", dict(value, desk="desk-a")))["op"], "ack", value)
+        self.assertEqual(len(typed()), len(words))
+        self.calls.clear()
+        self.assertEqual(reply(self.out, self.cmd("browser", {"action": "open", "url": "https://example.org/", "desk": "desk-a"}))["op"], "ack")
+        b = made[-1]
+        self.assertFalse(b.headless, "a whole desk shows its browser")
+        for value in words:
+            r = reply(self.out, self.cmd("input", dict(value, desk="desk-a")))
+            self.assertEqual((r["op"], r.get("fault_code")), ("nack", "not_allowed"), value)
+            self.assertIn("sign-in field", r["message"])
+        self.assertEqual(typed(), [], "nothing typed while a page of its browser has the focus in a sign-in field")
+        self.assertIn("S-other", b.asked, "the tab the agent did not open is asked too")
+        self.assertEqual(set(b.detached), {"S-other"}, "and let go after")
+        for keys in ("Return", "Tab", "BackSpace", "ctrl+a", "ctrl+c", "Escape"):
+            self.assertEqual(reply(self.out, self.cmd("input", {"action": "key", "keys": keys, "desk": "desk-a"}))["op"], "ack", keys)
+        self.assertEqual(len(typed()), 6)
+        b.focus["S-other"] = "unknown"   # a frame from another site has the focus: it cannot be checked
+        r = reply(self.out, self.cmd("input", {"action": "type", "text": "words", "desk": "desk-a"}))
+        self.assertEqual((r["op"], r.get("fault_code")), ("nack", "not_allowed"))
+        b.focus["S-other"] = "ok"
+        self.assertEqual(reply(self.out, self.cmd("input", {"action": "type", "text": "words", "desk": "desk-a"}))["op"], "ack")
+        self.assertEqual(typed()[-1], ["xdotool", "type", "--delay", "12", "--", "words"])
+        b.call = lambda *a, **kw: (_ for _ in ()).throw(BrowserError("hardware", "the pipe closed"))
+        r = reply(self.out, self.cmd("input", {"action": "type", "text": "words", "desk": "desk-a"}))
+        self.assertEqual((r["op"], r.get("fault_code")), ("nack", "not_allowed"), "a check that fails refuses")
+        # The person's own screen: the agent's browser shown there (browser_headless off) is checked too; headless, it
+        # has no window the keys could reach.
+        for headless, refused in ((False, True), (True, False)):
+            main = SignInWindowBrowser("chromium", "/p", headless)
+            self.plugin.browser = main
+            self.calls.clear()
+            r = reply(self.out, self.cmd("input", {"action": "type", "text": "hunter2"}))
+            self.assertEqual((r["op"], r.get("fault_code")), ("nack", "not_allowed") if refused else ("ack", None), headless)
+            self.assertEqual(typed() == [], refused)
 
     def test_a_browser_desk_refuses_an_unknown_key_before_approval(self):
         # A page presses only the keys it has. A name it has not ("Hello", "12", F20, hyper+s) is refused before the
@@ -868,7 +1350,7 @@ class DeskPluginTest(unittest.TestCase):
             with self.subTest(how=how):
                 self.boot("trusted", max_desks=2)
                 self.plugin.browser_factory = FakePageBrowser
-                self.plugin._desk_stream_detectors = lambda *args: {}
+                self.plugin._desk_stream_detectors = lambda *args, **kw: {}
                 for desk in ("desk-a", "desk-b"):
                     started = self.cmd("desk", {"action": "start", "desk": desk, "kind": "browser"})
                     self.assertEqual(reply(self.out, started)["op"], "ack")
@@ -906,7 +1388,7 @@ class DeskPluginTest(unittest.TestCase):
                 self.boot("trusted", max_desks=2)
                 p = self.plugin
                 p.browser_factory = FakePageBrowser
-                p._desk_stream_detectors = lambda *args: {}
+                p._desk_stream_detectors = lambda *args, **kw: {}
                 # Only the browser identity and origin change matter here; the fake browser makes no network calls.
                 p._set_task_origins = lambda b, origins: setattr(b, "allowed_origins", tuple(origins or ()))
 
@@ -1092,7 +1574,10 @@ class DeskPluginTest(unittest.TestCase):
         beta_before = command("browser", "desk-task-beta", action="read")
         text = "Alpha task input"
         acted = command("input", "desk-task-alpha", action="type", text=text)
-        self.assertEqual(acted["receipt"], {"url_changed": False, "appeared": [text], "gone": 0})
+        self.assertEqual(acted["receipt"], {"url_changed": False, "appeared": [text], "gone": 0,
+                                            "method": {"rung": 3, "id": "exact_browser", "name": "Exact browser route",
+                                                       "pointer": False, "focus": False, "clipboard": False,
+                                                       "visible": False, "needs_screen": False}})
         self.assertEqual(command("browser", "desk-task-alpha", action="read")["text"], "Alpha page\n" + text)
         self.assertEqual(command("browser", "desk-task-beta", action="read"), beta_before)
         self.assertEqual(self.plugin.desk_browsers["desk-task-beta"].inputs, [])

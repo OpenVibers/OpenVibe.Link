@@ -28,6 +28,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -58,6 +59,7 @@ type trayView struct {
 	Header  string // the first, disabled menu line
 	Level   string // the computer plugin's level, "" without it
 	Stopped bool
+	Online  bool
 	Waiting []agent.Approval
 	Panel   string // the machines page on the Bot this Link is paired with, "" if unknown
 }
@@ -65,13 +67,14 @@ type trayView struct {
 // viewOf builds the view from the Link's status and approvals; err is the socket error (the Link is not running).
 func viewOf(st *agent.Status, list []agent.Approval, err error) trayView {
 	if err != nil || st == nil {
-		return trayView{State: trayDown, Tooltip: "OpenVibe Link: not running", Header: "The Link is not running"}
+		return trayView{State: trayDown, Tooltip: "OpenVibe Link: not running", Header: "The Link is not running · Voice: unavailable"}
 	}
 	v := trayView{Waiting: list, Panel: panelURL(st.Server)}
 	if lv, ok := st.Telemetry.Sensors["computer_level"].(string); ok {
 		v.Level = lv
 	}
 	v.Stopped = st.Latch.Local || st.Latch.Remote || st.Latch.Computer
+	v.Online = st.Link.Connected
 	link := "offline"
 	if st.Link.Connected {
 		link = "online"
@@ -88,6 +91,9 @@ func viewOf(st *agent.Status, list []agent.Approval, err error) trayView {
 		v.Header = "OpenVibe Link: " + link
 	}
 	tip := []string{"OpenVibe Link: " + link}
+	voice := "Voice: " + voiceText(st.Voice)
+	v.Header += " · " + voice
+	tip = append(tip, voice)
 	if v.Level != "" {
 		tip = append(tip, "computer level "+v.Level)
 	}
@@ -99,6 +105,14 @@ func viewOf(st *agent.Status, list []agent.Approval, err error) trayView {
 	}
 	v.Tooltip = strings.Join(tip, ", ")
 	return v
+}
+
+// Old daemons do not report voice. Absence does not mean it is off.
+func voiceText(label string) string {
+	if label == "" {
+		return "unavailable"
+	}
+	return label
 }
 
 func plural(n int, one, many string) string {
@@ -121,22 +135,157 @@ func panelURL(server string) string {
 	return u.Scheme + "://" + u.Host + "/machines"
 }
 
-// slotLabel is one waiting request in the menu: its kind and what it would do, cut to fit a menu.
+// The tray's menu shows a waiting request whole before its Approve: the summary in lines of trayLineRunes, at most
+// trayDetailLines of them. A longer one offers no Approve there (only Deny and where to read it in full).
+const (
+	trayLineRunes   = 70
+	trayDetailLines = 24
+)
+
+// trayNoticeMax is the longest summary a desktop notification shows with an Approve button; a desktop may cut a longer
+// body, so a longer one is not approved from there.
+const trayNoticeMax = 300
+
+// trayFullView is where a request too long (or too private) for a surface is read in full and answered.
+const trayFullView = "the tray's menu or with openvibe-link approvals"
+
+// trayLineMark opens and closes each detail line in the menu, so a space where a line is cut stays visible (a menu
+// may drop it at a line's edge) and the reader drops exactly the first and last character of each line.
+const trayLineMark = "│"
+
+// menuText is untrusted text as a menu item shows it literally on goos: a menu takes a lone mnemonic character as an
+// access key and hides it (an underscore in a D-Bus menu on Linux, an ampersand on Windows), so a doubled one shows
+// as itself. Without this, `a_b` reads `ab` and `cmd /c a&b` reads `cmd /c ab`.
+func menuText(goos, s string) string {
+	switch goos {
+	case "linux":
+		return strings.ReplaceAll(s, "_", "__")
+	case "windows":
+		return strings.ReplaceAll(s, "&", "&&")
+	}
+	return s
+}
+
+// slotLabel is one waiting request in the menu: its kind and what it would do, cut to fit a menu line. It only names
+// the request; the whole text is in slotDetail, shown above the buttons.
 func slotLabel(a agent.Approval) string {
 	s := safety.DisplayText(a.Summary)
 	if len([]rune(s)) > 70 {
 		s = string([]rune(s)[:69]) + "…"
 	}
 	if a.Kind != "" {
-		return safety.DisplayText(a.Kind) + ": " + s
+		s = safety.DisplayText(a.Kind) + ": " + s
+	}
+	return menuText(runtime.GOOS, s)
+}
+
+// slotDetail is the whole summary as menu lines (cut only between lines, never shortened) and whether it fits the
+// menu whole. When it does not, the only line says where to read it, and the slot offers no Approve. Each line is
+// trayLineRunes of the summary between two trayLineMarks, its mnemonic characters doubled for this platform's menu:
+// read back, it is the summary character for character, so two different requests never read the same.
+func slotDetail(a agent.Approval) (lines []string, whole bool) {
+	r := []rune(safety.DisplayText(a.Summary))
+	if len(r) > trayLineRunes*trayDetailLines {
+		return []string{"Too long to show whole here: read and answer it with openvibe-link approvals"}, false
+	}
+	for len(r) > 0 {
+		n := min(len(r), trayLineRunes)
+		lines = append(lines, trayLineMark+menuText(runtime.GOOS, string(r[:n]))+trayLineMark)
+		r = r[n:]
+	}
+	return lines, true
+}
+
+// traySlot binds the rendered label, the whole text and both buttons to one immutable approval. Approvable is false
+// when the menu cannot show the whole request: then only Deny is offered.
+type traySlot struct {
+	Label      string
+	Detail     []string
+	Approvable bool
+	Approval   agent.Approval
+	// Held: a stop is latched, so Approve is off (the Link refuses it too) and only Deny answers here.
+	Held bool
+	// Browser is "Answer in a browser" for a machine's request while stopped or offline: the machines page of the
+	// Bot this Link is paired with, never an address the request carried. "" for none.
+	Browser string
+}
+
+// same reports whether two slots draw the same menu (Detail is a slice, so the struct is not comparable).
+func (s traySlot) same(o traySlot) bool {
+	if s.Label != o.Label || s.Approvable != o.Approvable || s.Approval != o.Approval || s.Held != o.Held ||
+		s.Browser != o.Browser || len(s.Detail) != len(o.Detail) {
+		return false
+	}
+	for i := range s.Detail {
+		if s.Detail[i] != o.Detail[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// trayHeldNote heads a notification raised while a stop is latched.
+const trayHeldNote = "Stopped: Approve waits until you resume. Deny still works."
+
+// slotFor is one waiting request's menu line, its whole text and its buttons as the menu, the stop and the link allow
+// them now (the phone's "Stop agents on this phone" and its "Answer in a browser" work the same way).
+func slotFor(v trayView, a agent.Approval) traySlot {
+	detail, whole := slotDetail(a)
+	s := traySlot{Label: slotLabel(a), Detail: detail, Approvable: whole, Approval: a, Held: v.Stopped}
+	if a.Plugin == "machine-access" && (v.Stopped || !v.Online) && v.Panel != "" {
+		s.Browser = v.Panel
 	}
 	return s
 }
 
-// traySlot binds the rendered label and both buttons to one immutable approval.
-type traySlot struct {
-	Label    string
-	Approval agent.Approval
+// trayNotice is a desktop notification for a waiting request: Approvable only when its body shows the request whole
+// (and the request is not private: a shell line's detail never goes into a notification).
+type trayNotice struct {
+	Title, Body string
+	Approvable  bool
+	Yes, No     string
+}
+
+// noticeOf builds the notification for a request; actions says whether the desktop shows buttons. again marks a second
+// asking after a refused answer.
+func noticeOf(a agent.Approval, again string, actions bool) trayNotice {
+	n := trayNotice{Title: "OpenVibe: your agent asks", Yes: "Approve", No: "Deny", Approvable: true}
+	if a.Plugin == "machine-access" {
+		n.Yes = "Allow"
+	}
+	if a.Copilot {
+		n.Title, n.Yes, n.No = "OpenVibe: your agent proposes a step", "Accept", "Skip"
+	}
+	if a.Plugin == "machine-access" {
+		n.Title = a.Title
+		if n.Title == "" {
+			n.Title = "Machine asks for access"
+		}
+	}
+	body := safety.DisplayText(a.Summary)
+	switch {
+	case a.Private:
+		body = "Your agent asks to run a shell line. Its detail stays in the approval view: read it in full in " + trayFullView + ", and answer it there."
+		n.Approvable = false
+	case len([]rune(body)) > trayNoticeMax:
+		body = "This request is too long to show whole here. Read it in full in " + trayFullView + ", and answer it there."
+		n.Approvable = false
+	}
+	if again != "" {
+		body = again + "\n" + body
+	}
+	if !actions {
+		if n.Approvable {
+			body += "\nopenvibe-link approve " + safety.QuoteHint(a.ID) + "  (or deny " + safety.QuoteHint(a.ID) + ")"
+		} else {
+			body += "\nopenvibe-link deny " + safety.QuoteHint(a.ID) + " refuses it"
+		}
+	}
+	if a.Copilot && a.Editable && n.Approvable {
+		body += "\nOther text: openvibe-link edit " + safety.QuoteHint(a.ID) + " '<your text>'"
+	}
+	n.Body = body
+	return n
 }
 
 // trayUI is the notification-area side (systray on Linux and Windows; a fake in tests).
@@ -238,14 +387,18 @@ func (t *trayCore) tick() trayView {
 		t.note.Close(id)
 	}
 	for _, a := range fresh {
-		t.note.Ask(a, "")
+		if v.Stopped {
+			t.note.Ask(a, trayHeldNote)
+		} else {
+			t.note.Ask(a, "")
+		}
 	}
 	slots := make([]traySlot, 0, traySlots)
 	for i, a := range v.Waiting {
 		if i == traySlots {
 			break
 		}
-		slots = append(slots, traySlot{Label: slotLabel(a), Approval: a})
+		slots = append(slots, slotFor(v, a))
 	}
 	t.ui.SetIcon(v.State)
 	t.ui.SetTooltip(v.Tooltip)
@@ -468,6 +621,18 @@ func forwardTrayClicks(clicks <-chan struct{}, answers chan<- trayAnswer, nonce 
 		for range clicks {
 			select {
 			case answers <- trayAnswer{ID: nonce, Approved: approved}:
+			default:
+			}
+		}
+	}()
+}
+
+// forwardTrayOpens is forwardTrayClicks for "Answer in a browser": the address is the one drawn with the item.
+func forwardTrayOpens(clicks <-chan struct{}, opens chan<- string, u string) {
+	go func() {
+		for range clicks {
+			select {
+			case opens <- u:
 			default:
 			}
 		}

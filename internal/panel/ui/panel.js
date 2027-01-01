@@ -86,6 +86,35 @@
         }));
         root.querySelector('[data-lk-sec="roles"]').hidden = roles.length === 0;
     }
+    // Once per first-run screen, never on every three-second refresh. A stale reply
+    // must not paint a previous machine's settings links, or reopen a dismissed step.
+    var pairingRequest = null;
+    function pairingWords(first, id) {
+        var box = $('[data-lk-pair-words]');
+        if (!box) return;
+        if (!first) {
+            if (pairingRequest) box.replaceChildren();
+            pairingRequest = null;
+            return;
+        }
+        if (pairingRequest && pairingRequest.id === id) return;
+        var mine = pairingRequest = { id: id };
+        box.replaceChildren();
+        panelApi('pairing-words').then(function (words) {
+            if (pairingRequest !== mine || !words) return;
+            var links = el('div', 'lk-pair-links');
+            (words.links || []).forEach(function (link) {
+                var a = el('a', '', link.text);
+                a.href = link.href;
+                a.target = '_blank';
+                a.rel = 'noopener noreferrer';
+                links.append(a);
+            });
+            box.replaceChildren(el('p', '', words.text), links);
+        }).catch(function () {
+            if (pairingRequest === mine) box.textContent = 'Pairing explanation unavailable. Check your sharing settings.';
+        });
+    }
     function draw(s) {
         var m = s.machine || {};
         var running = Array.isArray(s.running) ? s.running : [];
@@ -99,7 +128,9 @@
         if ($('[data-lk-clipboard]')) $('[data-lk-clipboard]').checked = settings.clipboard;
         if ($('[data-lk-auto-accept]')) $('[data-lk-auto-accept]').checked = settings.auto_accept;
         $('[data-lk-first]').hidden = !s.first_run;
+        pairingWords(s.first_run, m.id);
         $('[data-lk-name]').textContent = m.name || 'This computer';
+        $('[data-lk-voice]').textContent = 'Voice: ' + (m.voice || 'unavailable');
         drawCodes(s.codes, m);
         $('[data-lk-status]').textContent = m.paused ? 'Paused: nothing runs until you resume'
             : m.needs_you ? (m.needs_you === 1 ? 'Online · something needs you' : 'Online · ' + m.needs_you + ' things need you')
@@ -112,7 +143,9 @@
         $('[data-lk-running]').replaceChildren.apply($('[data-lk-running]'), running.map(function (r) {
             var li = el('li'); var k = el('span', 'lk-kind', KIND[r.kind] || '•'); k.setAttribute('data-kind', r.kind || ''); k.setAttribute('aria-hidden', 'true');
             var t = el('span'); t.append(el('b', '', r.title || 'Working'), el('small', '', [r.detail, r.started_at ? ago(r.started_at) : ''].filter(Boolean).join(' · ')));
-            var stop = el('button', 'lk-btn is-stop', 'Stop'); stop.type = 'button'; stop.setAttribute('aria-label', 'Stop ' + (r.title || 'this'));
+            // A row may name its own button: the agent's browser is taken over and given back, not stopped.
+            var verb = r.action === 'take' ? 'Take over' : r.action === 'give' ? 'Give back' : 'Stop';
+            var stop = el('button', verb === 'Stop' ? 'lk-btn is-stop' : 'lk-btn is-primary', verb); stop.type = 'button'; stop.setAttribute('aria-label', verb + ': ' + (r.title || 'this'));
             stop.addEventListener('click', function () { stop.disabled = true; send('running/' + encodeURIComponent(r.id) + '/stop').catch(function () { stop.disabled = false; }); });
             li.append(k, t, stop); return li;
         }));
@@ -163,18 +196,84 @@
 
         var act = Array.isArray(s.activity) ? s.activity.slice(0, 30) : [];
         $('[data-lk-activity]').replaceChildren.apply($('[data-lk-activity]'), act.map(function (a) {
-            var li = el('li'); var t = el('time', '', hhmm(a.at)); t.setAttribute('datetime', a.at || ''); li.append(t, el('span', '', a.text || '')); return li;
+            var li = el('li'); var t = el('time', '', hhmm(a.at)); t.setAttribute('datetime', a.at || ''); li.append(t, el('span', '', a.text || ''));
+            // An accepted job's receipt: Watch opens its Codes task, Stop (while it runs) stops the job that receipt accepted;
+            // the Link refuses it once a later job holds the same id.
+            var acts = el('span', 'lk-act-links');
+            if (a.watch && /^https:\/\/openvibe\.codes\//.test(a.watch)) {
+                var w = el('a', 'lk-btn', 'Watch'); w.href = a.watch; w.target = '_blank'; w.rel = 'noopener'; w.setAttribute('aria-label', 'Watch this job');
+                acts.append(w);
+            }
+            if (a.stop) {
+                var stop = el('button', 'lk-btn is-stop', 'Stop'); stop.type = 'button'; stop.setAttribute('aria-label', 'Stop this job');
+                stop.addEventListener('click', function () { stop.disabled = true; send('running/' + encodeURIComponent(a.stop) + '/stop').catch(function () { stop.disabled = false; }); });
+                acts.append(stop);
+            }
+            if (acts.childNodes.length) li.append(acts);
+            return li;
         }));
         $('[data-lk-activity-none]').hidden = act.length > 0;
 
         var earn = $('[data-lk-earn]');
         earn.hidden = !(s.earnings_today && s.earnings_today.coins);
+        if (net.data) drawNetwork();
         if (!earn.hidden) earn.textContent = 'Earned today: ' + Number(s.earnings_today.coins).toLocaleString() + ' OpenCoins';
+    }
+    // Your private network (read-only): the owner's other machines and the current grants with this one, read from
+    // Network every 30 s while visible. A failed read clears the list and says so: it is never shown as "none", and a
+    // late answer never replaces a newer one. A grant whose end passes between reads is dropped at the next draw.
+    var NET_SCOPE = { agent: 'message agents', send: 'send files', screen: 'watch the screen', desk: 'use a private desk', computer: 'control it', worker: 'run jobs' };
+    var net = { data: null, error: '', asked: 0, shown: 0, busy: false };
+    function netUntil(iso) {
+        if (iso == null) return 'until you take it back';
+        var left = (Date.parse(iso) - Date.now()) / 60000;
+        return left < 60 ? Math.ceil(left) + ' min left' : left < 1440 ? Math.floor(left / 60) + ' h ' + Math.floor(left % 60) + ' min left' : 'until ' + new Date(iso).toLocaleDateString();
+    }
+    function drawNetwork() {
+        var list = $('[data-lk-net]'), note = $('[data-lk-net-say]');
+        var machines = net.data && Array.isArray(net.data.machines) ? net.data.machines : [];
+        list.replaceChildren.apply(list, machines.map(function (m) {
+            var li = el('li', m.online && !m.not_listed ? 'is-on' : '');
+            li.append(el('b', '', m.not_listed ? 'A machine not on your list' : (m.name || 'A machine with no name')));
+            li.append(el('small', '', m.not_listed ? m.id + ' · a grant connects it' : (m.online ? 'Online' : 'Offline') + ' when Network last saw it'));
+            var grants = (Array.isArray(m.grants) ? m.grants : []).filter(function (g) { return g.expires_at == null || Date.parse(g.expires_at) > Date.now(); });
+            var ul = el('ul');
+            var rows = grants.map(function (g) {
+                var what = (g.scopes || []).map(function (sc) { return NET_SCOPE[sc]; }).filter(Boolean).join(', ');
+                return el('li', '', (g.direction === 'in' ? 'It may use this computer: ' : 'This computer may use it: ') + what + ' · ' + netUntil(g.expires_at));
+            });
+            // Network lists only its newest grants, ended ones too: past that cap an older grant may still connect it,
+            // so a machine with none listed is never called not connected.
+            if (m.grants_incomplete) rows.push(el('li', 'is-none', grants.length ? 'More grants may exist: Network\'s list was cut off' : 'No current grant among those Network listed; an older one may still connect it'));
+            else if (!grants.length) rows.push(el('li', 'is-none', 'Not connected to this computer'));
+            ul.append.apply(ul, rows);
+            li.append(ul);
+            return li;
+        }));
+        var cut = !!(net.data && net.data.grants_incomplete);
+        note.hidden = machines.length > 0 && !cut;
+        note.textContent = net.error ? 'Could not list your private network: ' + net.error
+            : !net.data ? 'Loading your machines…'
+            : cut ? 'Network listed only this computer\'s newest 100 grants, so an older grant that still connects a machine may be missing.'
+            : 'No other machine is on your list, and no grant connects this computer to another.';
+    }
+    function loadNetwork() {
+        if (net.busy) return;
+        net.busy = true;
+        var n = ++net.asked;
+        panelApi('network').then(function (body) {
+            if (n < net.shown) return;
+            net.shown = n; net.data = body || { machines: [] }; net.error = '';
+        }, function (e) {
+            if (n < net.shown) return;
+            net.shown = n; net.data = null; net.error = e.message || 'Link did not answer';
+        }).then(function () { net.busy = false; drawNetwork(); });
     }
     function down() {
         root.setAttribute('aria-busy', 'false');
         root.setAttribute('data-state', 'down');
         $('[data-lk-status]').textContent = 'Not connected';
+        $('[data-lk-voice]').textContent = 'Voice: unavailable';
         $('[data-lk-down]').hidden = false;
         drawRoles(lastRoles, true);
     }
@@ -260,14 +359,29 @@
             var path = 'send/clipboard-hold/' + encodeURIComponent(h.hold);
             var renew = setInterval(function () { panelApi(path, 'POST', {}).catch(function () { clearInterval(renew); }); }, 10000);
             function done() { clearInterval(renew); return panelApi(path, 'DELETE').catch(function () {}); }
-            return Promise.resolve().then(work).then(function (v) { return done().then(function () { return v; }); },
+            return Promise.resolve(path).then(work).then(function (v) { return done().then(function () { return v; }); },
                 function (e) { return done().then(function () { throw e; }); });
         });
     }
     function downloadAccepted(item) {
-        return settings.clipboard ? withClipboardHold(function () { return openAccepted(item); }) : openAccepted(item);
+        return settings.clipboard ? withClipboardHold(function (hold) { return openAccepted(item, hold); }) : openAccepted(item, '');
     }
-    function openAccepted(item) {
+    // The window finishes a received clipboard item only when Link saw the clipboard change: the change count is read
+    // just before the write and checked after it (or, where the system keeps none, the text must read back the same).
+    // A browser that says "written" is not enough; without a yes the item stays waiting and the sender keeps waiting.
+    // Where Link cannot look at the clipboard at all ("checked": false), the text is saved as a file instead, as when
+    // the browser refuses the write, so the item does not wait however often the person clicks Accept.
+    function writeClipboard(hold, text) {
+        return panelApi(hold + '/before', 'POST', {}).then(function () {
+            return navigator.clipboard.writeText(text).then(function () {
+                return panelApi(hold + '/landed', 'POST', { text: text }).then(function (r) {
+                    if (r && r.checked === false) return 'unchecked';
+                    if (!r || r.landed !== true) throw new Error('Link could not see the text on this computer\'s clipboard. It is still waiting: try Accept again.');
+                });
+            }, function () { return 'refused'; });
+        });
+    }
+    function openAccepted(item, hold) {
         var path = 'files/' + encodeURIComponent(item.id);
         return Promise.all([moduleLocker(), panelApi('send/key'), panelApi(path + '/accept', 'POST', {})]).then(function (parts) {
             var locker = parts[0], own = parts[1], envelope = unbase64(parts[2].envelope || '');
@@ -277,13 +391,13 @@
             var view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes), n = new DataView(view.buffer, view.byteOffset, view.byteLength).getUint32(0);
             if (n < 2 || n > view.length - 4) throw new Error('The encrypted item is incomplete.');
             var info = JSON.parse(new TextDecoder().decode(view.subarray(4, 4 + n))), fileBytes = view.subarray(4 + n);
-            if (info.kind === 'clipboard' && settings.clipboard && navigator.clipboard && navigator.clipboard.writeText) {
-                var text = new TextDecoder().decode(fileBytes);
-                return navigator.clipboard.writeText(text).then(function () {
+            if (info.kind === 'clipboard' && hold && navigator.clipboard && navigator.clipboard.writeText) {
+                return writeClipboard(hold, new TextDecoder().decode(fileBytes)).then(function (refused) {
+                    if (refused) return saveFile(info, fileBytes, item.id);
                     return panelApi('files/' + encodeURIComponent(item.id) + '/complete', 'POST', {}).then(function () {
                         say('Copied text from ' + (item.sender_name || 'your machine') + ' to this computer\'s clipboard.');
                     });
-                }, function () { return saveFile(info, fileBytes, item.id); });
+                });
             }
             return saveFile(info, fileBytes, item.id);
         });
@@ -323,6 +437,7 @@
                 .catch(function (e) { say(e.message || 'Link could not send the clipboard.'); });
         }, function () { say('Link could not read the clipboard. Click the page and try again.'); });
     });
+    loadNetwork(); setInterval(function () { if (document.visibilityState === 'visible') loadNetwork(); }, 30000);
     loadTargets(); loadInbox(); setInterval(function () { if (document.visibilityState === 'visible') { loadTargets(); loadInbox(); } }, 3000);
     function tick() { if (document.visibilityState === 'visible') load(); }
     load();

@@ -1,8 +1,10 @@
 package panel
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"math"
 	"net"
@@ -16,6 +18,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/OpenVibers/OpenVibe.Link/internal/mesh"
+	"github.com/OpenVibers/OpenVibe.Link/internal/pairwords"
 )
 
 const testToken = "test-token-for-the-panel"
@@ -421,6 +426,52 @@ func TestClipboardHoldStartsAndEndsOnlyItsOwnPause(t *testing.T) {
 	}
 }
 
+// The window's Accept announces its clipboard write in its hold and asks whether it landed; only a 200 with
+// "landed": true lets it finish the item. An ended hold is a 404 before the write and a 409 after it, never a yes.
+func TestClipboardWriteIsCheckedInItsHold(t *testing.T) {
+	marked, landed := map[string]bool{}, false
+	srv := testServer(t, Options{
+		SendClipboardBefore: func(id string) error {
+			if id != "clh_one" {
+				return errors.New("this clipboard transfer already ended")
+			}
+			marked[id] = true
+			return nil
+		},
+		SendClipboardLanded: func(id, text string) (bool, error) {
+			if !marked[id] {
+				return false, errors.New("this clipboard transfer already ended")
+			}
+			return landed && text == "hello", nil
+		},
+	})
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one/before", "", "", "{}"); w.Code != http.StatusForbidden || marked["clh_one"] {
+		t.Fatalf("before without the token: %d", w.Code)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_old/before", testToken, "", "{}"); w.Code != http.StatusNotFound {
+		t.Fatalf("before in an ended hold: %d", w.Code)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one/before", testToken, "", "{}"); w.Code != http.StatusNoContent || !marked["clh_one"] {
+		t.Fatalf("before: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one/landed", testToken, "", "{}"); w.Code != http.StatusBadRequest {
+		t.Fatalf("landed without text: %d", w.Code)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one/landed", testToken, "", `{"text":"hello"}`); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"landed":false`) {
+		t.Fatalf("a write that did not land: %d %s", w.Code, w.Body)
+	}
+	landed = true
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one/landed", testToken, "", `{"text":"hello"}`); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"landed":true`) {
+		t.Fatalf("a write that landed: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_old/landed", testToken, "", `{"text":"hello"}`); w.Code != http.StatusConflict || strings.Contains(w.Body.String(), "landed") {
+		t.Fatalf("a check in an ended hold: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, testServer(t, Options{}), http.MethodPost, "/panel/api/send/clipboard-hold/clh_one/landed", testToken, "", `{"text":"hello"}`); w.Code != http.StatusNotFound {
+		t.Fatalf("a Link without Send: %d", w.Code)
+	}
+}
+
 func TestAPIUnknownPathIs404(t *testing.T) {
 	srv := testServer(t, Options{})
 	if w := do(t, srv, http.MethodGet, "/panel/api/nope", testToken, "", ""); w.Code != http.StatusNotFound {
@@ -458,6 +509,121 @@ func TestTransferSwitchesStartOffAndCanBeTurnedOn(t *testing.T) {
 	}
 	if st := state(); !st.Clipboard || !st.AutoAccept {
 		t.Fatalf("the switches did not turn on: clipboard=%v auto_accept=%v", st.Clipboard, st.AutoAccept)
+	}
+}
+
+// "Your private network" is the same machines and grants as `mesh preview`, read-only: only current grants the
+// verifier would take, between this machine and another, with no key, address or token; a failed read is an error the
+// window shows, never an empty list.
+func TestNetworkListsTheMachinesAndCurrentGrantsReadOnly(t *testing.T) {
+	future := time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339)
+	past := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	calls := 0
+	dir := mesh.Directory{
+		Self:     "lnk_self",
+		Machines: []mesh.Machine{{ID: "lnk_self", Name: "This one"}, {ID: "lnk_pi", Name: "Pi"}, {ID: "lnk_nas", Name: "NAS", Online: true}},
+		Grants: []mesh.Grant{
+			{ID: "grt_out", From: "lnk_self", To: "lnk_nas", Scopes: []string{"send", "agent"}},
+			{ID: "grt_in", From: "lnk_nas", To: "lnk_self", Scopes: []string{"screen"}, ExpiresAt: &future},
+			{ID: "grt_revoked", From: "lnk_self", To: "lnk_pi", Scopes: []string{"send"}, RevokedAt: &past},
+			{ID: "grt_expired", From: "lnk_pi", To: "lnk_self", Scopes: []string{"computer"}, ExpiresAt: &past},
+			{ID: "grt_unknown", From: "lnk_pi", To: "lnk_self", Scopes: []string{"admin"}},
+			{ID: "grt_others", From: "lnk_pi", To: "lnk_nas", Scopes: []string{"send"}},
+			{ID: "grt_stranger", From: "lnk_other", To: "lnk_self", Scopes: []string{"desk"}},
+		},
+	}
+	var fail error
+	srv := testServer(t, Options{Network: func() (mesh.Directory, error) { calls++; return dir, fail }})
+	if w := do(t, srv, "GET", "/panel/api/network", "", "", ""); w.Code != http.StatusForbidden || calls != 0 {
+		t.Fatalf("without the token: %d, %d reads", w.Code, calls)
+	}
+	w := do(t, srv, "GET", "/panel/api/network", testToken, "", "")
+	if w.Code != http.StatusOK || calls != 1 {
+		t.Fatalf("network: %d %s", w.Code, w.Body)
+	}
+	var got Network
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	want := Network{Machines: []NetworkMachine{
+		{ID: "lnk_other", NotListed: true, Grants: []mesh.PeerGrant{{ID: "grt_stranger", Direction: "in", Scopes: []string{"desk"}}}},
+		{ID: "lnk_nas", Name: "NAS", Online: true, Grants: []mesh.PeerGrant{
+			{ID: "grt_out", Direction: "out", Scopes: []string{"send", "agent"}},
+			{ID: "grt_in", Direction: "in", Scopes: []string{"screen"}, ExpiresAt: &future},
+		}},
+		{ID: "lnk_pi", Name: "Pi", Grants: []mesh.PeerGrant{}},
+	}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("network:\n got %+v\nwant %+v", got, want)
+	}
+	if strings.Contains(w.Body.String(), `"host"`) || strings.Contains(w.Body.String(), "This one") {
+		t.Fatalf("a proposed name or this machine was listed: %s", w.Body)
+	}
+	for _, method := range []string{"POST", "PUT", "DELETE"} {
+		if w := do(t, srv, method, "/panel/api/network", testToken, "", "{}"); w.Code != http.StatusNotFound {
+			t.Fatalf("%s network: %d", method, w.Code)
+		}
+	}
+
+	fail = errors.New("Network returned an invalid machine list")
+	w = do(t, srv, "GET", "/panel/api/network", testToken, "", "")
+	if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "invalid machine list") || strings.Contains(w.Body.String(), "machines\"") {
+		t.Fatalf("a failed read: %d %s", w.Code, w.Body)
+	}
+	fail, dir.Self = nil, ""
+	if w := do(t, srv, "GET", "/panel/api/network", testToken, "", ""); w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "own id") {
+		t.Fatalf("without this machine's id: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, testServer(t, Options{}), "GET", "/panel/api/network", testToken, "", ""); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("without a reader: %d %s", w.Code, w.Body)
+	}
+}
+
+// Network lists only the newest mesh.GrantListCap grants with a machine, ended ones too, with no next page. At the cap
+// the window's read says so on the list and on every machine, so a machine whose current grant was cut off is never
+// shown as "Not connected to this computer"; below the cap it is not marked. The Link's own mark counts as well.
+func TestNetworkMarksACappedGrantList(t *testing.T) {
+	past := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	ended := make([]mesh.Grant, mesh.GrantListCap)
+	for i := range ended {
+		ended[i] = mesh.Grant{ID: "grt_old", From: "lnk_self", To: "lnk_nas", Scopes: []string{"send"}, RevokedAt: &past}
+	}
+	dir := mesh.Directory{Self: "lnk_self", Machines: []mesh.Machine{{ID: "lnk_nas", Name: "NAS"}}}
+	srv := testServer(t, Options{Network: func() (mesh.Directory, error) { return dir, nil }})
+	for _, c := range []struct {
+		grants []mesh.Grant
+		marked bool
+		want   bool
+	}{{ended, false, true}, {ended[:mesh.GrantListCap-1], false, false}, {nil, true, true}} {
+		dir.Grants, dir.GrantsIncomplete = c.grants, c.marked
+		w := do(t, srv, "GET", "/panel/api/network", testToken, "", "")
+		var got Network
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil {
+			t.Fatalf("%d grants: %d %s", len(c.grants), w.Code, w.Body)
+		}
+		if got.GrantsIncomplete != c.want || len(got.Machines) != 1 || len(got.Machines[0].Grants) != 0 || got.Machines[0].GrantsIncomplete != c.want {
+			t.Fatalf("%d grants (marked %v): want incomplete %v, got %s", len(c.grants), c.marked, c.want, w.Body)
+		}
+	}
+}
+
+type uncheckedClipboard struct{}
+
+func (uncheckedClipboard) Error() string   { return "Link cannot read this computer's clipboard" }
+func (uncheckedClipboard) Unchecked() bool { return true }
+
+// When Link cannot look at this clipboard at all, landed says "checked": false (so the window saves the text as a
+// file), not a 409 that leaves the item waiting forever, and never "landed": true.
+func TestClipboardWriteLinkCannotCheckIsUnchecked(t *testing.T) {
+	srv := testServer(t, Options{
+		SendClipboardLanded: func(id, text string) (bool, error) { return false, fmt.Errorf("checking: %w", uncheckedClipboard{}) },
+	})
+	w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one/landed", testToken, "", `{"text":"hello"}`)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"checked":false`) || !strings.Contains(w.Body.String(), `"landed":false`) {
+		t.Fatalf("a write Link cannot check: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, srv, http.MethodPost, "/panel/api/send/clipboard-hold/clh_one/landed", "", "", `{"text":"hello"}`); w.Code != http.StatusForbidden {
+		t.Fatalf("without the token: %d", w.Code)
 	}
 }
 
@@ -536,5 +702,32 @@ func TestPanelPageViewHook(t *testing.T) {
 	do(t, srv, http.MethodGet, "/panel/nope", "", "", "")
 	if len(views) != 1 {
 		t.Fatalf("non-page requests counted as page views: %+v", views)
+	}
+}
+
+func TestPairingWordsFirstRunOnly(t *testing.T) {
+	first := true
+	var calls int
+	srv := testServer(t, Options{
+		State: func() State { return State{Machine: &Machine{ID: "fixture"}, FirstRun: first} },
+		PairingWords: func(_ context.Context, id string) (pairwords.Notice, error) {
+			calls++
+			if id != "fixture" {
+				t.Fatalf("wrong machine: %s", id)
+			}
+			return pairwords.Notice{Text: "Example", Links: []pairwords.Link{{Text: "Example", Href: "https://openvibe.link/machines"}}}, nil
+		},
+	})
+	get := func() *httptest.ResponseRecorder {
+		return do(t, srv, "GET", "/panel/api/pairing-words", testToken, srv.Origin(), "")
+	}
+	w := get()
+	var n pairwords.Notice
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &n) != nil || n.Text != "Example" || len(n.Links) != 1 {
+		t.Fatal("missing notice")
+	}
+	first = false
+	if get().Code != 204 || calls != 1 {
+		t.Fatal("first-run notice fetched after dismissal")
 	}
 }

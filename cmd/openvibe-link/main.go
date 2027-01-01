@@ -43,9 +43,11 @@ import (
 	"github.com/OpenVibers/OpenVibe.Link/internal/config"
 	"github.com/OpenVibers/OpenVibe.Link/internal/connect"
 	"github.com/OpenVibers/OpenVibe.Link/internal/credentials"
+	"github.com/OpenVibers/OpenVibe.Link/internal/egress"
 	"github.com/OpenVibers/OpenVibe.Link/internal/firstrun"
 	"github.com/OpenVibers/OpenVibe.Link/internal/link"
 	"github.com/OpenVibers/OpenVibe.Link/internal/localctl"
+	"github.com/OpenVibers/OpenVibe.Link/internal/pairwords"
 	"github.com/OpenVibers/OpenVibe.Link/internal/plugins"
 	"github.com/OpenVibers/OpenVibe.Link/internal/profilesig"
 	"github.com/OpenVibers/OpenVibe.Link/internal/protocol"
@@ -568,7 +570,13 @@ func cmdPair(g *globals, a pairArgs, stdout io.Writer) error {
 	fmt.Fprintf(stdout, "Paired as %s (robot %s). Credential saved to %s (mode 600).\n", creds.DeviceID, creds.RobotID, g.paths.CredentialFile())
 	fmt.Fprintln(stdout, "Confirm the device on openvibe.bot, then start it: `openvibe-link run` or `sudo openvibe-link install`.")
 	reportCommunityProfile(ctx, cfg.Server, creds.Profile, stdout)
-	return finishPair(g, a, cfg, noConfig, stdout)
+	if err := finishPair(g, a, cfg, noConfig, stdout); err != nil {
+		return err
+	}
+	if strings.TrimSuffix(cfg.Server, "/") == config.DefaultServer {
+		pairwords.Print(ctx, stdout, creds.DeviceID)
+	}
+	return nil
 }
 
 // cmdPairNetwork pairs through OpenVibe.Network: it redeems the code at <network>/api/v1/link-pairing, stores the
@@ -602,6 +610,7 @@ func cmdPairNetwork(g *globals, a pairArgs, stdout io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(stdout, "Paired on %s as %s. Credential saved to %s (mode 600).\n", network, creds.Principal, g.paths.CredentialFile())
+	displayID := creds.DeviceID
 	if bound, err := link.Bind(ctx, nil, creds, link.NewTokenSource(creds, nil, ua), ua); err != nil {
 		if errors.Is(err, link.ErrLinkRevoked) {
 			return err
@@ -611,6 +620,7 @@ func cmdPairNetwork(g *globals, a pairArgs, stdout io.Writer) error {
 		if err := saveCredentials(g, bound); err != nil {
 			return err
 		}
+		displayID = bound.DeviceID
 		if bound.RobotID != "" {
 			fmt.Fprintf(stdout, "Bound as %s (robot %s).\n", bound.DeviceID, bound.RobotID)
 			reportCommunityProfile(ctx, creds.Server, bound.Profile, stdout)
@@ -619,7 +629,13 @@ func cmdPairNetwork(g *globals, a pairArgs, stdout io.Writer) error {
 		}
 	}
 	fmt.Fprintln(stdout, "Start it: `openvibe-link run` or `sudo openvibe-link install`.")
-	return finishPair(g, a, cfg, noConfig, stdout)
+	if err := finishPair(g, a, cfg, noConfig, stdout); err != nil {
+		return err
+	}
+	if network == pairwords.OfficialOrigin {
+		pairwords.Print(ctx, stdout, displayID)
+	}
+	return nil
 }
 
 func saveCredentials(g *globals, c *credentials.Credentials) error {
@@ -629,6 +645,13 @@ func saveCredentials(g *globals, c *credentials.Credentials) error {
 	chownLikeDir(g.paths.CredentialFile(), g.paths.ConfigDir)
 	return nil
 }
+
+// bindOnStartWait bounds the bind a starting Link does before it answers on its control socket.
+const bindOnStartWait = 30 * time.Second
+
+// installWait is how long `install` waits for the started service to report its version. The service answers only
+// after bindOnStart, so this outlasts that bind with room for the rest of the start; a slow Bot never fails an install.
+const installWait = bindOnStartWait + 30*time.Second
 
 // bindOnStart binds a Network-paired machine whose device record is missing (the bind at pairing failed) and saves
 // the answer. A refused node credential (ErrLinkRevoked) is returned; any other failure is logged and the Link
@@ -640,7 +663,7 @@ func bindOnStart(g *globals, creds *credentials.Credentials, tokens *link.TokenS
 	if creds.Server == "" {
 		creds.Server = server
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), bindOnStartWait)
 	defer cancel()
 	bound, err := link.Bind(ctx, nil, creds, tokens, "openvibe-link/"+version)
 	if errors.Is(err, link.ErrLinkRevoked) {
@@ -807,6 +830,9 @@ func cmdInstall(g *globals, user string, stdout io.Writer) error {
 	if err := service.Control(opt, "start"); err != nil {
 		return fmt.Errorf("installed, but could not start: %w", err)
 	}
+	if err := waitForVersion(g, version); err != nil {
+		return err
+	}
 	fmt.Fprintln(stdout, "Installed and started the openvibe-link service.")
 	// The guided first run's clock starts here. Best effort: a record that cannot be written never fails an install.
 	if r, rerr := firstrun.Load(g.paths.FirstRunFile()); rerr == nil && !r.Has(firstrun.StepInstalled) {
@@ -817,6 +843,36 @@ func cmdInstall(g *globals, user string, stdout io.Writer) error {
 		fmt.Fprintln(stdout, "Not paired yet: run `sudo openvibe-link first-run` to pair and finish the setup.")
 	}
 	return nil
+}
+
+// waitForVersion polls the new service's own status until it reports this binary's version. A start the
+// service manager accepted is not proof this version is the one answering: an old unit, or a node that
+// came up on a stale binary, must fail the install here rather than be trusted by version alone later.
+func waitForVersion(g *globals, want string) error {
+	return waitForVersionPoll(func() (string, error) {
+		resp, err := localctl.Call(g.paths.SocketPath(), localctl.Request{Cmd: localctl.CmdStatus}, 2*time.Second)
+		if err != nil {
+			return "", err
+		}
+		var s agent.Status
+		if err := json.Unmarshal(resp.Data, &s); err != nil {
+			return "", err
+		}
+		return s.Version, nil
+	}, want, installWait)
+}
+
+func waitForVersionPoll(status func() (string, error), want string, within time.Duration) error {
+	deadline := time.Now().Add(within)
+	for {
+		if got, err := status(); err == nil && got == want {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("installed, but the service did not come up running version %s", want)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
 }
 
 func cmdStop(g *globals, stdout io.Writer) error {
@@ -982,6 +1038,51 @@ func sharesText(shares []connect.Status) string {
 	return b.String()
 }
 
+// browsingText is what this computer's browsing exit did for its owner's cloud desks since Link started (plan 386):
+// an online machine is not proof, a carried connection is. It names no session or site. Times are in the computer's
+// own zone (now's), with the date when it was not today: Link runs for weeks, and a bare "14:02" from days ago reads
+// as this afternoon.
+func browsingText(b *egress.ActivityStatus, now time.Time) string {
+	if b == nil {
+		return ""
+	}
+	at := func(s string) string {
+		t, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			return "?"
+		}
+		t = t.In(now.Location())
+		if y, m, d := t.Date(); y == now.Year() && m == now.Month() && d == now.Day() {
+			return t.Format("15:04")
+		} else if y == now.Year() {
+			return t.Format("Jan 2 15:04")
+		}
+		return t.Format("Jan 2 2006 15:04")
+	}
+	var w strings.Builder
+	w.WriteString("Browsing: ")
+	switch {
+	case b.State == "ready":
+		w.WriteString("ready for your cloud desks")
+	case b.Problem != "":
+		w.WriteString(b.State + " (" + b.Problem + ")")
+	default:
+		w.WriteString(b.State)
+	}
+	if b.State != "off" {
+		if b.Carried == 0 {
+			w.WriteString(", nothing carried yet")
+		} else {
+			fmt.Fprintf(&w, ", %d carried, last at %s", b.Carried, at(b.LastCarriedAt))
+		}
+		if b.Refused > 0 {
+			fmt.Fprintf(&w, ", %d refused, last at %s: %s", b.Refused, at(b.LastRefusedAt), b.LastRefused)
+		}
+	}
+	w.WriteByte('\n')
+	return w.String()
+}
+
 func cmdStatus(g *globals, asJSON bool, stdout io.Writer) error {
 	resp, err := localctl.Call(g.paths.SocketPath(), localctl.Request{Cmd: localctl.CmdStatus}, 2*time.Second)
 	if err != nil {
@@ -995,7 +1096,12 @@ func cmdStatus(g *globals, asJSON bool, stdout io.Writer) error {
 	if err := json.Unmarshal(resp.Data, &s); err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "OpenVibe Link %s, running for %s (service: %s)\n", s.Version, s.Uptime, service.Status(serviceOptions(g, "")))
+	writeRunningStatus(stdout, s, service.Status(serviceOptions(g, "")))
+	return nil
+}
+
+func writeRunningStatus(stdout io.Writer, s agent.Status, serviceName string) {
+	fmt.Fprintf(stdout, "OpenVibe Link %s, running for %s (service: %s)\n", s.Version, s.Uptime, serviceName)
 	if s.Paired {
 		fmt.Fprintf(stdout, "Device:   %s\n", deviceLine(s.DeviceID, s.Principal, s.Server))
 	} else {
@@ -1009,6 +1115,8 @@ func cmdStatus(g *globals, asJSON bool, stdout io.Writer) error {
 	}
 	fmt.Fprintf(stdout, "Link:     %s, %d reconnects\n", link, s.Link.Reconnects)
 	fmt.Fprint(stdout, sharesText(s.Shares))
+	fmt.Fprint(stdout, browsingText(s.Browsing, time.Now()))
+	fmt.Fprintf(stdout, "Voice:    %s\n", voiceText(s.Voice))
 	fmt.Fprintf(stdout, "Stop:     %s\n", latchText(s.Latch))
 	fmt.Fprintf(stdout, "Limits:   speed %.2f, turn %.2f, command deadline ≤ %d ms\n", s.Limits.MaxSpeed, s.Limits.MaxTurn, s.Limits.MaxCommandMS)
 	fmt.Fprintf(stdout, "Video:    %s", s.Video.State)
@@ -1047,7 +1155,6 @@ func cmdStatus(g *globals, asJSON bool, stdout io.Writer) error {
 	if b := s.Telemetry.Battery; b != nil {
 		fmt.Fprintf(stdout, "Battery:  %.0f%%\n", *b*100)
 	}
-	return nil
 }
 
 // deviceLine is "dev_… on <server>", with the node principal of a Network-paired machine ("not bound yet" before
@@ -1105,6 +1212,7 @@ func offlineStatus(g *globals, asJSON bool, stdout io.Writer) error {
 		fmt.Fprintln(stdout, "Device:   not paired (openvibe-link pair <CODE>)")
 	}
 	fmt.Fprintf(stdout, "Stop:     %s\n", latchText(o.Latch))
+	fmt.Fprintln(stdout, "Voice:    unavailable")
 	fmt.Fprintf(stdout, "Config:   %s\n", o.Config)
 	return nil
 }

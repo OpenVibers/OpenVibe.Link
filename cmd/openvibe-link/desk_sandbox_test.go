@@ -2,10 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"os"
 	"runtime"
 	"strings"
 	"testing"
+
+	linkegress "github.com/OpenVibers/OpenVibe.Link/internal/egress"
 )
 
 // desk-sandbox reads its own flags up to "--" (a browser's flags after it are never the Link's), shows its usage
@@ -33,5 +37,51 @@ func TestDeskSandboxCommand(t *testing.T) {
 	}
 	if runtime.GOOS == "linux" && !strings.Contains(errb.String(), "worker.run_as") {
 		t.Fatalf("the refusal should say what is missing: %q", errb.String())
+	}
+}
+
+// A warm browser's desk-sandbox binds the one cloud desk named on its stdin, and nothing else: a name that is not a
+// cloud desk, no name, a plan the Network does not give or a bridge already bound answer "refused" and end the desk.
+func TestBindLateDeskBindsOneCloudDeskOrEndsIt(t *testing.T) {
+	const cloud = "desk-s0123456789abcdef"
+	for _, tc := range []struct {
+		name, in string
+		planErr  error
+		bindErr  error
+		want     string
+	}{
+		{"its lease", cloud + "\n", nil, nil, "bound\n"},
+		{"not a cloud desk", "desk-a\n", nil, nil, "refused\n"},
+		{"no name", "", nil, nil, "refused\n"},
+		{"no plan", cloud + "\n", errors.New("browsing connection refused"), nil, "refused\n"},
+		{"already bound", cloud + "\n", nil, errors.New("already bound"), "refused\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var asked []string
+			var bound []linkegress.Plan
+			var boundDesks []string
+			ended := false
+			var out bytes.Buffer
+			bindLateDesk(context.Background(), strings.NewReader(tc.in), &out,
+				func(_ context.Context, desk string) (linkegress.Plan, error) {
+					asked = append(asked, desk)
+					return linkegress.Plan{Mode: "link", Session: "s-" + desk}, tc.planErr
+				},
+				func(desk string, p linkegress.Plan) error {
+					boundDesks, bound = append(boundDesks, desk), append(bound, p)
+					return tc.bindErr
+				},
+				func() { ended = true })
+			if out.String() != tc.want || ended != (tc.want != "bound\n") {
+				t.Fatalf("answered %q, ended %v", out.String(), ended)
+			}
+			if tc.want == "bound\n" && (len(asked) != 1 || asked[0] != cloud || len(bound) != 1 || bound[0].Session != "s-"+cloud ||
+				len(boundDesks) != 1 || boundDesks[0] != cloud) {
+				t.Fatalf("asked %v, bound %v for %v", asked, bound, boundDesks)
+			}
+			if tc.name == "not a cloud desk" && len(asked) != 0 {
+				t.Fatal("the Network was asked for a desk that is no cloud desk")
+			}
+		})
 	}
 }
