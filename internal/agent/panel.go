@@ -352,7 +352,10 @@ func (n *Agent) startPanel(ctx context.Context) {
 		SendComplete:  transfer.complete,
 		Network:       n.panelNetwork,
 		OnPageView:    n.notePanelView,
-		Log:           n.log,
+		// Restream from this computer: the upload test runs only on its button.
+		RestreamUploadTest:      n.restreamUploadTest,
+		SetRestreamAllowPrivate: n.setRestreamAllowPrivate,
+		Log:                     n.log,
 		// A Link that is not paired for Send has no service: the window then says sync is not available.
 		SendClipboardHold:    transfer.hold,
 		SendClipboardRenew:   transfer.renew,
@@ -408,6 +411,7 @@ func (n *Agent) panelState() panel.State {
 		Roles:        n.panelRoles(st),
 		Shares:       n.panelShares(st),
 		Codes:        n.panelCodes(),
+		Restream:     n.panelRestream(),
 	}
 	out.Activity = n.panelActivity(st)
 	n.mu.Lock()

@@ -32,7 +32,7 @@ function windowUnderTest(network) {
     const root = new El('main');
     root.querySelector = (sel) => { if (!found.has(sel)) found.set(sel, new El('x')); return found.get(sel); };
     const docListeners = {};
-    const loads = [], notices = [];
+    const loads = [], notices = [], posts = [];
     const sandbox = {
         document: {
             querySelector: (sel) => (sel === '.lk' ? root : null),
@@ -43,13 +43,14 @@ function windowUnderTest(network) {
         },
         location: { hash: '#t=abcdefghijklmnopqrstuvwxyz012345' },
         navigator: {},
+        window: { confirm: () => false },
         Option: function Option(text, value) { const o = new El('option'); o.own = text; o.value = value; return o; },
         setInterval: () => 0,
         setTimeout: () => 0,
         fetch: (url) => {
             if (url === '/panel/api/pairing-words') return new Promise(resolve => notices.push(body => resolve({ ok: true, json: async () => body })));
             if (url === '/panel/api/network' && network) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(network) });
-            if (url !== '/panel/api/state') return new Promise(() => {});
+            if (url !== '/panel/api/state') { if (url.startsWith('/panel/api/restream/')) posts.push(url); return new Promise(() => {}); }
             return new Promise((resolve, reject) => loads.push({
                 answer: (state) => resolve({ ok: true, status: 200, json: () => Promise.resolve(state) }),
                 fail: () => reject(new Error('connection refused')),
@@ -60,7 +61,8 @@ function windowUnderTest(network) {
     vm.runInNewContext(source, sandbox, { filename: 'panel.js' });
     const roles = () => found.get('[data-lk-roles]').children.map((li) => ({ state: li.getAttribute('data-state'), on: li.className === 'is-on', text: li.textContent }));
     return {
-        loads, notices,
+        loads, notices, posts,
+        q: (sel) => root.querySelector(sel),
         words: () => root.querySelector('[data-lk-pair-words]'),
         roles,
         voice: () => root.querySelector("[data-lk-voice]").textContent,
@@ -203,4 +205,48 @@ test('first run shows the current public pairing line and links, not a late answ
     assert.equal(w.notices.length, 2, 'ordinary panel polling does not refetch the notice');
     w.refresh(); w.loads[3].answer({ first_run: false }); await settle();
     assert.equal(w.words().textContent, '');
+});
+
+test('restream: the places in words, the warning before start, and a test that runs only on its button', async () => {
+    const w = windowUnderTest();
+    w.loads[0].answer({ restream: { install: 'sudo apt install ffmpeg', quality_kbps: 6000, allow_private: false } });
+    await settle();
+    assert.equal(w.q('[data-lk-sec="restream"]').hidden, false);
+    assert.equal(w.q('[data-lk-rs-ffmpeg]').textContent, 'ffmpeg is not installed. To install it, run sudo apt install ffmpeg');
+    assert.equal(w.q('[data-lk-rs-source]').textContent, 'Not sending now');
+    assert.equal(w.q('[data-lk-rs-keys-row]').hidden, true);
+    assert.equal(w.q('[data-lk-rs-fits]').textContent, 'No test yet.');
+    assert.equal(w.q('[data-lk-rs-warn]').hidden, true);
+    assert.deepEqual(w.posts, [], 'drawing never starts the test');
+
+    w.refresh();
+    w.loads[1].answer({ restream: {
+        ffmpeg: '/usr/bin/ffmpeg', source: 'openvibe', keys: 'sealed', upload_in_use_kbps: 12000, upload_kbps: 20000, quality_kbps: 6000, fits: 2,
+        warning: '3 places are on, and your upload carries about 2 at 6 Mbit/s. Turn some off before you start, or the last ones will stutter.',
+        places: [{ place: 'Twitch', state: 'live' }, { place: 'Kick', state: 'retrying', last_error: 'the place refused the key' }, { place: 'Home', state: 'refused' }],
+    } });
+    await settle();
+    assert.equal(w.q('[data-lk-rs-source]').textContent, 'Your stream on OpenVibe');
+    assert.equal(w.q('[data-lk-rs-inuse]').textContent, '12 Mbit/s of 20 Mbit/s');
+    assert.equal(w.q('[data-lk-rs-keys]').textContent, 'Sealed to this computer for this run, only in memory');
+    assert.deepEqual(w.q('[data-lk-rs-places]').children.map((li) => li.textContent), ['TwitchLive', 'KickTrying againthe place refused the key', 'HomeRefused']);
+    assert.equal(w.q('[data-lk-rs-warn]').hidden, false);
+    assert.match(w.q('[data-lk-rs-warn]').textContent, /before you start/);
+    assert.match(w.q('[data-lk-rs-fits]').textContent, /^Your upload: 20 Mbit\/s\. About 2 places at 6 Mbit\/s\.$/);
+    assert.equal(w.q('[data-lk-rs-test]').disabled, true, 'no test while sending');
+
+    w.refresh();
+    w.loads[2].answer({ restream: { ffmpeg: '/usr/bin/ffmpeg', quality_kbps: 6000 } });
+    await settle();
+    assert.equal(w.q('[data-lk-rs-test]').disabled, false);
+    w.q('[data-lk-rs-test]').listeners.click[0].call(w.q('[data-lk-rs-test]'));
+    assert.deepEqual(w.posts, ['/panel/api/restream/upload-test']);
+    assert.equal(w.q('[data-lk-rs-fits]').textContent, 'Testing\u2026 about 8 seconds');
+
+    // Turning the address switch on asks first; a no sends nothing and leaves it off.
+    const box = w.q('[data-lk-rs-private]');
+    box.checked = true;
+    box.listeners.change[0].call(box);
+    assert.equal(box.checked, false);
+    assert.deepEqual(w.posts, ['/panel/api/restream/upload-test']);
 });

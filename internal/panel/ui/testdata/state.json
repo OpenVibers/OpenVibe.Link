@@ -185,5 +185,21 @@
     ]
   },
   "clipboard": false,
-  "auto_accept": false
+  "auto_accept": false,
+  "restream": {
+    "ffmpeg": "/usr/bin/ffmpeg",
+    "source": "openvibe",
+    "keys": "sealed",
+    "places": [
+      { "place": "Twitch", "state": "live", "attempts": 0 },
+      { "place": "Kick", "state": "retrying", "attempts": 2, "last_error": "the place refused the key", "next_try": "2026-11-07T10:03:00Z" },
+      { "place": "Home server", "state": "refused", "attempts": 0, "last_error": "this place is inside a network: allow that in Link's panel on this machine" }
+    ],
+    "upload_in_use_kbps": 6100,
+    "upload_kbps": 24000,
+    "tested_at": "2026-11-07T09:30:00Z",
+    "quality_kbps": 6100,
+    "fits": 3,
+    "allow_private": false
+  }
 }

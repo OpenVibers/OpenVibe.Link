@@ -95,6 +95,46 @@ What this does not cover: another program on the same machine that reads ffmpeg'
 connect to the relay before ffmpeg does. It could then publish its own picture to that place for that one attempt.
 It would still never learn the key. Someone who can do that on your machine can already do more.
 
+## Measuring, and the panel
+
+**The upload test** (`restream.MeasureUpload`) runs only when the person presses **Test my upload** in Link's panel;
+nothing in Link starts it by itself. It sends random bytes to `POST https://openre.stream/api/v1/own-workers/upload-test`
+for 8 s (never more than 64 MB), with no credential, and counts them against the time until the answer. Bytes
+still in a buffer when the 8 s end count only once they arrived. The panel refuses it while Link is paused, while a
+restream sends (it would take the places' upload), or while another test runs. OpenRestream answers that route
+with `204` once it has read the body, and keeps nothing.
+
+**About N places** (`restream.Fits`) keeps a fifth of the upload free for everything else, at "your quality": what
+one live place carries now, or 6 Mbit/s (1080p at 30 frames) before a stream says its own. `restream.Warning` is
+the warning to show **before** starting on more places than that ("5 places are on, and your upload carries about 2
+at 6 Mbit/s. Turn some off before you start, or the last ones will stutter."). It says nothing without a test.
+
+**Link's panel** has "Restream from this computer": the ffmpeg it uses (or the one command that installs it), the
+source, each place in its state with its last error, the upload in use, where the keys are kept, the last test and
+"about N places", the warning, and the **Allow addresses inside my network** switch. The switch is off by default,
+asks before it turns on, and only the panel on this machine sets it.
+
+**Two files in Link's state folder** join the panel and a running restream (`openvibe-link restream start`):
+
+- `restream.json` (0600): `{allow_private, upload: {kbps, at}}`. Only the panel writes it; a missing or broken file
+  is "everything off". A running restream reads `allow_private` into `Options.AllowPrivate`.
+- `restream-now.json` (0600): what a running restream writes every few seconds, from `Sender.Snapshot`: `{source:
+  "openvibe"|"here", keys: "sealed"|"here", places: [State], upload_kbps, quality_kbps, at}`. It holds no key and no
+  address. Older than 15 s, it means nothing sends. The upload in use is the bytes handed to the places' ffmpegs,
+  before each platform's framing.
+
+## Installing ffmpeg
+
+Link uses the `ffmpeg` on `PATH` and installs nothing. Without one, the panel (`restream.FindFFmpeg`) and
+`install.sh --restream` say the one command for this system: `sudo apt install ffmpeg` (Debian, Ubuntu, Raspberry
+Pi OS), `sudo dnf install ffmpeg-free` (Fedora), `sudo pacman -S ffmpeg` (Arch), `sudo apk add ffmpeg` (Alpine),
+`sudo zypper install ffmpeg` (openSUSE), `brew install ffmpeg` (macOS), `winget install --id Gyan.FFmpeg -e`
+(Windows), `sudo pkg install ffmpeg` (FreeBSD). Anywhere else (RHEL and its kin need EPEL and RPM Fusion first) it
+points to ffmpeg.org. A test holds Link's list and install.sh's `ffmpeg_hint` together.
+
+For a server, [`deploy/restream/Dockerfile`](../deploy/restream/Dockerfile) is the Link binary and Debian's ffmpeg,
+run as an unprivileged user with its pairing in a `/data` volume. It only connects out, so it is for way A.
+
 SRT places come later. ffmpeg's SRT takes its passphrase and stream ID only as options, so they need a way of their
 own.
 

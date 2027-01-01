@@ -76,6 +76,7 @@ type Sender struct {
 	out       []*meter
 	running   []context.CancelFunc // the attempt each place runs now
 	woke      time.Time
+	sent      atomic.Int64   // bytes sent to the places, all of them: the upload in use, before each platform's framing
 	procs     sync.WaitGroup // the source, encode and place loops the own worker started: it waits for their ffmpegs
 }
 

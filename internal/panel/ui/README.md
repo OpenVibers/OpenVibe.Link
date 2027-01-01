@@ -32,6 +32,8 @@ fragment: `/panel/#t=<token>`. The page sends that token as `X-Link-Panel` on ev
 | `POST /panel/api/files/:id/complete` | — | Removes the accepted item after download starts. |
 | `POST /panel/api/first-run` | `{ "uses": ["codes", "browser"], "skip": false }` | The first-run answer. Uses are `codes`, `browser`, `models`, `earn` and `vibe`. The daemon turns on what each says (`earn` stays off until it is confirmed on Exchange) and stops asking; `skip: true` only stops asking. |
 | `POST /panel/api/clipboard` | `{ "on": true }` | The per-machine clipboard-sharing switch, off by default; text only. The daemon seals each new clipboard change for the person's other machines while the window is closed. |
+| `POST /panel/api/restream/upload-test` | — | The person's upload test, only on the button: random bytes to OpenVibe for about 8 s, then `{ "kbps", "at" }`, kept for "about N places". Refused (`409`) while Link is paused, while a restream sends, or while a test runs. |
+| `POST /panel/api/restream/allow-private` | `{ "on": true }` | "Allow addresses inside my network" for restream places (private, loopback, link-local). Off by default; only this window sets it, and the window asks first. |
 | `POST /panel/api/send/auto-accept` | `{ "on": true }` | Save incoming items from the person's own machines without asking, per machine. Off by default; the daemon saves files to Downloads and clipboard text to the clipboard while the window is closed. |
 
 ## `GET /panel/api/state`
@@ -73,6 +75,12 @@ Every key is optional. A section with nothing in it is left out; the window neve
   true` when the link to the hub is down); `on` is `state == "on"`, and `note` says why in plain words. The window
   writes the state in words, draws only the newest answer, and shows the last roles as unknown while Link is not
   answering. It only shows them, with a link to change them on the hub.
+- `restream` is "Restream from this computer" (docs/restream.md). `ffmpeg` is the one it uses, or `install` the one
+  command for this system when there is none. `source` (`openvibe` or `here`), `keys` (`sealed`: sealed to this
+  computer for one run, only in memory; `here`: only in Link's store here), `places[]` (each `place`, `state`:
+  `starting`, `live`, `retrying`, `failed`, `refused` or `stopped`, `attempts`, `last_error`, `next_try`) and
+  `upload_in_use_kbps` are there only while a restream sends. `upload_kbps`, `tested_at` and `fits` ("about N places
+  at `quality_kbps`") come only from the person's own test; `warning` is set when more places are on than fit.
 - `machine.needs_you` counts what waits for the person: it puts a dot on the ring.
 - `first_run: true` shows the "What's this computer for?" question at the top, until it is answered or skipped.
 - The ring shows:

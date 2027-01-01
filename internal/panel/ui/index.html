@@ -98,6 +98,22 @@
         <p class="lk-roles-acts"><a class="lk-btn" href="https://openvibe.network/my#machines" target="_blank" rel="noopener">Change roles</a></p>
       </section>
 
+      <!-- Restream from this computer (docs/restream.md): the upload test runs only on its button. -->
+      <section class="lk-sec lk-rs" data-lk-sec="restream" aria-labelledby="lk-rs-h" hidden>
+        <h2 id="lk-rs-h">Restream from this computer</h2>
+        <p class="lk-fine" data-lk-rs-ffmpeg></p>
+        <dl class="lk-rs-facts">
+          <div><dt>Source</dt><dd data-lk-rs-source>Not sending now</dd></div>
+          <div data-lk-rs-inuse-row><dt>Upload in use</dt><dd data-lk-rs-inuse></dd></div>
+          <div data-lk-rs-keys-row><dt>Keys</dt><dd data-lk-rs-keys></dd></div>
+        </dl>
+        <ul class="lk-rs-places" data-lk-rs-places aria-label="Your places"></ul>
+        <p class="lk-rs-warn" data-lk-rs-warn role="alert" hidden></p>
+        <p class="lk-rs-test"><button type="button" class="lk-btn" data-lk-rs-test>Test my upload</button><span data-lk-rs-fits role="status" aria-live="polite">No test yet.</span></p>
+        <p class="lk-fine">The test sends random data to OpenVibe for about 8 seconds, and only when you press it.</p>
+        <div class="lk-cap"><span><b>Allow addresses inside my network</b><small>For a place on your own network, like a server at home. Off: only places on the internet.</small></span><label class="lk-switch"><input type="checkbox" data-lk-rs-private aria-label="Allow addresses inside my network"><i></i></label></div>
+      </section>
+
       <section class="lk-sec" data-lk-sec="devices" aria-labelledby="lk-dev-h">
         <h2 id="lk-dev-h">Your devices</h2>
         <ul class="lk-devices" data-lk-devices></ul>

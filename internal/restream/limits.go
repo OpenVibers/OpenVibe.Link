@@ -204,6 +204,7 @@ func (m *metered) Write(p []byte) (int, error) {
 	n, err := m.w.Write(p)
 	m.credit -= int64(n)
 	m.s.out[m.i].n.Add(int64(n))
+	m.s.sent.Add(int64(n))
 	return n, err
 }
 

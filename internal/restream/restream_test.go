@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -172,6 +173,22 @@ func TestOneSourceGoesToEveryPlaceAndAFailingPlaceFailsAlone(t *testing.T) {
 			t.Fatalf("states: %+v", s.States())
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+	// What the panel shows: the upload in use is what the three live places take, each about the source's rate, and
+	// the snapshot the panel reads holds no key.
+	var m Meter
+	s.Snapshot(SourceHere, KeysHere, &m, time.Now())
+	time.Sleep(1100 * time.Millisecond)
+	snap := s.Snapshot(SourceHere, KeysHere, &m, time.Now())
+	if snap.UploadKbps <= 0 || snap.QualityKbps != snap.UploadKbps/3 || len(snap.Places) != 4 {
+		t.Fatalf("snapshot: %+v", snap)
+	}
+	dir := t.TempDir()
+	if err := WriteSnapshot(dir, snap); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, snapshotFile)); bytes.Contains(b, []byte("fake-place")) {
+		t.Fatalf("a key reached the snapshot: %s", b)
 	}
 	st := s.States()[3]
 	if st.Attempts < 2 || st.LastError != "the place closed the connection (gave up)" {
