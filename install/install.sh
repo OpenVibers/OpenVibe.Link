@@ -119,6 +119,7 @@ SHARED=0
 DESKTOPS=0
 AI=0
 AI_ENDPOINT=""
+RESTREAM=0
 CLAIM_OK=1
 DRIVER_GIVEN=0
 SETUP="${OPENVIBE_SETUP_KEY:-}"
@@ -146,7 +147,7 @@ ACT_SHA256=67b4976a56f33ea7870b798912e738ec44eef38e7578ae7b532f2def1c73a5ad
 usage() {
 	echo "usage: install.sh [--robot rob_… | --network URL --pairing pair_…] [--code CODE | CODE] [--name NAME]"
 	echo "                  [--driver adeept|adeept-mecanum|cozmo|looi|ros2|ros2-holonomic|none] [--worker [--plan-logins] [--serve-others]]"
-	echo "                  [--computer observe|ask|trusted|full] [--desk-host [--shared [--desktops]]] [--ai] [--ai-endpoint URL]"
+	echo "                  [--computer observe|ask|trusted|full] [--desk-host [--shared [--desktops]]] [--ai] [--ai-endpoint URL] [--restream]"
 	echo "                  [--no-service] [--no-claim] [--setup osk_…]"
 	echo "                  [--local DIR] [--version TAG] [--no-auto-update]"
 	echo "  curl -fsSL https://openvibe.link/install | sh      (finds the kit, then shows a code to approve on openvibe.bot/link)"
@@ -182,6 +183,28 @@ for p in conf.get("plugins") or []:
         print(name)' "$1" 2>/dev/null || true
 }
 die() { printf '%s\n' "openvibe-link: error: $*" >&2; exit 1; }
+# ffmpeg_hint <os-release>: the one command that installs ffmpeg on this system, or nothing when there is no single one.
+# The same list as Link's InstallCommand (internal/restream/measure.go); a test there holds the two together.
+ffmpeg_hint() {
+	case "$(uname -s)" in
+	Darwin) echo "brew install ffmpeg"; return 0 ;;
+	FreeBSD) echo "sudo pkg install ffmpeg"; return 0 ;;
+	Linux) ;;
+	*) return 0 ;;
+	esac
+	# shellcheck source=/dev/null
+	_ids=$( (. "$1" 2>/dev/null && printf '%s %s' "${ID:-}" "${ID_LIKE:-}") || true)
+	for _id in $_ids; do
+		case "$_id" in
+		debian|ubuntu|raspbian) echo "sudo apt install ffmpeg"; return 0 ;;
+		fedora) echo "sudo dnf install ffmpeg-free"; return 0 ;;
+		arch) echo "sudo pacman -S ffmpeg"; return 0 ;;
+		alpine) echo "sudo apk add ffmpeg"; return 0 ;;
+		opensuse) echo "sudo zypper install ffmpeg"; return 0 ;;
+		rhel|centos|rocky|almalinux) return 0 ;;
+		esac
+	done
+}
 # --robot is the rob_… pairing target; it used to name the driver kind, which still works but is deprecated.
 robot_arg() {
 	case "$1" in
@@ -226,6 +249,7 @@ while [ $# -gt 0 ]; do
 	--shared) SHARED=1; shift ;;
 	--desktops) DESKTOPS=1; shift ;;
 	--ai) AI=1; shift ;;
+	--restream) RESTREAM=1; shift ;;
 	--ai-endpoint) AI=1; AI_ENDPOINT="${2:-}"; shift 2 ;;
 	--ai-endpoint=*) AI=1; AI_ENDPOINT="${1#*=}"; shift ;;
 	--computer) COMPUTER="${2:-}"; shift 2 ;;
@@ -2459,6 +2483,17 @@ print("  camera   %s%s" % (v.get("state") or "off", (" (" + v["last_error"] + ")
 ' || true
 	say "drive it: ${PANEL_URL:-https://openvibe.bot/robots}"
 	[ "${LIVE:-0}" = 0 ] || say "its camera is on your OpenVibe.Live channel while it streams"
+fi
+
+# ---- restream: use the ffmpeg that is there, else say the one command for this system (it installs nothing) ----
+if [ "$RESTREAM" = 1 ]; then
+	if _ff="$(command -v ffmpeg 2>/dev/null)"; then
+		say "restream: uses ffmpeg at $_ff"
+	elif _hint="$(ffmpeg_hint /etc/os-release)" && [ -n "$_hint" ]; then
+		say "restream needs ffmpeg. Install it with: $_hint"
+	else
+		say "restream needs ffmpeg. Get it from https://ffmpeg.org/download.html"
+	fi
 fi
 
 say "done. Check it with: sudo openvibe-link status   Stop everything with: sudo openvibe-link stop"
