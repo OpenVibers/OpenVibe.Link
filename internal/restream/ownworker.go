@@ -1,6 +1,7 @@
 package restream
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ecdh"
@@ -34,6 +35,9 @@ type OwnOptions struct {
 	// Lends is this machine's yes to carry others' places (lend.go), read again at every heartbeat: a lend ended in the
 	// panel stops that person's places within one heartbeat. nil lends nothing.
 	Lends func() []Lend
+	// Fits, if set, is how many places this machine carries by the person's own upload test, or false before one. Each
+	// heartbeat says it (`fits`, 0 to 1000), so OpenRestream can show it; the test itself runs only when the person asks.
+	Fits func() (int, bool)
 	// feedFor is for tests only: a feed of their own for a session while OpenRestream's heartbeat names none.
 	feedFor func(session string) (Source, bool)
 }
@@ -48,8 +52,8 @@ type OutputState struct {
 	Attempts  int     `json:"attempts"`
 	LastError string  `json:"last_error,omitempty"`
 	Waits     string  `json:"waits,omitempty"` // why it waits (a limit), in plain words
-	Frame     int64   `json:"frame"`
-	FPS       float64 `json:"fps"`
+	Frame     int64   `json:"frame,omitempty"` // absent, never 0: ffmpeg 6 with -c copy counts no frames
+	FPS       float64 `json:"fps,omitempty"`
 	OutMS     int64   `json:"out_ms"`
 	Kbps      float64 `json:"bitrate_kbps"`
 }
@@ -324,8 +328,17 @@ func (w *ownWorker) beat(ctx context.Context) error {
 		Outputs *[]heartOut `json:"outputs"`
 	}
 	var body any
-	if said := w.lendsSaid(); said != nil {
-		body = map[string]any{"lends": said}
+	said := map[string]any{}
+	if w.opt.Fits != nil {
+		if n, ok := w.opt.Fits(); ok {
+			said["fits"] = min(max(n, 0), 1000)
+		}
+	}
+	if lends := w.lendsSaid(); lends != nil {
+		said["lends"] = lends
+	}
+	if len(said) > 0 {
+		body = said
 	}
 	code, _, err := w.call(ctx, http.MethodPost, "/api/v1/own-machine/"+w.id+"/heartbeat", body, &hb)
 	switch {
@@ -687,7 +700,7 @@ func (w *ownWorker) reportAll(ctx context.Context) error {
 		}
 		body := map[string]any{"epoch": st.Epoch, "state": state, "last_error": st.LastError}
 		if state == "live" {
-			body["progress"] = map[string]any{"frames": st.Frame, "fps": st.FPS, "kbps": st.Kbps}
+			body["progress"] = progressReport(st)
 		}
 		var out struct {
 			Applied *bool `json:"applied"`
@@ -779,7 +792,47 @@ func (w *ownWorker) do(ctx context.Context, c *http.Client, method, path string,
 	return resp, nil
 }
 
-// progress keeps what ffmpeg's -progress says about one place: its frames, fps, time out and bitrate.
+// progressReport is a live output's progress for OpenRestream. Frames and fps are left out while ffmpeg counts none
+// (ffmpeg 6 with -c copy prints no frame= or fps=, or 0 for both, while the picture runs): a place that sends never
+// shows "0 fps".
+func progressReport(st OutputState) map[string]any {
+	p := map[string]any{"kbps": st.Kbps}
+	if st.Frame > 0 {
+		p["frames"] = st.Frame
+	}
+	if st.FPS > 0 {
+		p["fps"] = st.FPS
+	}
+	return p
+}
+
+// readProgress reads one ffmpeg's -progress lines into its place's state and calls live once, when the place is
+// taking the stream: at the end of a block, its time out and the bytes it wrote both past 0. Frames never decide it, since ffmpeg 6 with
+// -c copy counts none.
+func readProgress(s *Sender, at slot, r io.Reader, live func()) {
+	sc := bufio.NewScanner(r)
+	var outUS, bytes int64
+	said := false
+	for sc.Scan() {
+		k, v, _ := strings.Cut(sc.Text(), "=")
+		progress(s, at, k, v)
+		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		switch {
+		case err != nil:
+		case k == "out_time_us":
+			outUS = n
+		case k == "total_size":
+			bytes = n
+		}
+		if k == "progress" && !said && outUS > 0 && bytes > 0 { // each block ends with progress=continue or end
+			said = true
+			live()
+		}
+	}
+}
+
+// progress keeps what ffmpeg's -progress says about one place: its frames, fps, time out and bitrate. A frame count or
+// fps of 0 stays 0, which every report leaves out.
 func progress(s *Sender, at slot, k, v string) {
 	switch k {
 	case "frame":

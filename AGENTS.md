@@ -33,7 +33,7 @@ openvibe-link            # guided first run: pair, check the link, report the fi
 openvibe-link status | stop | resume | quit | approvals | tray | panel
 openvibe-link memory scan|upload|sync | skills sync | exchange serve --model <id> --public-url <https>
 openvibe-link share <port> | share add | party host <party-id>
-openvibe-link restream add|list|on|off|start|status    # docs/restream.md; add reads the key from stdin
+openvibe-link restream add|list|on|off|start|status|test    # docs/restream.md; add reads the key from stdin
 openvibe-link access request|list|approve|deny|revoke ...  |  openvibe-link mcp [--print-config]
 openvibe-link clone '<link>' | git connect '<link>'
 openvibe-link profile verify community.<name> [--key-id <id>]

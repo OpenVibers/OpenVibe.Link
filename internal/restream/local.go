@@ -105,6 +105,18 @@ func ReadSnapshot(dir string, now time.Time) (Snapshot, bool) {
 	return snap, true
 }
 
+// Busy says whether a running restream sends to a place now (one not failed, refused or stopped): the upload test
+// would take the upload it uses. One that runs with no place to send to leaves the upload free for the test.
+func Busy(dir string, now time.Time) bool {
+	snap, ok := ReadSnapshot(dir, now)
+	for _, p := range snap.Places {
+		if ok && p.State != "failed" && p.State != "refused" && p.State != "stopped" {
+			return true
+		}
+	}
+	return false
+}
+
 // Meter turns a growing byte count into kbit/s, over at least a second between readings.
 type Meter struct {
 	mu   sync.Mutex

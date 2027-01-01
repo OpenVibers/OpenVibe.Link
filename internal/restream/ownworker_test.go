@@ -3,6 +3,7 @@ package restream
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -60,6 +61,8 @@ type fakeOpenRestream struct {
 	beats []time.Time
 	// lends is the last "lends" this machine told (register or heartbeat; lend.go).
 	lends any
+	// fits is each heartbeat's `fits`, nil for a heartbeat without one.
+	fits []any
 }
 
 func (f *fakeOpenRestream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -102,6 +105,7 @@ func (f *fakeOpenRestream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !held {
 			f.beats = append(f.beats, arrived)
 		}
+		f.fits = append(f.fits, body["fits"])
 		_ = json.NewEncoder(w).Encode(map[string]any{"machine": map[string]any{"id": "wkr_1"}, "outputs": f.outputs(f.sealKeys[len(f.sealKeys)-1])})
 	case strings.HasPrefix(p, "/api/v1/own-machine/wkr_1/outputs/") && strings.HasSuffix(p, "/report"):
 		var rep report
@@ -698,4 +702,68 @@ func TestThePanelsSnapshotIsWrittenWhileARequestWaits(t *testing.T) {
 	free.Do(func() { close(release) })
 	cancel()
 	<-done
+}
+
+// The person's upload test goes to OpenRestream with the next heartbeat as `fits` (OpenVibe.Live #2333, OpenRestream's
+// `{ fits }`: a whole number from 0 to 1000), and a heartbeat before any test says nothing.
+func TestTheHeartbeatSaysHowManyPlacesTheUploadTestCarries(t *testing.T) {
+	f := &fakeOpenRestream{outputs: func(string) []map[string]any { return nil }}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	base, _ := url.Parse(srv.URL)
+	n, tested := 0, false
+	w := &ownWorker{opt: OwnOptions{Version: "test", HTTP: srv.Client(), Token: func(context.Context) (string, error) { return "node-token-test", nil },
+		Fits: func() (int, bool) { return n, tested }}, base: base, s: New(Options{}), outs: map[string]*held{}, sessions: map[string]*session{},
+		stale: map[string]int64{}, problems: map[string]OutputState{}, sent: map[string]mark{}}
+	if err := w.register(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer w.hold.stop()
+	for _, c := range []struct {
+		n      int
+		tested bool
+	}{{0, false}, {3, true}, {0, true}, {5000, true}} {
+		n, tested = c.n, c.tested
+		if err := w.beat(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if want := []any{nil, 3.0, 0.0, 1000.0}; fmt.Sprint(f.fits) != fmt.Sprint(want) {
+		t.Fatalf("each heartbeat's fits: %v, want %v", f.fits, want)
+	}
+}
+
+// A lent machine that has run an upload test says both in one heartbeat: main's `fits` and the lend's `lends`. Neither
+// pushes the other out, and a run with neither still sends no body.
+func TestTheHeartbeatSaysTheUploadTestAndTheLendsTogether(t *testing.T) {
+	f := &fakeOpenRestream{outputs: func(string) []map[string]any { return nil }}
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	base, _ := url.Parse(srv.URL)
+	var lends []Lend
+	w := &ownWorker{opt: OwnOptions{Version: "test", HTTP: srv.Client(), Token: func(context.Context) (string, error) { return "node-token-test", nil },
+		Fits:  func() (int, bool) { return 4, true },
+		Lends: func() []Lend { return lends }}, base: base, s: New(Options{}), outs: map[string]*held{}, sessions: map[string]*session{},
+		stale: map[string]int64{}, problems: map[string]OutputState{}, sent: map[string]mark{}}
+	if err := w.register(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer w.hold.stop()
+	lends = []Lend{{To: "sam", Places: 2}}
+	f.mu.Lock()
+	f.lends = nil // what register said; only the heartbeat's counts here
+	f.mu.Unlock()
+	if err := w.beat(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if want := []any{4.0}; fmt.Sprint(f.fits) != fmt.Sprint(want) {
+		t.Fatalf("the heartbeat's fits: %v, want %v", f.fits, want)
+	}
+	if said := fmt.Sprint(f.lends); !strings.Contains(said, "to:sam") || !strings.Contains(said, "places:2") {
+		t.Fatalf("the heartbeat's lends: %v, want sam's lend of 2 places", said)
+	}
 }

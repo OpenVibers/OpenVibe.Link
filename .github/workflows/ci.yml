@@ -405,7 +405,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: shellcheck -s sh install/install.sh scripts/dist.sh scripts/test-install-stock-server.sh scripts/test-install-pair-args.sh scripts/test-install-worker-config.sh scripts/test-install-computer-config.sh scripts/test-install-plan-logins.sh scripts/test-install-claim.sh scripts/test-install-plugins-installed.sh scripts/test-install-update.sh scripts/test-install-keeps-roles.sh scripts/test-install-local.sh scripts/package.sh scripts/check-release-assets.sh scripts/test-release-assets.sh
+      - run: shellcheck -s sh install/install.sh scripts/dist.sh scripts/test-install-stock-server.sh scripts/test-install-pair-args.sh scripts/test-install-worker-config.sh scripts/test-install-computer-config.sh scripts/test-install-plan-logins.sh scripts/test-install-claim.sh scripts/test-install-plugins-installed.sh scripts/test-install-update.sh scripts/test-install-keeps-roles.sh scripts/test-install-local.sh scripts/test-install-restream.sh scripts/package.sh scripts/check-release-assets.sh scripts/test-release-assets.sh
       - run: sh scripts/test-install-stock-server.sh
       - run: sh scripts/test-install-update.sh
       - run: sh scripts/test-install-local.sh
@@ -416,6 +416,7 @@ jobs:
       - run: sh scripts/test-install-plan-logins.sh
       - run: sh scripts/test-install-claim.sh
       - run: sh scripts/test-install-plugins-installed.sh
+      - run: sh scripts/test-install-restream.sh
 
   esp32-conformance:
     name: esp32 protocol conformance (desktop)

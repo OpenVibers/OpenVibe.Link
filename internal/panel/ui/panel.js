@@ -103,10 +103,12 @@
         if (r.ffmpeg) ff.textContent = 'Uses ffmpeg at ' + r.ffmpeg;
         else if (r.install) ff.append('ffmpeg is not installed. To install it, run ', el('code', '', r.install));
         else ff.textContent = 'ffmpeg is not installed. Get it from ffmpeg.org.';
-        if (!r.ffmpeg && r.send) ff.append(' Sending waits for it: Link tries again every minute.');
         $('[data-lk-rs-send]').checked = !!r.send;
         var places = Array.isArray(r.places) ? r.places : [];
         var sending = !!r.source;
+        var now = $('[data-lk-rs-now]');
+        now.hidden = sending;
+        now.textContent = r.send ? r.now || 'On. It is starting.' : 'Off. Turn it on with the switch above.';
         $('[data-lk-rs-source]').textContent = sending ? RS_SOURCE[r.source] || r.source : 'Not sending now';
         $('[data-lk-rs-inuse-row]').hidden = !sending;
         $('[data-lk-rs-inuse]').textContent = rate(r.upload_in_use_kbps || 0) + (r.upload_kbps ? ' of ' + rate(r.upload_kbps) : '');
