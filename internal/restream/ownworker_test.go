@@ -210,9 +210,12 @@ func TestWayASpeaksOpenRestreamsOwnMachines(t *testing.T) {
 		}
 	}()
 
-	waitFor(t, "out_a live, reported with its bitrate", 40*time.Second, func() bool {
+	waitFor(t, "out_a live, reported with its bitrate, the time and the bytes sent", 40*time.Second, func() bool {
 		r := f.last("out_a")
-		return r.State == "live" && r.Epoch == 7 && r.Progress["kbps"].(float64) > 0
+		kbps, _ := r.Progress["kbps"].(float64)
+		ms, _ := r.Progress["out_ms"].(float64)
+		n, _ := r.Progress["bytes"].(float64)
+		return r.State == "live" && r.Epoch == 7 && kbps > 0 && ms > 0 && n > 0
 	})
 	if r := f.last("out_wrong"); r.State != "failed" || r.LastError != "the place's key was not sealed to this machine for this run" {
 		t.Fatalf("a key sealed for another epoch opens nowhere, and fails alone: %+v", r)
