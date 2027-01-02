@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -363,6 +364,9 @@ func TestRestreamStatusSaysWhatTheServiceWaitsFor(t *testing.T) {
 // Without sudo the service's state folder (0700, its own account) cannot be read: status said "Off. Turn it on" to a
 // person whose switch was on (and --json "on":false). It now says it could not read the switch, and how to.
 func TestRestreamStatusThatCannotReadTheSwitchDoesNotSayOff(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no folder there is closed by its mode, and there is no sudo to run with")
+	}
 	home := t.TempDir()
 	dir := config.HomePaths(home).StateDir
 	setSend(t, dir, true)
