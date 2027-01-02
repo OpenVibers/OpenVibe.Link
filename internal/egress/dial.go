@@ -35,12 +35,19 @@ func PublicDial(ctx context.Context, address string) (net.Conn, error) {
 	return checkedDial(ctx, address, net.DefaultResolver.LookupIPAddr, (&net.Dialer{Timeout: 10 * time.Second}).DialContext)
 }
 func checkedDial(ctx context.Context, address string, resolve func(context.Context, string) ([]net.IPAddr, error), dial func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
+	return pinnedDial(ctx, address, true, resolve, dial)
+}
+
+// pinnedDial looks the name up once, refuses it unless every address is public, and connects to the address it
+// checked: a name that answers differently a moment later is never looked up again. webOnly is browsing's 80 and 443;
+// a route's one port was checked against Network's answer before this.
+func pinnedDial(ctx context.Context, address string, webOnly bool, resolve func(context.Context, string) ([]net.IPAddr, error), dial func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
 		return nil, err
 	}
 	p, err := strconv.Atoi(port)
-	if err != nil || (p != 80 && p != 443) {
+	if err != nil || p < 1 || p > 65535 || (webOnly && p != 80 && p != 443) {
 		return nil, errors.New("only web ports are allowed")
 	}
 	// Resolve on the person's Link and pin the checked address for the actual dial.

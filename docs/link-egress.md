@@ -60,3 +60,34 @@ Deployment order: Network's expand migration and routes, Connect's expand migrat
 the updated computer plugin on cloud desk hosts and home devices, then Run. Existing cloud hosts must be upgraded
 before enabling Run's integration. The integration applies to browser desks created through Run; providers must
 use that session path to inherit the policy. No blind-fill files are modified.
+
+## Routes: other people's OpenVibe connections through this machine
+
+A route (Network [docs/routes.md](https://github.com/OpenVibers/OpenVibe.Network/blob/main/docs/routes.md), plan routes
+R4) can leave through a Link machine. The same exit carries it, with a **route credential** beside the session
+credential: the caller opens the relay from Network's `POST /api/v1/routes/:name/open` answer (`relay_url`) with
+`X-OV-Session`, `X-OV-Egress` and `X-OV-Route: <route name>`, then sends `CONNECT host:port` with
+`Proxy-Authorization: Basic base64(session:credential)` (or SOCKS5 with the same user and password).
+
+- **Every open is rechecked** with Network (`POST /api/v1/link-egress/open` with `route`), and every open connection
+  again every five seconds. The answer must be this session on this machine, unexpired, for that route, with exactly
+  one host name and one port. Any other host or port, an address in place of the name, a pattern, or a second port is
+  refused on the machine before anything is dialed.
+- **Public addresses only**, whatever a route says: the machine looks the name up once, refuses it unless every address
+  is public (no private, local, metadata or translation address), and connects to the address it checked. A name that
+  answers differently a moment later is never looked up again for that connection.
+- **Two switches, both off by default.** `"routes": true` in this machine's `config.json`, and on a person's computer
+  the switch on My machines (openvibe.link/machines): "Other people's OpenVibe connections go out through this
+  computer's internet, so those sites see your address." With this machine's switch off Network is not even asked.
+- **The month's allowance** is the owner's browsing limit, from Network's answer to this machine's heartbeat; the bytes
+  count once in the same usage file (`routes` is their share of it). Until a heartbeat is answered nothing opens.
+  Used up, switched off on either side, a revoked machine, a paused route or a changed host or port: open route
+  connections end within five seconds.
+- **OpenVibe's own machines** (and a project's) heartbeat as `routes_only`: they carry route connections and never a
+  person's browsing. A shared desk host never offers its connection, for routes neither.
+- The machine makes no connection of its own choosing for a route: no probe, no test dial. It dials the one host and
+  port Network answered for that credential, when the caller asks, and nothing else.
+- `openvibe-link status` has a `Routes:` line: off, or on with how many are open now and how much this month, and where
+  to switch it off. It names no route, site or caller.
+
+Connect's relay must pass `X-OV-Route` on to Network's open check; until it does, Connect refuses route streams.

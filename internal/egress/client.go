@@ -64,6 +64,16 @@ type Grant struct {
 	Enabled    bool        `json:"egress_via_link"`
 	Excluded   []string    `json:"excluded_sites"`
 	SiteRoutes []SiteRoute `json:"site_routes"`
+	// Route and Allow are a route credential's recheck (Network server/link/routing.js recheck): the route asked and
+	// the one host and port it may reach. A desk session never has them.
+	Route string       `json:"route"`
+	Allow []RouteAllow `json:"allow"`
+}
+
+// RouteAllow is one host name and its ports, as Network answers a route credential's recheck.
+type RouteAllow struct {
+	Host  string `json:"host"`
+	Ports []int  `json:"ports"`
 }
 
 // SiteRoute is one stored per-site rule, as Network returns it in settings and grant replies.
@@ -131,8 +141,19 @@ func (c *Client) Open(ctx context.Context, session, credential, node string) (Gr
 	// Network refuses a disabled main session itself; a per-site route session opens while the main
 	// switch is off, so Enabled is not re-checked here. The session, the exit node (under either
 	// reply spelling) and the expiry must still be exactly what was asked for.
-	if err == nil && (grant.Session != session || grant.Device() != node || grant.Expires <= time.Now().UnixMilli()) {
+	if err == nil && (grant.Session != session || grant.Device() != node || grant.Expires <= time.Now().UnixMilli() || grant.Route != "" || len(grant.Allow) > 0) {
 		err = errors.New("browsing connection refused")
+	}
+	return grant, err
+}
+
+// OpenRoute rechecks a route credential with Network, naming its route: the answer must be this session on this
+// machine, unexpired, for this route, with exactly one host and one port (validRouteGrant).
+func (c *Client) OpenRoute(ctx context.Context, session, credential, node, route string) (Grant, error) {
+	var grant Grant
+	err := c.Call(ctx, "POST", "/api/v1/link-egress/open", map[string]string{"session_id": session, "credential": credential, "link_id": node, "route": route}, &grant, false)
+	if err == nil && (grant.Session != session || grant.Device() != node || grant.Expires <= time.Now().UnixMilli() || !validRouteGrant(grant, route)) {
+		err = errors.New("route connection refused")
 	}
 	return grant, err
 }

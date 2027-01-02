@@ -1101,6 +1101,8 @@ func browsingText(b *egress.ActivityStatus, now time.Time) string {
 	var w strings.Builder
 	w.WriteString("Browsing: ")
 	switch {
+	case b.State == "ready" && b.Routes != nil && b.Routes.Only:
+		w.WriteString("ready for route connections only, never a cloud desk")
 	case b.State == "ready":
 		w.WriteString("ready for your cloud desks")
 	case b.Problem != "":
@@ -1120,6 +1122,24 @@ func browsingText(b *egress.ActivityStatus, now time.Time) string {
 	}
 	w.WriteByte('\n')
 	return w.String()
+}
+
+// routesText says whether this computer's internet carries other people's OpenVibe route connections, how many now
+// and how much this month, and where the switch is. It names no route, site or person.
+func routesText(b *egress.ActivityStatus) string {
+	if b == nil || b.Routes == nil {
+		return ""
+	}
+	r := b.Routes
+	if !r.On {
+		return "Routes: off (other people's OpenVibe connections never go out through this computer's internet)\n"
+	}
+	use := fmt.Sprintf("%d open now, %s this month", r.Open, bytesText(uint64(max(r.MonthBytes, 0))))
+	if r.Only {
+		return "Routes: on, this machine carries OpenVibe's route connections only: " + use + "\n"
+	}
+	return "Routes: on: other people's OpenVibe connections go out through this computer's internet, so those sites see your address. " +
+		use + ". Switch it off on openvibe.link/machines or with routes: false in config.json\n"
 }
 
 func cmdStatus(g *globals, asJSON bool, stdout io.Writer) error {
@@ -1155,6 +1175,7 @@ func writeRunningStatus(stdout io.Writer, s agent.Status, serviceName string) {
 	fmt.Fprintf(stdout, "Link:     %s, %d reconnects\n", link, s.Link.Reconnects)
 	fmt.Fprint(stdout, sharesText(s.Shares))
 	fmt.Fprint(stdout, browsingText(s.Browsing, time.Now()))
+	fmt.Fprint(stdout, routesText(s.Browsing))
 	fmt.Fprintf(stdout, "Voice:    %s\n", voiceText(s.Voice))
 	fmt.Fprintf(stdout, "Stop:     %s\n", latchText(s.Latch))
 	fmt.Fprintf(stdout, "Limits:   speed %.2f, turn %.2f, command deadline ≤ %d ms\n", s.Limits.MaxSpeed, s.Limits.MaxTurn, s.Limits.MaxCommandMS)

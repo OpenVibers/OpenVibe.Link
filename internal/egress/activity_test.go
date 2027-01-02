@@ -322,7 +322,7 @@ func TestActivityUnreadableUsageSaysSo(t *testing.T) {
 		t.Fatal(err)
 	}
 	act := &Activity{}
-	act.setReady(false, plainProblem(Serve(context.Background(), &credentials.Credentials{Principal: "lnk_me"}, dir, act)))
+	act.setReady(false, plainProblem(Serve(context.Background(), &credentials.Credentials{Principal: "lnk_me"}, dir, act, nil)))
 	if s := act.Status(); s.State != "not ready" || s.Problem != "browsing usage could not be read" {
 		t.Fatalf("%+v", s)
 	}

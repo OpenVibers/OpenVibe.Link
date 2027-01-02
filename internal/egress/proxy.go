@@ -74,6 +74,31 @@ type Endpoint struct {
 	Pause  func() bool
 	// Activity (may be nil) counts what this exit carried and refused, for `openvibe-link status`.
 	Activity *Activity
+	// Routes (nil: none) carries route credentials (X-OV-Route), dialed with RouteDial (RouteDial field: tests).
+	Routes    *Routes
+	RouteDial DialFunc
+	// Every is how often an open connection is checked again with Network (default 5 s).
+	Every time.Duration
+}
+
+// open asks Network about a session: a route credential names its route and is carried only while this machine's
+// switch is on and Network has told it the month's allowance; a desk session is refused where routes only are carried.
+func (e *Endpoint) open(ctx context.Context, session, credential, route string) (Grant, string, error) {
+	if route == "" {
+		if e.Routes.Only() {
+			return Grant{}, RefusedRoutesOnly, errors.New("this machine carries routes only")
+		}
+		g, err := e.Client.Open(ctx, session, credential, e.Link)
+		return g, RefusedNotConfirmed, err
+	}
+	if !routeName.MatchString(route) || len(route) > 64 || !e.Routes.On() {
+		return Grant{}, RefusedRoutesOff, errRoutesOff
+	}
+	g, err := e.Client.OpenRoute(ctx, session, credential, e.Link, route)
+	if g.Cap = e.Routes.allowance(); err == nil && g.Cap < 0 {
+		err = errors.New("OpenVibe's network has not answered this machine's heartbeat")
+	}
+	return g, RefusedNotConfirmed, err
 }
 
 func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -81,13 +106,13 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "refused", 403)
 		return
 	}
-	session, credential := r.Header.Get("X-OV-Session"), r.Header.Get("X-OV-Egress")
-	grant, err := e.Client.Open(r.Context(), session, credential, e.Link)
+	session, credential, route := r.Header.Get("X-OV-Session"), r.Header.Get("X-OV-Egress"), r.Header.Get("X-OV-Route")
+	grant, why, err := e.open(r.Context(), session, credential, route)
 	// Why a browsing session was refused, in the log (12-13: QA's sessions failed with ERR_TUNNEL_CONNECTION_FAILED twice
 	// and nothing on either machine said why). The session id only; never the credential.
 	if err != nil {
-		slog.Warn("browsing through this computer refused: OpenVibe did not confirm the session", "session", session, "err", err)
-		e.Activity.Refused(RefusedNotConfirmed)
+		slog.Warn("browsing through this computer refused: "+why, "session", session, "err", err)
+		e.Activity.Refused(why)
 		http.Error(w, "refused", 403)
 		return
 	}
@@ -110,6 +135,21 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ws.SetReadLimit(64 << 10)
 	conn := &wsConn{Conn: ws}
 	defer conn.Close()
+	if route != "" {
+		e.Routes.opened(1)
+		defer e.Routes.opened(-1)
+	}
+	// A route credential reaches its one host and port only; a desk session its site scope.
+	scope := func(g Grant, address string) bool {
+		if route != "" {
+			return routeAllowed(g, address)
+		}
+		return exitAllowed(g, e.Link, address)
+	}
+	every := e.Every
+	if every <= 0 {
+		every = 5 * time.Second
+	}
 	ctx, cancel := context.WithCancel(r.Context())
 	var currentCap atomic.Int64
 	currentCap.Store(grant.Cap)
@@ -130,18 +170,18 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	// Revocation, a stop, opt-out and a newly reported battery state close existing streams too.
 	go func() {
-		ticker := time.NewTicker(5 * time.Second)
+		ticker := time.NewTicker(every)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				g, err := e.Client.Open(ctx, session, credential, e.Link)
+				g, _, err := e.open(ctx, session, credential, route)
 				if err == nil {
 					g.Enabled = g.Enabled && mainGrant
 					current.Store(g)
-					if addr, ok := dialed.Load().(string); ok && addr != "" && !exitAllowed(g, e.Link, addr) {
+					if addr, ok := dialed.Load().(string); ok && addr != "" && !scope(g, addr) {
 						cancel()
 						_ = conn.Close()
 						return
@@ -163,6 +203,12 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dial := e.Dial
+	if route != "" {
+		dial = e.RouteDial
+		if dial == nil {
+			dial = RouteDial
+		}
+	}
 	if dial == nil {
 		dial = PublicDial
 	}
@@ -171,7 +217,7 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// reach the sites its rule still covers. Network re-checks the same rules on every re-open.
 	baseDial := dial
 	dial = func(ctx context.Context, address string) (net.Conn, error) {
-		if !exitAllowed(current.Load().(Grant), e.Link, address) {
+		if !scope(current.Load().(Grant), address) {
 			return nil, errors.New("site outside this session's scope")
 		}
 		c, err := baseDial(ctx, address)
@@ -184,7 +230,7 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if first[0] == 5 {
 		upstream, err = e.socks(ctx, conn, br, session, credential, dial)
 	} else {
-		upstream, br, err = e.http(ctx, conn, br, session, credential, dial, grant.Cap)
+		upstream, br, err = e.http(ctx, conn, br, session, credential, dial, grant.Cap, route != "")
 	}
 	if err != nil {
 		return
@@ -197,7 +243,7 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		for {
 			n, err := src.Read(buf)
 			if n > 0 {
-				if e.Budget.Reserve(int64(n), currentCap.Load()) != nil {
+				if e.Budget.reserve(int64(n), currentCap.Load(), route != "") != nil {
 					return
 				}
 				if answered != nil {
@@ -222,7 +268,7 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = upstream.Close()
 	<-done
 }
-func (e *Endpoint) http(ctx context.Context, c net.Conn, br *bufio.Reader, session, credential string, dial DialFunc, cap int64) (net.Conn, *bufio.Reader, error) {
+func (e *Endpoint) http(ctx context.Context, c net.Conn, br *bufio.Reader, session, credential string, dial DialFunc, cap int64, route bool) (net.Conn, *bufio.Reader, error) {
 	r, next, err := readRequest(br)
 	br = next
 	if err != nil {
@@ -256,7 +302,7 @@ func (e *Endpoint) http(ctx context.Context, c net.Conn, br *bufio.Reader, sessi
 		r.Header.Del("Proxy-Connection")
 		r.Close = true
 		// Count request headers and bodies as well as the response. Reserve in the writer before any bytes leave.
-		err = r.Write(&budgetWriter{Writer: upstream, budget: e.Budget, cap: cap})
+		err = r.Write(&budgetWriter{Writer: upstream, budget: e.Budget, cap: cap, route: route})
 	}
 	if err != nil {
 		_ = upstream.Close()
@@ -269,10 +315,11 @@ type budgetWriter struct {
 	io.Writer
 	budget *Budget
 	cap    int64
+	route  bool
 }
 
 func (w *budgetWriter) Write(b []byte) (int, error) {
-	if err := w.budget.Reserve(int64(len(b)), w.cap); err != nil {
+	if err := w.budget.reserve(int64(len(b)), w.cap, w.route); err != nil {
 		return 0, err
 	}
 	return w.Writer.Write(b)
