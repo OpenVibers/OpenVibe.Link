@@ -69,6 +69,7 @@ type Options struct {
 	Budget          *egress.Budget                  // egress.NewBudget of the Link's usage file, the one egress.Serve counts in: day and month
 	spawned         func(context.Context, []string) // tests: every ffmpeg about to start, with the context it runs under
 	tick            time.Duration                   // tests; 1 s
+	trialFor        time.Duration                   // tests: the test encode's length (shape.go); below 0, none
 }
 
 // State is what the person sees for one place.
@@ -97,8 +98,9 @@ type Sender struct {
 	in        meter
 	inKbps    int
 	woke      time.Time
-	sent      atomic.Int64   // bytes sent to the places, all of them: the upload in use, before each platform's framing
-	procs     sync.WaitGroup // the source, encode and place loops the own worker started: it waits for their ffmpegs
+	sent      atomic.Int64      // bytes sent to the places, all of them: the upload in use, before each platform's framing
+	procs     sync.WaitGroup    // the source, encode and place loops the own worker started: it waits for their ffmpegs
+	trials    map[string]*trial // under mu: each shape's one test encode (shape.go)
 }
 
 func New(opt Options) *Sender {
@@ -235,8 +237,19 @@ func (s *Sender) place(ctx context.Context, at slot, p Place, f *feeds) {
 				var end func()
 				ctx, end = s.guardPrivate(ctx, at, t)
 				defer end()
+				if p.Crop != nil { // a shape is tried once on this machine before it is sent; the other places never wait
+					if err := s.fits(ctx, *p.Crop); err != nil {
+						s.set(at, func(st *State) {
+							st.State = "stopped"
+							if ctx.Err() == nil {
+								st.State, st.LastError = "failed", err.Error()
+							}
+						})
+						return
+					}
+				}
 				var release func()
-				feed, release = f.take(p.Need) // its encode starts only once the place can be sent to
+				feed, release = f.take(p) // its encode starts only once the place can be sent to
 				defer release()
 			} else if ctx.Err() == nil && err != errUnresolved {
 				s.set(at, func(st *State) {

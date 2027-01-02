@@ -35,6 +35,9 @@ type OwnOptions struct {
 	// Fits, if set, is how many places this machine carries by the person's own upload test, or false before one. Each
 	// heartbeat says it (`fits`, 0 to 1000), so OpenRestream can show it; the test itself runs only when the person asks.
 	Fits func() (int, bool)
+	// Shapes makes each place's upright or square picture here, as its heartbeat names it (OPENVIBE_LINK_SHAPES=on).
+	// Off, every place gets the picture as it is, as before.
+	Shapes bool
 	// feedFor is for tests only: a feed of their own for a session while OpenRestream's heartbeat names none.
 	feedFor func(session string) (Source, bool)
 }
@@ -66,6 +69,9 @@ type heartOut struct {
 		Name      string `json:"name"`
 		ServerURL string `json:"server_url"`
 		LatencyMS int    `json:"srt_latency_ms"`
+		// Shape is the picture the place wants (shape.go): read as its own part, so a shape Link cannot read
+		// fails that place alone.
+		Shape json.RawMessage `json:"shape"`
 	} `json:"destination"`
 	Sealed struct {
 		StreamKey     *sealedValue `json:"stream_key"`
@@ -574,12 +580,19 @@ func (w *ownWorker) place(o heartOut, name string) (Place, error) {
 	if o.Sealed.StreamKey == nil {
 		return Place{}, errors.New("this place has no key at OpenRestream")
 	}
+	var crop *Crop
+	if w.opt.Shapes {
+		var err error
+		if crop, err = cropOf(o.Destination.Shape); err != nil {
+			return Place{}, err
+		}
+	}
 	at := w.id + "/" + o.ID + "/" + strconv.FormatInt(o.Epoch, 10) + "/"
 	key, err := openSealed(o.Sealed.StreamKey, w.run, at+"stream_key")
 	if err != nil {
 		return Place{}, err
 	}
-	p := Place{ID: name, Platform: o.Destination.Platform, Server: o.Destination.ServerURL, Key: string(key), LatencyMS: max(o.Destination.LatencyMS, 0)}
+	p := Place{ID: name, Platform: o.Destination.Platform, Server: o.Destination.ServerURL, Key: string(key), LatencyMS: max(o.Destination.LatencyMS, 0), Crop: crop}
 	clear(key)
 	if o.Sealed.SRTPassphrase != nil {
 		pass, err := openSealed(o.Sealed.SRTPassphrase, w.run, at+"srt_passphrase")

@@ -49,6 +49,11 @@ openvibe.bot shows this command with the robot's id and a fresh code. `--driver`
 OpenVibe.Network gets `--network <URL> --pairing pair_… --code ABCD-1234` instead of `--robot`. Details, manual
 install, Windows and configuration: [docs/install.md](docs/install.md).
 
+**Upright and square places from your own machine (off by default).** With `OPENVIBE_LINK_SHAPES=on` in Link's
+environment, a place OpenRestream wants upright or square (TikTok, Shorts, Reels) is made here: cut where you placed it,
+or whole over blurred sides, one encode for all the places with the same shape. A short test encode first says plainly
+when this machine is too slow for it; that place is then not sent, and the others go on ([docs/restream.md](docs/restream.md#a-places-shape)).
+
 **The Adeept camera glides and holds still (v0.88).** Its plugin (0.3.0) turns the pan/tilt servos at most 60 degrees a
 second (`servo_speed_dps`; 0 moves at once), so a command for a far position glides there instead of swinging the head
 across at the servo's full speed, and a stop leaves it where it is. Steering no longer re-sets the PCA9685's frequency
