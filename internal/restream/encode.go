@@ -72,9 +72,14 @@ func (f *feeds) start(loop func()) {
 // wait is until the source and every encode have stopped, with their ffmpegs: after their ctx ends.
 func (f *feeds) wait() { f.procs.Wait() }
 
-// take gives a place the feed for its need, and a release for when the place is done with it. Every place with the
-// same need shares one encode, which reads the source once.
-func (f *feeds) take(need string) (*hub, func()) {
+// take gives a place the feed for its need (or its shape), and a release for when the place is done with it. Every
+// place with the same need, or the same shape, shares one encode, which reads the source once.
+func (f *feeds) take(p Place) (*hub, func()) {
+	need, args := p.Need, func() []string { return f.s.encodeArgs(p.Need) }
+	if p.Crop != nil {
+		c := *p.Crop
+		need, args = c.key(), func() []string { return f.s.cropArgs(c) }
+	}
 	if need == "" {
 		return f.source, func() {}
 	}
@@ -85,7 +90,7 @@ func (f *feeds) take(need string) (*hub, func()) {
 		ctx, cancel := context.WithCancel(f.ctx)
 		e = &encode{out: newHub(), stop: cancel}
 		f.enc[need] = e
-		f.start(func() { f.s.keep(ctx, f.s.encodeArgs(need), nil, f.source, e.out) })
+		f.start(func() { f.s.keep(ctx, args(), nil, f.source, e.out) })
 	}
 	e.users++
 	var once sync.Once
@@ -101,41 +106,61 @@ func (f *feeds) take(need string) (*hub, func()) {
 	}
 }
 
-// encodeArgs is one extra encode: MPEG-TS from the source on stdin, the preset's picture and sound on stdout. The GPU
-// (h264_vaapi) when `desk check` reports "encoder": "vaapi", else libx264 on at most Options.Threads threads.
+// encodeArgs is one extra encode: MPEG-TS from the source on stdin, the preset's picture and sound on stdout.
 func (s *Sender) encodeArgs(need string) []string {
 	p := presets[need]
+	e := encoding{video: p.video, maxrate: p.maxrate, bufsize: p.bufsize, audio: p.audio, x264: p.x264, fps: fps, gop: gop}
+	if p.width > 0 {
+		w, h := strconv.Itoa(p.width), strconv.Itoa(p.height)
+		e.vf = "scale=" + w + ":" + h + ":force_original_aspect_ratio=decrease,pad=" + w + ":" + h + ":(ow-iw)/2:(oh-ih)/2"
+	}
+	return s.encodeWith([]string{"-f", "mpegts", "-i", "pipe:0"}, e, toPipe...)
+}
+
+// toPipe is an encode's output to the places that read it: MPEG-TS on stdout, at once.
+var toPipe = []string{"-muxdelay", "0", "-muxpreload", "0", "-flush_packets", "1", "-f", "mpegts", "pipe:1"}
+
+// encoding is one encode's picture and sound: a quality preset or a shape (shape.go).
+type encoding struct {
+	video, maxrate, bufsize, audio, x264 string
+	vf                                   string // the picture's filter, "" for none
+	fps, gop                             string // fps "" keeps the source's rate
+}
+
+// encodeWith is one encode from in to out. The GPU (h264_vaapi) when `desk check` reports "encoder": "vaapi", else
+// libx264 on at most Options.Threads threads.
+func (s *Sender) encodeWith(in []string, e encoding, out ...string) []string {
 	vaapi := s.opt.Encoder == "vaapi"
 	a := []string{"-hide_banner", "-loglevel", "warning"}
 	if vaapi {
 		a = append(a, "-vaapi_device", vaapiDevice)
 	}
-	a = append(a, "-f", "mpegts", "-i", "pipe:0", "-map", "0:v:0")
-	scale := ""
-	if p.width > 0 {
-		w, h := strconv.Itoa(p.width), strconv.Itoa(p.height)
-		scale = "scale=" + w + ":" + h + ":force_original_aspect_ratio=decrease,pad=" + w + ":" + h + ":(ow-iw)/2:(oh-ih)/2"
-	}
+	a = append(append(a, in...), "-map", "0:v:0")
 	if vaapi {
-		vf := "fps=" + fps + ",format=nv12,hwupload"
-		if scale != "" {
-			vf = scale + "," + vf
+		vf := "format=nv12,hwupload"
+		if e.fps != "" {
+			vf = "fps=" + e.fps + "," + vf
 		}
-		a = append(a, "-vf", vf, "-c:v", "h264_vaapi", "-rc_mode", "CBR", "-b:v", p.video, "-maxrate", p.maxrate,
-			"-bufsize", p.bufsize, "-g", gop, "-bf", "0")
+		if e.vf != "" {
+			vf = e.vf + "," + vf
+		}
+		a = append(a, "-vf", vf, "-c:v", "h264_vaapi", "-rc_mode", "CBR", "-b:v", e.video, "-maxrate", e.maxrate,
+			"-bufsize", e.bufsize, "-g", e.gop, "-bf", "0")
 	} else {
 		threads := s.opt.Threads
 		if threads <= 0 {
 			threads = x264Defaults
 		}
-		a = append(a, "-c:v", "libx264", "-preset", p.x264, "-tune", "zerolatency", "-b:v", p.video, "-minrate", p.video,
-			"-maxrate", p.maxrate, "-bufsize", p.bufsize, "-g", gop, "-keyint_min", gop, "-sc_threshold", "0",
+		a = append(a, "-c:v", "libx264", "-preset", e.x264, "-tune", "zerolatency", "-b:v", e.video, "-minrate", e.video,
+			"-maxrate", e.maxrate, "-bufsize", e.bufsize, "-g", e.gop, "-keyint_min", e.gop, "-sc_threshold", "0",
 			"-flags", "+cgop", "-pix_fmt", "yuv420p", "-threads", strconv.Itoa(threads), "-x264-params", "nal-hrd=cbr:force-cfr=1")
-		if scale != "" {
-			a = append(a, "-vf", scale)
+		if e.vf != "" {
+			a = append(a, "-vf", e.vf)
 		}
-		a = append(a, "-r", fps, "-fps_mode", "cfr")
+		if e.fps != "" {
+			a = append(a, "-r", e.fps, "-fps_mode", "cfr")
+		}
 	}
-	return append(a, "-map", "0:a:0?", "-c:a", "aac", "-b:a", p.audio, "-ar", "48000", "-ac", "2",
-		"-muxdelay", "0", "-muxpreload", "0", "-flush_packets", "1", "-f", "mpegts", "pipe:1")
+	a = append(a, "-map", "0:a:0?", "-c:a", "aac", "-b:a", e.audio, "-ar", "48000", "-ac", "2")
+	return append(a, out...)
 }

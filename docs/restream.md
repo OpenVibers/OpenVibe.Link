@@ -359,7 +359,36 @@ and an output whose key does not open fails alone. `testdata/own-seal.json` hold
 An SRT output's stream key is its stream ID; its `srt_passphrase` is sealed like the key (context
 `…/<epoch>/srt_passphrase`) and opened in memory, and its `srt_latency_ms` is used. An empty `server_url` is
 refused ("a place needs an rtmp://, rtmps:// or srt:// address"). Places added with `restream add` (keys kept only
-here) are not carried by OpenRestream yet. Each place gets the picture as it is, because the heartbeat does not name a place's shape.
+here) are not carried by OpenRestream yet. Each place gets the picture as it is, unless its shape is made here
+(below, "A place's shape").
+
+### A place's shape
+
+Off until the person's machine runs Link with `OPENVIBE_LINK_SHAPES=on` in its environment (for the service too).
+Off, every place gets the picture as it is, as before.
+
+On, each output's `destination.shape` (OpenRestream's `shapeOf`: `{picture, fit, crop_x, crop_y, width, height, fps,
+video_kbps, audio_kbps, encoder_preset, keyframe_frames}`) becomes the recipe's block "upright or square with a placed
+crop" (`internal/restream/shape.go`, `Crop`):
+
+- `picture` `as_is` (or no shape): the picture as it is, a copy.
+- `upright` at 720x1280 or 1080x1920, `square` at 720x720 or 1080x1080: one encode with the same filter as
+  OpenRestream's own worker (`shapeFilter`), so a place looks the same from either. `fit: crop` cuts the whole height
+  of a wide picture (the whole width of a taller one) where `crop_x` (0 left to 100 right) and `crop_y` (0 top to 100
+  bottom) place it, null in the middle. `fit: blurred_sides` shows the whole picture over its own blurred copy, made
+  from a picture a sixteenth of the size and scaled up, never blurred at full size. `fps` null keeps the source's rate.
+- Anything else (another size, a crop outside 0 to 100, a rate over 60, an unknown preset, a shape Link cannot read)
+  fails that place alone, in plain words: a place is never sent in another shape than it asked for.
+
+Places with the very same block share one encode, which reads the source once, like places with one quality. There is
+no room limit here: every shape this machine can make in time is made.
+
+**The test encode.** Before the first place of a block is sent, Link makes 4 s of a made-up 1080p picture at the
+block's rate (30 when it keeps the source's) through that very encode, into nothing, once for each block while Link
+runs. Slower than it plays, the place is `failed`: "this machine is too slow to make the upright picture (4s of it took
+5.2s). This place is not sent, rather than sent in another shape; a lower quality or the graphics encoder may fit."
+The test runs in that place's own turn, so the other places start at once, and a shaped encode that falls behind later
+is dropped from the source like any slow reader: the places with the picture as it is never wait for it.
 
 ### The feed
 

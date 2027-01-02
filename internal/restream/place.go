@@ -31,6 +31,7 @@ type Place struct {
 	Passphrase string // SRT only; "" sends without encryption
 	LatencyMS  int    // SRT only; 0 is SRTLatencyMS
 	Need       string // "" passes the picture on as it is; else a preset of encode.go, one encode shared by all with it
+	Crop       *Crop  // OpenRestream's shape for the place (shape.go); set, it wins over Need
 }
 
 // target is a checked place: the one address that is dialled, and what ffmpeg is told (never the key).
@@ -65,7 +66,7 @@ func (s *Sender) check(ctx context.Context, p Place) (target, error) {
 	if p.Key == "" {
 		return target{}, errors.New("this place has no key")
 	}
-	if _, ok := presets[p.Need]; p.Need != "" && !ok {
+	if _, ok := presets[p.Need]; p.Need != "" && p.Crop == nil && !ok {
 		return target{}, errors.New("this place asks for a quality Link does not know")
 	}
 	app := strings.Trim(u.Path, "/")

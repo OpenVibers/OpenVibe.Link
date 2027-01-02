@@ -465,7 +465,8 @@ func restreamHere(ctx context.Context, paths config.Paths, who, server string, t
 		},
 		Sender: restream.Options{FFmpeg: ff, Encoder: encoder, Threads: threads,
 			AllowPrivateNow: func() bool { return restream.LoadSettings(paths.StateDir).AllowPrivate }},
-		Status: report, Fits: func() (int, bool) { return restreamFits(paths.StateDir) }})
+		Status: report, Fits: func() (int, bool) { return restreamFits(paths.StateDir) },
+		Shapes: os.Getenv("OPENVIBE_LINK_SHAPES") == "on"}) // upright and square places made here; off by default
 }
 
 // How Link's service keeps the switch: it reads it every restreamPoll; a wait (no ffmpeg, not paired, a start by
