@@ -20,6 +20,8 @@ type Activity struct {
 	lastCarried time.Time
 	lastRefused time.Time
 	lastReason  string
+	routes      *Routes
+	budget      *Budget
 }
 
 // ActivityStatus is the Browsing part of `openvibe-link status`.
@@ -32,6 +34,8 @@ type ActivityStatus struct {
 	Refused       int64  `json:"refused"`
 	LastRefusedAt string `json:"last_refused_at,omitempty"`
 	LastRefused   string `json:"last_refused,omitempty"`
+	// Routes is this machine carrying other people's route connections; nil where it cannot.
+	Routes *RouteStatus `json:"routes,omitempty"`
 }
 
 // The refusal reasons, in the owner's words.
@@ -40,7 +44,19 @@ const (
 	RefusedPaused       = "paused (on battery or a metered connection)"
 	RefusedLimit        = "the month's limit is used"
 	RefusedSite         = "the site is not allowed or did not answer"
+	RefusedRoutesOff    = "route connections are off on this machine"
+	RefusedRoutesOnly   = "this machine carries route connections only"
 )
+
+// attach is the route carriage and usage file whose state Status shows.
+func (a *Activity) attach(r *Routes, b *Budget) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.routes, a.budget = r, b
+}
 
 func (a *Activity) now() time.Time {
 	if a.Now != nil {
@@ -83,7 +99,7 @@ func (a *Activity) Refused(reason string) {
 func (a *Activity) Status() ActivityStatus {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	s := ActivityStatus{State: "not ready", Problem: a.problem, Carried: a.carried, Refused: a.refused, LastRefused: a.lastReason}
+	s := ActivityStatus{State: "not ready", Problem: a.problem, Carried: a.carried, Refused: a.refused, LastRefused: a.lastReason, Routes: a.routes.status(a.budget)}
 	if a.ready {
 		s.State, s.Problem = "ready", ""
 	} else if s.Problem == "" {

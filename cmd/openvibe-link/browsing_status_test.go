@@ -46,3 +46,25 @@ func TestBrowsingText(t *testing.T) {
 		t.Fatalf("an hour ago this evening: %q", got)
 	}
 }
+
+// `openvibe-link status` says in plain words when this computer's internet carries other people's route connections,
+// how much this month, and where the switch is; a machine that carries routes only never says it is ready for desks.
+func TestRoutesText(t *testing.T) {
+	if got := routesText(&egress.ActivityStatus{State: "ready"}); got != "" {
+		t.Fatalf("no route carriage, yet: %q", got)
+	}
+	if got := routesText(&egress.ActivityStatus{State: "ready", Routes: &egress.RouteStatus{}}); got != "Routes: off (other people's OpenVibe connections never go out through this computer's internet)\n" {
+		t.Fatalf("off: %q", got)
+	}
+	on := &egress.ActivityStatus{State: "ready", Routes: &egress.RouteStatus{On: true, Open: 2, MonthBytes: 3 << 20}}
+	if got, want := routesText(on), "Routes: on: other people's OpenVibe connections go out through this computer's internet, so those sites see your address. 2 open now, 3.0 MB this month. Switch it off on openvibe.link/machines or with routes: false in config.json\n"; got != want {
+		t.Fatalf("got  %q\nwant %q", got, want)
+	}
+	only := &egress.ActivityStatus{State: "ready", Routes: &egress.RouteStatus{On: true, Only: true, MonthBytes: 512}}
+	if got := routesText(only); got != "Routes: on, this machine carries OpenVibe's route connections only: 0 open now, 512 B this month\n" {
+		t.Fatalf("routes only: %q", got)
+	}
+	if got := browsingText(only, time.Now()); !strings.HasPrefix(got, "Browsing: ready for route connections only, never a cloud desk") {
+		t.Fatalf("routes only, browsing: %q", got)
+	}
+}

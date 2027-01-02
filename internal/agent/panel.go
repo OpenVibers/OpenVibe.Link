@@ -308,12 +308,14 @@ func (n *Agent) startPanel(ctx context.Context) {
 	// "Use my computer's internet" is for a person's own computer. A shared desk host never offers it (12-13: the
 	// owner's agents were sent through one of his servers, a shared desk host in a data centre, and every page failed
 	// with ERR_TUNNEL_CONNECTION_FAILED; a rented worker would have been offered the same way).
+	// Route connections (config routes, off by default) are carried by the same exit, so never by a shared desk host.
+	routes := egress.NewRoutes(n.opt.Config.Routes)
 	if !n.opt.NoShares && !n.sharesDesks() {
 		if n.opt.Creds.NetworkPaired() {
 			// This Agent's own exit, so its status never shows another one's (or a finished run's) browsing.
 			act := &egress.Activity{}
 			n.browsing.Store(act)
-			go egress.Run(ctx, n.opt.Creds, n.opt.Paths.StateDir, act)
+			go egress.Run(ctx, n.opt.Creds, n.opt.Paths.StateDir, act, routes)
 		}
 	} else if n.sharesDesks() {
 		n.log.Info("browsing through this machine is off: it is a shared desk host")

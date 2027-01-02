@@ -134,6 +134,10 @@ type Config struct {
 	// MCPBatch offers the local MCP tool machine_use_batch: a few machine_use steps on one machine in one call, each
 	// checked exactly like a single machine_use. The owner must turn it on explicitly; the default is false.
 	MCPBatch bool `json:"mcp_batch,omitempty"`
+	// Routes lets other people's OpenVibe connections on a route go out through this machine's internet, one host and
+	// port each, as Network answers (docs/link-egress.md, "Routes"). Off (the default). On a person's computer the
+	// switch on My machines must be on too. A shared desk host never carries them.
+	Routes bool `json:"routes,omitempty"`
 	// Analytics sends one Link desktop page event when the local panel window opens. Off (the default) until
 	// enabled; the bearer token is read from the environment variable TokenEnv, never from the config file.
 	Analytics AnalyticsConfig `json:"analytics,omitzero"`

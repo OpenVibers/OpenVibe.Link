@@ -17,11 +17,13 @@ import (
 type Budget struct {
 	mu      sync.Mutex
 	path    string
-	Month   string           `json:"month"`
-	Used    int64            `json:"used"`
-	Day     string           `json:"day,omitempty"` // UTC
-	DayUsed int64            `json:"day_used,omitempty"`
-	Now     func() time.Time `json:"-"`
+	Month   string `json:"month"`
+	Used    int64  `json:"used"`
+	Day     string `json:"day,omitempty"` // UTC
+	DayUsed int64  `json:"day_used,omitempty"`
+	// Routes is what route connections (routes.go) used of Used this month: counted once, shown on its own.
+	Routes int64            `json:"routes,omitempty"`
+	Now    func() time.Time `json:"-"`
 }
 
 // Errors of ReserveDay, in the owner's words.
@@ -54,22 +56,29 @@ func NewBudget(path string) (*Budget, error) {
 		return nil, err
 	}
 	if err == nil {
-		if err = json.Unmarshal(raw, b); err != nil || b.Used < 0 || b.DayUsed < 0 {
+		if err = json.Unmarshal(raw, b); err != nil || b.Used < 0 || b.DayUsed < 0 || b.Routes < 0 {
 			return nil, errors.New("browsing usage could not be read")
 		}
 	}
 	budgets.m[key] = b
 	return b, nil
 }
-func (b *Budget) Reserve(n, cap int64) error {
-	if cap < 0 || b.ReserveDay(n, math.MaxInt64, cap) != nil {
+func (b *Budget) Reserve(n, cap int64) error { return b.reserve(n, cap, false) }
+
+// ReserveDay is Reserve with a cap for today (UTC) as well. Both caps count all of this Link's traffic.
+func (b *Budget) ReserveDay(n, dayCap, monthCap int64) error {
+	return b.reserveDay(n, dayCap, monthCap, false)
+}
+
+// reserve is Reserve, counting the bytes as a route connection's too when route is set.
+func (b *Budget) reserve(n, cap int64, route bool) error {
+	if cap < 0 || b.reserveDay(n, math.MaxInt64, cap, route) != nil {
 		return errors.New("monthly browsing limit reached")
 	}
 	return nil
 }
 
-// ReserveDay is Reserve with a cap for today (UTC) as well. Both caps count all of this Link's traffic.
-func (b *Budget) ReserveDay(n, dayCap, monthCap int64) error {
+func (b *Budget) reserveDay(n, dayCap, monthCap int64, route bool) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.roll()
@@ -82,6 +91,9 @@ func (b *Budget) ReserveDay(n, dayCap, monthCap int64) error {
 	}
 	b.Used += n
 	b.DayUsed += n
+	if route {
+		b.Routes += n
+	}
 	return b.save()
 }
 
@@ -93,11 +105,19 @@ func (b *Budget) Usage() (day, month int64) {
 	return b.DayUsed, b.Used
 }
 
+// RouteUsage is what route connections used this month, in bytes.
+func (b *Budget) RouteUsage() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.roll()
+	return b.Routes
+}
+
 // roll starts a new day or month. A clock moving back cannot reset a cap.
 func (b *Budget) roll() {
 	now := b.Now().UTC()
 	if month := now.Format("2006-01"); month > b.Month {
-		b.Month, b.Used = month, 0
+		b.Month, b.Used, b.Routes = month, 0, 0
 	}
 	if day := now.Format("2006-01-02"); day > b.Day {
 		// A file without a day comes from the previous release: all this month used may have been today.
