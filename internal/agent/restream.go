@@ -4,16 +4,13 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"sync"
+	"path/filepath"
 	"time"
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/panel"
 	"github.com/OpenVibers/OpenVibe.Link/internal/restream"
 	"github.com/OpenVibers/OpenVibe.Link/internal/safety"
 )
-
-// One upload test at a time on this machine.
-var restreamTesting sync.Mutex
 
 // panelRestream is the panel's "Restream" section, from this machine's own files.
 func (n *Agent) panelRestream() *panel.Restream {
@@ -78,8 +75,10 @@ func (n *Agent) watchedUploadTest(ctx context.Context, url string, client *http.
 	if n.latch.State().Stopped() {
 		return restream.Upload{}, errors.New("Link is paused: resume it first")
 	}
-	u, err := uploadTest(ctx, n.opt.Paths.StateDir, url, client)
-	if errors.Is(context.Cause(ctx), errPausedDuringTest) {
+	u, err := uploadTest(ctx, n.opt.Paths.StateDir, url, client, func() bool { return n.latch.State().Stopped() })
+	// The one that took restream.json's lock first is said: a result kept before the stop is kept and said so, and a
+	// stop before it (the test ended, or the result refused under the lock) says nothing was kept.
+	if err != nil && (errors.Is(err, errPausedDuringTest) || errors.Is(context.Cause(ctx), errPausedDuringTest)) {
 		return restream.Upload{}, errPausedDuringTest
 	}
 	return u, err
@@ -97,11 +96,18 @@ func (n *Agent) endRestreamTests(st safety.LatchState) {
 	}
 }
 
-func uploadTest(ctx context.Context, dir, url string, client *http.Client) (restream.Upload, error) {
-	if !restreamTesting.TryLock() {
+// uploadTest runs one test and keeps its result. The test's lock file is the machine's: the panel's test and
+// `openvibe-link restream test` never run beside each other. paused (nil for none) is the stop latch, read again under
+// restream.json's lock.
+func uploadTest(ctx context.Context, dir, url string, client *http.Client, paused func() bool) (restream.Upload, error) {
+	unlock, ok, err := restream.TryLock(filepath.Join(dir, restream.UploadTestLock))
+	if err != nil {
+		return restream.Upload{}, err
+	}
+	if !ok {
 		return restream.Upload{}, errors.New("an upload test is already running")
 	}
-	defer restreamTesting.Unlock()
+	defer unlock()
 	if restream.Busy(dir, time.Now()) {
 		return restream.Upload{}, errors.New("stop sending first: the test would take the upload your places use")
 	}
@@ -109,11 +115,21 @@ func uploadTest(ctx context.Context, dir, url string, client *http.Client) (rest
 	if err != nil {
 		return restream.Upload{}, err
 	}
-	// Ended while its answer came (a stop, the window gone): the result is not kept.
-	if err := ctx.Err(); err != nil {
+	// Ended while its answer came or while it waited for restream.json's lock (a stop, the window gone): checked under
+	// that lock, so a stop before the write keeps nothing.
+	if err := restream.ChangeSettingsIf(dir, func(s *restream.Settings) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if paused != nil && paused() {
+			return errPausedDuringTest
+		}
+		s.Upload = &u
+		return nil
+	}); err != nil {
 		return restream.Upload{}, err
 	}
-	return u, changeRestream(dir, func(s *restream.Settings) { s.Upload = &u })
+	return u, nil
 }
 
 // setRestreamAllowPrivate is the panel's "Allow places inside my network" switch. Only this window sets it.

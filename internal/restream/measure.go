@@ -55,12 +55,14 @@ func MeasureUpload(ctx context.Context, client *http.Client, url string, d time.
 	if err != nil {
 		return Upload{}, errors.New("the upload test could not reach OpenVibe")
 	}
+	// What had gone when the answer came, taken before its body is read: the transport may go on sending the test's
+	// bytes while that body comes, and those never counted for the answer.
+	n, took, done := body.result()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 	resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
 		return Upload{}, errors.New("OpenVibe did not take the upload test (HTTP " + strconv.Itoa(resp.StatusCode) + ")")
 	}
-	n, took, done := body.result()
 	if !done {
 		// The answer came before the test had sent its bytes (a proxy, a login page, a server that reads nothing): what
 		// went into the buffers did not arrive, so it measures nothing and nothing is kept.

@@ -74,6 +74,29 @@ func TestAnAnswerBeforeTheBytesArrivedMeasuresNothing(t *testing.T) {
 	}
 }
 
+// A server that answers 2xx at once and reads the bytes only while its answer's body comes (review of 13f68d97):
+// the transport sent the rest of the test while MeasureUpload read that body, so the test looked done. What went
+// before the answer is what counts, and it was not done then: nothing is kept.
+func TestAnEarlyAnswerWithASlowBodyMeasuresNothing(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		if err := rc.EnableFullDuplex(); err != nil {
+			t.Error(err)
+		}
+		w.WriteHeader(http.StatusOK)
+		if err := rc.Flush(); err != nil {
+			t.Error(err)
+		}
+		_, _ = io.Copy(io.Discard, r.Body) // the whole test arrives after the answer
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+	u, err := MeasureUpload(context.Background(), srv.Client(), srv.URL, 300*time.Millisecond)
+	if err == nil || err.Error() != "OpenVibe answered before the upload test was done: nothing was measured" || u.Kbps != 0 {
+		t.Fatalf("kept %d kbit/s, err %v", u.Kbps, err)
+	}
+}
+
 func TestAboutNPlacesAndTheWarningBeforeStart(t *testing.T) {
 	if n := Fits(20000, 6000); n != 2 {
 		t.Fatalf("20 Mbit/s at 6 Mbit/s keeps a fifth free: %d", n)
