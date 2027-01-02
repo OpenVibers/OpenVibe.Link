@@ -44,6 +44,9 @@ const restreamUsage = `usage:
   openvibe-link restream status [--json]      on or off, what it waits for, or what it sends now
   openvibe-link restream test                 the upload test: about how many places this machine carries (runs
                   only when you type it; OpenRestream is told with the next heartbeat)
+  openvibe-link restream recipe list|show <name>|check <file.json> [--places …] [--json]
+                  what this machine would do with your stream: the blocks of a recipe and what each costs here;
+                  it changes nothing
 `
 
 // restreamFile keeps the places whose keys stay only on this machine: <config>/restream-places.json, 0600, like the

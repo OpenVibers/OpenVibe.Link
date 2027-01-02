@@ -1,0 +1,4 @@
+{"version": 1, "name": "Keep a copy on my disk", "branches": [
+  {"name": "all", "blocks": [{"type": "pass"}, {"type": "send", "places": ["*"]},
+    {"type": "record", "name": "stream", "format": "mkv", "floor_gb": 5}]}
+]}

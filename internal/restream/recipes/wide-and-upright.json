@@ -1,0 +1,7 @@
+{"version": 1, "name": "Wide and upright", "branches": [
+  {"name": "wide", "blocks": [{"type": "pass"}, {"type": "send", "places": ["*"]}]},
+  {"name": "upright", "blocks": [
+    {"type": "crop", "shape": "upright", "at": 0.5},
+    {"type": "video", "width": 720, "height": 1280, "fps": 30, "codec": "h264", "kbps": 3000},
+    {"type": "send", "platforms": ["tiktok", "instagram"]}]}
+]}

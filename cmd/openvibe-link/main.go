@@ -121,6 +121,8 @@ Usage:
   openvibe-link restream add|list|on|off|start|status|test
                     send your stream from this machine to your places (OpenVibe's Restream tab, "My machine"); add
                     keeps a place whose key stays only here, read from stdin (openvibe-link restream)
+  openvibe-link restream recipe list|show <name>|check <file.json> [--places …] [--json]
+                    what this machine would do with your stream: the blocks of a recipe and what each costs here
   openvibe-link share --key ovc_… --port N           put this machine's port N on the web (OpenVibe Connect),
                                                    behind OpenVibe sign-in, until Ctrl-C
   openvibe-link share add|list|remove …             the shares the Link service keeps up (openvibe-link share)
@@ -217,6 +219,9 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 	}
 	if cmd == "desk-display" { // inside a lent desktop's sandbox: its display, apps and pipe (internal/deskdisplay)
 		return cmdDeskDisplay(rest, stderr)
+	}
+	if cmd == "restream" && len(rest) > 0 && rest[0] == "recipe" { // read-only: the recipes and what they cost here
+		return cmdRestreamRecipe(rest[1:], stdout, stderr)
 	}
 	if cmd == "restream" { // its own flags: add reads the key from stdin
 		return cmdRestream(rest, stdin, stdout, stderr)
