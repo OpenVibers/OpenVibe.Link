@@ -246,8 +246,13 @@ itself. It sends random bytes to `POST https://openre.stream/api/v1/own-workers/
 for 8 s (never more than 64 MB), with no credential, and counts them against the time until the answer. Bytes
 still in a buffer when the 8 s end count only once they arrived. Both refuse it while Link is paused and while a
 restream sends to a place (it would take the places' upload); the service on with no place to send to leaves the
-upload free. The panel also refuses a second test while one runs. OpenRestream answers that route
-with `204` once it has read the body, and keeps nothing.
+upload free. One test runs on the machine at a time (the lock file `restream-test.lock`): the panel's and the
+terminal's refuse each other. A pause during either ends it (the terminal reads the stop latch as often as the service
+does) and keeps nothing; the stop is read again under `restream.json`'s lock, so a pause before the result is written
+keeps nothing, and a result written before the pause is kept and said. OpenRestream answers that route with `204` once
+it has read the body, and keeps nothing. An answer that comes before the test has sent its bytes (a proxy, a sign-in
+page, one whose body comes only after the bytes) measured nothing and is not kept: what counts is what had gone when
+the answer's headers came.
 
 **About N places** (`restream.Fits`) keeps a fifth of the upload free for everything else, at "your quality": what
 one live place carries now, or 6 Mbit/s (1080p at 30 frames) before a stream says its own. `restream.Warning` is

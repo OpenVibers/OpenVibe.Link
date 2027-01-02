@@ -225,3 +225,92 @@ func TestRestreamTestRunsTheUploadTestWhenTyped(t *testing.T) {
 		t.Fatalf("while paused: %d %q", code, errs)
 	}
 }
+
+// `restream test` read the stop latch once, before it began (review of 13f68d97): Pause everything or
+// `openvibe-link stop` during its 8 s left it uploading and its result was kept. It now reads the latch while it runs
+// and again under restream.json's lock, refuses to run beside the panel's test, and keeps nothing after a stop.
+func TestRestreamTestObeysAStopAndTheOtherTest(t *testing.T) {
+	home := t.TempDir()
+	paths := config.DefaultPaths(home)
+	var hits atomic.Int32
+	var stopHere atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		buf := make([]byte, 64<<10)
+		for {
+			if _, err := io.ReadFull(r.Body, buf); err != nil {
+				break
+			}
+			if stopHere.Swap(false) {
+				if err := safety.WriteLocalFile(paths.LatchFile(), true); err != nil { // another process's stop
+					t.Error(err)
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+	oldURL, oldPoll := restreamUploadTestURL, restreamTestLatchPoll
+	restreamUploadTestURL, restreamTestLatchPoll = srv.URL, 10*time.Millisecond
+	t.Cleanup(func() { restreamUploadTestURL, restreamTestLatchPoll = oldURL, oldPoll })
+	run := func() (int, string) {
+		var out, errb bytes.Buffer
+		code := cmdRestream([]string{"test", "--home", home}, strings.NewReader(""), &out, &errb)
+		return code, errb.String()
+	}
+	resume := func() {
+		if err := safety.WriteLocalFile(paths.LatchFile(), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const paused = "error: Link was paused: the upload test stopped and nothing was kept\n"
+
+	// The panel's test runs: refused, nothing sent.
+	panelTest, ok, err := restream.TryLock(filepath.Join(paths.StateDir, restream.UploadTestLock))
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if code, errs := run(); code != 1 || !strings.Contains(errs, "an upload test is already running") || hits.Load() != 0 {
+		t.Fatalf("beside the panel's test: %d %q, %d requests", code, errs, hits.Load())
+	}
+	panelTest()
+
+	// A stop while it sends.
+	stopHere.Store(true)
+	if code, errs := run(); code != 1 || errs != paused || hits.Load() != 1 {
+		t.Fatalf("a stop while it sends: %d %q", code, errs)
+	}
+	if s := restream.LoadSettings(paths.StateDir); s.Upload != nil {
+		t.Fatalf("a stopped test was kept: %+v", s.Upload)
+	}
+	resume()
+
+	// A stop while its result waits for restream.json's lock.
+	other, err := restream.Lock(filepath.Join(paths.StateDir, restream.SettingsLock)) // the panel's switch, mid-change
+	if err != nil {
+		t.Fatal(err)
+	}
+	waiting := make(chan struct{}, 1)
+	restream.LockWaits = func(string) { waiting <- struct{}{} }
+	t.Cleanup(func() { restream.LockWaits = nil })
+	type answer struct {
+		code int
+		errs string
+	}
+	done := make(chan answer, 1)
+	go func() { c, e := run(); done <- answer{c, e} }()
+	select {
+	case <-waiting:
+	case a := <-done:
+		t.Fatalf("the result did not wait for restream.json's lock: %+v", a)
+	}
+	if err := safety.WriteLocalFile(paths.LatchFile(), true); err != nil {
+		t.Fatal(err)
+	}
+	other()
+	if a := <-done; a.code != 1 || a.errs != paused {
+		t.Fatalf("a stop before the result was written: %+v", a)
+	}
+	if s := restream.LoadSettings(paths.StateDir); s.Upload != nil {
+		t.Fatalf("said nothing was kept, but kept %+v", s.Upload)
+	}
+}

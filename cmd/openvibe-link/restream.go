@@ -647,23 +647,78 @@ func restreamFits(stateDir string) (int, bool) {
 // restreamUploadTestURL is where `restream test` sends its bytes; a test points it at its own server.
 var restreamUploadTestURL = restream.DefaultUploadTest
 
+// restreamTestLatchPoll is how often `restream test` reads the stop latch while it runs: as often as Link's service
+// reads it, so Pause everything or `openvibe-link stop` ends the test within it.
+var restreamTestLatchPoll = 250 * time.Millisecond
+
+var errRestreamTestPaused = errors.New("Link was paused: the upload test stopped and nothing was kept")
+
 // restreamTest is `openvibe-link restream test`: the panel's upload test from the terminal, run only when typed. The
-// result is kept beside the panel's, and OpenRestream is told with the next heartbeat.
+// result is kept beside the panel's, and OpenRestream is told with the next heartbeat. It holds the machine's
+// upload-test lock, so the panel's test and this one never run beside each other; a stop latched while it runs ends
+// it, and one latched before its result is written (read again under restream.json's lock) keeps nothing.
 func restreamTest(paths config.Paths, stdout io.Writer) error {
-	if l, _ := safety.OpenLatch(paths.LatchFile()); l != nil && l.State().Stopped() {
+	latch, _ := safety.OpenLatch(paths.LatchFile()) // never nil: a file it cannot read holds the stop
+	paused := func() bool {
+		_, _ = latch.Reload()
+		return latch.State().Stopped()
+	}
+	if paused() {
 		return errors.New("Link is paused: resume it first (openvibe-link resume)")
 	}
+	lock := filepath.Join(paths.StateDir, restream.UploadTestLock)
+	unlock, ok, err := restream.TryLock(lock)
+	if err != nil {
+		return fmt.Errorf("could not take the upload test's lock in %s (run with sudo): %w", paths.StateDir, err)
+	}
+	if !ok {
+		return errors.New("an upload test is already running (Link's panel or another terminal)")
+	}
+	defer unlock()
+	chownLikeDir(lock, paths.StateDir) // the service's account takes it for the panel's test
 	if restream.Busy(paths.StateDir, time.Now()) {
 		return errors.New("stop sending first: the test would take the upload your places use (openvibe-link restream off)")
 	}
 	fmt.Fprintf(stdout, "Testing your upload for %s…\n", restream.UploadTestFor)
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	sctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	ctx, cancel := context.WithCancelCause(sctx)
+	defer cancel(nil)
+	go func() {
+		t := time.NewTicker(restreamTestLatchPoll)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if paused() {
+					cancel(errRestreamTestPaused)
+					return
+				}
+			}
+		}
+	}()
 	u, err := restream.MeasureUpload(ctx, nil, restreamUploadTestURL, restream.UploadTestFor)
 	if err != nil {
+		if errors.Is(context.Cause(ctx), errRestreamTestPaused) {
+			return errRestreamTestPaused
+		}
 		return err
 	}
-	if err := restream.ChangeSettings(paths.StateDir, func(s *restream.Settings) { s.Upload = &u }); err != nil {
+	if err := restream.ChangeSettingsIf(paths.StateDir, func(s *restream.Settings) error {
+		if errors.Is(context.Cause(ctx), errRestreamTestPaused) || paused() {
+			return errRestreamTestPaused
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		s.Upload = &u
+		return nil
+	}); err != nil {
+		if errors.Is(err, errRestreamTestPaused) || errors.Is(err, context.Canceled) {
+			return err
+		}
 		return fmt.Errorf("could not keep the result in %s (run with sudo): %w", paths.StateDir, err)
 	}
 	for _, f := range []string{"restream.json", restream.SettingsLock} {

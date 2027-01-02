@@ -57,6 +57,46 @@ func TestTheUploadTestMeasuresWhatArrived(t *testing.T) {
 	}
 }
 
+// A server that answers 2xx before it took the bytes (a proxy, a login page, a route that reads nothing) measured
+// nothing: what sat in the buffers never arrived. It must not be kept as an upload of many Gbit/s.
+func TestAnAnswerBeforeTheBytesArrivedMeasuresNothing(t *testing.T) {
+	for name, read := range map[string]int64{"reads nothing": 0, "reads 256 KB": 256 << 10} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.CopyN(io.Discard, r.Body, read)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<html>welcome</html>"))
+		}))
+		u, err := MeasureUpload(context.Background(), srv.Client(), srv.URL, time.Second)
+		srv.Close()
+		if err == nil || err.Error() != "OpenVibe answered before the upload test was done: nothing was measured" || u.Kbps != 0 {
+			t.Fatalf("%s: kept %d kbit/s, err %v", name, u.Kbps, err)
+		}
+	}
+}
+
+// A server that answers 2xx at once and reads the bytes only while its answer's body comes (review of 13f68d97):
+// the transport sent the rest of the test while MeasureUpload read that body, so the test looked done. What went
+// before the answer is what counts, and it was not done then: nothing is kept.
+func TestAnEarlyAnswerWithASlowBodyMeasuresNothing(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		if err := rc.EnableFullDuplex(); err != nil {
+			t.Error(err)
+		}
+		w.WriteHeader(http.StatusOK)
+		if err := rc.Flush(); err != nil {
+			t.Error(err)
+		}
+		_, _ = io.Copy(io.Discard, r.Body) // the whole test arrives after the answer
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+	u, err := MeasureUpload(context.Background(), srv.Client(), srv.URL, 300*time.Millisecond)
+	if err == nil || err.Error() != "OpenVibe answered before the upload test was done: nothing was measured" || u.Kbps != 0 {
+		t.Fatalf("kept %d kbit/s, err %v", u.Kbps, err)
+	}
+}
+
 func TestAboutNPlacesAndTheWarningBeforeStart(t *testing.T) {
 	if n := Fits(20000, 6000); n != 2 {
 		t.Fatalf("20 Mbit/s at 6 Mbit/s keeps a fifth free: %d", n)
@@ -96,13 +136,10 @@ func TestTheInstallCommandIsTheSameInLinkAndInstallSh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := strings.ReplaceAll(string(script), "\r\n", "\n") // a Windows checkout
-	i := strings.Index(body, "\nffmpeg_hint() {")
-	j := strings.Index(body[i+1:], "\n}\n")
-	if i < 0 || j < 0 {
+	fn, ok := ffmpegHintFunc(script)
+	if !ok {
 		t.Fatal("install.sh has no ffmpeg_hint")
 	}
-	fn := body[i+1 : i+1+j+2]
 	dir := t.TempDir()
 	for rel, want := range cases {
 		if got := InstallCommand("linux", []byte(rel)); got != want {
@@ -122,6 +159,39 @@ func TestTheInstallCommandIsTheSameInLinkAndInstallSh(t *testing.T) {
 	}
 	if InstallCommand("darwin", nil) != "brew install ffmpeg" || InstallCommand("windows", nil) != "winget install --id Gyan.FFmpeg -e" {
 		t.Fatal("macOS and Windows")
+	}
+}
+
+// ffmpegHintFunc cuts the ffmpeg_hint function out of install.sh. A Windows checkout turns the file's line ends
+// into CRLF, so they are made plain first; otherwise the function's closing "\n}\n" is never found there.
+func ffmpegHintFunc(script []byte) (string, bool) {
+	body := strings.ReplaceAll(string(script), "\r\n", "\n")
+	i := strings.Index(body, "\nffmpeg_hint() {")
+	if i < 0 {
+		return "", false
+	}
+	j := strings.Index(body[i+1:], "\n}\n")
+	if j < 0 {
+		return "", false
+	}
+	return body[i+1 : i+1+j+2], true
+}
+
+// The same install.sh checked out with CRLF line ends (as on Windows) still yields the whole function.
+func TestFfmpegHintIsFoundWhateverTheLineEnds(t *testing.T) {
+	script, err := os.ReadFile(filepath.Join("..", "..", "install", "install.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lf := strings.ReplaceAll(string(script), "\r\n", "\n")
+	crlf := strings.ReplaceAll(lf, "\n", "\r\n")
+	a, okLF := ffmpegHintFunc([]byte(lf))
+	b, okCRLF := ffmpegHintFunc([]byte(crlf))
+	if !okLF || !okCRLF {
+		t.Fatalf("found with LF %v, with CRLF %v", okLF, okCRLF)
+	}
+	if a != b || !strings.HasPrefix(a, "ffmpeg_hint() {\n") || !strings.HasSuffix(a, "\n}") || strings.Contains(a, "\r") {
+		t.Fatalf("LF and CRLF give different functions:\n%q\n%q", a, b)
 	}
 }
 

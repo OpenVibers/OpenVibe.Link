@@ -46,15 +46,27 @@ const SettingsLock = settingsFile + ".lock"
 // process of this machine: `openvibe-link restream on|off` beside the panel's upload test or address switch never
 // loses either change.
 func ChangeSettings(dir string, f func(*Settings)) error {
+	return ChangeSettingsIf(dir, func(s *Settings) error { f(s); return nil })
+}
+
+// ChangeSettingsIf is ChangeSettings for a change that may no longer stand once the lock is held (a stop latched
+// while it waited): f runs under the lock, and when it returns an error nothing is written and that error returned.
+func ChangeSettingsIf(dir string, f func(*Settings) error) error {
 	unlock, err := Lock(filepath.Join(dir, SettingsLock))
 	if err != nil {
 		return err
 	}
 	defer unlock()
 	s := LoadSettings(dir)
-	f(&s)
+	if err := f(&s); err != nil {
+		return err
+	}
 	return SaveSettings(dir, s)
 }
+
+// UploadTestLock is the lock file one upload test holds while it runs, whoever started it (the panel or
+// `openvibe-link restream test`): a second one on this machine is refused, not run beside it.
+const UploadTestLock = "restream-test.lock"
 
 // The two sources, and the two ways keys are kept, as Snapshot says them.
 const (

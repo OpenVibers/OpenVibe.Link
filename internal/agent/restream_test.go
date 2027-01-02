@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/OpenVibers/OpenVibe.Link/internal/config"
 	"github.com/OpenVibers/OpenVibe.Link/internal/credentials"
+	"github.com/OpenVibers/OpenVibe.Link/internal/panel"
 	"github.com/OpenVibers/OpenVibe.Link/internal/restream"
 	"github.com/OpenVibers/OpenVibe.Link/internal/safety"
 )
@@ -88,7 +90,7 @@ func TestUploadTestKeepsItsResultAndWaitsForSendingToStop(t *testing.T) {
 	if err := restream.WriteSnapshot(dir, restream.Snapshot{Source: restream.SourceOpenVibe, Places: live, At: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := uploadTest(context.Background(), dir, srv.URL, srv.Client()); err == nil || !strings.HasPrefix(err.Error(), "stop sending first") || hits.Load() != 0 {
+	if _, err := uploadTest(context.Background(), dir, srv.URL, srv.Client(), nil); err == nil || !strings.HasPrefix(err.Error(), "stop sending first") || hits.Load() != 0 {
 		t.Fatalf("while sending: %v, %d requests", err, hits.Load())
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -97,18 +99,133 @@ func TestUploadTestKeepsItsResultAndWaitsForSendingToStop(t *testing.T) {
 	if err := restream.WriteSnapshot(dir, restream.Snapshot{Source: restream.SourceOpenVibe, Places: live[1:], At: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := uploadTest(ctx, dir, srv.URL, srv.Client()); err != nil || hits.Load() != 1 {
+	if _, err := uploadTest(ctx, dir, srv.URL, srv.Client(), nil); err != nil || hits.Load() != 1 {
 		t.Fatalf("while on with no place sending: %v, %d requests", err, hits.Load())
 	}
 	if err := restream.WriteSnapshot(dir, restream.Snapshot{Source: restream.SourceOpenVibe, Places: live, At: time.Now().Add(-time.Minute)}); err != nil {
 		t.Fatal(err)
 	}
-	u, err := uploadTest(ctx, dir, srv.URL, srv.Client())
+	u, err := uploadTest(ctx, dir, srv.URL, srv.Client(), nil)
 	if err != nil || u.Kbps <= 0 || hits.Load() != 2 {
 		t.Fatalf("after sending: %+v %v", u, err)
 	}
 	if s := restream.LoadSettings(dir); !s.AllowPrivate || s.Upload == nil || s.Upload.Kbps != u.Kbps {
 		t.Fatalf("kept: %+v", s)
+	}
+}
+
+// A stop latched while the upload test runs ends it at once, like a file send, and keeps no result: the test is not
+// left uploading for the rest of its 8 s after Pause or `openvibe-link stop`.
+func TestAStopDuringTheUploadTestEndsItAndKeepsNothing(t *testing.T) {
+	dir := t.TempDir()
+	n, err := New(Options{Config: &config.Config{}, Paths: config.HomePaths(dir), Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		CodesAgents: func() []panel.CodesAgent { return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stopped atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		buf := make([]byte, 64<<10)
+		for {
+			if _, err := io.ReadFull(r.Body, buf); err != nil {
+				break
+			}
+			if !stopped.Swap(true) {
+				if _, err := n.latch.SetLocal(); err != nil { // what Pause and `openvibe-link stop` latch
+					t.Error(err)
+				}
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	start := time.Now()
+	u, err := n.watchedUploadTest(context.Background(), srv.URL, srv.Client())
+	if !errors.Is(err, errPausedDuringTest) || u.Kbps != 0 || !stopped.Load() {
+		t.Fatalf("a stop during the test: %+v %v", u, err)
+	}
+	if took := time.Since(start); took > restream.UploadTestFor/2 {
+		t.Fatalf("the test went on for %s after the stop", took)
+	}
+	if s := restream.LoadSettings(n.opt.Paths.StateDir); s.Upload != nil {
+		t.Fatalf("a stopped test was kept: %+v", s.Upload)
+	}
+	// Paused already: refused before a byte goes out.
+	stopped.Store(false)
+	if _, err := n.watchedUploadTest(context.Background(), srv.URL, srv.Client()); err == nil || err.Error() != "Link is paused: resume it first" || stopped.Load() {
+		t.Fatalf("while paused: %v", err)
+	}
+}
+
+// A stop latched while the finished test waits for restream.json's lock (review of 13f68d97): the result was written
+// once the lock came free, and the panel said nothing was kept. The stop is read again under the lock: nothing is kept,
+// and that is what is said.
+func TestAStopWhileTheResultWaitsForTheLockKeepsNothing(t *testing.T) {
+	dir := t.TempDir()
+	n, err := New(Options{Config: &config.Config{}, Paths: config.HomePaths(dir), Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		CodesAgents: func() []panel.CodesAgent { return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+	}))
+	defer srv.Close()
+	state := n.opt.Paths.StateDir
+	other, err := restream.Lock(filepath.Join(state, restream.SettingsLock)) // `restream on`, mid-change
+	if err != nil {
+		t.Fatal(err)
+	}
+	waiting := make(chan struct{}, 1)
+	restream.LockWaits = func(string) { waiting <- struct{}{} }
+	t.Cleanup(func() { restream.LockWaits = nil })
+	type answer struct {
+		u   restream.Upload
+		err error
+	}
+	done := make(chan answer, 1)
+	go func() {
+		u, err := n.watchedUploadTest(context.Background(), srv.URL, srv.Client())
+		done <- answer{u, err}
+	}()
+	select {
+	case <-waiting:
+	case a := <-done:
+		t.Fatalf("the test did not wait for restream.json's lock: %+v %v", a.u, a.err)
+	}
+	if _, err := n.latch.SetLocal(); err != nil { // Pause, while the result waits
+		t.Fatal(err)
+	}
+	other()
+	a := <-done
+	if !errors.Is(a.err, errPausedDuringTest) || a.u.Kbps != 0 {
+		t.Fatalf("a stop before the result was written: %+v %v", a.u, a.err)
+	}
+	if s := restream.LoadSettings(state); s.Upload != nil {
+		t.Fatalf("said nothing was kept, but kept %+v", s.Upload)
+	}
+}
+
+// The panel's test and `openvibe-link restream test` are one test per machine (review of 13f68d97): the lock was only
+// this process's, so a test from the terminal ran beside the panel's. It is now a lock file both take.
+func TestThePanelsUploadTestIsRefusedWhileTheTerminalsRuns(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	other, ok, err := restream.TryLock(filepath.Join(dir, restream.UploadTestLock)) // `restream test`, running
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if _, err := uploadTest(context.Background(), dir, srv.URL, srv.Client(), nil); err == nil || err.Error() != "an upload test is already running" || hits.Load() != 0 {
+		t.Fatalf("beside another test: %v, %d requests", err, hits.Load())
+	}
+	other()
+	if _, err := uploadTest(context.Background(), dir, srv.URL, srv.Client(), nil); err != nil || hits.Load() != 1 {
+		t.Fatalf("once it ended: %v, %d requests", err, hits.Load())
 	}
 }
 
