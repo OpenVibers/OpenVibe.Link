@@ -304,6 +304,11 @@ openvibe-link: stop restreaming: sudo openvibe-link restream off
 openvibe-link: remove Link: sudo openvibe-link uninstall, then the rest as …/docs/install.md#uninstall says
 ```
 
+`--restream` with no pairing code never starts the robot's approval (no code to approve on openvibe.bot/link): on a
+machine that is not paired yet it says `not paired yet: add this machine on openvibe.bot/machines and run the command
+shown there with --restream added`, turns restreaming on, and says it waits for the pairing. Running that command pairs
+the machine and keeps the rest.
+
 Warnings still show. With any of those options the installer says each step as before. Either way, what pip,
 setuptools and the package manager print goes to a log file (`/tmp/openvibe-link-install.XXXXXX`), which is kept and
 named only when the install, or a step in it, failed.

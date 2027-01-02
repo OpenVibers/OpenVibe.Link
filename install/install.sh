@@ -76,6 +76,7 @@
 #   --no-ffmpeg      with --restream: leave ffmpeg out (Link waits for it and tries again every minute).
 #   --no-service     install and pair, but do not install the service.
 #   --no-claim       with no robot and no code: install without pairing (no code is asked for on openvibe.bot).
+#                    --restream with no code never asks for one either: it says how to add this machine instead.
 #   --setup KEY      the osk_… setup key from card files made on openvibe.bot/setup/sd-card (or OPENVIBE_SETUP_KEY):
 #                    the claim is approved by the key, with no code to enter. Used on its own.
 #   --local DIR      install from DIR (openvibe-link-<os>-<arch>, openvibe-link-plugins.tar.gz and their SHA256SUMS)
@@ -349,10 +350,12 @@ if [ -n "$SETUP" ]; then
 	[ -z "$CODE$ROBOT_ID$NETWORK$PAIRING" ] || die "--setup is used on its own (no --robot, --code, --network or --pairing)"
 	if [ "$CLAIM_OK" = 0 ] || [ "$WORKER" = 1 ] || [ -n "$COMPUTER" ] || [ "$DESK_HOST" != 0 ] || [ "$AI" = 1 ]; then die "--setup cannot be used with --no-claim, --worker/--plan-logins, --computer, --desk-host or --ai"; fi
 fi
-# No robot, no code, no Network pairing, not a worker, a computer or a model machine: the one command (openvibe.bot/link,
-# see the top).
+# No robot, no code, no Network pairing, not a worker, a computer, a model machine or a restreaming one: the one command
+# (openvibe.bot/link, see the top). --restream with no code is a machine that sends streams, not a robot to approve on
+# openvibe.bot/link (2027-01-01: it showed a robot's code); the pair step says how to add it instead.
 CLAIM=0
-if [ "$CLAIM_OK" = 1 ] && [ -z "$CODE$ROBOT_ID$NETWORK$PAIRING" ] && [ "$WORKER" = 0 ] && [ -z "$COMPUTER" ] && [ "$AI" = 0 ]; then CLAIM=1; fi
+if [ "$CLAIM_OK" = 1 ] && [ -z "$CODE$ROBOT_ID$NETWORK$PAIRING" ] && [ "$WORKER" = 0 ] && [ -z "$COMPUTER" ] && [ "$AI" = 0 ] &&
+	[ "$RESTREAM" = 0 ]; then CLAIM=1; fi
 # --restream on its own (no worker, robot, computer, desk host or models): a person who only restreams reads what is
 # installed, paired as what, restreaming on or what it waits for, how to stop and how to remove, and nothing else.
 if [ "$RESTREAM" = 1 ] && [ "$WORKER" = 0 ] && [ "$CLAIM" = 0 ] && [ -z "$COMPUTER" ] && [ "$DESK_HOST" = 0 ] && [ "$AI" = 0 ] && [ "$DRIVER" = none ]; then
@@ -2460,6 +2463,8 @@ if [ "$CLAIM" = 1 ]; then
 fi
 
 # ---- pair ----
+# PAIRED: whether this machine is added to OpenVibe once this step is done (what the restream step says it waits for).
+PAIRED=1
 if [ -n "$CODE" ]; then
 	if $SUDO "$BIN_DIR/openvibe-link" status --json 2>/dev/null | grep -q '"paired":true'; then
 		tell "already paired; keeping the credential (to pair again: sudo openvibe-link pair --force <CODE>, adding --network <URL> --pairing <pair_…> for a Network pairing)"
@@ -2474,7 +2479,12 @@ elif $SUDO "$BIN_DIR/openvibe-link" status --json 2>/dev/null | grep -q '"paired
 	# An update of a paired machine (no code given): it keeps its pairing, and says so (11-12: an update said "not
 	# paired yet" on a machine that was).
 	tell "paired already; the update keeps it"
+elif [ "$RESTREAM" = 1 ]; then
+	# The page's command carries --network, --pairing and --code; run again with --restream, it pairs and keeps the rest.
+	PAIRED=0
+	tell "not paired yet: add this machine on openvibe.bot/machines and run the command shown there with --restream added"
 else
+	PAIRED=0
 	tell "not paired yet: get a code on openvibe.link/pair (a computer) or openvibe.bot (a robot) and run: sudo openvibe-link pair <CODE>"
 fi
 
@@ -2561,7 +2571,9 @@ fi
 if [ "$RESTREAM" = 1 ]; then
 	ffmpeg_get
 	if $SUDO "$BIN_DIR/openvibe-link" restream on >/dev/null; then
-		if command -v ffmpeg >/dev/null 2>&1; then
+		if [ "$PAIRED" = 0 ]; then
+			tell "restream is on. It waits for this machine to be paired (the line above). Link tries again every minute."
+		elif command -v ffmpeg >/dev/null 2>&1; then
 			tell "restream is on: Link's service sends your streams to the places you chose \"My machine\" for on OpenVibe"
 		else
 			tell "restream is on. It waits for ffmpeg: $_hint. Link tries again every minute."
