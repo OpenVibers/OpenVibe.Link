@@ -19,6 +19,8 @@ fn() { awk -v f="$1" '$0 ~ "^"f"\\(\\) \\{" {p=1} p {print} p && /^}$/ {exit}' "
 for f in ffmpeg_get install_exit logged; do grep -q "^$f() {" "$T/functions.sh" || fail "install.sh has no $f"; done
 awk '/^# --restream on its own/{f=1} f{print} f && /^fi$/{exit}' "$installer" > "$T/quiet.sh"
 grep -q 'QUIET=1' "$T/quiet.sh" || fail "install.sh's quiet choice was not found"
+awk '/^CLAIM=0$/{f=1} f{print} f && /then CLAIM=1; fi$/{exit}' "$installer" > "$T/claim.sh"
+grep -q 'CLAIM=1' "$T/claim.sh" || fail "install.sh's claim choice was not found"
 {
 	cat "$T/functions.sh"
 	printf '%s\n' 'trap '"'"'install_exit $?'"'"' EXIT'
@@ -29,7 +31,7 @@ grep -q 'QUIET=1' "$T/quiet.sh" || fail "install.sh's quiet choice was not found
 grep -q 'tell "installed' "$T/steps.sh" || fail "install.sh's installed line was not found"
 
 # Which flags make the quiet install: --restream on its own, with a pairing; never with a role or the robot's claim.
-# shellcheck disable=SC2034,SC1091 # quiet.sh reads them
+# shellcheck disable=SC2034,SC1091,SC2030 # quiet.sh reads them, in its own subshell
 quiet() {
 	( RESTREAM=0 WORKER=0 CLAIM=0 COMPUTER="" DESK_HOST=0 AI=0 DRIVER=none QUIET=0
 	  eval "$1"
@@ -41,6 +43,20 @@ quiet() {
 for other in WORKER=1 CLAIM=1 COMPUTER=ask DESK_HOST=1 DESK_HOST=shared AI=1 DRIVER=adeept; do
 	[ "$(quiet "RESTREAM=1 $other")" = 0 ] || fail "--restream with $other is quiet: its steps must say themselves"
 done
+
+# --restream with no code never starts the robot's claim (a code to approve on openvibe.bot), and stays quiet; the one
+# command with no flags still claims.
+# shellcheck disable=SC2034,SC1091,SC2030,SC2031 # claim.sh and quiet.sh read them, each in its own subshell
+claim() {
+	( CLAIM_OK=1 CODE="" ROBOT_ID="" NETWORK="" PAIRING="" RESTREAM=0 WORKER=0 COMPUTER="" DESK_HOST=0 AI=0 DRIVER=none QUIET=0
+	  eval "$1"
+	  . "$T/claim.sh"
+	  . "$T/quiet.sh"
+	  printf '%s %s' "$CLAIM" "$QUIET" )
+}
+[ "$(claim ':')" = "1 0" ] || fail "the one command with no flags no longer claims: $(claim ':')"
+[ "$(claim 'RESTREAM=1')" = "0 1" ] || fail "--restream with no code starts the robot's claim or is not quiet: $(claim 'RESTREAM=1')"
+[ "$(claim 'RESTREAM=1 CODE=ABCD-1234 NETWORK=https://openvibe.network')" = "0 1" ] || fail "--restream with a code"
 
 # say in the quiet install: only warnings.
 got="$(QUIET=1 sh -c ". '$T/functions.sh'; say 'platform linux/amd64'; say 'warning: something'; tell 'installed'")"
@@ -155,6 +171,20 @@ run FAKE_PAIR_FAIL=1
 [ "$code" != 0 ] || fail "a refused pairing went on"
 printf '%s' "$err" | grep -q 'the code was refused' || fail "what pair said was hidden: $err"
 printf '%s' "$err" | grep -q 'openvibe-link: error: not paired' || fail "the refused pairing was not said: $err"
+
+# --restream with no code on a machine that is not paired: no code is asked for, it says how to add this machine, and
+# that restreaming waits for it; restream is still turned on and the install ends well.
+pm apt-get
+run CODE="" NETWORK="" PAIRING=""
+[ "$code" = 0 ] || fail "the quiet install with no code failed: $out $err"
+lines="$(printf '%s\n' "$out" | wc -l | tr -d ' ')"
+[ "$lines" -le 10 ] || fail "the quiet install with no code printed $lines lines: $out"
+printf '%s' "$out" | grep -qx 'openvibe-link: not paired yet: add this machine on openvibe.bot/machines and run the command shown there with --restream added' ||
+	fail "how to pair this machine was not said: $out"
+printf '%s' "$out" | grep -qx 'openvibe-link: restream is on. It waits for this machine to be paired (the line above). Link tries again every minute.' ||
+	fail "what restream waits for was not said: $out"
+! printf '%s' "$out" | grep -q 'paired with\|sends your streams\|openvibe.bot/link\|a robot' || fail "the unpaired install says it pairs or sends: $out"
+grep -qx 'restream on' "$T/restream.log" || fail "restream was not turned on with no code"
 
 # With --worker (not quiet) every step says itself as before, and the first run line stays.
 pm apt-get
