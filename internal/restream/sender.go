@@ -80,11 +80,12 @@ type State struct {
 	NextTry   time.Time `json:"next_try,omitzero"`
 	Waits     string    `json:"waits,omitempty"` // why it waits, in plain words
 	OutKbps   int       `json:"out_kbps"`        // what it sent over the last 5 s
-	// What ffmpeg's -progress says about this attempt: frames, time sent and bitrate. No frames and no fps are absent,
-	// never 0 (ffmpeg 6 with -c copy counts none).
+	// What ffmpeg's -progress says about this attempt: frames, time sent, bytes written and bitrate. No frames and no
+	// fps are absent, never 0 (ffmpeg 6 with -c copy counts none).
 	Frame int64   `json:"frame,omitempty"`
 	FPS   float64 `json:"fps,omitempty"`
 	OutMS int64   `json:"out_ms,omitempty"`
+	Bytes int64   `json:"bytes,omitempty"`
 	Kbps  float64 `json:"bitrate_kbps,omitempty"`
 }
 
@@ -251,7 +252,7 @@ func (s *Sender) place(ctx context.Context, at slot, p Place, f *feeds) {
 				return
 			}
 			s.set(at, func(st *State) {
-				st.State, st.NextTry, st.Waits, st.Frame, st.FPS, st.OutMS, st.Kbps = "starting", time.Time{}, "", 0, 0, 0, 0
+				st.State, st.NextTry, st.Waits, st.Frame, st.FPS, st.OutMS, st.Bytes, st.Kbps = "starting", time.Time{}, "", 0, 0, 0, 0, 0
 			})
 			ran, liveFor, err = s.once(ctx, at, t, p, feed)
 		}

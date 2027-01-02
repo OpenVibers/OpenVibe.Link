@@ -51,6 +51,7 @@ type OutputState struct {
 	Frame     int64   `json:"frame,omitempty"` // absent, never 0: ffmpeg 6 with -c copy counts no frames
 	FPS       float64 `json:"fps,omitempty"`
 	OutMS     int64   `json:"out_ms"`
+	Bytes     int64   `json:"bytes,omitempty"` // what this attempt wrote to the place (ffmpeg's total_size)
 	Kbps      float64 `json:"bitrate_kbps"`
 }
 
@@ -701,7 +702,7 @@ func (w *ownWorker) states() []OutputState {
 	for id, h := range w.outs {
 		st := w.s.state(h.at)
 		out = append(out, OutputState{OutputID: id, Epoch: h.epoch, Name: h.name, State: st.State, Attempts: st.Attempts,
-			LastError: st.LastError, Waits: st.Waits, Frame: st.Frame, FPS: st.FPS, OutMS: st.OutMS, Kbps: st.Kbps})
+			LastError: st.LastError, Waits: st.Waits, Frame: st.Frame, FPS: st.FPS, OutMS: st.OutMS, Bytes: st.Bytes, Kbps: st.Kbps})
 	}
 	for _, p := range w.problems {
 		out = append(out, p)
@@ -761,9 +762,16 @@ func (w *ownWorker) do(ctx context.Context, c *http.Client, method, path string,
 
 // progressReport is a live output's progress for OpenRestream. Frames and fps are left out while ffmpeg counts none
 // (ffmpeg 6 with -c copy prints no frame= or fps=, or 0 for both, while the picture runs): a place that sends never
-// shows "0 fps".
+// shows "0 fps". The time sent (out_ms) and the bytes written (bytes) say instead that it sends, and are left out too
+// while they are 0, so OpenRestream's "time and bytes sent" shows nothing rather than 0.
 func progressReport(st OutputState) map[string]any {
 	p := map[string]any{"kbps": st.Kbps}
+	if st.OutMS > 0 {
+		p["out_ms"] = st.OutMS
+	}
+	if st.Bytes > 0 {
+		p["bytes"] = st.Bytes
+	}
 	if st.Frame > 0 {
 		p["frames"] = st.Frame
 	}
@@ -798,7 +806,7 @@ func readProgress(s *Sender, at slot, r io.Reader, live func()) {
 	}
 }
 
-// progress keeps what ffmpeg's -progress says about one place: its frames, fps, time out and bitrate. A frame count or
+// progress keeps what ffmpeg's -progress says about one place: its frames, fps, time out, bytes written and bitrate. A frame count or
 // fps of 0 stays 0, which every report leaves out.
 func progress(s *Sender, at slot, k, v string) {
 	switch k {
@@ -813,6 +821,10 @@ func progress(s *Sender, at slot, k, v string) {
 	case "out_time_us":
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
 			s.set(at, func(st *State) { st.OutMS = n / 1000 })
+		}
+	case "total_size": // N/A before the first byte: kept as it was
+		if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
+			s.set(at, func(st *State) { st.Bytes = n })
 		}
 	case "bitrate":
 		if n, err := strconv.ParseFloat(strings.TrimSuffix(strings.TrimSpace(v), "kbits/s"), 64); err == nil {

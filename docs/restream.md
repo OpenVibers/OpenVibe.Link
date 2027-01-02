@@ -231,9 +231,11 @@ only that person's outputs. `internal/restream/openre_test.go` runs this against
   - `404`: this run was let go (its lease ran out, or it said stop). Link stops everything, waits for its ffmpegs,
     and signs in again with a new key.
 - `POST /api/v1/own-machine/{id}/outputs/{output}/report`
-  - Sends `{epoch, state, last_error, progress: {frames, fps, kbps}}` when an output's state or error changes, and a
-    live one's progress every 5 s. `frames` and `fps` are left out while ffmpeg counts none: ffmpeg 6 with `-c copy`
-    prints no `frame=` or `fps=` (or 0 for both) while the picture runs, so a place that sends never shows "0 fps".
+  - Sends `{epoch, state, last_error, progress: {frames, fps, kbps, out_ms, bytes}}` when an output's state or error
+    changes, and a live one's progress every 5 s. `frames` and `fps` are left out while ffmpeg counts none: ffmpeg 6
+    with `-c copy` prints no `frame=` or `fps=` (or 0 for both) while the picture runs, so a place that sends never
+    shows "0 fps". `out_ms` (ffmpeg's `out_time_us` / 1000) and `bytes` (its `total_size`) are this attempt's time and
+    bytes sent, which OpenRestream shows instead; each is left out while it is 0.
     A place is live once a `-progress` block has both its `out_time_us` and its bytes (`total_size`) past 0, never
     by its frames (`testdata/ffmpeg6-copy-progress.txt` is ffmpeg 6.1's own output). `state` is OpenRestream's: `starting`, `live`, `error` (retrying, or waiting for a
     limit), `failed` (also a refused place) or `stopped`.
