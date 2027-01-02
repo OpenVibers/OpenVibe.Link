@@ -100,13 +100,16 @@ order. For example: wide to Twitch and Kick, upright to TikTok, a copy on this d
   at least one of the two.
 - A field is left out for its default. Anything else is refused in plain words: an unknown block, a field a block
   does not have, a value of the wrong kind or out of range. For example, `a crop block has no setting "width"`.
+  A field that is given is a value, never the default: `"width": 0`, `"fps": 0`, `"floor_gb": 0`, `"codec": ""` or
+  `null` are refused with `a video block's "width" is 0: leave it out for its default`. `at` 0, `gain_db` 0 and
+  `track` 0 are values in range; only their `null` is refused.
 
 | Block | Fields (type, range, default) | What it does |
 |---|---|---|
 | `pass` | none | The picture as it is, copied. Nothing after it may change the picture. |
 | `video` | `width` even 160–7680, `height` even 90–4320 (one alone keeps the shape), `fps` 1–120, `codec` h264 · hevc · av1 (h264), `kbps` 100–100000 (4500) | Another size, rate or codec. |
 | `crop` | `shape` upright (9:16) · square, `at` 0 (left) to 1 (right) (0.5) | Upright or square from a wide source, with the crop placed. |
-| `picture` | `picture` a .png or .jpg file name, `corner` top-left · top-right · bottom-left · bottom-right (top-left) | A picture on top. It is a bare name in Link's recordings folder, never a path. |
+| `picture` | `picture` a .png or .jpg file name, `corner` top-left · top-right · bottom-left · bottom-right (top-left) | A picture on top, where its block stands: before a `crop` it is cropped with the rest, after it it lies on what is left. It is a bare name in Link's recordings folder, never a path. |
 | `text` | `text` 1–80 letters, digits, spaces or `. ! ? # @ ( ) & + -`, `corner` as above | Text on top. No character that ffmpeg's filters read as syntax is allowed. |
 | `sound` | `gain_db` -30 to 20 (0), `track` 0–7 (0) | Louder or softer, or another sound track (no music, another language). |
 | `delay` | `seconds` 1–600 | Link holds the feed this long before this branch. It costs memory, not processor. |
@@ -121,8 +124,11 @@ order. For example: wide to Twitch and Kick, upright to TikTok, a copy on this d
   panel, or a file given to `openvibe-link restream recipe check`). It is refused from the web ("never sent from
   the web") and in a shared recipe ("a shared recipe holds blocks only"). On an official machine it is refused too
   ("one of OpenVibe's machines"), and on a lent one ("lent to other people"). A machine counts as lent when it runs
-  other people's jobs (`worker.serve_others`) or desks (`desk_isolation: "sandbox"`), or when its config cannot be
-  read.
+  other people's jobs (`worker.serve_others`), desks (`desk_isolation: "sandbox"`) or parties from OpenVibe's computer
+  pool (`party_pool.enabled`), or when its config cannot be read. Nothing on a machine says yet whether it is one of
+  OpenVibe's, so `recipe check` cannot refuse an own command for that reason. It takes the command as on a machine of
+  one's own and says so in its notes: "Link cannot tell yet whether this is one of OpenVibe's machines". No plan runs
+  yet (below).
 - A shared recipe holds blocks only, never a key or an own command.
 
 **The planner** (`restream.Make(recipe, places, device, now)`) is pure: it starts nothing and touches no file. It

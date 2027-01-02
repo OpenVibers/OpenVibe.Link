@@ -27,8 +27,21 @@ func TestRestreamRecipeCommand(t *testing.T) {
 	if err := os.WriteFile(own, []byte(`{"version": 1, "name": "mine", "branches": [{"name": "a", "blocks": [{"type": "own", "filter": "hflip"}, {"type": "send", "places": ["*"]}]}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if code, out, errs := do("check", own); code != 0 || !strings.Contains(out, "own: 10% of a core") {
+	if code, out, errs := do("check", own); code != 0 || !strings.Contains(out, "own: 10% of a core") ||
+		!strings.Contains(out, "  note: the own command is allowed here as on a machine of your own: Link cannot tell yet whether this is one of OpenVibe's machines") {
 		t.Fatalf("own command on one's own machine: %d %q %q", code, out, errs)
+	}
+	if code, out, _ := do("check", own, "--json"); code != 0 || !strings.Contains(out, "Link cannot tell yet whether this is one of OpenVibe's machines") {
+		t.Fatalf("own command, --json: %d %q", code, out)
+	}
+	if code, out, _ := do("show", "wide-and-upright"); code != 0 || strings.Contains(out, "own command") {
+		t.Fatalf("a recipe without an own command says nothing of it: %d %q", code, out)
+	}
+	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"party_pool": {"enabled": true}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errs := do("check", own); code != 1 || !strings.Contains(errs, "this machine is lent to other people: it runs no own command") {
+		t.Fatalf("own command on a machine in OpenVibe's party pool: %d %q", code, errs)
 	}
 	if err := os.WriteFile(filepath.Join(home, "config.json"), []byte(`{"worker": {"serve_others": true}}`), 0o600); err != nil {
 		t.Fatal(err)

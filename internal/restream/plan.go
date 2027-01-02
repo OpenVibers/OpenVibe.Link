@@ -187,7 +187,9 @@ func (p *Plan) planGroup(r Recipe, needs []*need, delay time.Duration, places []
 		if n.encode {
 			decode = true
 			var video Block
-			chain, pics := []string{}, []Block{}
+			// v is the picture's chain in block order: a picture block ends the chain so far in a label and lays
+			// itself on it, and the blocks after it go on from the overlay, so a crop after it crops the picture too.
+			v, chain := "[0:v:0]", []string{}
 			for _, b := range n.shape {
 				switch b.Type {
 				case "crop":
@@ -213,18 +215,17 @@ func (p *Plan) planGroup(r Recipe, needs []*need, delay time.Duration, places []
 				case "text":
 					x, y := corner(b.Corner, "w-tw-10", "h-th-10")
 					chain = append(chain, "drawtext=text="+b.Text+":x="+x+":y="+y+":fontsize=h/20:fontcolor=white:box=1:boxcolor=black@0.5")
-				case "picture":
-					pics = append(pics, b)
+				case "picture": // Link's recordings folder only: Parse allows a bare file name, nothing else
+					args = append(args, "-loop", "1", "-i", "file:"+filepath.Join(dev.Recordings, b.Picture))
+					x, y := corner(b.Corner, "W-w-10", "H-h-10")
+					in := "[p" + label + "_" + strconv.Itoa(inputs) + "]"
+					v += strings.Join(append(chain, "null"), ",") + in + ";" + in + "[" + strconv.Itoa(inputs) + ":v]"
+					chain = []string{"overlay=" + x + ":" + y + ":eof_action=endall"}
+					inputs++
 				}
 			}
 			encoder := pick264(or(video.Codec, "h264"), dev.Encoders)
-			v, vmap := "[0:v:0]"+strings.Join(append(chain, "null"), ","), "[v"+label+"]"
-			for _, b := range pics { // Link's recordings folder only: Parse allows a bare file name, nothing else
-				args = append(args, "-loop", "1", "-i", "file:"+filepath.Join(dev.Recordings, b.Picture))
-				x, y := corner(b.Corner, "W-w-10", "H-h-10")
-				v += "[p" + label + "];[p" + label + "][" + strconv.Itoa(inputs) + ":v]overlay=" + x + ":" + y + ":eof_action=endall"
-				inputs++
-			}
+			v, vmap = v+strings.Join(append(chain, "null"), ","), "[v"+label+"]"
 			if strings.HasSuffix(encoder, "_vaapi") {
 				v, hw = v+",format=nv12,hwupload", true
 			}

@@ -45,6 +45,49 @@ func TestParseRefusesInPlainWords(t *testing.T) {
 	}
 }
 
+// TestGivenFieldIsAValue: a field left out is its default, a field given is checked as given. 0, "", [] or null for
+// a field whose zero is out of range is refused, not priced as if it were left out; at 0, gain_db 0 and track 0 are
+// values in range.
+func TestGivenFieldIsAValue(t *testing.T) {
+	send := `, {"type": "send", "places": ["*"]}]}`
+	for _, c := range []struct{ block, want string }{
+		{`{"type": "video", "width": 0}`, `a video block's "width" is 0: leave it out for its default`},
+		{`{"type": "video", "width": null}`, `a video block's "width" is null`},
+		{`{"type": "video", "height": 0}`, `"height" is 0`},
+		{`{"type": "video", "fps": 0}`, `"fps" is 0`},
+		{`{"type": "video", "kbps": 0}`, `"kbps" is 0`},
+		{`{"type": "video", "codec": ""}`, `"codec" is empty`},
+		{`{"type": "crop", "shape": "square", "at": null}`, `a crop block's "at" is null`},
+		{`{"type": "picture", "picture": "logo.png", "corner": ""}`, `"corner" is empty`},
+		{`{"type": "sound", "gain_db": null}`, `"gain_db" is null`},
+		{`{"type": "pass"}, {"type": "record", "name": "x", "floor_gb": 0}]}`, `a record block's "floor_gb" is 0`},
+		{`{"type": "pass"}, {"type": "record", "name": "x", "floor_gb": null}]}`, `"floor_gb" is null`},
+		{`{"type": "pass"}, {"type": "record", "name": "x", "format": ""}]}`, `"format" is empty`},
+		{`{"type": "pass"}, {"type": "send", "places": [], "platforms": ["tiktok"]}]}`, `"places" is empty`},
+	} {
+		in := c.block
+		if !strings.HasSuffix(in, "]}") {
+			in += send
+		}
+		if _, err := Parse(recipeOf(`{"name": "a", "blocks": [`+in), FromHere, Machine{}); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s\n  got %v, want %q", c.block, err, c.want)
+		}
+	}
+	for _, in := range []string{
+		`{"type": "video"}` + send, `{"type": "video", "width": 160, "fps": 1, "kbps": 100}` + send,
+		`{"type": "crop", "shape": "square", "at": 0}` + send, `{"type": "crop", "shape": "square"}` + send,
+		`{"type": "sound", "gain_db": 0, "track": 0}` + send,
+		`{"type": "pass"}, {"type": "record", "name": "x"}]}`, `{"type": "pass"}, {"type": "record", "name": "x", "floor_gb": 0.5}]}`,
+	} {
+		r, err := Parse(recipeOf(`{"name": "a", "blocks": [`+in), FromHere, Machine{})
+		if err != nil {
+			t.Errorf("%s: %v", in, err)
+		} else if b := r.Branches[0].Blocks[0]; b.Type == "crop" && strings.Contains(in, `"at": 0`) && (b.At == nil || *b.At != 0) {
+			t.Errorf("crop at 0 read as %v", b.At)
+		}
+	}
+}
+
 // TestRecordingsAreFilesOfTheirOwn: the same name in two formats is two files, so both are kept.
 func TestRecordingsAreFilesOfTheirOwn(t *testing.T) {
 	if _, err := Parse(recipeOf(`{"name": "wide", "blocks": [{"type": "pass"}, {"type": "record", "name": "stream"}]}, {"name": "up", "blocks": [{"type": "crop", "shape": "upright"}, {"type": "record", "name": "stream", "format": "mp4"}]}`), FromWeb, Machine{}); err != nil {

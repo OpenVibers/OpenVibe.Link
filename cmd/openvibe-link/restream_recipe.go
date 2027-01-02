@@ -91,6 +91,9 @@ func cmdRestreamRecipe(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
+	if hasOwn(r) { // in the notes, so --json says it too
+		plan.Notes = append(plan.Notes, ownUnknown)
+	}
 	if *asJSON {
 		b, _ := json.MarshalIndent(struct {
 			Recipe restream.Recipe `json:"recipe"`
@@ -122,13 +125,30 @@ func cmdRestreamRecipe(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// thisMachine: a machine that runs other people's jobs or desks is lent, and runs no own command for anybody.
+// ownUnknown is said beside every own command check takes: it was checked for this machine as a machine of one's
+// own, because Link cannot tell yet whether a machine is one of OpenVibe's, where no own command may run.
+const ownUnknown = "the own command is allowed here as on a machine of your own: Link cannot tell yet whether this is one of OpenVibe's machines, where it would be refused. Nothing runs it yet"
+
+func hasOwn(r restream.Recipe) bool {
+	for _, b := range r.Branches {
+		for _, bl := range b.Blocks {
+			if bl.Type == "own" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// thisMachine: a machine that runs other people's jobs, desks or parties (OpenVibe's computer pool) is lent, and runs
+// no own command for anybody. Whether it is one of OpenVibe's own machines nothing on it says yet, so Official stays
+// false here and check says so beside an own command it takes (ownUnknown).
 func thisMachine(paths config.Paths) restream.Machine {
 	cfg, err := config.Load(paths.ConfigFile()) // no file: the defaults, a machine of one's own
 	if err != nil {
 		return restream.Machine{Lent: true} // it cannot tell what this machine is: no own command
 	}
-	lent := cfg.Worker.ServeOthers
+	lent := cfg.Worker.ServeOthers || cfg.PartyPool.Enabled
 	for _, p := range cfg.Plugins {
 		if iso, _ := p.Config["desk_isolation"].(string); iso == "sandbox" {
 			lent = true

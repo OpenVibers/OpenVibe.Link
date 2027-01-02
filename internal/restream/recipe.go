@@ -174,6 +174,19 @@ func parseBlock(msg json.RawMessage, from From, m Machine) (Block, error) {
 			return Block{}, fmt.Errorf("a %s block has no setting %q", b.Type, k)
 		}
 	}
+	for _, k := range allowed { // a field given is a value: only leaving it out means its default
+		v, given := keys[k]
+		if !given {
+			continue
+		}
+		what := zeroOf(v)
+		if zeroIsValue[k] && what != "null" || !zeroIsDefault[k] {
+			continue // a zero in range, or a field with no default: checkBlock says what it needs
+		}
+		if what != "" {
+			return Block{}, fmt.Errorf("a %s block's %q is %s: leave it out for its default", b.Type, k, what)
+		}
+	}
 	if err := strict(msg, &b); err != nil {
 		return Block{}, fmt.Errorf("a %s block's settings are of the wrong kind", b.Type)
 	}
@@ -192,6 +205,40 @@ func parseBlock(msg json.RawMessage, from From, m Machine) (Block, error) {
 	return b, checkBlock(b)
 }
 
+// zeroIsDefault are the fields a block may leave out for a default. Given as 0, "", [] or null, one decodes to the
+// same Block as a field left out, so it is refused before decoding, unless zeroIsValue: crop at 0 (left), sound
+// gain_db 0 and track 0 are values in range, and only their null is refused.
+var (
+	zeroIsDefault = map[string]bool{"width": true, "height": true, "fps": true, "codec": true, "kbps": true, "at": true,
+		"corner": true, "gain_db": true, "track": true, "format": true, "floor_gb": true, "places": true, "platforms": true}
+	zeroIsValue = map[string]bool{"at": true, "gain_db": true, "track": true}
+)
+
+// zeroOf says which zero a field's raw value is ("null", "0", "empty"), or "" when it is none.
+func zeroOf(v json.RawMessage) string {
+	var x any
+	if json.Unmarshal(v, &x) != nil {
+		return "" // the wrong kind: strict says so
+	}
+	switch x := x.(type) {
+	case nil:
+		return "null"
+	case float64:
+		if x == 0 {
+			return "0"
+		}
+	case string:
+		if x == "" {
+			return "empty"
+		}
+	case []any:
+		if len(x) == 0 {
+			return "empty"
+		}
+	}
+	return ""
+}
+
 func checkBlock(b Block) error {
 	bad := func(s string) error { return fmt.Errorf("a %s block needs %s", b.Type, s) }
 	corner := b.Corner == "" || inSet(b.Corner, "top-left", "top-right", "bottom-left", "bottom-right")
@@ -201,7 +248,7 @@ func checkBlock(b Block) error {
 			return bad("an even width of 160 to 7680 and height of 90 to 4320")
 		}
 		if b.FPS < 0 || b.FPS > 120 || b.Kbps != 0 && (b.Kbps < 100 || b.Kbps > 100000) {
-			return bad("fps up to 120 and kbps from 100 to 100000")
+			return bad("fps from 1 to 120 and kbps from 100 to 100000")
 		}
 		if b.Codec != "" && !inSet(b.Codec, "h264", "hevc", "av1") {
 			return bad("codec h264, hevc or av1")

@@ -236,3 +236,70 @@ func TestPlanRunsInRealFFmpeg(t *testing.T) {
 		}
 	}
 }
+
+// TestPictureInBlockOrder: a picture lies on the picture where its block stands. Before a crop it is cropped with
+// the rest; after the crop it lies on what is left. On a 640x360 feed a square crop keeps x 140 to 499, so a 32 px
+// logo at the bottom left is gone when the picture comes first and stays when it comes after.
+func TestPictureInBlockOrder(t *testing.T) {
+	const pic, crop = `{"type": "picture", "picture": "logo.png", "corner": "bottom-left"}`, `{"type": "crop", "shape": "square"}`
+	graphOf := func(p Plan) string {
+		for i, a := range p.Procs[0].Args {
+			if a == "-filter_complex" {
+				return p.Procs[0].Args[i+1]
+			}
+		}
+		return ""
+	}
+	for _, c := range []struct{ blocks, want string }{
+		{pic + `, ` + crop, "[0:v:0]null[p0_1];[p0_1][1:v]overlay=10:H-h-10:eof_action=endall,crop=ih:ih:(iw-ow)*0.5:0,null[v0]"},
+		{crop + `, ` + pic, "[0:v:0]crop=ih:ih:(iw-ow)*0.5:0,null[p0_1];[p0_1][1:v]overlay=10:H-h-10:eof_action=endall,null[v0]"},
+	} {
+		p := mustPlan(t, `{"name": "a", "blocks": [`+c.blocks+`, {"type": "send", "places": ["*"]}]}`, device)
+		if got := graphOf(p); got != c.want {
+			t.Errorf("%s:\n  %s\nwant %s", c.blocks, got, c.want)
+		}
+	}
+
+	ff, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("no ffmpeg")
+	}
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	feed, err := exec.CommandContext(ctx, ff, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=blue:size=640x360:rate=15",
+		"-t", "1", "-c:v", "libx264", "-preset", "ultrafast", "-f", "mpegts", "pipe:1").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.CommandContext(ctx, ff, "-loglevel", "error", "-f", "lavfi", "-i", "color=red:size=32x32", "-frames:v", "1", filepath.Join(dir, "logo.png")).Run(); err != nil {
+		t.Fatal(err)
+	}
+	p := mustPlan(t, `{"name": "first", "blocks": [`+pic+`, `+crop+`, {"type": "record", "name": "first"}]}, {"name": "after", "blocks": [`+crop+`, `+pic+`, {"type": "record", "name": "after"}]}`,
+		Device{Cores: 8, FreeBytes: 100e9, Recordings: dir})
+	cmd := exec.CommandContext(ctx, ff, p.Procs[0].Args...)
+	cmd.Stdin = bytes.NewReader(feed)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg %q: %v\n%s", p.Procs[0].Args, err, out)
+	}
+	red := func(name string) int { // the red pixels of the first frame
+		rgb, err := exec.CommandContext(ctx, ff, "-loglevel", "error", "-i", filepath.Join(dir, name+"-2027-01-01-201505.mkv"),
+			"-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1").Output()
+		if err != nil || len(rgb) != 360*360*3 {
+			t.Fatalf("%s: %v, %d bytes, want a 360x360 frame", name, err, len(rgb))
+		}
+		n := 0
+		for i := 0; i+2 < len(rgb); i += 3 {
+			if rgb[i] > 150 && rgb[i+1] < 100 && rgb[i+2] < 100 {
+				n++
+			}
+		}
+		return n
+	}
+	if n := red("first"); n != 0 {
+		t.Errorf("picture, then crop: %d red pixels, want the logo cropped away", n)
+	}
+	if n := red("after"); n < 500 {
+		t.Errorf("crop, then picture: %d red pixels, want the 32x32 logo", n)
+	}
+}
