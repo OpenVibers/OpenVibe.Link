@@ -172,13 +172,13 @@ func TestTrayMenuShowsDistinctSafeDummyScopesDistinctly(t *testing.T) {
 // request (a shell line, a decoded command) never puts its detail in a notification.
 func TestTrayNoticeNeverApprovesCutOrPrivateText(t *testing.T) {
 	const secret = "DECODED-SENTINEL-7f3a"
-	short := noticeOf(agent.Approval{ID: "c1", Kind: "exec", Summary: "run echo hi"}, "", true)
+	short := noticeOf(traySlot{Approval: agent.Approval{ID: "c1", Kind: "exec", Summary: "run echo hi"}}, "", true)
 	if !short.Approvable || short.Body != "run echo hi" || short.Yes != "Approve" {
 		t.Fatalf("a short request: %+v", short)
 	}
 	private := agent.Approval{ID: "c2", Kind: "exec", Private: true, Summary: "run shell line (PowerShell): " + secret}
 	for _, actions := range []bool{true, false} {
-		n := noticeOf(private, "", actions)
+		n := noticeOf(traySlot{Approval: private}, "", actions)
 		if n.Approvable || strings.Contains(n.Body, secret) || !strings.Contains(n.Body, "openvibe-link approvals") {
 			t.Fatalf("a private request (actions %v): %+v", actions, n)
 		}
@@ -186,10 +186,10 @@ func TestTrayNoticeNeverApprovesCutOrPrivateText(t *testing.T) {
 			t.Fatalf("a private request's hint offers approve: %q", n.Body)
 		}
 	}
-	if again := noticeOf(private, "Not taken", true); again.Approvable || strings.Contains(again.Body, secret) {
+	if again := noticeOf(traySlot{Approval: private}, "Not taken", true); again.Approvable || strings.Contains(again.Body, secret) {
 		t.Fatalf("asking again: %+v", again)
 	}
-	long := noticeOf(agent.Approval{ID: "c3", Kind: "exec", Summary: strings.Repeat("y", trayNoticeMax) + secret}, "", true)
+	long := noticeOf(traySlot{Approval: agent.Approval{ID: "c3", Kind: "exec", Summary: strings.Repeat("y", trayNoticeMax) + secret}}, "", true)
 	if long.Approvable || strings.Contains(long.Body, secret) {
 		t.Fatalf("a request too long for a notification: %+v", long)
 	}
@@ -319,7 +319,8 @@ type fakeNotes struct {
 	shut   bool
 }
 
-func (n *fakeNotes) Ask(a agent.Approval, again string) {
+func (n *fakeNotes) Ask(s traySlot, again string) {
+	a := s.Approval
 	if again != "" {
 		n.asked = append(n.asked, a.ID+" again")
 		return

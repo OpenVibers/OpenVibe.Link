@@ -91,7 +91,8 @@ Usage:
                                      that starts with -)
   openvibe-link tray [--autostart on|off]
                     the Link in your notification area (Linux, Windows): what waits with Approve and Deny, stop,
-                    resume, Open Link; --autostart starts it when you sign in
+                    resume, Open Link; --autostart starts it when you sign in. On macOS: a dialog for each
+                    machine's access request
   openvibe-link panel                print Link's own window's address (loopback, this run's token)
   openvibe-link profile verify community.<name> [--server URL] [--key-id ID]
                     check a community robot profile against the signature Bot made when it was reviewed

@@ -97,9 +97,15 @@ desktop session, not in the service, and talks to the Link over the same local s
   org.freedesktop.Notifications; without buttons it names the command to answer with). One longer than 300 characters,
   or a shell line, shows no detail and only **Deny**: read and answer it in the menu or with `openvibe-link approvals`.
 - while a stop is latched, **Approve** (and **Allow**, **Accept**) is greyed out and says "(after Resume)": only
-  **Deny** answers, and a notification raised then says so. A machine's access request also gets **Answer in a
+  **Deny** answers. A notification already up when the stop latches is raised again without **Approve**, and gets it
+  back at **Resume**. A machine's access request also gets **Answer in a
   browser** while stopped or offline: it opens your machines page on the Bot this Link is paired with, never an address
   the request carried. Link's window shows the same: "Stopped: you can only deny it until you resume".
+
+**On macOS** there is no menu: `openvibe-link tray` asks with a dialog for each machine's access request while it runs
+(no `--autostart` yet). **Deny** is the default button; while a stop is latched there is no **Allow**, and while stopped
+or offline there is **Answer in a browser**, the same machines page. A stop pressed while a dialog is up replaces it
+with one without **Allow**. The computer plugin keeps its own dialog for its requests (below).
 
 KDE, XFCE, Cinnamon and MATE show tray icons; GNOME needs the AppIndicator extension, and its notifications still ask.
 While the tray runs, the plugin's own prompts below stay quiet.

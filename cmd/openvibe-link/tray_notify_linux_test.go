@@ -62,7 +62,7 @@ func TestDesktopNotifierAsksAndHearsTheButtons(t *testing.T) {
 	}
 	n := newDesktopNotifier(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	defer n.Shut()
-	n.Ask(agent.Approval{ID: "c1", Kind: "exec", Summary: "run <b>rm</b> & co", ExpiresS: 120}, "")
+	n.Ask(traySlot{Approval: agent.Approval{ID: "c1", Kind: "exec", Summary: "run <b>rm</b> & co", ExpiresS: 120}}, "")
 	var got []any
 	select {
 	case got = <-f.notify:
@@ -97,13 +97,13 @@ func TestDesktopNotifierAsksAndHearsTheButtons(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the Approve button was not heard")
 	}
-	n.Ask(agent.Approval{ID: "c1", Summary: "again"}, "Not taken")
+	n.Ask(traySlot{Approval: agent.Approval{ID: "c1", Summary: "again"}}, "Not taken")
 	if again := <-f.notify; again[0] != nid {
 		t.Fatalf("asking again replaces the same notification: %v", again)
 	}
 	// A private request (a shell line): no detail in the notification, no Approve button, and an "approve" for it is
 	// not taken; Deny still answers.
-	n.Ask(agent.Approval{ID: "p1", Kind: "exec", Private: true, Summary: "run shell line (sh): echo DECODED-SENTINEL"}, "")
+	n.Ask(traySlot{Approval: agent.Approval{ID: "p1", Kind: "exec", Private: true, Summary: "run shell line (sh): echo DECODED-SENTINEL"}}, "")
 	priv := <-f.notify
 	if a := priv[3].([]string); len(a) != 2 || a[0] != "deny" || strings.Contains(priv[2].(string), "DECODED-SENTINEL") {
 		t.Fatalf("private notice: %v", priv)
@@ -122,7 +122,7 @@ func TestDesktopNotifierAsksAndHearsTheButtons(t *testing.T) {
 	// The no-actions hint must quote its identifier and escape display controls.
 	desktop := n.(*dbusNotifier)
 	desktop.actions = false
-	desktop.Ask(agent.Approval{ID: "x';$(bad)", Summary: "unsafe\n\x1b[2J\u202e"}, "")
+	desktop.Ask(traySlot{Approval: agent.Approval{ID: "x';$(bad)", Summary: "unsafe\n\x1b[2J\u202e"}}, "")
 	hint := <-f.notify
 	body := hint[2].(string)
 	if strings.ContainsAny(body, "\x1b\u202e") || !strings.Contains(body, `\u202e`) || !strings.Contains(body, `approve 'x'"'"';$(bad)'`) {
